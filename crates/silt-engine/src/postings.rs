@@ -443,13 +443,24 @@ fn unpack_u32_stream(input: &[u8], count: usize, out: &mut Vec<u32>) -> Result<u
     let width_u32 = u32::from(bit_width);
 
     for _ in 0..count {
-        while acc_bits < width_u32 {
-            let byte = packed.get(byte_idx).copied().ok_or_else(|| {
-                SiltError::InvalidFormat("truncated bitpacked payload".to_owned())
-            })?;
-            acc |= u64::from(byte) << acc_bits;
-            acc_bits = acc_bits.saturating_add(8);
-            byte_idx = byte_idx.saturating_add(1);
+        if acc_bits < width_u32 {
+            if let Some(chunk) = packed.get(byte_idx..byte_idx.saturating_add(4))
+                && let Ok(arr) = <[u8; 4]>::try_from(chunk)
+                && acc_bits <= 32
+            {
+                acc |= u64::from(u32::from_le_bytes(arr)) << acc_bits;
+                acc_bits = acc_bits.saturating_add(32);
+                byte_idx = byte_idx.saturating_add(4);
+            } else {
+                while acc_bits < width_u32 {
+                    let byte = packed.get(byte_idx).copied().ok_or_else(|| {
+                        SiltError::InvalidFormat("truncated bitpacked payload".to_owned())
+                    })?;
+                    acc |= u64::from(byte) << acc_bits;
+                    acc_bits = acc_bits.saturating_add(8);
+                    byte_idx = byte_idx.saturating_add(1);
+                }
+            }
         }
         let val = u32::try_from(acc & mask).unwrap_or(0);
         out.push(val);

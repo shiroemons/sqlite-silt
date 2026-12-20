@@ -34,8 +34,8 @@ use crate::query::{
 use crate::text::{normalize_text, tokenize_query};
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
 use crate::wand::{
-    BitmapAndPredicateFilter, GroupCursor, PostingScorer, TermCursor, WandHit, WandStats,
-    block_max_wand, score_single_doc,
+    BitmapFilter, GroupCursor, PostingScorer, TermCursor, WandHit, WandStats, block_max_wand,
+    score_single_doc,
 };
 use crate::{FOOTER_SIZE, HEADER_SIZE};
 
@@ -632,9 +632,8 @@ impl Index {
         }
 
         let group_cursors = self.build_group_cursors(expanded_groups, stats)?;
-        let doc_filter = BitmapAndPredicateFilter {
+        let doc_filter = BitmapFilter {
             allowed_bitmap: wand_bitmap.as_ref(),
-            predicate: |_doc_id| Ok(true),
         };
         let wand_hits = block_max_wand(
             group_cursors,
@@ -1118,9 +1117,40 @@ impl Index {
         source: &RoaringBitmap,
         range_filters: &[(RuntimeFastColumn, NumericRange)],
     ) -> Result<RoaringBitmap> {
-        let mut kept = Vec::new();
+        let bytes = self.backing.as_bytes();
+        let mut prepared_cols = Vec::with_capacity(range_filters.len());
+        for &(col, range) in range_filters {
+            let slice = col.range.slice(bytes)?;
+            prepared_cols.push((col.kind, slice, range));
+        }
+
+        let mut kept = Vec::with_capacity(usize::try_from(source.len()).unwrap_or(0).min(65_536));
         for raw_id in source {
-            if self.matches_ranges(DocId(raw_id), range_filters)? {
+            if raw_id >= self.header.doc_count {
+                return Err(SiltError::InvalidFormat(format!(
+                    "doc_id {raw_id} out of bounds"
+                )));
+            }
+            let doc_usize = usize::try_from(raw_id)
+                .map_err(|_| SiltError::InvalidFormat("doc_id usize overflow".to_owned()))?;
+            let mut ok = true;
+            for &(kind, slice, range) in &prepared_cols {
+                let elem = usize::try_from(kind.element_size()).unwrap_or(8);
+                let offset = doc_usize.checked_mul(elem).ok_or_else(|| {
+                    SiltError::InvalidFormat("fast field offset overflow".to_owned())
+                })?;
+                let val = match kind {
+                    FastFieldKind::I64 => i64_to_f64(read_i64_le(slice, offset)?),
+                    FastFieldKind::U32 => f64::from(read_u32_le(slice, offset)?),
+                    FastFieldKind::F32 => f64::from(read_f32_le(slice, offset)?),
+                    FastFieldKind::F64 => f64::from_bits(read_u64_le(slice, offset)?),
+                };
+                if !range.matches(val) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
                 kept.push(raw_id);
             }
         }
@@ -1242,17 +1272,13 @@ impl Index {
         }
     }
 
-    fn read_field_length(&self, field: &RuntimeTextField, doc_id: DocId) -> Result<u32> {
-        let bytes = self.backing.as_bytes();
-        let col = field.dl_range.slice(bytes)?;
-        let offset = doc_id
-            .as_usize()
-            .checked_mul(4)
-            .ok_or_else(|| SiltError::InvalidFormat("field length offset overflow".to_owned()))?;
-        read_u32_le(col, offset)
-    }
-
     fn find_text_field(&self, field_id: FieldId) -> Option<&RuntimeTextField> {
+        let idx = usize::from(field_id.as_u16());
+        if let Some(field) = self.text_fields.get(idx)
+            && field.id == field_id
+        {
+            return Some(field);
+        }
         self.text_fields.iter().find(|f| f.id == field_id)
     }
 }
@@ -1274,6 +1300,12 @@ impl PostingScorer for Index {
         }
         let k1 = self.metadata.bm25_k1;
         let b = self.metadata.bm25_b;
+        let one_minus_b = 1.0 - b;
+        let bytes = self.backing.as_bytes();
+        let doc_offset = doc_id
+            .as_usize()
+            .checked_mul(4)
+            .ok_or_else(|| SiltError::InvalidFormat("field length offset overflow".to_owned()))?;
 
         let mut weighted_tf = 0.0_f64;
         let mut remaining = field_mask;
@@ -1290,8 +1322,9 @@ impl PostingScorer for Index {
             if let Some(field) = self.find_text_field(FieldId(bit))
                 && field.avg_length > 0.0
             {
-                let dl = f64::from(self.read_field_length(field, doc_id)?);
-                let norm = b.mul_add(dl / field.avg_length, 1.0 - b);
+                let col = field.dl_range.slice(bytes)?;
+                let dl = f64::from(read_u32_le(col, doc_offset)?);
+                let norm = b.mul_add(dl / field.avg_length, one_minus_b);
                 if norm > 0.0 {
                     weighted_tf += field.weight * f64::from(tf) / norm;
                 }

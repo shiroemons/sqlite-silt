@@ -60,6 +60,41 @@ pub trait DocFilter {
     fn next_allowed(&self, target: u32) -> Option<u32> {
         Some(target)
     }
+
+    /// Returns `true` when `next_allowed(doc_id) == Some(doc_id)` already guarantees `allows(doc_id)`.
+    #[must_use]
+    fn next_allowed_is_exact(&self) -> bool {
+        false
+    }
+}
+
+/// Filter backed solely by an optional [`RoaringBitmap`], avoiding redundant checks after `next_allowed`.
+#[derive(Debug, Clone, Copy)]
+pub struct BitmapFilter<'a> {
+    /// Optional Roaring bitmap of allowed document IDs.
+    pub allowed_bitmap: Option<&'a RoaringBitmap>,
+}
+
+impl DocFilter for BitmapFilter<'_> {
+    fn allows(&self, doc_id: DocId) -> Result<bool> {
+        Ok(self
+            .allowed_bitmap
+            .is_none_or(|bm| bm.contains(doc_id.as_u32())))
+    }
+
+    fn next_allowed(&self, target: u32) -> Option<u32> {
+        self.allowed_bitmap.map_or(Some(target), |bm| {
+            if bm.contains(target) {
+                Some(target)
+            } else {
+                bm.range(target..).next()
+            }
+        })
+    }
+
+    fn next_allowed_is_exact(&self) -> bool {
+        true
+    }
 }
 
 /// Filter allowing every document.
@@ -102,8 +137,13 @@ where
     }
 
     fn next_allowed(&self, target: u32) -> Option<u32> {
-        self.allowed_bitmap
-            .map_or(Some(target), |bm| bm.range(target..).next())
+        self.allowed_bitmap.map_or(Some(target), |bm| {
+            if bm.contains(target) {
+                Some(target)
+            } else {
+                bm.range(target..).next()
+            }
+        })
     }
 }
 
@@ -299,6 +339,48 @@ impl<'a> TermCursor<'a> {
         Ok((0.0, EXHAUSTED_DOC))
     }
 
+    fn seek_within_decoded_block(&mut self, target: u32) {
+        if let Some(&cur) = self.decoded.doc_ids.get(self.pos_in_block)
+            && cur.as_u32() >= target
+        {
+            self.cur_doc_id = cur.as_u32();
+            return;
+        }
+        let next_pos = self.pos_in_block.saturating_add(1);
+        let new_pos = if self
+            .decoded
+            .doc_ids
+            .get(next_pos)
+            .is_some_and(|d| d.as_u32() >= target)
+        {
+            if let Some(&mask) = self.decoded.field_masks.get(self.pos_in_block) {
+                self.tf_cursor = self
+                    .tf_cursor
+                    .saturating_add(usize::try_from(mask.count_ones()).unwrap_or(0));
+            }
+            next_pos
+        } else {
+            let remaining_docs = self.decoded.doc_ids.get(self.pos_in_block..).unwrap_or(&[]);
+            let rel_pos = remaining_docs.partition_point(|d| d.as_u32() < target);
+            let pos = self.pos_in_block.saturating_add(rel_pos);
+            if let Some(skipped_masks) = self.decoded.field_masks.get(self.pos_in_block..pos) {
+                for &mask in skipped_masks {
+                    self.tf_cursor = self
+                        .tf_cursor
+                        .saturating_add(usize::try_from(mask.count_ones()).unwrap_or(0));
+                }
+            }
+            pos
+        };
+        self.pos_in_block = new_pos;
+        self.cur_doc_id = self
+            .decoded
+            .doc_ids
+            .get(self.pos_in_block)
+            .copied()
+            .map_or(EXHAUSTED_DOC, DocId::as_u32);
+    }
+
     /// Advances the cursor to the first document `>= target`, skipping whole blocks without decoding
     /// whenever a block ends before `target`, contains no allowed docs, or cannot meet `min_score`.
     fn advance_to<F: DocFilter>(
@@ -311,12 +393,18 @@ impl<'a> TermCursor<'a> {
         if self.cur_doc_id == EXHAUSTED_DOC {
             return Ok(());
         }
-        if self.block_decoded && self.cur_doc_id >= target {
-            let cur_bmax = self
-                .cur_header
-                .map_or(0.0, |h| f64::from(h.max_block_score) * self.decay);
-            if cur_bmax + WAND_EPS >= min_score {
-                return Ok(());
+        if self.block_decoded
+            && let Some(header) = self.cur_header
+        {
+            let bmax = f64::from(header.max_block_score) * self.decay;
+            if bmax + WAND_EPS >= min_score {
+                if self.cur_doc_id >= target {
+                    return Ok(());
+                }
+                if target <= header.last_doc_id.as_u32() {
+                    self.seek_within_decoded_block(target);
+                    return Ok(());
+                }
             }
         }
 
@@ -371,24 +459,7 @@ impl<'a> TermCursor<'a> {
             self.decode_current_block(stats)?;
         }
 
-        let remaining_docs = self.decoded.doc_ids.get(self.pos_in_block..).unwrap_or(&[]);
-        let rel_pos = remaining_docs.partition_point(|d| d.as_u32() < seek_target);
-        let new_pos = self.pos_in_block.saturating_add(rel_pos);
-
-        if let Some(skipped_masks) = self.decoded.field_masks.get(self.pos_in_block..new_pos) {
-            for &mask in skipped_masks {
-                self.tf_cursor = self
-                    .tf_cursor
-                    .saturating_add(usize::try_from(mask.count_ones()).unwrap_or(0));
-            }
-        }
-        self.pos_in_block = new_pos;
-
-        if let Some(&doc_id) = self.decoded.doc_ids.get(self.pos_in_block) {
-            self.cur_doc_id = doc_id.as_u32();
-        } else {
-            self.cur_doc_id = EXHAUSTED_DOC;
-        }
+        self.seek_within_decoded_block(seek_target);
         Ok(())
     }
 
@@ -644,7 +715,7 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
         let first_doc = groups.first().map_or(EXHAUSTED_DOC, GroupCursor::doc_id);
         if first_doc == pivot_doc {
             let doc_id = DocId(pivot_doc);
-            if filter.allows(doc_id)? {
+            if filter.next_allowed_is_exact() || filter.allows(doc_id)? {
                 score_and_insert(
                     &groups,
                     aligned_end.saturating_add(1),
@@ -757,22 +828,42 @@ fn score_and_insert<S: PostingScorer>(
     heap: &mut BinaryHeap<WorstFirstHit>,
     stats: &mut WandStats,
 ) -> Result<()> {
-    let mut ordered: Vec<(usize, f64, Option<TermExplain>)> = Vec::with_capacity(count);
-    for group in groups.iter().take(count) {
-        if let Some((contrib, maybe_exp)) = group.score_at(doc_id, scorer, want_explain)? {
-            ordered.push((group.query_pos, contrib, maybe_exp));
-        }
-    }
-    ordered.sort_by_key(|&(pos, _, _)| pos);
-
     let mut total_score = 0.0_f64;
     let mut term_explains = Vec::new();
-    for (_, contrib, maybe_exp) in ordered {
-        total_score += contrib;
-        if let Some(exp) = maybe_exp {
-            term_explains.push(exp);
+
+    if !want_explain && count <= 8 {
+        let mut stack_buf = [(0_usize, 0.0_f64); 8];
+        let mut len = 0_usize;
+        for group in groups.iter().take(count) {
+            if let Some((contrib, _)) = group.score_at(doc_id, scorer, false)?
+                && let Some(slot) = stack_buf.get_mut(len)
+            {
+                *slot = (group.query_pos, contrib);
+                len = len.saturating_add(1);
+            }
+        }
+        if let Some(used) = stack_buf.get_mut(..len) {
+            used.sort_unstable_by_key(|&(pos, _)| pos);
+            for &(_, contrib) in used.iter() {
+                total_score += contrib;
+            }
+        }
+    } else {
+        let mut ordered: Vec<(usize, f64, Option<TermExplain>)> = Vec::with_capacity(count);
+        for group in groups.iter().take(count) {
+            if let Some((contrib, maybe_exp)) = group.score_at(doc_id, scorer, want_explain)? {
+                ordered.push((group.query_pos, contrib, maybe_exp));
+            }
+        }
+        ordered.sort_by_key(|&(pos, _, _)| pos);
+        for (_, contrib, maybe_exp) in ordered {
+            total_score += contrib;
+            if let Some(exp) = maybe_exp {
+                term_explains.push(exp);
+            }
         }
     }
+
     stats.docs_scored = stats.docs_scored.saturating_add(1);
     if total_score > 0.0 {
         push_top_k(
