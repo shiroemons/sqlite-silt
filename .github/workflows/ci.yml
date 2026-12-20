@@ -29,9 +29,7 @@ jobs:
       - name: Clippy (all targets & features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Tests (nextest)
-        run: |
-          cargo nextest run --workspace --exclude silt-sqlite --all-features
-          cargo nextest run -p silt-sqlite --all-features
+        run: cargo nextest run --workspace --all-features
       - name: Supply-chain & license check (cargo-deny)
         run: cargo deny check
       - name: Rustdoc check
@@ -42,11 +40,37 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: hadolint/hadolint-action@v3.1.0
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: Dockerfile
           failure-threshold: warning
-      - uses: hadolint/hadolint-action@v3.1.0
+      - name: Hadolint (distroless example)
+        uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: docker/examples/Dockerfile.distroless
           failure-threshold: warning
+      - name: Hadolint (E2E Dockerfile)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: docker/Dockerfile.e2e
+          failure-threshold: warning
+
+  docker-e2e:
+    name: Locked-down Distroless E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build production FROM scratch artifact image
+        run: docker build -t silt-artifact:ci .
+      - name: Build E2E image (scratch + distroless/cc)
+        run: docker build -f docker/Dockerfile.e2e -t silt-e2e:ci .
+      - name: Run locked-down container E2E
+        run: |
+          docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --user 65532:65532 \
+            --memory=128m \
+            silt-e2e:ci
