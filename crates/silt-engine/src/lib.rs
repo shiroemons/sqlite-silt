@@ -5,6 +5,7 @@
 pub mod error;
 pub mod mmap;
 pub mod query;
+pub mod synth;
 pub mod text;
 pub mod types;
 
@@ -13,6 +14,7 @@ pub use query::{
     DiversityConfig, FacetBucket, FilterPredicate, MatchKind, NumericRange, Query, ScoreExplain,
     SearchHit, SearchResponse, TermExplain,
 };
+pub use synth::{CatalogPreset, SyntheticCatalogIter, SyntheticItem};
 pub use types::{ByteOffset, DocId, FieldId, TermId};
 
 /// Magic bytes at the start of every `.silt` v1 file.
