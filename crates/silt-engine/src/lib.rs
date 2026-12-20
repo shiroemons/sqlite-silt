@@ -2,6 +2,7 @@
 //!
 //! `unsafe` is strictly isolated to [`mmap`]; all other modules enforce `#![forbid(unsafe_code)]`.
 
+pub mod automaton;
 pub mod error;
 pub mod format;
 pub mod index;
