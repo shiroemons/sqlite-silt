@@ -5,6 +5,7 @@
 pub mod error;
 pub mod format;
 pub mod mmap;
+pub mod postings;
 pub mod query;
 pub mod reference;
 pub mod synth;

@@ -1,0 +1,513 @@
+#![forbid(unsafe_code)]
+//! 128-document block-compressed posting lists using delta encoding and bitpacking.
+//!
+//! Block wire layout (`docs/format-spec.md`, Little-Endian):
+//! - Header (16 bytes): `last_doc_id: u32`, `doc_count: u16`, `max_tf: u16`,
+//!   `max_block_score: f32`, `byte_len: u32`.
+//! - Payload (`byte_len` bytes): three bitpacked `u32` streams (`doc_id_deltas`,
+//!   `field_masks`, and per-set-bit `field_tfs_minus_one`).
+
+use crate::error::{Result, SiltError};
+use crate::format::{read_f32_le, read_u16_le, read_u32_le};
+use crate::types::DocId;
+
+/// Maximum number of documents encoded in a single compressed posting block.
+pub const BLOCK_DOCS: usize = 128;
+
+/// Fixed byte length of each compressed posting block header.
+pub const BLOCK_HEADER_SIZE: usize = 16;
+
+/// Decoded 16-byte posting block header.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockHeader {
+    /// Highest [`DocId`] contained in this block.
+    pub last_doc_id: DocId,
+    /// Number of postings in this block (`1..=128`).
+    pub doc_count: u16,
+    /// Maximum total term frequency across documents in this block.
+    pub max_tf: u16,
+    /// Upper-bound BM25F score for any document in this block (used by Block-Max WAND).
+    pub max_block_score: f32,
+    /// Byte length of the compressed payload immediately following this header.
+    pub byte_len: u32,
+}
+
+impl BlockHeader {
+    /// Encodes the block header into 16 Little-Endian bytes.
+    #[must_use]
+    pub fn encode(&self) -> [u8; BLOCK_HEADER_SIZE] {
+        let mut buf = [0_u8; BLOCK_HEADER_SIZE];
+        copy_at(&mut buf, 0, &self.last_doc_id.as_u32().to_le_bytes());
+        copy_at(&mut buf, 4, &self.doc_count.to_le_bytes());
+        copy_at(&mut buf, 6, &self.max_tf.to_le_bytes());
+        copy_at(&mut buf, 8, &self.max_block_score.to_le_bytes());
+        copy_at(&mut buf, 12, &self.byte_len.to_le_bytes());
+        buf
+    }
+
+    /// Decodes and validates a 16-byte block header.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] on truncation or invalid `doc_count`.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let slice = bytes
+            .get(0..BLOCK_HEADER_SIZE)
+            .ok_or_else(|| SiltError::InvalidFormat("truncated posting block header".to_owned()))?;
+        let last_doc_id = DocId(read_u32_le(slice, 0)?);
+        let doc_count = read_u16_le(slice, 4)?;
+        let max_docs = u16::try_from(BLOCK_DOCS).unwrap_or(128);
+        if doc_count == 0 || doc_count > max_docs {
+            return Err(SiltError::InvalidFormat(format!(
+                "invalid posting block doc_count: {doc_count}"
+            )));
+        }
+        let max_tf = read_u16_le(slice, 6)?;
+        let max_block_score = read_f32_le(slice, 8)?;
+        if !max_block_score.is_finite() || max_block_score < 0.0 {
+            return Err(SiltError::InvalidFormat(
+                "invalid non-finite or negative max_block_score".to_owned(),
+            ));
+        }
+        let byte_len = read_u32_le(slice, 12)?;
+        Ok(Self {
+            last_doc_id,
+            doc_count,
+            max_tf,
+            max_block_score,
+            byte_len,
+        })
+    }
+}
+
+/// Uncompressed posting entry for a single `(term, doc)` pair, used during encoding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PostingInput {
+    /// Internal zero-based document ID (must be strictly ascending within a posting list).
+    pub doc_id: DocId,
+    /// Bitmask of [`crate::FieldId`]s where the term occurred (`bit f` = `FieldId(f)`).
+    pub field_mask: u16,
+    /// Per-field term frequencies in ascending `FieldId` order (length == `field_mask.count_ones()`).
+    pub field_tfs: Vec<u32>,
+    /// Precomputed exact BM25F score for this posting (used to compute `max_block_score`).
+    pub score: f64,
+}
+
+/// Reusable decoded posting block buffer to avoid per-block heap allocations during queries.
+#[derive(Debug, Default, Clone)]
+pub struct DecodedBlock {
+    /// Decoded absolute [`DocId`]s in this block.
+    pub doc_ids: Vec<DocId>,
+    /// Decoded per-doc field bitmasks.
+    pub field_masks: Vec<u16>,
+    /// Decoded per-set-bit field term frequencies (exact, >= 1).
+    pub field_tfs: Vec<u32>,
+    /// Scratch buffer for raw bitpacked `u32` values.
+    raw_scratch: Vec<u32>,
+}
+
+impl DecodedBlock {
+    /// Clears all vectors while preserving allocated capacity.
+    pub fn clear(&mut self) {
+        self.doc_ids.clear();
+        self.field_masks.clear();
+        self.field_tfs.clear();
+        self.raw_scratch.clear();
+    }
+}
+
+/// Encodes a strictly increasing slice of [`PostingInput`]s into 128-doc compressed blocks.
+///
+/// Returns `(encoded_bytes, block_count, max_term_score)`.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if `doc_id`s are not strictly increasing,
+/// `field_mask` is zero, or `field_tfs.len()` does not match `field_mask.count_ones()`.
+pub fn encode_posting_list(postings: &[PostingInput]) -> Result<(Vec<u8>, u32, f64)> {
+    let mut out = Vec::new();
+    let mut block_count = 0_u32;
+    let mut max_term_score = 0.0_f64;
+    let mut prev_doc_id: Option<u32> = None;
+
+    let mut deltas = Vec::with_capacity(BLOCK_DOCS);
+    let mut masks = Vec::with_capacity(BLOCK_DOCS);
+    let mut tfs_minus_one = Vec::with_capacity(BLOCK_DOCS);
+    let mut payload = Vec::new();
+
+    for chunk in postings.chunks(BLOCK_DOCS) {
+        deltas.clear();
+        masks.clear();
+        tfs_minus_one.clear();
+        payload.clear();
+
+        let mut max_tf_u32 = 0_u32;
+        let mut max_block_score = 0.0_f64;
+        let mut last_doc_id = DocId(0);
+
+        for entry in chunk {
+            let cur = entry.doc_id.as_u32();
+            let delta = match prev_doc_id {
+                None => cur,
+                Some(prev) => {
+                    if cur <= prev {
+                        return Err(SiltError::InvalidFormat(format!(
+                            "non-monotonic doc_id in posting list: {cur} after {prev}"
+                        )));
+                    }
+                    cur.saturating_sub(prev).saturating_sub(1)
+                }
+            };
+            prev_doc_id = Some(cur);
+            last_doc_id = entry.doc_id;
+
+            let expected_fields = usize::try_from(entry.field_mask.count_ones()).unwrap_or(0);
+            if expected_fields == 0 || entry.field_tfs.len() != expected_fields {
+                return Err(SiltError::InvalidFormat(
+                    "posting field_mask set-bit count does not match field_tfs length".to_owned(),
+                ));
+            }
+
+            deltas.push(delta);
+            masks.push(u32::from(entry.field_mask));
+
+            let mut total_tf = 0_u32;
+            for &tf in &entry.field_tfs {
+                if tf == 0 {
+                    return Err(SiltError::InvalidFormat(
+                        "posting field term frequency must be >= 1".to_owned(),
+                    ));
+                }
+                total_tf = total_tf.saturating_add(tf);
+                tfs_minus_one.push(tf.saturating_sub(1));
+            }
+            max_tf_u32 = max_tf_u32.max(total_tf);
+            max_block_score = max_block_score.max(entry.score);
+        }
+
+        max_term_score = max_term_score.max(max_block_score);
+
+        pack_u32_stream(&deltas, &mut payload);
+        pack_u32_stream(&masks, &mut payload);
+        pack_u32_stream(&tfs_minus_one, &mut payload);
+
+        let doc_count = u16::try_from(chunk.len()).map_err(|_| {
+            SiltError::InvalidFormat("posting block chunk exceeds u16::MAX".to_owned())
+        })?;
+        let max_tf = u16::try_from(max_tf_u32).unwrap_or(u16::MAX);
+        let byte_len = u32::try_from(payload.len()).map_err(|_| {
+            SiltError::InvalidFormat("posting block payload exceeds u32::MAX".to_owned())
+        })?;
+
+        let header = BlockHeader {
+            last_doc_id,
+            doc_count,
+            max_tf,
+            max_block_score: ceil_f64_to_f32(max_block_score),
+            byte_len,
+        };
+        out.extend_from_slice(&header.encode());
+        out.extend_from_slice(&payload);
+        block_count = block_count.saturating_add(1);
+    }
+
+    Ok((out, block_count, max_term_score))
+}
+
+/// Decodes a single compressed block payload into `out`, validating all invariants.
+///
+/// `prev_last_doc_id` is `None` for the first block of a posting list and `Some(last)`
+/// for subsequent blocks.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] on truncation, corrupt bit widths, overflow, or
+/// mismatch against `header.last_doc_id` / `header.byte_len`.
+pub fn decode_block(
+    header: BlockHeader,
+    payload: &[u8],
+    prev_last_doc_id: Option<DocId>,
+    out: &mut DecodedBlock,
+) -> Result<()> {
+    let expected_len = usize::try_from(header.byte_len)
+        .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
+    if payload.len() != expected_len {
+        return Err(SiltError::InvalidFormat(format!(
+            "block payload length mismatch: got {}, expected {expected_len}",
+            payload.len()
+        )));
+    }
+
+    out.clear();
+    let count = usize::from(header.doc_count);
+
+    // 1. Decode doc_id deltas
+    let mut cursor = 0_usize;
+    let consumed = unpack_u32_stream(
+        payload
+            .get(cursor..)
+            .ok_or_else(|| SiltError::InvalidFormat("truncated doc_id stream".to_owned()))?,
+        count,
+        &mut out.raw_scratch,
+    )?;
+    cursor = cursor.saturating_add(consumed);
+
+    out.doc_ids.reserve(count);
+    let mut prev = prev_last_doc_id.map(DocId::as_u32);
+    for &delta in &out.raw_scratch {
+        let doc_id = match prev {
+            None => delta,
+            Some(p) => p
+                .checked_add(1)
+                .and_then(|v| v.checked_add(delta))
+                .ok_or_else(|| SiltError::InvalidFormat("doc_id delta overflow".to_owned()))?,
+        };
+        prev = Some(doc_id);
+        out.doc_ids.push(DocId(doc_id));
+    }
+
+    if out.doc_ids.last().copied() != Some(header.last_doc_id) {
+        return Err(SiltError::InvalidFormat(
+            "decoded block last_doc_id does not match block header".to_owned(),
+        ));
+    }
+
+    // 2. Decode field_masks
+    let consumed = unpack_u32_stream(
+        payload
+            .get(cursor..)
+            .ok_or_else(|| SiltError::InvalidFormat("truncated field_mask stream".to_owned()))?,
+        count,
+        &mut out.raw_scratch,
+    )?;
+    cursor = cursor.saturating_add(consumed);
+
+    out.field_masks.reserve(count);
+    let mut total_tf_entries = 0_usize;
+    for &raw_mask in &out.raw_scratch {
+        let mask = u16::try_from(raw_mask).map_err(|_| {
+            SiltError::InvalidFormat("field_mask value exceeds u16::MAX".to_owned())
+        })?;
+        if mask == 0 {
+            return Err(SiltError::InvalidFormat(
+                "decoded posting has zero field_mask".to_owned(),
+            ));
+        }
+        total_tf_entries = total_tf_entries
+            .checked_add(usize::try_from(mask.count_ones()).unwrap_or(0))
+            .ok_or_else(|| SiltError::InvalidFormat("field_tf count overflow".to_owned()))?;
+        out.field_masks.push(mask);
+    }
+
+    // 3. Decode field_tfs (stored as tf - 1)
+    let consumed = unpack_u32_stream(
+        payload
+            .get(cursor..)
+            .ok_or_else(|| SiltError::InvalidFormat("truncated field_tf stream".to_owned()))?,
+        total_tf_entries,
+        &mut out.raw_scratch,
+    )?;
+    cursor = cursor.saturating_add(consumed);
+
+    if cursor != payload.len() {
+        return Err(SiltError::InvalidFormat(format!(
+            "trailing bytes in posting block payload: consumed {cursor} of {}",
+            payload.len()
+        )));
+    }
+
+    out.field_tfs.reserve(total_tf_entries);
+    for &tf_minus_one in &out.raw_scratch {
+        let tf = tf_minus_one
+            .checked_add(1)
+            .ok_or_else(|| SiltError::InvalidFormat("field_tf overflow".to_owned()))?;
+        out.field_tfs.push(tf);
+    }
+
+    Ok(())
+}
+
+/// Bitpacks `values` into `out`, prefixed by a 1-byte `bit_width` (`0..=32`).
+fn pack_u32_stream(values: &[u32], out: &mut Vec<u8>) {
+    let max_val = values.iter().copied().max().unwrap_or(0);
+    let bit_width_u32 = 32_u32.saturating_sub(max_val.leading_zeros());
+    let bit_width = u8::try_from(bit_width_u32).unwrap_or(32);
+    out.push(bit_width);
+
+    if bit_width == 0 || values.is_empty() {
+        return;
+    }
+
+    let mut acc = 0_u64;
+    let mut acc_bits = 0_u32;
+
+    for &val in values {
+        acc |= u64::from(val) << acc_bits;
+        acc_bits = acc_bits.saturating_add(u32::from(bit_width));
+        while acc_bits >= 8 {
+            out.push((acc & 0xFF) as u8);
+            acc >>= 8;
+            acc_bits = acc_bits.saturating_sub(8);
+        }
+    }
+
+    if acc_bits > 0 {
+        out.push((acc & 0xFF) as u8);
+    }
+}
+
+/// Unpacks `count` bitpacked `u32` values from `input` into `out`, returning bytes consumed.
+fn unpack_u32_stream(input: &[u8], count: usize, out: &mut Vec<u32>) -> Result<usize> {
+    out.clear();
+    let Some(&bit_width) = input.first() else {
+        return Err(SiltError::InvalidFormat(
+            "unexpected EOF reading bitpacked stream width".to_owned(),
+        ));
+    };
+    if bit_width > 32 {
+        return Err(SiltError::InvalidFormat(format!(
+            "invalid bitpack width: {bit_width} (max 32)"
+        )));
+    }
+    if bit_width == 0 {
+        out.resize(count, 0);
+        return Ok(1);
+    }
+
+    let total_bits = count.checked_mul(usize::from(bit_width)).ok_or_else(|| {
+        SiltError::InvalidFormat("bitpacked stream bit-length overflow".to_owned())
+    })?;
+    let payload_bytes = total_bits.saturating_add(7) / 8;
+    let total_bytes = 1_usize.checked_add(payload_bytes).ok_or_else(|| {
+        SiltError::InvalidFormat("bitpacked stream byte-length overflow".to_owned())
+    })?;
+
+    let packed = input
+        .get(1..total_bytes)
+        .ok_or_else(|| SiltError::InvalidFormat("truncated bitpacked stream".to_owned()))?;
+
+    out.reserve(count);
+    let mask = if bit_width == 32 {
+        u64::from(u32::MAX)
+    } else {
+        (1_u64 << u32::from(bit_width)).saturating_sub(1)
+    };
+
+    let mut acc = 0_u64;
+    let mut acc_bits = 0_u32;
+    let mut byte_idx = 0_usize;
+    let width_u32 = u32::from(bit_width);
+
+    for _ in 0..count {
+        while acc_bits < width_u32 {
+            let byte = packed.get(byte_idx).copied().ok_or_else(|| {
+                SiltError::InvalidFormat("truncated bitpacked payload".to_owned())
+            })?;
+            acc |= u64::from(byte) << acc_bits;
+            acc_bits = acc_bits.saturating_add(8);
+            byte_idx = byte_idx.saturating_add(1);
+        }
+        let val = u32::try_from(acc & mask).unwrap_or(0);
+        out.push(val);
+        acc >>= width_u32;
+        acc_bits = acc_bits.saturating_sub(width_u32);
+    }
+
+    Ok(total_bytes)
+}
+
+fn ceil_f64_to_f32(score: f64) -> f32 {
+    if !score.is_finite() || score <= 0.0 {
+        return 0.0;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "max_block_score is an f32 upper bound bumped upward via next_up if rounding down occurred"
+    )]
+    let approx = score as f32;
+    if f64::from(approx) < score {
+        approx.next_up()
+    } else {
+        approx
+    }
+}
+
+fn copy_at(dest: &mut [u8], offset: usize, src: &[u8]) {
+    if let Some(target) = dest.get_mut(offset..offset.saturating_add(src.len())) {
+        target.copy_from_slice(src);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_and_decodes_multi_block_posting_list() {
+        let mut inputs = Vec::new();
+        for idx in 0_u32..300 {
+            let doc_id = DocId(idx.saturating_mul(3).saturating_add(idx % 2));
+            let (mask, tfs) = if idx % 5 == 0 {
+                (0b101_u16, vec![2, 3])
+            } else {
+                (0b001_u16, vec![1])
+            };
+            inputs.push(PostingInput {
+                doc_id,
+                field_mask: mask,
+                field_tfs: tfs,
+                score: f64::from(idx).mul_add(0.1, 1.0),
+            });
+        }
+
+        let (bytes, block_count, max_score) = encode_posting_list(&inputs).unwrap();
+        assert_eq!(block_count, 3);
+        assert!(max_score > 30.0);
+
+        let mut cursor = 0_usize;
+        let mut prev_last = None;
+        let mut decoded = DecodedBlock::default();
+        let mut reconstructed = Vec::new();
+
+        for _ in 0..block_count {
+            let header = BlockHeader::decode(&bytes[cursor..]).unwrap();
+            cursor += BLOCK_HEADER_SIZE;
+            let len = usize::try_from(header.byte_len).unwrap();
+            decode_block(
+                header,
+                &bytes[cursor..cursor + len],
+                prev_last,
+                &mut decoded,
+            )
+            .unwrap();
+            cursor += len;
+            prev_last = Some(header.last_doc_id);
+
+            let mut tf_cursor = 0_usize;
+            for (&doc_id, &mask) in decoded.doc_ids.iter().zip(decoded.field_masks.iter()) {
+                let n = usize::try_from(mask.count_ones()).unwrap();
+                let tfs = decoded.field_tfs[tf_cursor..tf_cursor + n].to_vec();
+                tf_cursor += n;
+                reconstructed.push((doc_id, mask, tfs));
+            }
+        }
+        assert_eq!(cursor, bytes.len());
+        assert_eq!(reconstructed.len(), inputs.len());
+        for (got, expected) in reconstructed.iter().zip(inputs.iter()) {
+            assert_eq!(got.0, expected.doc_id);
+            assert_eq!(got.1, expected.field_mask);
+            assert_eq!(got.2, expected.field_tfs);
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_bit_width_and_truncation() {
+        let header = BlockHeader {
+            last_doc_id: DocId(0),
+            doc_count: 1,
+            max_tf: 1,
+            max_block_score: 1.0,
+            byte_len: 3,
+        };
+        let mut decoded = DecodedBlock::default();
+        assert!(decode_block(header, &[33, 0, 0], None, &mut decoded).is_err());
+        assert!(decode_block(header, &[0, 0], None, &mut decoded).is_err());
+    }
+}
