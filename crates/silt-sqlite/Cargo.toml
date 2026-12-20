@@ -1,0 +1,20 @@
+[package]
+name = "silt-sqlite"
+description = "Thin C-ABI SQLite loadable extension wrapping silt-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "silt"
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+silt-engine.workspace = true
+sqlite-loadable.workspace = true

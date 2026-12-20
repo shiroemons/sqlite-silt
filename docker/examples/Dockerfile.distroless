@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1.10
+
+# Pin @sha256 digests in production for reproducible, tamper-resistant builds
+FROM ghcr.io/<your-org>/silt:v0.1 AS silt
+
+# 1) Build & verify immutable .silt snapshot in a scratch stage
+FROM scratch AS index-builder
+COPY --from=silt /usr/local/bin/silt /silt
+COPY schema.toml app.sqlite /work/
+RUN ["/silt", "build", "--config", "/work/schema.toml", "--source", "/work/app.sqlite", "--out", "/work/catalog.silt"]
+RUN ["/silt", "inspect", "--verify", "/work/catalog.silt"]
+
+# 2) Hardened production runtime (Distroless CC includes libgcc_s.so.1 for Rust unwind)
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+# Immutable ownership (root:root) & read-only/exec-only modes; runtime runs as 65532:65532
+COPY --from=silt          --chown=0:0 --chmod=0555 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
+COPY --from=index-builder --chown=0:0 --chmod=0444 /work/app.sqlite          /data/app.sqlite
+COPY --from=index-builder --chown=0:0 --chmod=0444 /work/catalog.silt        /data/catalog.silt
+COPY                      --chown=0:0 --chmod=0555 ./my-app                  /usr/local/bin/my-app
+
+USER 65532:65532
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/my-app"]

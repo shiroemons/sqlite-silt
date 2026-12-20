@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.silt
+*.sidx
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.DS_Store
+.env

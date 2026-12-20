@@ -1,0 +1,28 @@
+//! Pure Rust read-only search engine core for Silt.
+//!
+//! `unsafe` is strictly isolated to [`mmap`]; all other modules enforce `#![forbid(unsafe_code)]`.
+
+pub mod error;
+pub mod mmap;
+pub mod types;
+
+pub use error::{Result, SiltError};
+pub use types::{ByteOffset, DocId, FieldId, TermId};
+
+/// Magic bytes at the start of every `.silt` v1 file.
+pub const FORMAT_MAGIC: [u8; 8] = *b"SILTIDX\0";
+
+/// Magic bytes at the end of every `.silt` v1 file footer.
+pub const FOOTER_MAGIC: [u8; 4] = *b"TLIS";
+
+/// Current major format version supported by this engine.
+pub const FORMAT_MAJOR: u16 = 1;
+
+/// Current minor format version supported by this engine.
+pub const FORMAT_MINOR: u16 = 0;
+
+/// Fixed size of the `.silt` file header in bytes.
+pub const HEADER_SIZE: usize = 64;
+
+/// Fixed size of the `.silt` file footer in bytes.
+pub const FOOTER_SIZE: usize = 16;

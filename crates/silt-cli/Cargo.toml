@@ -1,0 +1,22 @@
+[package]
+name = "silt-cli"
+description = "Standalone CLI for building, inspecting, querying, and benchmarking .silt indexes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "silt"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+silt-builder.workspace = true
+silt-engine.workspace = true

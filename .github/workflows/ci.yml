@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTDOCFLAGS: -D warnings
+
+jobs:
+  rust-guardrails:
+    name: Format, Clippy, Nextest, Deny, Doc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-deny
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (all targets & features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Tests (nextest)
+        run: cargo nextest run --workspace --all-features
+      - name: Supply-chain & license check (cargo-deny)
+        run: cargo deny check
+      - name: Rustdoc check
+        run: cargo doc --workspace --no-deps
+
+  docker-lint:
+    name: Hadolint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: docker/examples/Dockerfile.distroless
+          failure-threshold: warning

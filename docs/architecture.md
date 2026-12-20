@@ -1,0 +1,42 @@
+# Silt Architecture
+
+## Overview
+Silt separates **offline index compilation** from **online read-only querying** (CQRS).
+
+1. **Build Phase (`silt build`)**: Reads source rows from SQLite (or JSONL) via `schema.toml`, builds normalized tokens, FST vocabulary, block-compressed postings, Roaring bitmaps, Fast Fields, and default rules, and writes a single immutable `.silt` file atomically.
+2. **Query Phase (`silt-sqlite` / `silt-engine`)**: Maps `.silt` read-only via `mmap`, executes typo-tolerant search + facet counts + merchandising in milliseconds, and optionally joins top-K `doc_id`s with live SQLite tables for dynamic fields (stock, live price, visibility).
+
+## Non-Goals (v1)
+- Real-time SQLite `INSERT`/`UPDATE`/`DELETE` transactional synchronization or WAL integration.
+- Long-document full-text snippet/highlighting optimization (tens of KB per document).
+- Built-in LLM inference or dense vector search.
+- Distributed clustering, replication, or management Web GUI.
+
+## Concurrency & Zero-Downtime Reload
+- `silt-sqlite` maintains a global registry: `RwLock<HashMap<String, Arc<Index>>>`.
+- `silt_open(alias, path)` validates the file header/checksums, maps it, and stores `Arc<Index>`.
+- `silt_reload(alias, path)` opens and validates the new `.silt` file first; only upon full validation does it swap the `Arc<Index>` pointer under a brief write lock.
+- In-flight queries continue reading the previous `Arc<Index>` safely until completion, after which the old mapping is automatically dropped (`munmap`).
+
+## Query Pipeline (6 Stages)
+1. **Normalize & Tokenize**: NFKC, lowercase, full/half-width folding, Katakana-to-Hiragana folding, ASCII/alphanumeric protection, character-class + 2-gram fallback for CJK (optional morphological analyzer behind a Cargo feature flag).
+2. **Term Expansion (FST)**: Exact match, trailing-token prefix match, staged Damerau-Levenshtein DFA (distance 0/1/2), and synonym expansion with decay weights.
+3. **Filter & Facet (Roaring Bitmap)**: Build `AllowedBitmap` via bitmap AND/OR; compute facet counts via `and_cardinality`.
+4. **Candidate Retrieval (BM25F + Block-Max WAND)**: Retrieve top-K (default 500–1,000) candidates while skipping 128-doc blocks that cannot beat the current K-th threshold.
+5. **Merchandising & Re-ranking (Top-K only)**: Combine BM25F, typo factor, Fast Fields business metrics, query-time user affinity, and rules (boost/demote/exclude).
+6. **Diversity, Pinning & Explain**: Enforce top-window slot diversity (e.g., max N per brand), insert pinned IDs, and optionally emit full score breakdown (`explain`).
+
+## Container Deployment Patterns
+
+### Pattern 1: Immutable Image-Baked (Recommended for Cloud Run / Scale-to-Zero)
+- Run `silt build` and `silt inspect --verify` during CI/CD or a `FROM scratch` Docker build stage.
+- Bundle `app.sqlite` (opened with `file:/data/app.sqlite?mode=ro&immutable=1`), `catalog.silt`, and `libsilt.so` inside a `gcr.io/distroless/cc-debian12:nonroot` image with `0444`/`0555` permissions owned by `0:0`.
+- Zero external search infrastructure, sub-10ms cold open, atomic rollback via image digest/tag.
+
+### Pattern 2: Local Volume + Hot Reload (Recommended for Fly.io Volumes / VPS)
+- Mount a local NVMe volume (e.g., `/data`) and pull new `.silt` snapshots from object storage (GCS / R2 / S3) to a new versioned filename.
+- Call `SELECT silt_reload('catalog', '/data/catalog_v43.silt')` for lock-free `Arc<Index>` swap.
+- Avoid `mmap` directly over network FUSE mounts (e.g., GCS FUSE) to prevent page-fault network latency spikes.
+
+### Why `distroless/cc` (not `distroless/base`)
+`silt-sqlite` is compiled with `panic = "unwind"` so every C FFI entry point can safely trap panics via `std::panic::catch_unwind`. On Linux glibc, Rust unwinding requires `libgcc_s.so.1`, which is included in `distroless/cc-debian12:nonroot`.

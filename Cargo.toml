@@ -1,0 +1,95 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/silt-engine",
+    "crates/silt-builder",
+    "crates/silt-cli",
+    "crates/silt-sqlite",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/<your-org>/silt"
+readme = "README.md"
+keywords = ["sqlite", "search", "full-text-search", "fst", "roaring"]
+categories = ["database", "text-processing"]
+
+[workspace.dependencies]
+silt-engine = { path = "crates/silt-engine", version = "0.1.0" }
+silt-builder = { path = "crates/silt-builder", version = "0.1.0" }
+
+# Core Pure-Rust dependencies
+bytemuck = { version = "1", features = ["derive"] }
+crc32fast = "1"
+fst = "0.4"
+memmap2 = "0.9"
+roaring = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+unicode-normalization = "0.1"
+
+# Builder / CLI only
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rayon = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+toml = "0.8"
+
+# SQLite extension only
+sqlite-loadable = "0.0.5"
+
+# Testing / Benchmarking
+proptest = "1"
+criterion = "0.5"
+
+[workspace.lints.rust]
+# Crate roots enforce `#![forbid(unsafe_code)]` everywhere except `silt-engine/src/mmap.rs` and `silt-sqlite`.
+unsafe_code = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+missing_debug_implementations = "deny"
+missing_docs = "warn"
+unreachable_pub = "deny"
+unused_qualifications = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+# Crash / panic prevention (critical for SQLite cdylib)
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "warn"
+
+# Safety & discipline
+undocumented_unsafe_blocks = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_precision_loss = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+mem_forget = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
+
+[profile.release-ext]
+inherits = "release"
+opt-level = "z"
+panic = "unwind"

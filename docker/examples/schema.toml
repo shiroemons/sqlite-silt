@@ -1,0 +1,34 @@
+[source]
+query = "SELECT id, title, brand_name, description, category_id, brand_id, price_yen, sales_30d FROM items WHERE is_deleted = 0"
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 3.0
+
+[[fields.text]]
+name = "brand_name"
+weight = 2.0
+
+[[fields.text]]
+name = "description"
+weight = 1.0
+
+[[fields.facet]]
+name = "category_id"
+type = "u32"
+
+[[fields.facet]]
+name = "brand_id"
+type = "u32"
+
+[[fields.fast]]
+name = "price_yen"
+type = "i64"
+
+[[fields.fast]]
+name = "sales_30d"
+type = "f32"
