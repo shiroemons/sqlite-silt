@@ -1,8 +1,19 @@
 #![forbid(unsafe_code)]
-//! Offline `.silt` index builder and TOML schema definitions.
+//! Offline `.silt` index builder, TOML schema definitions, and SQLite/JSONL extractors.
 
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub mod writer;
+
+pub use writer::{
+    BuildDocument, BuildSchema, BuildStats, BuildTextField, build_to_bytes, build_to_file,
+};
 
 /// Convenience result alias for `silt-builder`.
 pub type Result<T> = std::result::Result<T, BuildError>;
@@ -22,7 +33,19 @@ pub enum BuildError {
     #[error("sqlite source error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
-    /// Schema validation error.
+    /// JSON serialization or JSONL source parse error.
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// FST construction error.
+    #[error("FST build error: {0}")]
+    Fst(#[from] fst::Error),
+
+    /// Engine format or posting encoding error.
+    #[error("silt-engine error: {0}")]
+    Engine(#[from] silt_engine::SiltError),
+
+    /// Schema validation or source column mapping error.
     #[error("invalid schema: {0}")]
     InvalidSchema(String),
 }
@@ -100,6 +123,11 @@ impl SchemaConfig {
                 "source.query must not be empty".to_owned(),
             ));
         }
+        if cfg.source.id_column.trim().is_empty() {
+            return Err(BuildError::InvalidSchema(
+                "source.id_column must not be empty".to_owned(),
+            ));
+        }
         if cfg.fields.text.is_empty() {
             return Err(BuildError::InvalidSchema(
                 "at least one fields.text entry is required".to_owned(),
@@ -107,6 +135,123 @@ impl SchemaConfig {
         }
         Ok(cfg)
     }
+
+    /// Reads and parses a `schema.toml` file from disk.
+    ///
+    /// # Errors
+    /// Returns [`BuildError::Io`], [`BuildError::SchemaParse`], or [`BuildError::InvalidSchema`].
+    pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        Self::from_toml_str(&raw)
+    }
+}
+
+/// Extracts rows from a SQLite database using `config.source.query` and writes a `.silt` file atomically.
+///
+/// # Errors
+/// Returns [`BuildError`] if the SQLite database cannot be queried, required columns are missing,
+/// or index compilation/writing fails.
+pub fn build_from_sqlite(
+    config: &SchemaConfig,
+    sqlite_path: impl AsRef<Path>,
+    out_path: impl AsRef<Path>,
+) -> Result<BuildStats> {
+    let schema = BuildSchema::from_config(config)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(sqlite_path, flags)?;
+    let mut stmt = conn.prepare(&config.source.query)?;
+
+    let id_col_idx = stmt.column_index(&config.source.id_column).map_err(|_| {
+        BuildError::InvalidSchema(format!(
+            "id_column `{}` not found in source.query result",
+            config.source.id_column
+        ))
+    })?;
+
+    let mut text_col_indices = Vec::with_capacity(schema.text_fields.len());
+    for tf in &schema.text_fields {
+        let idx = stmt.column_index(&tf.name).map_err(|_| {
+            BuildError::InvalidSchema(format!(
+                "text field column `{}` not found in source.query result",
+                tf.name
+            ))
+        })?;
+        text_col_indices.push(idx);
+    }
+
+    let mut rows = stmt.query([])?;
+    let mut docs = Vec::new();
+
+    while let Some(row) = rows.next()? {
+        let external_id: i64 = row.get(id_col_idx)?;
+        let mut text_fields = Vec::with_capacity(text_col_indices.len());
+        for &col_idx in &text_col_indices {
+            let val: Option<String> = row.get(col_idx)?;
+            text_fields.push(val.unwrap_or_default());
+        }
+        docs.push(BuildDocument {
+            external_id,
+            text_fields,
+        });
+    }
+
+    build_to_file(&schema, &docs, out_path)
+}
+
+/// Extracts documents from a JSONL file and writes a `.silt` file atomically.
+///
+/// # Errors
+/// Returns [`BuildError`] on I/O, JSON syntax, missing integer `id_column`, or build errors.
+pub fn build_from_jsonl(
+    config: &SchemaConfig,
+    jsonl_path: impl AsRef<Path>,
+    out_path: impl AsRef<Path>,
+) -> Result<BuildStats> {
+    let schema = BuildSchema::from_config(config)?;
+    let file = File::open(jsonl_path)?;
+    let reader = BufReader::new(file);
+    let mut docs = Vec::new();
+
+    for (line_idx, line_res) in reader.lines().enumerate() {
+        let line = line_res?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(&line)?;
+        let obj = value.as_object().ok_or_else(|| {
+            BuildError::InvalidSchema(format!(
+                "JSONL line {} is not a JSON object",
+                line_idx.saturating_add(1)
+            ))
+        })?;
+
+        let external_id = obj
+            .get(&config.source.id_column)
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| {
+                BuildError::InvalidSchema(format!(
+                    "JSONL line {} missing integer id_column `{}`",
+                    line_idx.saturating_add(1),
+                    config.source.id_column
+                ))
+            })?;
+
+        let mut text_fields = Vec::with_capacity(schema.text_fields.len());
+        for tf in &schema.text_fields {
+            let text = obj
+                .get(&tf.name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            text_fields.push(text);
+        }
+        docs.push(BuildDocument {
+            external_id,
+            text_fields,
+        });
+    }
+
+    build_to_file(&schema, &docs, out_path)
 }
 
 #[cfg(test)]
