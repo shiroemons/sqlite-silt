@@ -1,17 +1,23 @@
 #![forbid(unsafe_code)]
 //! Silt standalone CLI (`build`, `query`, `inspect`, `bench`).
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::process::Command as ProcessCommand;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::json;
-use silt_builder::{SchemaConfig, build_from_jsonl, build_from_sqlite};
+use silt_builder::{
+    BuildDocument, BuildSchema, SchemaConfig, build_from_jsonl, build_from_sqlite,
+    build_iter_to_file,
+};
 use silt_engine::{
-    CatalogPreset, Index, Query, ReferenceDocument, ReferenceEngine, ReferenceSchema,
-    SyntheticCatalogIter,
+    CatalogPreset, FilterPredicate, Index, NumericRange, Query, SearchScratch,
+    SyntheticCatalogIter, WandStats,
 };
 
 #[derive(Debug, Parser)]
@@ -50,11 +56,20 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
-    /// Run latency and synthetic catalog benchmarks.
+    /// Run M2 latency, build-time, file-size, and RSS benchmarks.
     Bench {
         /// Synthetic dataset preset (e.g., `10k`, `1m`).
         #[arg(long, default_value = "10k")]
         preset: String,
+        /// Optional existing `.silt` file to benchmark query-only cold open, latency, and RSS.
+        #[arg(long)]
+        index: Option<PathBuf>,
+        /// Optional path to keep the generated `.silt` index file instead of deleting it.
+        #[arg(long)]
+        save_index: Option<PathBuf>,
+        /// Number of measured iterations per query class.
+        #[arg(long, default_value_t = 100)]
+        iterations: usize,
     },
 }
 
@@ -70,7 +85,18 @@ fn main() -> Result<()> {
         } => cmd_build(&config, &source, &dest, &mut out)?,
         Command::Query { index, query_json } => cmd_query(&index, &query_json, &mut out)?,
         Command::Inspect { index, verify } => cmd_inspect(&index, verify, &mut out)?,
-        Command::Bench { preset } => cmd_bench(&preset, &mut out)?,
+        Command::Bench {
+            preset,
+            index,
+            save_index,
+            iterations,
+        } => cmd_bench(
+            &preset,
+            index.as_deref(),
+            save_index.as_deref(),
+            iterations.max(1),
+            &mut out,
+        )?,
     }
 
     Ok(())
@@ -125,57 +151,216 @@ fn cmd_inspect(index_path: &Path, verify: bool, out: &mut impl Write) -> Result<
     Ok(())
 }
 
-fn cmd_bench(preset: &str, out: &mut impl Write) -> Result<()> {
-    let parsed_preset = CatalogPreset::parse(preset)?;
-    let gen_start = Instant::now();
-    let mut count = 0_u64;
-    let mut total_bytes = 0_u64;
-
-    if parsed_preset.doc_count() <= 10_000 {
-        let mut docs = Vec::with_capacity(usize::try_from(parsed_preset.doc_count()).unwrap_or(0));
-        for item in SyntheticCatalogIter::with_default_seed(parsed_preset) {
-            count = count.saturating_add(1);
-            total_bytes =
-                total_bytes.saturating_add(u64::try_from(item.approx_byte_len()).unwrap_or(0));
-            docs.push(ReferenceDocument::from_synthetic(&item));
-        }
-        let gen_ms = gen_start.elapsed().as_millis();
-        let avg_bytes = total_bytes.checked_div(count).unwrap_or(0);
-        writeln!(
-            out,
-            "generated {count} synthetic items ({avg_bytes} B avg) in {gen_ms} ms"
-        )?;
-
-        let engine = ReferenceEngine::new(ReferenceSchema::default_ec_catalog(), docs);
-        let sample = Query {
-            q: "まぐかっぷ 陶器".to_owned(),
-            facets: vec!["category_id".to_owned(), "brand_id".to_owned()],
-            explain: true,
-            ..Query::default()
-        };
-        let q_start = Instant::now();
-        let resp = engine.search(&sample)?;
-        let q_ms = q_start.elapsed().as_millis();
-        writeln!(
-            out,
-            "reference oracle: vocab={} total_hits={} top_hits={} elapsed={} ms",
-            engine.vocab_size(),
-            resp.total_hits,
-            resp.hits.len(),
-            q_ms
-        )?;
+fn cmd_bench(
+    preset_raw: &str,
+    existing_index: Option<&Path>,
+    save_index: Option<&Path>,
+    iterations: usize,
+    out: &mut impl Write,
+) -> Result<()> {
+    let (index_path, cleanup_temp, build_summary) = if let Some(path) = existing_index {
+        (path.to_path_buf(), false, None)
     } else {
-        for item in SyntheticCatalogIter::with_default_seed(parsed_preset) {
-            count = count.saturating_add(1);
-            total_bytes =
-                total_bytes.saturating_add(u64::try_from(item.approx_byte_len()).unwrap_or(0));
-        }
-        let gen_ms = gen_start.elapsed().as_millis();
-        let avg_bytes = total_bytes.checked_div(count).unwrap_or(0);
-        writeln!(
-            out,
-            "streamed {count} synthetic items ({avg_bytes} B avg) in {gen_ms} ms"
-        )?;
+        let preset = CatalogPreset::parse(preset_raw)?;
+        let dest = save_index.map_or_else(temp_bench_path, Path::to_path_buf);
+        let mut raw_bytes = 0_u64;
+        let build_start = Instant::now();
+        let docs_iter = SyntheticCatalogIter::with_default_seed(preset).map(|item| {
+            raw_bytes =
+                raw_bytes.saturating_add(u64::try_from(item.approx_byte_len()).unwrap_or(0));
+            BuildDocument::from_synthetic(&item)
+        });
+        let stats = build_iter_to_file(&BuildSchema::default_ec_catalog(), docs_iter, &dest)?;
+        let build_ms = duration_ms(build_start.elapsed());
+        let size_ratio = if raw_bytes > 0 {
+            u64_to_f64(stats.file_bytes) / u64_to_f64(raw_bytes)
+        } else {
+            0.0
+        };
+        let summary = json!({
+            "doc_count": stats.doc_count,
+            "term_count": stats.term_count,
+            "raw_bytes": raw_bytes,
+            "silt_bytes": stats.file_bytes,
+            "size_ratio": (size_ratio * 1000.0).round() / 1000.0,
+            "build_ms": build_ms,
+        });
+        (dest, save_index.is_none(), Some(summary))
+    };
+
+    let open_start = Instant::now();
+    let index = Index::open(&index_path)?;
+    let cold_open_ms = duration_ms(open_start.elapsed());
+
+    let simple_query = build_simple_bench_query();
+    let typo_queries = build_typo_bench_queries();
+
+    let mut scratch = SearchScratch::new();
+    let (simple_p50_ms, simple_p99_ms, simple_wand) =
+        measure_query_latencies(&index, &[simple_query], iterations, &mut scratch)?;
+    let (typo_p50_ms, typo_p99_ms, typo_wand) =
+        measure_query_latencies(&index, &typo_queries, iterations, &mut scratch)?;
+
+    let rss_mb = current_process_rss_mb();
+
+    let report = json!({
+        "preset": preset_raw,
+        "doc_count": index.doc_count(),
+        "term_count": index.term_count(),
+        "build": build_summary,
+        "cold_open_ms": cold_open_ms,
+        "simple_filter_3facets": {
+            "p50_ms": simple_p50_ms,
+            "p99_ms": simple_p99_ms,
+            "total_blocks_skipped": simple_wand.blocks_skipped,
+            "total_blocks_decoded": simple_wand.blocks_decoded,
+        },
+        "typo_dist_1_2": {
+            "p50_ms": typo_p50_ms,
+            "p99_ms": typo_p99_ms,
+            "total_blocks_skipped": typo_wand.blocks_skipped,
+            "total_blocks_decoded": typo_wand.blocks_decoded,
+        },
+        "process_rss_mb": rss_mb,
+    });
+    writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+
+    if cleanup_temp {
+        let _ = fs::remove_file(&index_path);
     }
     Ok(())
+}
+
+fn build_simple_bench_query() -> Query {
+    let mut filter = BTreeMap::new();
+    filter.insert("category_id".to_owned(), FilterPredicate::In(vec![10]));
+    filter.insert(
+        "price_yen".to_owned(),
+        FilterPredicate::Range(NumericRange {
+            gte: Some(500.0),
+            lte: Some(5_000.0),
+            ..NumericRange::default()
+        }),
+    );
+    Query {
+        q: "まぐかっぷ 陶器".to_owned(),
+        filter,
+        facets: vec![
+            "category_id".to_owned(),
+            "brand_id".to_owned(),
+            "color_id".to_owned(),
+        ],
+        limit: 20,
+        ..Query::default()
+    }
+}
+
+fn build_typo_bench_queries() -> Vec<Query> {
+    ["mabcook", "まぐかっぶ", "wh-1000mx5"]
+        .into_iter()
+        .map(|q| Query {
+            q: q.to_owned(),
+            limit: 20,
+            ..Query::default()
+        })
+        .collect()
+}
+
+fn measure_query_latencies(
+    index: &Index,
+    queries: &[Query],
+    iterations: usize,
+    scratch: &mut SearchScratch,
+) -> Result<(f64, f64, WandStats)> {
+    // Warmup OS page cache & lazy facet bitmap cache.
+    for _ in 0..10 {
+        for q in queries {
+            let _ = index.search_with_stats(q, scratch)?;
+        }
+    }
+
+    let mut samples_us = Vec::with_capacity(iterations);
+    let mut agg_stats = WandStats::default();
+    let q_count = queries.len().max(1);
+
+    for iter_idx in 0..iterations {
+        let Some(q) = queries.get(iter_idx.checked_rem(q_count).unwrap_or(0)) else {
+            continue;
+        };
+        let t0 = Instant::now();
+        let (_resp, stats) = index.search_with_stats(q, scratch)?;
+        let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        samples_us.push(elapsed_us);
+        agg_stats.blocks_skipped = agg_stats
+            .blocks_skipped
+            .saturating_add(stats.blocks_skipped);
+        agg_stats.blocks_decoded = agg_stats
+            .blocks_decoded
+            .saturating_add(stats.blocks_decoded);
+        agg_stats.docs_scored = agg_stats.docs_scored.saturating_add(stats.docs_scored);
+    }
+
+    samples_us.sort_unstable();
+    let p50 = percentile_ms(&samples_us, 50);
+    let p99 = percentile_ms(&samples_us, 99);
+    Ok((p50, p99, agg_stats))
+}
+
+fn percentile_ms(sorted_us: &[u64], pct: usize) -> f64 {
+    if sorted_us.is_empty() {
+        return 0.0;
+    }
+    let idx = sorted_us.len().saturating_mul(pct).saturating_add(99) / 100;
+    let clamped = idx.saturating_sub(1).min(sorted_us.len().saturating_sub(1));
+    let us = sorted_us.get(clamped).copied().unwrap_or(0);
+    (u64_to_f64(us) / 1000.0 * 1000.0).round() / 1000.0
+}
+
+fn duration_ms(dur: Duration) -> f64 {
+    let us = u64::try_from(dur.as_micros()).unwrap_or(u64::MAX);
+    (u64_to_f64(us) / 1000.0 * 1000.0).round() / 1000.0
+}
+
+fn current_process_rss_mb() -> Option<f64> {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("RssAnon:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<u64>()
+            {
+                return Some((u64_to_f64(kb) / 1024.0 * 100.0).round() / 100.0);
+            }
+        }
+    }
+
+    let pid = std::process::id().to_string();
+    let output = ProcessCommand::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let kb = text.trim().parse::<u64>().ok()?;
+    Some((u64_to_f64(kb) / 1024.0 * 100.0).round() / 100.0)
+}
+
+fn temp_bench_path() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    std::env::temp_dir().join(format!("silt_bench_{pid}_{nanos}.silt"))
+}
+
+fn u64_to_f64(value: u64) -> f64 {
+    u32::try_from(value).map_or_else(
+        |_| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "benchmark metric display tolerates f64 rounding above 2^32"
+            )]
+            let v = value as f64;
+            v
+        },
+        f64::from,
+    )
 }
