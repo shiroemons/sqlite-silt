@@ -29,7 +29,9 @@ jobs:
       - name: Clippy (all targets & features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Tests (nextest)
-        run: cargo nextest run --workspace --all-features
+        run: |
+          cargo nextest run --workspace --exclude silt-sqlite --all-features
+          cargo nextest run -p silt-sqlite --all-features
       - name: Supply-chain & license check (cargo-deny)
         run: cargo deny check
       - name: Rustdoc check

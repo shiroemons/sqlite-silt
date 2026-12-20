@@ -1,16 +1,20 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Single quality gate: must pass with zero warnings before every commit
+# Note: `silt-sqlite` enables `rusqlite/loadable_extension`, which is mutually exclusive
+# with standalone `rusqlite` in Cargo feature unification, so its tests run separately.
 check:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
-	cargo nextest run --workspace --all-features
+	cargo nextest run --workspace --exclude silt-sqlite --all-features
+	cargo nextest run -p silt-sqlite --all-features
 	cargo deny check
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 # Fast test iteration
 test:
-	cargo nextest run --workspace
+	cargo nextest run --workspace --exclude silt-sqlite
+	cargo nextest run -p silt-sqlite
 
 # Format all crates
 fmt:
