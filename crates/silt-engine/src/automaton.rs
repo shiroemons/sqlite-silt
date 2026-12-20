@@ -312,6 +312,7 @@ pub struct ExpandedVocabMatch {
 /// 1. Exact lookup (`1.00`)
 /// 2. Trailing-token [`PrefixAutomaton`] (`0.85`)
 /// 3. Staged [`DamerauLevenshteinAutomaton`] (`0` / `1` -> `0.70` / `2` -> `0.50`)
+/// 4. Configured synonym lookup (`0.60`)
 ///
 /// Deduplicates terms by keeping the highest-decay [`MatchKind`].
 ///
@@ -322,6 +323,7 @@ pub fn expand_fst_token(
     fst_map: &Map<&[u8]>,
     token: &str,
     is_trailing: bool,
+    synonyms: &BTreeMap<String, Vec<String>>,
     term_count: u32,
 ) -> Result<Vec<ExpandedVocabMatch>> {
     let mut best_by_term: BTreeMap<String, (TermId, MatchKind)> = BTreeMap::new();
@@ -369,6 +371,19 @@ pub fn expand_fst_token(
             let matches = collect_long_typo_fallback(fst_map, token, max_dist, term_count)?;
             for (term, term_id, kind) in matches {
                 insert_best(&mut best_by_term, term, term_id, kind);
+            }
+        }
+    }
+
+    // 4. Synonym expansion (`decay = 0.60`)
+    if let Some(syns) = synonyms.get(token) {
+        for syn in syns {
+            let syn_opt = catch_unwind(AssertUnwindSafe(|| fst_map.get(syn))).map_err(|_| {
+                SiltError::InvalidFormat("corrupted FST traversal state".to_owned())
+            })?;
+            if let Some(raw_id) = syn_opt {
+                let term_id = validate_term_id(raw_id, term_count)?;
+                insert_best(&mut best_by_term, syn.clone(), term_id, MatchKind::Synonym);
             }
         }
     }
@@ -515,25 +530,27 @@ mod tests {
         let map = Map::new(owned_map.as_fst().as_bytes()).unwrap();
         let term_count = u32::try_from(vocab.len()).unwrap();
 
+        let empty_syns = BTreeMap::new();
+
         // Prefix test
-        let prefix_hits = expand_fst_token(&map, "まぐか", true, term_count).unwrap();
+        let prefix_hits = expand_fst_token(&map, "まぐか", true, &empty_syns, term_count).unwrap();
         let prefix_terms: BTreeSet<&str> = prefix_hits.iter().map(|m| m.term.as_str()).collect();
         assert_eq!(prefix_terms, BTreeSet::from(["まぐかっぷ", "まぐかばー"]));
         assert!(prefix_hits.iter().all(|m| m.kind == MatchKind::Prefix));
 
         // Adjacent swap dist 1 (ASCII + JA)
-        let typo_en = expand_fst_token(&map, "mabcook", false, term_count).unwrap();
+        let typo_en = expand_fst_token(&map, "mabcook", false, &empty_syns, term_count).unwrap();
         assert_eq!(typo_en.len(), 1);
         assert_eq!(typo_en[0].term, "macbook");
         assert_eq!(typo_en[0].kind, MatchKind::Typo1);
 
-        let typo_ja = expand_fst_token(&map, "まぐかっぶ", false, term_count).unwrap();
+        let typo_ja = expand_fst_token(&map, "まぐかっぶ", false, &empty_syns, term_count).unwrap();
         assert_eq!(typo_ja.len(), 1);
         assert_eq!(typo_ja[0].term, "まぐかっぷ");
         assert_eq!(typo_ja[0].kind, MatchKind::Typo1);
 
         // Dist 2 on 8+ char token
-        let typo_2 = expand_fst_token(&map, "wh-1000mx5", false, term_count).unwrap();
+        let typo_2 = expand_fst_token(&map, "wh-1000mx5", false, &empty_syns, term_count).unwrap();
         assert!(
             typo_2
                 .iter()
@@ -544,6 +561,14 @@ mod tests {
                 .iter()
                 .any(|m| m.term == "wf-1000xm5" && m.kind == MatchKind::Typo2)
         );
+
+        // Synonym expansion test
+        let mut syns = BTreeMap::new();
+        syns.insert("らっぷとっぷ".to_owned(), vec!["macbook".to_owned()]);
+        let syn_hits = expand_fst_token(&map, "らっぷとっぷ", false, &syns, term_count).unwrap();
+        assert_eq!(syn_hits.len(), 1);
+        assert_eq!(syn_hits[0].term, "macbook");
+        assert_eq!(syn_hits[0].kind, MatchKind::Synonym);
 
         // Compare DamerauLevenshteinAutomaton against brute-force on every vocab term
         for query in [

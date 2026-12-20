@@ -788,6 +788,38 @@ fn score_and_insert<S: PostingScorer>(
     Ok(())
 }
 
+/// Evaluates exact BM25F text relevance for a single `doc_id` across `groups` (used when scoring
+/// pinned documents that fall outside the Top-K organic pool).
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if any posting block or Fast Field is malformed.
+pub fn score_single_doc<S: PostingScorer>(
+    mut groups: Vec<GroupCursor<'_>>,
+    doc_id: DocId,
+    scorer: &S,
+    want_explain: bool,
+) -> Result<(f64, Vec<TermExplain>)> {
+    let mut stats = WandStats::default();
+    let allow_all = AllowAllFilter;
+    let target = doc_id.as_u32();
+
+    groups.sort_by_key(|g| g.query_pos);
+    let mut total_score = 0.0_f64;
+    let mut explains = Vec::new();
+
+    for group in &mut groups {
+        group.advance_to(target, 0.0, &allow_all, &mut stats)?;
+        if let Some((contrib, maybe_exp)) = group.score_at(doc_id, scorer, want_explain)? {
+            total_score += contrib;
+            if let Some(exp) = maybe_exp {
+                explains.push(exp);
+            }
+        }
+    }
+
+    Ok((total_score, explains))
+}
+
 fn current_threshold(heap: &BinaryHeap<WorstFirstHit>, top_k: usize) -> f64 {
     if heap.len() < top_k {
         0.0
