@@ -3,6 +3,7 @@
 //! `unsafe` is strictly isolated to [`mmap`]; all other modules enforce `#![forbid(unsafe_code)]`.
 
 pub mod error;
+pub mod format;
 pub mod mmap;
 pub mod query;
 pub mod reference;
@@ -11,6 +12,10 @@ pub mod text;
 pub mod types;
 
 pub use error::{Result, SiltError};
+pub use format::{
+    FastFieldKind, FastFieldMeta, FileFooter, FileHeader, IndexMetadata, SectionKind,
+    TermTableEntry, TextFieldMeta, TocEntry,
+};
 pub use query::{
     DiversityConfig, FacetBucket, FilterPredicate, MatchKind, NumericRange, Query, ScoreExplain,
     SearchHit, SearchResponse, TermExplain,

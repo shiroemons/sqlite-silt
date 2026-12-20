@@ -1,0 +1,677 @@
+#![forbid(unsafe_code)]
+//! `.silt` v1 binary format layout, section TOC, CRC32C checksums, and metadata schema.
+//!
+//! All multi-byte integers and IEEE-754 floats are encoded in Little-Endian byte order,
+//! and every section starts at an 8-byte aligned file offset (`docs/format-spec.md`).
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, SiltError};
+use crate::types::{ByteOffset, FieldId};
+use crate::{FOOTER_MAGIC, FOOTER_SIZE, FORMAT_MAGIC, FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE};
+
+/// Fixed byte size of a single TOC entry (`section_kind`, `crc32c`, `offset`, `len`).
+pub const TOC_ENTRY_SIZE: usize = 24;
+
+/// Fixed byte size of a single Term Table entry indexed by [`crate::TermId`].
+pub const TERM_ENTRY_SIZE: usize = 24;
+
+/// Reserved Fast Field column name storing external `i64` document IDs.
+pub const EXTERNAL_ID_COLUMN: &str = "__external_id";
+
+/// Castagnoli CRC32C reversed polynomial (`x^32 + x^28 + ... + 1`).
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+/// Precomputed 256-entry lookup table for Castagnoli CRC32C.
+const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+
+const fn build_crc32c_table() -> [u32; 256] {
+    let mut table = [0_u32; 256];
+    let mut idx = 0_usize;
+    while idx < 256 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "idx is strictly in 0..256 so casting to u32 never truncates"
+        )]
+        let mut crc = idx as u32;
+        let mut bit = 0_u8;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ CRC32C_POLY;
+            } else {
+                crc >>= 1;
+            }
+            bit = bit.saturating_add(1);
+        }
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "const CRC32C table initialization with loop invariant idx < 256"
+        )]
+        {
+            table[idx] = crc;
+        }
+        idx = idx.saturating_add(1);
+    }
+    table
+}
+
+/// Computes the Castagnoli CRC32C checksum of `data`.
+#[must_use]
+pub fn crc32c(data: &[u8]) -> u32 {
+    crc32c_update(0, data)
+}
+
+/// Updates an existing Castagnoli CRC32C checksum with additional `data`.
+#[must_use]
+pub fn crc32c_update(prev_crc: u32, data: &[u8]) -> u32 {
+    let mut crc = !prev_crc;
+    for &byte in data {
+        let idx = usize::from(((crc ^ u32::from(byte)) & 0xFF) as u8);
+        let entry = CRC32C_TABLE.get(idx).copied().unwrap_or(0);
+        crc = (crc >> 8) ^ entry;
+    }
+    !crc
+}
+
+/// Computes a deterministic 128-bit schema fingerprint over canonical metadata JSON bytes.
+#[must_use]
+pub fn compute_schema_hash(metadata_json: &[u8]) -> [u8; 16] {
+    let seeds: [[u8; 4]; 4] = [*b"SLT0", *b"SLT1", *b"SLT2", *b"SLT3"];
+    let mut out = [0_u8; 16];
+    for (slot, seed) in seeds.iter().enumerate() {
+        let mut h = crc32c(seed);
+        h = crc32c_update(h, metadata_json);
+        let start = slot.saturating_mul(4);
+        if let Some(dest) = out.get_mut(start..start.saturating_add(4)) {
+            dest.copy_from_slice(&h.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Rounds `offset` up to the next 8-byte boundary, returning `None` on overflow.
+#[must_use]
+pub const fn align_up_8(offset: u64) -> Option<u64> {
+    match offset.checked_add(7) {
+        Some(added) => Some(added & !7_u64),
+        None => None,
+    }
+}
+
+/// Returns the Fast Field column name storing document token lengths for `field_id`.
+#[must_use]
+pub fn field_length_column_name(field_id: FieldId) -> String {
+    format!("__dl_{}", field_id.as_u16())
+}
+
+/// Quantizes a non-negative BM25F score into an upper-bound `u16` (`score * 256`, ceiling).
+#[must_use]
+pub fn quantize_max_score_q16(score: f64) -> u16 {
+    if !score.is_finite() || score <= 0.0 {
+        return 0;
+    }
+    let scaled = (score * 256.0).ceil();
+    if scaled >= f64::from(u16::MAX) {
+        return u16::MAX;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "scaled is finite, non-negative, and strictly clamped below u16::MAX"
+    )]
+    let q = scaled as u16;
+    q
+}
+
+/// Section kind identifiers stored in the `.silt` TOC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum SectionKind {
+    /// Canonical JSON metadata & schema section.
+    Metadata = 1,
+    /// FST vocabulary mapping normalized UTF-8 terms to `TermId`.
+    Vocabulary = 2,
+    /// Fixed-width array indexed by `TermId`.
+    TermTable = 3,
+    /// 128-doc block-compressed posting lists.
+    Postings = 4,
+    /// Serialized Roaring Bitmap facet directory and payloads.
+    RoaringFacets = 5,
+    /// Columnar dense Fast Fields indexed by `DocId`.
+    FastFields = 6,
+}
+
+impl SectionKind {
+    /// Decodes a raw `u32` section tag into a [`SectionKind`].
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] if `raw` does not match a known v1 section kind.
+    pub fn from_u32(raw: u32) -> Result<Self> {
+        match raw {
+            1 => Ok(Self::Metadata),
+            2 => Ok(Self::Vocabulary),
+            3 => Ok(Self::TermTable),
+            4 => Ok(Self::Postings),
+            5 => Ok(Self::RoaringFacets),
+            6 => Ok(Self::FastFields),
+            other => Err(SiltError::InvalidFormat(format!(
+                "unknown TOC section kind: {other}"
+            ))),
+        }
+    }
+
+    /// Returns the raw `u32` tag for binary encoding.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Decoded 64-byte `.silt` v1 file header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileHeader {
+    /// Format major version (must be `1`).
+    pub format_major: u16,
+    /// Format minor version (`0` in v1.0).
+    pub format_minor: u16,
+    /// Reserved flags (must be `0` in v1).
+    pub flags: u32,
+    /// Total number of indexed documents (`DocId` in `0..doc_count`).
+    pub doc_count: u32,
+    /// Total number of unique vocabulary terms (`TermId` in `0..term_count`).
+    pub term_count: u32,
+    /// 8-byte aligned byte offset of the TOC section.
+    pub toc_offset: ByteOffset,
+    /// Byte length of the TOC section.
+    pub toc_len: u64,
+    /// 128-bit fingerprint of canonical metadata JSON.
+    pub schema_hash: [u8; 16],
+    /// Reserved field (must be `0` in v1).
+    pub reserved: u32,
+    /// CRC32C of header bytes `0..60`.
+    pub header_crc32c: u32,
+}
+
+impl FileHeader {
+    /// Constructs a v1.0 header and computes `header_crc32c` automatically.
+    #[must_use]
+    pub fn new_v1(
+        doc_count: u32,
+        term_count: u32,
+        toc_offset: ByteOffset,
+        toc_len: u64,
+        schema_hash: [u8; 16],
+    ) -> Self {
+        let mut header = Self {
+            format_major: FORMAT_MAJOR,
+            format_minor: FORMAT_MINOR,
+            flags: 0,
+            doc_count,
+            term_count,
+            toc_offset,
+            toc_len,
+            schema_hash,
+            reserved: 0,
+            header_crc32c: 0,
+        };
+        let encoded = header.encode();
+        let crc_bytes = encoded.get(60..64).unwrap_or(&[0; 4]);
+        header.header_crc32c = read_u32_le(crc_bytes, 0).unwrap_or(0);
+        header
+    }
+
+    /// Encodes the header into its fixed 64-byte Little-Endian representation,
+    /// recomputing `header_crc32c` over bytes `0..60`.
+    #[must_use]
+    pub fn encode(&self) -> [u8; HEADER_SIZE] {
+        let mut buf = [0_u8; HEADER_SIZE];
+        write_slice(&mut buf, 0, &FORMAT_MAGIC);
+        write_slice(&mut buf, 8, &self.format_major.to_le_bytes());
+        write_slice(&mut buf, 10, &self.format_minor.to_le_bytes());
+        write_slice(&mut buf, 12, &self.flags.to_le_bytes());
+        write_slice(&mut buf, 16, &self.doc_count.to_le_bytes());
+        write_slice(&mut buf, 20, &self.term_count.to_le_bytes());
+        write_slice(&mut buf, 24, &self.toc_offset.as_u64().to_le_bytes());
+        write_slice(&mut buf, 32, &self.toc_len.to_le_bytes());
+        write_slice(&mut buf, 40, &self.schema_hash);
+        write_slice(&mut buf, 56, &self.reserved.to_le_bytes());
+        let crc = crc32c(buf.get(0..60).unwrap_or(&[]));
+        write_slice(&mut buf, 60, &crc.to_le_bytes());
+        buf
+    }
+
+    /// Decodes and validates a 64-byte `.silt` header.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`], [`SiltError::UnsupportedVersion`], or
+    /// [`SiltError::ChecksumMismatch`] if any invariant fails.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let header_slice = bytes.get(0..HEADER_SIZE).ok_or_else(|| {
+            SiltError::InvalidFormat(format!(
+                "truncated header: got {} bytes, need {HEADER_SIZE}",
+                bytes.len()
+            ))
+        })?;
+
+        let magic = header_slice
+            .get(0..8)
+            .ok_or_else(|| SiltError::InvalidFormat("missing header magic".to_owned()))?;
+        if magic != FORMAT_MAGIC {
+            return Err(SiltError::InvalidFormat(
+                "invalid header magic bytes".to_owned(),
+            ));
+        }
+
+        let format_major = read_u16_le(header_slice, 8)?;
+        if format_major != FORMAT_MAJOR {
+            return Err(SiltError::UnsupportedVersion {
+                found: format_major,
+                expected: FORMAT_MAJOR,
+            });
+        }
+        let format_minor = read_u16_le(header_slice, 10)?;
+        let flags = read_u32_le(header_slice, 12)?;
+        if flags != 0 {
+            return Err(SiltError::InvalidFormat(format!(
+                "unsupported non-zero header flags: {flags:#x}"
+            )));
+        }
+        let doc_count = read_u32_le(header_slice, 16)?;
+        let term_count = read_u32_le(header_slice, 20)?;
+        let toc_offset = ByteOffset(read_u64_le(header_slice, 24)?);
+        let toc_len = read_u64_le(header_slice, 32)?;
+        let schema_hash_slice = header_slice
+            .get(40..56)
+            .ok_or_else(|| SiltError::InvalidFormat("missing schema_hash".to_owned()))?;
+        let mut schema_hash = [0_u8; 16];
+        schema_hash.copy_from_slice(schema_hash_slice);
+        let reserved = read_u32_le(header_slice, 56)?;
+        if reserved != 0 {
+            return Err(SiltError::InvalidFormat(format!(
+                "non-zero header reserved field: {reserved:#x}"
+            )));
+        }
+        let stored_crc = read_u32_le(header_slice, 60)?;
+        let computed_crc = crc32c(
+            header_slice
+                .get(0..60)
+                .ok_or_else(|| SiltError::InvalidFormat("missing header CRC span".to_owned()))?,
+        );
+        if stored_crc != computed_crc {
+            return Err(SiltError::ChecksumMismatch {
+                expected: stored_crc,
+                actual: computed_crc,
+            });
+        }
+
+        Ok(Self {
+            format_major,
+            format_minor,
+            flags,
+            doc_count,
+            term_count,
+            toc_offset,
+            toc_len,
+            schema_hash,
+            reserved,
+            header_crc32c: stored_crc,
+        })
+    }
+}
+
+/// Decoded 16-byte `.silt` v1 file footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFooter {
+    /// CRC32C of the entire file excluding the 16-byte footer (`0..file_len - 16`).
+    pub payload_crc32c: u32,
+    /// Copy of `header.toc_offset` for tail verification.
+    pub toc_offset: ByteOffset,
+}
+
+impl FileFooter {
+    /// Encodes the footer into its fixed 16-byte Little-Endian representation.
+    #[must_use]
+    pub fn encode(&self) -> [u8; FOOTER_SIZE] {
+        let mut buf = [0_u8; FOOTER_SIZE];
+        write_slice(&mut buf, 0, &self.payload_crc32c.to_le_bytes());
+        write_slice(&mut buf, 4, &self.toc_offset.as_u64().to_le_bytes());
+        write_slice(&mut buf, 12, &FOOTER_MAGIC);
+        buf
+    }
+
+    /// Decodes and validates a 16-byte `.silt` footer.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] if the slice is truncated or magic mismatches.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let slice = bytes.get(0..FOOTER_SIZE).ok_or_else(|| {
+            SiltError::InvalidFormat(format!(
+                "truncated footer: got {} bytes, need {FOOTER_SIZE}",
+                bytes.len()
+            ))
+        })?;
+        let magic = slice
+            .get(12..16)
+            .ok_or_else(|| SiltError::InvalidFormat("missing footer magic".to_owned()))?;
+        if magic != FOOTER_MAGIC {
+            return Err(SiltError::InvalidFormat(
+                "invalid footer magic bytes".to_owned(),
+            ));
+        }
+        let payload_crc32c = read_u32_le(slice, 0)?;
+        let toc_offset = ByteOffset(read_u64_le(slice, 4)?);
+        Ok(Self {
+            payload_crc32c,
+            toc_offset,
+        })
+    }
+}
+
+/// Single 24-byte TOC entry describing a file section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TocEntry {
+    /// Section type.
+    pub kind: SectionKind,
+    /// CRC32C checksum covering `offset..offset + len`.
+    pub crc32c: u32,
+    /// 8-byte aligned byte offset from start of file.
+    pub offset: ByteOffset,
+    /// Exact byte length of the section payload (excluding trailing alignment padding).
+    pub len: u64,
+}
+
+impl TocEntry {
+    /// Encodes the TOC entry into 24 Little-Endian bytes.
+    #[must_use]
+    pub fn encode(&self) -> [u8; TOC_ENTRY_SIZE] {
+        let mut buf = [0_u8; TOC_ENTRY_SIZE];
+        write_slice(&mut buf, 0, &self.kind.as_u32().to_le_bytes());
+        write_slice(&mut buf, 4, &self.crc32c.to_le_bytes());
+        write_slice(&mut buf, 8, &self.offset.as_u64().to_le_bytes());
+        write_slice(&mut buf, 16, &self.len.to_le_bytes());
+        buf
+    }
+
+    /// Decodes a 24-byte TOC entry.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] on truncation or unknown section kind.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let slice = bytes
+            .get(0..TOC_ENTRY_SIZE)
+            .ok_or_else(|| SiltError::InvalidFormat("truncated TOC entry".to_owned()))?;
+        let kind = SectionKind::from_u32(read_u32_le(slice, 0)?)?;
+        let crc32c = read_u32_le(slice, 4)?;
+        let offset = ByteOffset(read_u64_le(slice, 8)?);
+        let len = read_u64_le(slice, 16)?;
+        Ok(Self {
+            kind,
+            crc32c,
+            offset,
+            len,
+        })
+    }
+}
+
+/// Single 24-byte Term Table entry indexed by [`crate::TermId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermTableEntry {
+    /// Document frequency of this term across the index.
+    pub df: u32,
+    /// Byte length of this term's posting list inside the `Postings` section.
+    pub posting_len: u32,
+    /// Byte offset relative to the start of the `Postings` section.
+    pub posting_offset: ByteOffset,
+    /// Quantized upper-bound BM25F score (`score * 256`, ceiling).
+    pub max_score_q16: u16,
+    /// Reserved padding (must be `0`).
+    pub reserved: u16,
+    /// Number of 128-doc blocks in this term's posting list.
+    pub block_count: u32,
+}
+
+impl TermTableEntry {
+    /// Encodes the Term Table entry into 24 Little-Endian bytes.
+    #[must_use]
+    pub fn encode(&self) -> [u8; TERM_ENTRY_SIZE] {
+        let mut buf = [0_u8; TERM_ENTRY_SIZE];
+        write_slice(&mut buf, 0, &self.df.to_le_bytes());
+        write_slice(&mut buf, 4, &self.posting_len.to_le_bytes());
+        write_slice(&mut buf, 8, &self.posting_offset.as_u64().to_le_bytes());
+        write_slice(&mut buf, 16, &self.max_score_q16.to_le_bytes());
+        write_slice(&mut buf, 18, &self.reserved.to_le_bytes());
+        write_slice(&mut buf, 20, &self.block_count.to_le_bytes());
+        buf
+    }
+
+    /// Decodes a 24-byte Term Table entry.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] on truncation or non-zero reserved bits.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let slice = bytes
+            .get(0..TERM_ENTRY_SIZE)
+            .ok_or_else(|| SiltError::InvalidFormat("truncated TermTable entry".to_owned()))?;
+        let df = read_u32_le(slice, 0)?;
+        let posting_len = read_u32_le(slice, 4)?;
+        let posting_offset = ByteOffset(read_u64_le(slice, 8)?);
+        let max_score_q16 = read_u16_le(slice, 16)?;
+        let reserved = read_u16_le(slice, 18)?;
+        if reserved != 0 {
+            return Err(SiltError::InvalidFormat(format!(
+                "non-zero TermTable reserved field: {reserved:#x}"
+            )));
+        }
+        let block_count = read_u32_le(slice, 20)?;
+        Ok(Self {
+            df,
+            posting_len,
+            posting_offset,
+            max_score_q16,
+            reserved,
+            block_count,
+        })
+    }
+}
+
+/// Scalar element type stored in a columnar Fast Field array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastFieldKind {
+    /// Little-Endian signed 64-bit integer (8 bytes).
+    I64,
+    /// Little-Endian unsigned 32-bit integer (4 bytes).
+    U32,
+    /// Little-Endian IEEE-754 32-bit float (4 bytes).
+    F32,
+    /// Little-Endian IEEE-754 64-bit float (8 bytes).
+    F64,
+}
+
+impl FastFieldKind {
+    /// Returns the fixed byte size per document for this column type.
+    #[must_use]
+    pub const fn element_size(self) -> u64 {
+        match self {
+            Self::I64 | Self::F64 => 8,
+            Self::U32 | Self::F32 => 4,
+        }
+    }
+}
+
+/// Metadata for a single indexed text field stored in [`IndexMetadata`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextFieldMeta {
+    /// Strong field identifier (`0..num_text_fields`).
+    pub id: FieldId,
+    /// Schema field name (e.g., `"title"`).
+    pub name: String,
+    /// Relative BM25F field weight.
+    pub weight: f64,
+    /// Average token length of this field across all documents.
+    pub avg_length: f64,
+}
+
+/// Metadata for a single columnar Fast Field array inside the `FastFields` section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastFieldMeta {
+    /// Column name (e.g., `"__external_id"`, `"__dl_0"`, `"price_yen"`).
+    pub name: String,
+    /// Scalar element type.
+    pub kind: FastFieldKind,
+    /// 8-byte aligned offset relative to the start of the `FastFields` section.
+    pub offset: ByteOffset,
+    /// Exact byte length (MUST equal `doc_count * kind.element_size()`).
+    pub len: u64,
+}
+
+/// Canonical JSON metadata persisted in [`SectionKind::Metadata`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexMetadata {
+    /// Tokenizer preset identifier (e.g., `"ja_en_default"`).
+    pub tokenizer_preset: String,
+    /// BM25F `k1` parameter.
+    pub bm25_k1: f64,
+    /// BM25F `b` parameter.
+    pub bm25_b: f64,
+    /// Indexed text fields in ascending [`FieldId`] order.
+    pub text_fields: Vec<TextFieldMeta>,
+    /// Columnar Fast Fields inside [`SectionKind::FastFields`].
+    pub fast_fields: Vec<FastFieldMeta>,
+}
+
+fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {
+    if let Some(target) = dest.get_mut(offset..offset.saturating_add(src.len())) {
+        target.copy_from_slice(src);
+    }
+}
+
+/// Reads a Little-Endian `u16` at `offset` without panicking.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if out of bounds.
+pub fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16> {
+    let slice = buf
+        .get(offset..offset.saturating_add(2))
+        .ok_or_else(|| SiltError::InvalidFormat("unexpected EOF reading u16".to_owned()))?;
+    let mut arr = [0_u8; 2];
+    arr.copy_from_slice(slice);
+    Ok(u16::from_le_bytes(arr))
+}
+
+/// Reads a Little-Endian `u32` at `offset` without panicking.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if out of bounds.
+pub fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32> {
+    let slice = buf
+        .get(offset..offset.saturating_add(4))
+        .ok_or_else(|| SiltError::InvalidFormat("unexpected EOF reading u32".to_owned()))?;
+    let mut arr = [0_u8; 4];
+    arr.copy_from_slice(slice);
+    Ok(u32::from_le_bytes(arr))
+}
+
+/// Reads a Little-Endian `u64` at `offset` without panicking.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if out of bounds.
+pub fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64> {
+    let slice = buf
+        .get(offset..offset.saturating_add(8))
+        .ok_or_else(|| SiltError::InvalidFormat("unexpected EOF reading u64".to_owned()))?;
+    let mut arr = [0_u8; 8];
+    arr.copy_from_slice(slice);
+    Ok(u64::from_le_bytes(arr))
+}
+
+/// Reads a Little-Endian `i64` at `offset` without panicking.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if out of bounds.
+pub fn read_i64_le(buf: &[u8], offset: usize) -> Result<i64> {
+    let slice = buf
+        .get(offset..offset.saturating_add(8))
+        .ok_or_else(|| SiltError::InvalidFormat("unexpected EOF reading i64".to_owned()))?;
+    let mut arr = [0_u8; 8];
+    arr.copy_from_slice(slice);
+    Ok(i64::from_le_bytes(arr))
+}
+
+/// Reads a Little-Endian `f32` at `offset` without panicking.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if out of bounds.
+pub fn read_f32_le(buf: &[u8], offset: usize) -> Result<f32> {
+    let slice = buf
+        .get(offset..offset.saturating_add(4))
+        .ok_or_else(|| SiltError::InvalidFormat("unexpected EOF reading f32".to_owned()))?;
+    let mut arr = [0_u8; 4];
+    arr.copy_from_slice(slice);
+    Ok(f32::from_le_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32c_matches_rfc3720_test_vector() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        let part1 = crc32c(b"12345");
+        assert_eq!(crc32c_update(part1, b"6789"), 0xE306_9283);
+    }
+
+    #[test]
+    fn header_footer_toc_term_roundtrip() {
+        let hash = compute_schema_hash(b"{\"tokenizer_preset\":\"ja_en_default\"}");
+        let hdr = FileHeader::new_v1(10_000, 512, ByteOffset(4096), 144, hash);
+        let raw = hdr.encode();
+        assert_eq!(FileHeader::decode(&raw).unwrap(), hdr);
+
+        let ftr = FileFooter {
+            payload_crc32c: 0xDEAD_BEEF,
+            toc_offset: ByteOffset(4096),
+        };
+        assert_eq!(FileFooter::decode(&ftr.encode()).unwrap(), ftr);
+
+        let toc = TocEntry {
+            kind: SectionKind::Vocabulary,
+            crc32c: 0x1234_5678,
+            offset: ByteOffset(128),
+            len: 512,
+        };
+        assert_eq!(TocEntry::decode(&toc.encode()).unwrap(), toc);
+
+        let term = TermTableEntry {
+            df: 42,
+            posting_len: 128,
+            posting_offset: ByteOffset(256),
+            max_score_q16: 1024,
+            reserved: 0,
+            block_count: 1,
+        };
+        assert_eq!(TermTableEntry::decode(&term.encode()).unwrap(), term);
+    }
+
+    #[test]
+    fn rejects_corrupted_header_crc_and_bad_version() {
+        let hdr = FileHeader::new_v1(10, 5, ByteOffset(64), 24, [0; 16]);
+        let mut raw = hdr.encode();
+        raw[16] ^= 0x01;
+        assert!(matches!(
+            FileHeader::decode(&raw),
+            Err(SiltError::ChecksumMismatch { .. })
+        ));
+
+        let mut bad_ver = hdr.encode();
+        bad_ver[8..10].copy_from_slice(&2_u16.to_le_bytes());
+        assert!(matches!(
+            FileHeader::decode(&bad_ver),
+            Err(SiltError::UnsupportedVersion {
+                found: 2,
+                expected: 1
+            })
+        ));
+    }
+}
