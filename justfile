@@ -29,6 +29,17 @@ test-docker:
 	docker build -f docker/Dockerfile.e2e -t silt-e2e:local .
 	docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65532:65532 --memory=128m silt-e2e:local
 
-# Run 1M benchmark preset (M2+)
+# Run 1M benchmark preset
 bench-1m:
 	cargo run --release -p silt-cli -- bench --preset 1m
+
+# Run 5M stretch benchmark preset
+bench-5m:
+	cargo run --release -p silt-cli -- bench --preset 5m
+
+# Run cargo-fuzz harness (requires Rust nightly + `cargo install cargo-fuzz`)
+fuzz-binary seconds="60":
+	cargo +nightly fuzz run silt_binary_open -- -max_total_time={{seconds}}
+
+fuzz-query seconds="60":
+	cargo +nightly fuzz run query_json_decode -- -max_total_time={{seconds}}

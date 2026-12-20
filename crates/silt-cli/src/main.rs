@@ -56,9 +56,9 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
-    /// Run M2 latency, build-time, file-size, and RSS benchmarks.
+    /// Run latency, build-time, file-size, and RSS benchmarks.
     Bench {
-        /// Synthetic dataset preset (e.g., `10k`, `1m`).
+        /// Synthetic dataset preset (e.g., `10k`, `1m`, `5m`).
         #[arg(long, default_value = "10k")]
         preset: String,
         /// Optional existing `.silt` file to benchmark query-only cold open, latency, and RSS.

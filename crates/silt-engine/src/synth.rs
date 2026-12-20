@@ -20,6 +20,8 @@ pub enum CatalogPreset {
     Small10k,
     /// 1,000,000 items (local / nightly scale benchmark).
     Medium1m,
+    /// 5,000,000 items (stretch scale benchmark).
+    Large5m,
     /// Arbitrary custom document count.
     Custom(u32),
 }
@@ -31,11 +33,12 @@ impl CatalogPreset {
         match self {
             Self::Small10k => 10_000,
             Self::Medium1m => 1_000_000,
+            Self::Large5m => 5_000_000,
             Self::Custom(n) => n,
         }
     }
 
-    /// Parses a CLI preset string (`"10k"`, `"1m"`, or an unsigned integer).
+    /// Parses a CLI preset string (`"10k"`, `"1m"`, `"5m"`, or an unsigned integer).
     ///
     /// # Errors
     /// Returns [`SiltError::InvalidQuery`] if the preset string is unrecognized or zero.
@@ -44,10 +47,11 @@ impl CatalogPreset {
         match lower.as_str() {
             "10k" => Ok(Self::Small10k),
             "1m" => Ok(Self::Medium1m),
+            "5m" => Ok(Self::Large5m),
             other => {
                 let count = other.parse::<u32>().map_err(|err| {
                     SiltError::InvalidQuery(format!(
-                        "invalid catalog preset `{raw}` (expected `10k`, `1m`, or positive u32): {err}"
+                        "invalid catalog preset `{raw}` (expected `10k`, `1m`, `5m`, or positive u32): {err}"
                     ))
                 })?;
                 if count == 0 {
