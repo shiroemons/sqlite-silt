@@ -4,6 +4,7 @@
 
 pub mod error;
 pub mod format;
+pub mod index;
 pub mod mmap;
 pub mod postings;
 pub mod query;
@@ -17,13 +18,14 @@ pub use format::{
     FastFieldKind, FastFieldMeta, FileFooter, FileHeader, IndexMetadata, SectionKind,
     TermTableEntry, TextFieldMeta, TocEntry,
 };
+pub use index::{Index, IndexInfo, SearchScratch};
 pub use query::{
     DiversityConfig, FacetBucket, FilterPredicate, MatchKind, NumericRange, Query, ScoreExplain,
     SearchHit, SearchResponse, TermExplain,
 };
 pub use reference::{
     BoostNorm, ReferenceDocument, ReferenceEngine, ReferenceRule, ReferenceSchema,
-    ReferenceTextField, RuleAction,
+    ReferenceSearchOptions, ReferenceTextField, RuleAction,
 };
 pub use synth::{CatalogPreset, SyntheticCatalogIter, SyntheticItem};
 pub use types::{ByteOffset, DocId, FieldId, TermId};

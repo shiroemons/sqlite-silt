@@ -202,6 +202,40 @@ struct ScoredCandidate {
     explain: Option<ScoreExplain>,
 }
 
+/// Feature toggles for [`ReferenceEngine::search_with_options`], enabling stage-by-stage
+/// differential testing across M1 (exact BM25F), M2 (typo/prefix/facets), and M3 (full).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceSearchOptions {
+    /// Enable trailing-token prefix matching (`MatchKind::Prefix`).
+    pub enable_prefix: bool,
+    /// Enable staged Damerau-Levenshtein typo tolerance (`MatchKind::Typo1` / `Typo2`).
+    pub enable_typo: bool,
+    /// Enable configured synonym expansion (`MatchKind::Synonym`).
+    pub enable_synonyms: bool,
+}
+
+impl Default for ReferenceSearchOptions {
+    fn default() -> Self {
+        Self {
+            enable_prefix: true,
+            enable_typo: true,
+            enable_synonyms: true,
+        }
+    }
+}
+
+impl ReferenceSearchOptions {
+    /// Exact-match BM25F mode matching M1 core index semantics.
+    #[must_use]
+    pub const fn exact_bm25f() -> Self {
+        Self {
+            enable_prefix: false,
+            enable_typo: false,
+            enable_synonyms: false,
+        }
+    }
+}
+
 /// Brute-force, uncompressed, unpruned search engine serving as the differential test oracle.
 #[derive(Debug, Clone)]
 pub struct ReferenceEngine {
@@ -296,6 +330,18 @@ impl ReferenceEngine {
     /// # Errors
     /// Returns [`crate::SiltError::InvalidQuery`] if query validation fails.
     pub fn search(&self, query: &Query) -> Result<SearchResponse> {
+        self.search_with_options(query, ReferenceSearchOptions::default())
+    }
+
+    /// Executes a [`Query`] with explicit feature toggles (e.g., exact-only BM25F for M1).
+    ///
+    /// # Errors
+    /// Returns [`crate::SiltError::InvalidQuery`] if query validation fails.
+    pub fn search_with_options(
+        &self,
+        query: &Query,
+        options: ReferenceSearchOptions,
+    ) -> Result<SearchResponse> {
         query.validate()?;
 
         let normalized_q = normalize_text(&query.q);
@@ -305,7 +351,10 @@ impl ReferenceEngine {
             .enumerate()
             .map(|(idx, token)| {
                 let is_trailing = idx.saturating_add(1) == query_tokens.len();
-                (token.clone(), self.expand_query_token(token, is_trailing))
+                (
+                    token.clone(),
+                    self.expand_query_token(token, is_trailing, options),
+                )
             })
             .collect();
 
@@ -393,14 +442,23 @@ impl ReferenceEngine {
         })
     }
 
-    fn expand_query_token(&self, token: &str, is_trailing: bool) -> Vec<ExpandedTerm> {
-        let max_dist = max_typo_distance(token.chars().count());
+    fn expand_query_token(
+        &self,
+        token: &str,
+        is_trailing: bool,
+        options: ReferenceSearchOptions,
+    ) -> Vec<ExpandedTerm> {
+        let max_dist = if options.enable_typo {
+            max_typo_distance(token.chars().count())
+        } else {
+            0
+        };
         let mut best_by_term: BTreeMap<String, MatchKind> = BTreeMap::new();
 
         for vocab_term in self.doc_freqs.keys() {
             let candidate_kind = if vocab_term == token {
                 Some(MatchKind::Exact)
-            } else if is_trailing && vocab_term.starts_with(token) {
+            } else if options.enable_prefix && is_trailing && vocab_term.starts_with(token) {
                 Some(MatchKind::Prefix)
             } else if max_dist > 0 {
                 match damerau_levenshtein_within(token, vocab_term, max_dist) {
@@ -417,7 +475,9 @@ impl ReferenceEngine {
             }
         }
 
-        if let Some(syns) = self.schema.synonyms.get(token) {
+        if options.enable_synonyms
+            && let Some(syns) = self.schema.synonyms.get(token)
+        {
             for syn in syns {
                 if self.doc_freqs.contains_key(syn) {
                     update_best_match(&mut best_by_term, syn, MatchKind::Synonym);
