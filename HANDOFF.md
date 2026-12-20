@@ -1,9 +1,9 @@
 # Antigravity / Agent Handoff Guide
 
-This repository has completed **M0 (Specs & Oracle)**, **M1 (Core Index & BM25F)**, **M2 (Speed, Typo & Facets)**, and **M3 (Merchandising)** for **Silt**:
+This repository has completed **all v1 milestones** (**M0–M4**) for **Silt**:
 - Strict Rust workspace configuration (`Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `deny.toml`, `justfile`, Rust `1.100.1`)
 - Engineering constitution (`AGENTS.md`) and core specifications (`docs/architecture.md`, `docs/format-spec.md`, `docs/query-spec.md`, `docs/milestones.md`)
-- Hardened Dockerfiles (`Dockerfile`, `docker/examples/Dockerfile.distroless`) and CI workflow (`.github/workflows/ci.yml`)
+- Hardened Dockerfiles (`Dockerfile`, `docker/examples/Dockerfile.distroless`, `docker/Dockerfile.e2e`) and CI/Release workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)
 - 4-crate workspace (`silt-engine`, `silt-builder`, `silt-cli`, `silt-sqlite`)
 - **M0 (Specs & Oracle)**:
   - Query / response / merchandising types (`crates/silt-engine/src/query.rs`) and `ja_en_default` normalizer, tokenizer, and Damerau-Levenshtein distance (`crates/silt-engine/src/text.rs`)
@@ -24,28 +24,25 @@ This repository has completed **M0 (Specs & Oracle)**, **M1 (Core Index & BM25F)
   - Shared merchandising schema types (`BoostNorm`, `RuleAction`, `MerchandisingRule`) persisted in `IndexMetadata` and built from `BuildSchema` / `SchemaConfig` (`crates/silt-engine/src/merchandising.rs`)
   - FST synonym expansion (`MatchKind::Synonym`, `decay = 0.60`), Fast Field `boost` (`log1p` / `linear`), query-time `affinity`, persisted rules (`boost` / `demote` / `exclude`), `exclude > pin` precedence, organic top-window `diversity`, `pin` + `pin_ignore_filters`, and full `explain` breakdown (`crates/silt-engine/src/index.rs`)
   - 100% differential agreement between `Index` and full `ReferenceEngine::search()` across `benchmarks/golden_queries.jsonl` and all M3 merchandising scenarios on 10K synthetic docs (`crates/silt-builder/tests/differential_m3.rs`)
+- **M4 (SQLite Ext & Containers)**:
+  - Version-safe SQLite 3.3.7+ C-ABI layer (`crates/silt-sqlite/src/ffi.rs`) with compile-time `offset_of!` layout tests, supporting Debian 12's SQLite `3.40.1` through `3.54+` without `rusqlite` feature conflicts
+  - `#![forbid(unsafe_code)]` global `IndexRegistry` (`RwLock<HashMap<String, Arc<Index>>>`) with pre-validated zero-downtime `silt_reload` (`crates/silt-sqlite/src/registry.rs`)
+  - C-ABI entry point `sqlite3_silt_init`, 5 scalar functions (`silt_open`, `silt_reload`, `silt_info`, `silt_close`, `silt_search`), and eponymous table-valued function `silt_hits(alias, query_json)` — every `extern "C"` callback protected by `ffi_panic_boundary` (`catch_unwind`) (`crates/silt-sqlite/src/lib.rs`, `crates/silt-sqlite/src/vtab.rs`)
+  - Concurrent 8-thread search + 60-reload stress test and real `sqlite3` `.load` hybrid live-stock `JOIN` integration test (`crates/silt-sqlite/tests/extension_e2e.rs`)
+  - Multi-arch `FROM scratch` artifact image (`Dockerfile`) with `readelf -d` static/glibc linkage audit, hardened Distroless CC example (`docker/examples/Dockerfile.distroless`), locked-down `--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65532:65532 --memory=128m` E2E verification (`docker/Dockerfile.e2e`, `docker/e2e_harness.c`), and GitHub Releases + GHCR multi-arch release CI (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)
 
-## Verify Toolchain & Guardrails
+## Verify Toolchain, Guardrails & Containers
 
 ```bash
-just check
+just check        # fmt, clippy (-D warnings), nextest (--workspace --all-features), cargo-deny, rustdoc (-D warnings)
+just test-docker  # FROM scratch build/verify + locked-down distroless/cc-debian12:nonroot E2E
 ```
 
-*(Runs `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run` for workspace + isolated `silt-sqlite`, `cargo deny check`, and `RUSTDOCFLAGS="-D warnings" cargo doc`.)*
+## Next Steps (Release & Post-v1)
 
-## Suggested Next Prompt for Antigravity (M4)
-
-> `AGENTS.md` と `docs/` 配下の仕様書 4 本（`architecture.md`, `format-spec.md`, `query-spec.md`, `milestones.md`）をすべて読んでから作業を開始してください。
->
-> まず現在のワークスペースで `just check` が通ることを確認し、続けて **M4（SQLite Ext & Containers）** を実装してください：
-> - `silt-sqlite` の C-ABI SQLite ロード可能拡張本実装（`sqlite3_silt_init`）：
->   - グローバルレジストリ `RwLock<HashMap<String, Arc<Index>>>` と、新 `.silt` 検証後の短時間 write lock スワップによる無停止 `silt_reload`
->   - スカラ関数：`silt_open(alias, path)`, `silt_reload(alias, path)`, `silt_info(alias)`, `silt_close(alias)`, `silt_search(alias, query_json)`
->   - テーブル値関数（Virtual Table）：`silt_hits(alias, query_json)`（`rank INTEGER, doc_id INTEGER, score REAL, pinned INTEGER` を返し、`items` テーブルとのライブ在庫 JOIN が動くこと）
->   - すべての `extern "C"` / SQLite コールバックを `ffi_panic_boundary`（`catch_unwind`）で保護し、`unsafe` ブロックには `#[expect(unsafe_code, reason = "...")]` と `// SAFETY:` コメントを徹底
-> - 並行 `silt_search` + `silt_reload` ストレステスト、および実 SQLite（`load_extension`）経由のハイブリッド JOIN 結合テスト
-> - `Dockerfile` / `docker/examples/Dockerfile.distroless` の整備、ロックダウンコンテナ（`--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65532:65532 --memory=128m`）E2E 検証、および GitHub Releases & GHCR マルチアーチ配布用 CI ワークフロー追加
->
-> すべての変更で `AGENTS.md` の Rust ガードレール（`unwrap`/`expect`/`panic`/unchecked indexing 禁止、`unsafe` 隔離、Newtype 徹底）を厳守し、完了時に `just check` が警告ゼロで通ることを検証してください。
->
-> 機能ごとに英語でコミットしてください。
+- **Cut `v0.1.0` Release**:
+  1. Update placeholder repository metadata in `Cargo.toml` (`repository = "https://github.com/shiroemons/silt"`) and `README.md` with quickstart examples (CLI, SQLite `.load`, Docker Distroless).
+  2. Push an annotated tag `v0.1.0` to trigger `.github/workflows/release.yml` (publishes `linux-amd64` / `linux-arm64` tarballs + SHA256 to GitHub Releases and multi-arch `FROM scratch` image to `ghcr.io/shiroemons/silt`).
+- **Post-v1 Hardening & Stretch Targets**:
+  - Run 5M-document stretch benchmark (`p99 < 20ms`, `typo p99 < 25ms`, `RSS <= 256MB`, `build <= 3m`).
+  - Add `cargo-fuzz` harness for untrusted `.silt` binary parsing and query JSON decoding.
