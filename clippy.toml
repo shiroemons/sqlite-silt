@@ -1,5 +1,5 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
-allow-indexing-in-tests = true
+allow-indexing-slicing-in-tests = true
 cognitive-complexity-threshold = 25
 too-many-lines-threshold = 100

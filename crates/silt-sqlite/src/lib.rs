@@ -9,14 +9,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 ///
 /// # Errors
 /// Returns `Err(String)` if the inner closure returns an error or panics.
-pub fn ffi_panic_boundary<T, F>(f: F) -> std::result::Result<T, String>
+pub fn ffi_panic_boundary<T, F>(f: F) -> Result<T, String>
 where
-    F: FnOnce() -> std::result::Result<T, String>,
+    F: FnOnce() -> Result<T, String>,
 {
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(res) => res,
-        Err(_) => Err("silt internal panic trapped at FFI boundary".to_owned()),
-    }
+    catch_unwind(AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err("silt internal panic trapped at FFI boundary".to_owned()))
 }
 
 /// Extension version reported by `silt_info` and diagnostics.
@@ -31,7 +29,7 @@ mod tests {
 
     #[test]
     fn traps_panics_cleanly() {
-        let res: std::result::Result<(), String> = ffi_panic_boundary(|| {
+        let res: Result<(), String> = ffi_panic_boundary(|| {
             #[expect(clippy::panic, reason = "explicitly testing FFI panic boundary")]
             {
                 panic!("boom");

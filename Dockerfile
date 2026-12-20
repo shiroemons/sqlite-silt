@@ -5,9 +5,18 @@ FROM --platform=$BUILDPLATFORM rust:1.88-bookworm AS builder
 
 ARG TARGETARCH
 WORKDIR /src
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Install cross-build prerequisites (pin zig & cargo-zigbuild hashes in CI release workflow)
-RUN apt-get update && apt-get install -y --no-install-recommends       ca-certificates curl xz-utils binutils     && rm -rf /var/lib/apt/lists/*     && rustup target add       x86_64-unknown-linux-musl       aarch64-unknown-linux-musl       x86_64-unknown-linux-gnu       aarch64-unknown-linux-gnu
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils binutils \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add \
+      x86_64-unknown-linux-musl \
+      aarch64-unknown-linux-musl \
+      x86_64-unknown-linux-gnu \
+      aarch64-unknown-linux-gnu
 
 # Expect zig & cargo-zigbuild installed in builder toolchain layer or CI image
 COPY rust-toolchain.toml Cargo.toml ./

@@ -63,7 +63,7 @@ impl ByteOffset {
     /// Returns `true` if the offset satisfies 8-byte section alignment.
     #[must_use]
     pub const fn is_aligned_8(self) -> bool {
-        self.0.is_multiple_of(8)
+        self.0.trailing_zeros() >= 3
     }
 }
 
