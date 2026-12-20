@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use silt_builder::{BuildDocument, BuildSchema, build_to_bytes};
 use silt_engine::{
     CatalogPreset, FilterPredicate, Index, NumericRange, Query, ReferenceDocument, ReferenceEngine,
-    ReferenceSchema, ReferenceSearchOptions, SearchScratch, SyntheticCatalogIter, SyntheticItem,
+    ReferenceSchema, SearchScratch, SyntheticCatalogIter, SyntheticItem,
 };
 
 fn assert_full_agreement(
@@ -166,12 +166,11 @@ fn differential_10k_m2_typo_prefix_facets_and_wand_match_reference_100_percent()
 
     let cases = build_m2_query_cases();
     let mut scratch = SearchScratch::new();
-    let m2_opts = ReferenceSearchOptions::m2_speed_typo_facets();
     let mut total_blocks_skipped = 0_u64;
 
     for (label, query) in &cases {
         let (actual, stats) = index.search_with_stats(query, &mut scratch).unwrap();
-        let expected = reference.search_with_options(query, m2_opts).unwrap();
+        let expected = reference.search(query).unwrap();
         assert_full_agreement(label, &actual, &expected);
         total_blocks_skipped = total_blocks_skipped.saturating_add(stats.blocks_skipped);
     }

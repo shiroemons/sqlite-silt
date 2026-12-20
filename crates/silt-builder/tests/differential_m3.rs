@@ -1,0 +1,268 @@
+#![forbid(unsafe_code)]
+//! M3 full merchandising differential tests: verifies 100% agreement between `Index` and
+//! full `ReferenceEngine::search()` across `benchmarks/golden_queries.jsonl`, synonyms,
+//! Fast Field boosts (`log1p`/`linear`), user affinity, persisted rules (`boost`/`demote`/
+//! `exclude`), `exclude > pin` precedence, organic diversity, `pin_ignore_filters`, and `explain`.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use silt_builder::{BuildDocument, BuildSchema, build_to_bytes};
+use silt_engine::{
+    CatalogPreset, DiversityConfig, FilterPredicate, Index, MatchKind, MerchandisingRule,
+    NumericRange, Query, ReferenceDocument, ReferenceEngine, ReferenceSchema, RuleAction,
+    SearchScratch, SyntheticCatalogIter, SyntheticItem,
+};
+
+#[derive(Debug, Deserialize)]
+struct GoldenCase {
+    name: String,
+    query: Query,
+}
+
+fn assert_full_m3_agreement(
+    label: &str,
+    actual: &silt_engine::SearchResponse,
+    expected: &silt_engine::SearchResponse,
+) {
+    assert_eq!(
+        actual.total_hits, expected.total_hits,
+        "{label}: total_hits mismatch (got={}, want={})",
+        actual.total_hits, expected.total_hits
+    );
+    assert_eq!(
+        actual.facets, expected.facets,
+        "{label}: facet counts mismatch"
+    );
+    assert_eq!(
+        actual.hits.len(),
+        expected.hits.len(),
+        "{label}: hits.len() mismatch"
+    );
+
+    for (rank, (got, want)) in actual.hits.iter().zip(expected.hits.iter()).enumerate() {
+        assert_eq!(
+            got.doc_id, want.doc_id,
+            "{label}: doc_id mismatch at rank {rank} (got_score={}, want_score={})",
+            got.score, want.score
+        );
+        assert_eq!(
+            got.external_id, want.external_id,
+            "{label}: external_id mismatch at rank {rank}"
+        );
+        assert_eq!(
+            got.pinned, want.pinned,
+            "{label}: pinned flag mismatch at rank {rank}"
+        );
+        assert!(
+            (got.score - want.score).abs() <= 1e-5,
+            "{label}: score mismatch at rank {rank} (got={}, want={})",
+            got.score,
+            want.score
+        );
+
+        if let (Some(g_exp), Some(w_exp)) = (&got.explain, &want.explain) {
+            assert!(
+                (g_exp.component_sum() - got.score).abs() <= 1e-4,
+                "{label}: explain sum invariant violated at rank {rank}"
+            );
+            assert!((g_exp.text_score - w_exp.text_score).abs() <= 1e-5);
+            assert!((g_exp.business_boost - w_exp.business_boost).abs() <= 1e-5);
+            assert!((g_exp.affinity_boost - w_exp.affinity_boost).abs() <= 1e-5);
+            assert!((g_exp.rule_boost - w_exp.rule_boost).abs() <= 1e-5);
+            assert!((g_exp.rule_penalty - w_exp.rule_penalty).abs() <= 1e-5);
+        }
+    }
+}
+
+fn build_10k_with_rules(
+    rules: Vec<MerchandisingRule>,
+) -> silt_builder::Result<(Index, ReferenceEngine)> {
+    let items: Vec<SyntheticItem> =
+        SyntheticCatalogIter::with_default_seed(CatalogPreset::Small10k).collect();
+
+    let mut ref_schema = ReferenceSchema::default_ec_catalog();
+    ref_schema.rules.clone_from(&rules);
+    let reference = ReferenceEngine::new(
+        ref_schema,
+        items.iter().map(ReferenceDocument::from_synthetic),
+    );
+
+    let mut build_schema = BuildSchema::default_ec_catalog();
+    build_schema.rules = rules;
+    let build_docs: Vec<BuildDocument> = items.iter().map(BuildDocument::from_synthetic).collect();
+    let (bytes, _) = build_to_bytes(&build_schema, &build_docs)?;
+    let index = Index::from_bytes(bytes)?;
+    index.verify_payload()?;
+    Ok((index, reference))
+}
+
+#[test]
+fn golden_query_suite_100_percent_matches_reference_engine_on_10k() {
+    let (index, reference) = build_10k_with_rules(Vec::new()).unwrap();
+    let raw = include_str!("../../../benchmarks/golden_queries.jsonl");
+    let mut scratch = SearchScratch::new();
+    let mut count = 0_usize;
+
+    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+        let case: GoldenCase = serde_json::from_str(line).unwrap();
+        let actual = index
+            .search_with_scratch(&case.query, &mut scratch)
+            .unwrap();
+        let expected = reference.search(&case.query).unwrap();
+        assert_full_m3_agreement(&case.name, &actual, &expected);
+        count = count.saturating_add(1);
+    }
+
+    assert!(count >= 10);
+}
+
+#[test]
+fn merchandising_rules_boost_affinity_diversity_and_pin_match_reference() {
+    let rules = vec![
+        MerchandisingRule {
+            when_query_contains: Some("マグカップ".to_owned()),
+            external_ids: vec![100_007],
+            action: RuleAction::Boost(25.0),
+        },
+        MerchandisingRule {
+            when_query_contains: Some("マグカップ".to_owned()),
+            external_ids: vec![100_001],
+            action: RuleAction::Demote(5.0),
+        },
+        MerchandisingRule {
+            when_query_contains: None,
+            external_ids: vec![100_000],
+            action: RuleAction::Exclude,
+        },
+    ];
+    let (index, reference) = build_10k_with_rules(rules).unwrap();
+    let mut scratch = SearchScratch::new();
+
+    let mut boost = BTreeMap::new();
+    boost.insert("sales_30d".to_owned(), 0.3);
+    boost.insert("freshness".to_owned(), 0.5);
+    let mut affinity = BTreeMap::new();
+    affinity.insert("brand_id:7".to_owned(), 1.5);
+    affinity.insert("category_id:10".to_owned(), 0.4);
+
+    let q_full = Query {
+        q: "まぐかっぷ".to_owned(),
+        facets: vec!["category_id".to_owned(), "brand_id".to_owned()],
+        boost,
+        affinity,
+        diversity: Some(DiversityConfig {
+            field: "brand_id".to_owned(),
+            max_per_window: 2,
+            window: 10,
+        }),
+        pin: vec![100_000, 100_002, 100_007],
+        exclude: vec![100_006],
+        limit: 15,
+        explain: true,
+        ..Query::default()
+    };
+    let actual_full = index.search_with_scratch(&q_full, &mut scratch).unwrap();
+    let expected_full = reference.search(&q_full).unwrap();
+    assert_full_m3_agreement("full_merchandising", &actual_full, &expected_full);
+    assert!(actual_full.hits.iter().all(|h| h.external_id != 100_000));
+    assert_eq!(actual_full.hits[0].external_id, 100_002);
+    assert!(actual_full.hits[0].pinned);
+    assert_eq!(actual_full.hits[1].external_id, 100_007);
+    assert!(actual_full.hits[1].pinned);
+}
+
+#[test]
+fn synonyms_and_pin_ignore_filters_match_reference() {
+    let (index, reference) = build_10k_with_rules(Vec::new()).unwrap();
+    let mut scratch = SearchScratch::new();
+
+    // 1. Synonym expansion (`ノートパソコン` -> `macbook` with decay 0.60)
+    let q_syn = Query {
+        q: "ノートパソコン".to_owned(),
+        limit: 20,
+        explain: true,
+        ..Query::default()
+    };
+    let actual_syn = index.search_with_scratch(&q_syn, &mut scratch).unwrap();
+    let expected_syn = reference.search(&q_syn).unwrap();
+    assert_full_m3_agreement("synonym_expansion", &actual_syn, &expected_syn);
+    assert!(actual_syn.hits.iter().any(|h| {
+        h.explain.as_ref().is_some_and(|e| {
+            e.terms
+                .iter()
+                .any(|t| t.match_kind == MatchKind::Synonym || t.match_kind == MatchKind::Exact)
+        })
+    }));
+
+    // 2. `pin_ignore_filters: true` vs `false` on a restricted filter
+    let mut filter = BTreeMap::new();
+    filter.insert("category_id".to_owned(), FilterPredicate::In(vec![10]));
+    filter.insert(
+        "price_yen".to_owned(),
+        FilterPredicate::Range(NumericRange {
+            lte: Some(3_000.0),
+            ..NumericRange::default()
+        }),
+    );
+
+    let q_pin_respect = Query {
+        q: "マグカップ".to_owned(),
+        filter,
+        pin: vec![100_002],
+        pin_ignore_filters: false,
+        limit: 10,
+        explain: true,
+        ..Query::default()
+    };
+    let a_respect = index
+        .search_with_scratch(&q_pin_respect, &mut scratch)
+        .unwrap();
+    let e_respect = reference.search(&q_pin_respect).unwrap();
+    assert_full_m3_agreement("pin_respects_filter", &a_respect, &e_respect);
+    assert!(a_respect.hits.iter().all(|h| h.external_id != 100_002));
+
+    let q_pin_ignore = Query {
+        pin_ignore_filters: true,
+        ..q_pin_respect
+    };
+    let a_ignore = index
+        .search_with_scratch(&q_pin_ignore, &mut scratch)
+        .unwrap();
+    let e_ignore = reference.search(&q_pin_ignore).unwrap();
+    assert_full_m3_agreement("pin_ignores_filter", &a_ignore, &e_ignore);
+    assert_eq!(a_ignore.hits[0].external_id, 100_002);
+    assert!(a_ignore.hits[0].pinned);
+}
+
+#[test]
+fn unsorted_external_ids_fallback_supports_pin_and_exclude() {
+    let mut items: Vec<SyntheticItem> =
+        SyntheticCatalogIter::with_default_seed(CatalogPreset::Custom(64)).collect();
+    items.reverse();
+    for (idx, item) in items.iter_mut().enumerate() {
+        item.doc_id = silt_engine::DocId(u32::try_from(idx).unwrap());
+    }
+
+    let reference = ReferenceEngine::new(
+        ReferenceSchema::default_ec_catalog(),
+        items.iter().map(ReferenceDocument::from_synthetic),
+    );
+    let build_docs: Vec<BuildDocument> = items.iter().map(BuildDocument::from_synthetic).collect();
+    let (bytes, _) = build_to_bytes(&BuildSchema::default_ec_catalog(), &build_docs).unwrap();
+    let index = Index::from_bytes(bytes).unwrap();
+
+    let query = Query {
+        q: "マグカップ".to_owned(),
+        pin: vec![100_007, 100_000],
+        exclude: vec![100_000],
+        limit: 10,
+        explain: true,
+        ..Query::default()
+    };
+    let actual = index.search(&query).unwrap();
+    let expected = reference.search(&query).unwrap();
+    assert_full_m3_agreement("unsorted_external_ids", &actual, &expected);
+    assert_eq!(actual.hits[0].external_id, 100_007);
+    assert!(actual.hits.iter().all(|h| h.external_id != 100_000));
+}
