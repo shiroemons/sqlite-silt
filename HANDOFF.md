@@ -1,6 +1,6 @@
 # Antigravity / Agent Handoff Guide
 
-This repository has completed **M0 (Specs & Oracle)**, **M1 (Core Index & BM25F)**, and **M2 (Speed, Typo & Facets)** for **Silt**:
+This repository has completed **M0 (Specs & Oracle)**, **M1 (Core Index & BM25F)**, **M2 (Speed, Typo & Facets)**, and **M3 (Merchandising)** for **Silt**:
 - Strict Rust workspace configuration (`Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `deny.toml`, `justfile`, Rust `1.100.1`)
 - Engineering constitution (`AGENTS.md`) and core specifications (`docs/architecture.md`, `docs/format-spec.md`, `docs/query-spec.md`, `docs/milestones.md`)
 - Hardened Dockerfiles (`Dockerfile`, `docker/examples/Dockerfile.distroless`) and CI workflow (`.github/workflows/ci.yml`)
@@ -19,8 +19,11 @@ This repository has completed **M0 (Specs & Oracle)**, **M1 (Core Index & BM25F)
   - Zero-allocation FST `PrefixAutomaton` (`0.85`) and stack-allocated UTF-8 `DamerauLevenshteinAutomaton` (`1–3: 0`, `4–7: 1 / 0.70`, `8+: 2 / 0.50`) (`crates/silt-engine/src/automaton.rs`)
   - Portable `RoaringFacets` binary codec with lazy `OnceLock` bitmap caching and `and_cardinality` facet counts (`crates/silt-engine/src/facets.rs`)
   - Block-Max WAND Top-K pruning over 128-doc blocks with `AllowedBitmap` skipping (`crates/silt-engine/src/wand.rs`)
-  - 1M streaming chunked parallel builder + 10K M2 differential tests (`crates/silt-builder/tests/differential_m2.rs`)
-  - 1M release benchmark passing all M2 targets (`build`: `3.80s <= 30s`, size: `0.21x <= 1.5x`, cold open: `0.08–0.16ms < 10ms`, simple+filter+3facets p99: `4.01ms < 10ms`, typo dist 1–2 p99: `3.49ms < 15ms`, query-only peak memory footprint: `7.0MB <= 128MB`)
+  - 1M streaming chunked parallel builder + 1M release benchmark passing all M2 targets (`build`: `3.80s <= 30s`, size: `0.21x <= 1.5x`, cold open: `0.08–0.16ms < 10ms`, simple+filter+3facets p99: `4.01ms < 10ms`, typo dist 1–2 p99: `3.49ms < 15ms`, query-only peak memory footprint: `7.0MB <= 128MB`)
+- **M3 (Merchandising)**:
+  - Shared merchandising schema types (`BoostNorm`, `RuleAction`, `MerchandisingRule`) persisted in `IndexMetadata` and built from `BuildSchema` / `SchemaConfig` (`crates/silt-engine/src/merchandising.rs`)
+  - FST synonym expansion (`MatchKind::Synonym`, `decay = 0.60`), Fast Field `boost` (`log1p` / `linear`), query-time `affinity`, persisted rules (`boost` / `demote` / `exclude`), `exclude > pin` precedence, organic top-window `diversity`, `pin` + `pin_ignore_filters`, and full `explain` breakdown (`crates/silt-engine/src/index.rs`)
+  - 100% differential agreement between `Index` and full `ReferenceEngine::search()` across `benchmarks/golden_queries.jsonl` and all M3 merchandising scenarios on 10K synthetic docs (`crates/silt-builder/tests/differential_m3.rs`)
 
 ## Verify Toolchain & Guardrails
 
@@ -30,21 +33,18 @@ just check
 
 *(Runs `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run` for workspace + isolated `silt-sqlite`, `cargo deny check`, and `RUSTDOCFLAGS="-D warnings" cargo doc`.)*
 
-## Suggested Next Prompt for Antigravity (M3)
+## Suggested Next Prompt for Antigravity (M4)
 
 > `AGENTS.md` と `docs/` 配下の仕様書 4 本（`architecture.md`, `format-spec.md`, `query-spec.md`, `milestones.md`）をすべて読んでから作業を開始してください。
 >
-> まず現在のワークスペースで `just check` が通ることを確認し、続けて **M3（Merchandising）** を実装してください：
-> - `IndexMetadata` / `BuildSchema` への **シノニム辞書**（`MatchKind::Synonym`, `decay = 0.60`）・**デフォルトルール**（`boost` / `demote` / `exclude`）・Fast Field ブースト正規化設定（`log1p` / `linear`）の永続化と `silt-engine` での読み込み
-> - Top-K 候補に対する **Re-ranking & Merchandising パイプライン**（`docs/query-spec.md` の適用順を厳守）：
->   1. Fast Field `boost`（デフォルト `log1p(max(0, v))`、設定時 `linear`）
->   2. クエリ時ユーザー `affinity`（`"field:value" -> additive boost`）
->   3. ルールによる `rule_boost` / `rule_penalty` / `exclude`
->   4. `exclude` 最優先（`pin` およびオーガニック結果を必ず上書き）
->   5. オーガニック上位ウィンドウに対する `diversity` パス（`field`, `max_per_window`, `window`）
->   6. `pin` 挿入（宣言順・オーガニックからの重複排除・`pin_ignore_filters` 対応）
->   7. `explain: true` の完全出力（`text_score + business_boost + affinity_boost + rule_boost - rule_penalty == hit.score` を `1e-4` 以内で保証）
-> - `ReferenceEngine::search()`（フル機能オラクル）に対する 10K 疑似カタログでの全機能差分テスト、および `benchmarks/golden_queries.jsonl` 全クエリの `Index` vs `ReferenceEngine` 100% 一致検証
+> まず現在のワークスペースで `just check` が通ることを確認し、続けて **M4（SQLite Ext & Containers）** を実装してください：
+> - `silt-sqlite` の C-ABI SQLite ロード可能拡張本実装（`sqlite3_silt_init`）：
+>   - グローバルレジストリ `RwLock<HashMap<String, Arc<Index>>>` と、新 `.silt` 検証後の短時間 write lock スワップによる無停止 `silt_reload`
+>   - スカラ関数：`silt_open(alias, path)`, `silt_reload(alias, path)`, `silt_info(alias)`, `silt_close(alias)`, `silt_search(alias, query_json)`
+>   - テーブル値関数（Virtual Table）：`silt_hits(alias, query_json)`（`rank INTEGER, doc_id INTEGER, score REAL, pinned INTEGER` を返し、`items` テーブルとのライブ在庫 JOIN が動くこと）
+>   - すべての `extern "C"` / SQLite コールバックを `ffi_panic_boundary`（`catch_unwind`）で保護し、`unsafe` ブロックには `#[expect(unsafe_code, reason = "...")]` と `// SAFETY:` コメントを徹底
+> - 並行 `silt_search` + `silt_reload` ストレステスト、および実 SQLite（`load_extension`）経由のハイブリッド JOIN 結合テスト
+> - `Dockerfile` / `docker/examples/Dockerfile.distroless` の整備、ロックダウンコンテナ（`--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65532:65532 --memory=128m`）E2E 検証、および GitHub Releases & GHCR マルチアーチ配布用 CI ワークフロー追加
 >
 > すべての変更で `AGENTS.md` の Rust ガードレール（`unwrap`/`expect`/`panic`/unchecked indexing 禁止、`unsafe` 隔離、Newtype 徹底）を厳守し、完了時に `just check` が警告ゼロで通ることを検証してください。
 >
