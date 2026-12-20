@@ -1,0 +1,11 @@
+{"name":"kanji_2char_wallet","query":{"q":"財布","facets":["category_id","brand_id"],"limit":10,"explain":true}}
+{"name":"kanji_1char_pot","query":{"q":"鍋","facets":["category_id"],"limit":10,"explain":true}}
+{"name":"kana_folding_hiragana","query":{"q":"まぐかっぷ 陶器","filter":{"category_id":[10],"price_yen":{"gte":500,"lte":3000}},"facets":["category_id","brand_id"],"limit":10,"explain":true}}
+{"name":"kana_folding_katakana","query":{"q":"マグカップ 陶器","filter":{"category_id":[10],"price_yen":{"gte":500,"lte":3000}},"facets":["category_id","brand_id"],"limit":10,"explain":true}}
+{"name":"model_number_exact","query":{"q":"WH-1000XM5","facets":["brand_id"],"limit":10,"explain":true}}
+{"name":"model_number_fullwidth","query":{"q":"ＷＨ－１０００ＸＭ５","facets":["brand_id"],"limit":10,"explain":true}}
+{"name":"typo_adjacent_swap_ascii","query":{"q":"mabcook","facets":["category_id"],"limit":10,"explain":true}}
+{"name":"typo_kana_dist1","query":{"q":"まぐかっぶ","facets":["category_id"],"limit":10,"explain":true}}
+{"name":"prefix_trailing_token","query":{"q":"陶器 まぐか","facets":["category_id"],"limit":10,"explain":true}}
+{"name":"merchandising_pin_vs_exclude","query":{"q":"マグカップ","pin":[100007,100000],"exclude":[100000],"limit":10,"explain":true}}
+{"name":"merchandising_diversity_and_pin","query":{"q":"マグカップ","boost":{"sales_30d":0.3,"freshness":0.1},"affinity":{"brand_id:7":1.25},"diversity":{"field":"brand_id","max_per_window":2,"window":10},"pin":[100007],"limit":10,"explain":true}}
