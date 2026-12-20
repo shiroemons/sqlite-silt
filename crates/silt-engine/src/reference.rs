@@ -2,15 +2,19 @@
 //! Brute-force Reference Engine (verification oracle) without compression or WAND pruning.
 //!
 //! Scans every document and vocabulary term linearly to produce ground-truth hits, BM25F +
-//! merchandising scores, facet counts, and `explain` breakdowns for differential testing.
+//! Top-K merchandising scores, facet counts, and `explain` breakdowns for differential testing.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::Result;
+pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, RuleAction};
+use crate::merchandising::{
+    EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
+};
 use crate::query::{
-    DiversityConfig, FacetBucket, FilterPredicate, MatchKind, Query, ScoreExplain, SearchHit,
-    SearchResponse, TermExplain, parse_affinity_key,
+    FacetBucket, FilterPredicate, MatchKind, Query, ScoreExplain, SearchHit, SearchResponse,
+    TermExplain,
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
@@ -25,16 +29,6 @@ pub const DEFAULT_BM25_K1: f64 = 1.2;
 /// Default BM25F `b` field-length normalization parameter (`docs/query-spec.md`).
 pub const DEFAULT_BM25_B: f64 = 0.75;
 
-/// Normalization mode for numeric Fast Fields used in `Query::boost`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum BoostNorm {
-    /// Apply `ln(1 + max(0, v))` (default per `docs/query-spec.md`).
-    #[default]
-    Log1p,
-    /// Use the raw numeric value directly.
-    Linear,
-}
-
 /// Text field definition for [`ReferenceSchema`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReferenceTextField {
@@ -44,28 +38,6 @@ pub struct ReferenceTextField {
     pub name: String,
     /// Relative BM25F field weight.
     pub weight: f64,
-}
-
-/// Action applied by a [`ReferenceRule`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum RuleAction {
-    /// Add a positive score boost to matching documents.
-    Boost(f64),
-    /// Subtract a non-negative score penalty from matching documents.
-    Demote(f64),
-    /// Exclude matching documents unconditionally.
-    Exclude,
-}
-
-/// Declarative merchandising rule evaluated during re-ranking.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReferenceRule {
-    /// Optional normalized query substring/token trigger (`None` = always active).
-    pub when_query_contains: Option<String>,
-    /// Target external document IDs affected by this rule.
-    pub external_ids: Vec<i64>,
-    /// Action to apply when triggered.
-    pub action: RuleAction,
 }
 
 /// Schema and ranking parameters for [`ReferenceEngine`].
@@ -177,9 +149,7 @@ impl ReferenceDocument {
 struct IndexedDoc {
     doc_id: DocId,
     external_id: i64,
-    /// `FieldId -> (term -> tf)`
     field_term_freqs: BTreeMap<FieldId, HashMap<String, u32>>,
-    /// `FieldId -> field token length`
     field_lengths: BTreeMap<FieldId, u32>,
     facet_fields: BTreeMap<String, i64>,
     fast_fields: BTreeMap<String, f64>,
@@ -192,7 +162,16 @@ struct ExpandedTerm {
     kind: MatchKind,
 }
 
-/// Scored candidate before final diversity/pinning/pagination.
+/// Stage 4 text candidate before Top-K merchandising re-ranking.
+#[derive(Debug, Clone)]
+struct TextCandidate {
+    doc_idx: usize,
+    doc_id: DocId,
+    text_score: f64,
+    term_explains: Vec<TermExplain>,
+}
+
+/// Scored candidate after Stage 5 merchandising re-ranking.
 #[derive(Debug, Clone)]
 struct ScoredCandidate {
     doc_idx: usize,
@@ -369,18 +348,20 @@ impl ReferenceEngine {
             })
             .collect();
 
-        let (excluded_ids, rule_boosts, rule_penalties) =
-            self.evaluate_rules(&normalized_q, &query.exclude);
-        let affinities = parse_affinities(&query.affinity)?;
+        let rules = evaluate_rules(&self.schema.rules, &normalized_q, &query.exclude);
+        let affinities = parse_affinity_entries(&query.affinity)?;
 
-        let mut organic = Vec::new();
+        // Stage 3 & 4 (brute-force): scan all docs linearly for text relevance & facets.
+        let mut text_candidates = Vec::new();
         let mut facet_counts: BTreeMap<String, BTreeMap<i64, u64>> = BTreeMap::new();
         for facet_name in &query.facets {
             facet_counts.insert(facet_name.clone(), BTreeMap::new());
         }
 
         for (doc_idx, doc) in self.docs.iter().enumerate() {
-            if excluded_ids.contains(&doc.external_id) || !matches_filters(doc, &query.filter) {
+            if rules.excluded_external_ids.contains(&doc.external_id)
+                || !matches_filters(doc, &query.filter)
+            {
                 continue;
             }
 
@@ -391,52 +372,41 @@ impl ReferenceEngine {
             };
 
             accumulate_facets(doc, &mut facet_counts);
-
-            let business_boost = self.compute_business_boost(doc, &query.boost);
-            let affinity_boost = compute_affinity_boost(doc, &affinities);
-            let rule_boost = rule_boosts.get(&doc.external_id).copied().unwrap_or(0.0);
-            let rule_penalty = rule_penalties.get(&doc.external_id).copied().unwrap_or(0.0);
-            let total = text_score + business_boost + affinity_boost + rule_boost - rule_penalty;
-
-            let explain = query.explain.then_some(ScoreExplain {
-                text_score,
-                business_boost,
-                affinity_boost,
-                rule_boost,
-                rule_penalty,
-                total,
-                terms: term_explains,
-            });
-
-            organic.push(ScoredCandidate {
+            text_candidates.push(TextCandidate {
                 doc_idx,
                 doc_id: doc.doc_id,
-                external_id: doc.external_id,
-                score: total,
-                explain,
+                text_score,
+                term_explains,
             });
         }
 
-        let total_hits = u64::try_from(organic.len()).unwrap_or(u64::MAX);
-        organic.sort_by(compare_candidates);
+        let total_hits = u64::try_from(text_candidates.len()).unwrap_or(u64::MAX);
+        text_candidates.sort_by(|a, b| {
+            b.text_score
+                .total_cmp(&a.text_score)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
 
-        if query.candidate_limit > 0 && organic.len() > query.candidate_limit {
-            organic.truncate(query.candidate_limit);
+        if query.candidate_limit > 0 && text_candidates.len() > query.candidate_limit {
+            text_candidates.truncate(query.candidate_limit);
         }
 
+        // Stage 5 (Top-K Merchandising & Re-ranking per `docs/query-spec.md`).
+        let mut organic = self.rerank_candidates(query, text_candidates, &affinities, &rules);
+
+        // Stage 6a: Diversity pass on organic hits before pinning.
         if let Some(div) = &query.diversity {
-            organic = self.apply_diversity(organic, div);
+            organic = apply_organic_diversity(organic, div, |cand| {
+                Ok(self
+                    .docs
+                    .get(cand.doc_idx)
+                    .and_then(|doc| doc.facet_fields.get(&div.field))
+                    .copied())
+            })?;
         }
 
-        let combined = self.apply_pinning(
-            query,
-            organic,
-            &excluded_ids,
-            &expanded_groups,
-            &affinities,
-            &rule_boosts,
-            &rule_penalties,
-        );
+        // Stage 6b: Pinning pass (`exclude` always overrides `pin`).
+        let combined = self.apply_pinning(query, organic, &rules, &expanded_groups, &affinities);
 
         let hits: Vec<SearchHit> = combined
             .into_iter()
@@ -451,6 +421,54 @@ impl ReferenceEngine {
             total_hits,
             facets,
         })
+    }
+
+    fn rerank_candidates(
+        &self,
+        query: &Query,
+        text_candidates: Vec<TextCandidate>,
+        affinities: &[(&str, i64, f64)],
+        rules: &EvaluatedRules,
+    ) -> Vec<ScoredCandidate> {
+        let mut organic = Vec::with_capacity(text_candidates.len());
+        for cand in text_candidates {
+            let Some(doc) = self.docs.get(cand.doc_idx) else {
+                continue;
+            };
+            let business_boost = self.compute_business_boost(doc, &query.boost);
+            let affinity_boost = compute_affinity_boost(doc, affinities);
+            let rule_boost = rules
+                .rule_boosts
+                .get(&doc.external_id)
+                .copied()
+                .unwrap_or(0.0);
+            let rule_penalty = rules
+                .rule_penalties
+                .get(&doc.external_id)
+                .copied()
+                .unwrap_or(0.0);
+            let total =
+                cand.text_score + business_boost + affinity_boost + rule_boost - rule_penalty;
+
+            let explain = query.explain.then_some(ScoreExplain {
+                text_score: cand.text_score,
+                business_boost,
+                affinity_boost,
+                rule_boost,
+                rule_penalty,
+                total,
+                terms: cand.term_explains,
+            });
+            organic.push(ScoredCandidate {
+                doc_idx: cand.doc_idx,
+                doc_id: cand.doc_id,
+                external_id: doc.external_id,
+                score: total,
+                explain,
+            });
+        }
+        organic.sort_by(compare_candidates);
+        organic
     }
 
     fn expand_query_token(
@@ -502,44 +520,6 @@ impl ReferenceEngine {
             .collect()
     }
 
-    fn evaluate_rules(
-        &self,
-        normalized_q: &str,
-        query_excludes: &[i64],
-    ) -> (HashSet<i64>, HashMap<i64, f64>, HashMap<i64, f64>) {
-        let mut excluded: HashSet<i64> = query_excludes.iter().copied().collect();
-        let mut boosts: HashMap<i64, f64> = HashMap::new();
-        let mut penalties: HashMap<i64, f64> = HashMap::new();
-
-        for rule in &self.schema.rules {
-            let active = rule
-                .when_query_contains
-                .as_deref()
-                .is_none_or(|needle| normalized_q.contains(&normalize_text(needle)));
-            if !active {
-                continue;
-            }
-            for &ext_id in &rule.external_ids {
-                match rule.action {
-                    RuleAction::Boost(v) => {
-                        let entry = boosts.entry(ext_id).or_insert(0.0);
-                        *entry += v;
-                    }
-                    RuleAction::Demote(v) => {
-                        let entry = penalties.entry(ext_id).or_insert(0.0);
-                        *entry += v.max(0.0);
-                    }
-                    RuleAction::Exclude => {
-                        excluded.insert(ext_id);
-                    }
-                }
-            }
-        }
-
-        (excluded, boosts, penalties)
-    }
-
-    /// Computes BM25F text relevance. Returns `None` if a non-empty query had zero matched terms.
     fn score_text(
         &self,
         doc: &IndexedDoc,
@@ -652,64 +632,18 @@ impl ReferenceEngine {
                 .get(field)
                 .copied()
                 .unwrap_or(BoostNorm::Log1p);
-            let normalized = match norm {
-                BoostNorm::Log1p => val.max(0.0).ln_1p(),
-                BoostNorm::Linear => val,
-            };
-            sum = weight.mul_add(normalized, sum);
+            sum = weight.mul_add(norm.apply(val), sum);
         }
         sum
     }
 
-    fn apply_diversity(
-        &self,
-        organic: Vec<ScoredCandidate>,
-        div: &DiversityConfig,
-    ) -> Vec<ScoredCandidate> {
-        if div.window == 0 {
-            return organic;
-        }
-
-        let mut selected = Vec::with_capacity(organic.len());
-        let mut deferred = Vec::new();
-        let mut counts: HashMap<i64, usize> = HashMap::new();
-
-        for cand in organic {
-            if selected.len() < div.window {
-                let facet_val = self
-                    .docs
-                    .get(cand.doc_idx)
-                    .and_then(|doc| doc.facet_fields.get(&div.field))
-                    .copied();
-                if let Some(val) = facet_val {
-                    let count = counts.entry(val).or_insert(0);
-                    if *count >= div.max_per_window {
-                        deferred.push(cand);
-                        continue;
-                    }
-                    *count = count.saturating_add(1);
-                }
-            }
-            selected.push(cand);
-        }
-
-        selected.extend(deferred);
-        selected
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "pinning reuses already-computed query context to avoid redundant rule/affinity parsing"
-    )]
     fn apply_pinning(
         &self,
         query: &Query,
         organic: Vec<ScoredCandidate>,
-        excluded_ids: &HashSet<i64>,
+        rules: &EvaluatedRules,
         expanded_groups: &[(String, Vec<ExpandedTerm>)],
         affinities: &[(&str, i64, f64)],
-        rule_boosts: &HashMap<i64, f64>,
-        rule_penalties: &HashMap<i64, f64>,
     ) -> Vec<SearchHit> {
         let mut organic_by_ext: HashMap<i64, ScoredCandidate> =
             HashMap::with_capacity(organic.len());
@@ -721,7 +655,7 @@ impl ReferenceEngine {
         let mut pinned_set = BTreeSet::new();
 
         for &pin_ext_id in &query.pin {
-            if excluded_ids.contains(&pin_ext_id) || !pinned_set.insert(pin_ext_id) {
+            if rules.excluded_external_ids.contains(&pin_ext_id) || !pinned_set.insert(pin_ext_id) {
                 continue;
             }
             let Some(&doc_idx) = self.external_to_idx.get(&pin_ext_id) else {
@@ -748,8 +682,16 @@ impl ReferenceEngine {
                     .unwrap_or((0.0, Vec::new()));
                 let business_boost = self.compute_business_boost(doc, &query.boost);
                 let affinity_boost = compute_affinity_boost(doc, affinities);
-                let rule_boost = rule_boosts.get(&doc.external_id).copied().unwrap_or(0.0);
-                let rule_penalty = rule_penalties.get(&doc.external_id).copied().unwrap_or(0.0);
+                let rule_boost = rules
+                    .rule_boosts
+                    .get(&doc.external_id)
+                    .copied()
+                    .unwrap_or(0.0);
+                let rule_penalty = rules
+                    .rule_penalties
+                    .get(&doc.external_id)
+                    .copied()
+                    .unwrap_or(0.0);
                 let total =
                     text_score + business_boost + affinity_boost + rule_boost - rule_penalty;
 
@@ -851,15 +793,6 @@ fn finalize_facets(
         out.insert(field, buckets);
     }
     out
-}
-
-fn parse_affinities(map: &BTreeMap<String, f64>) -> Result<Vec<(&str, i64, f64)>> {
-    let mut parsed = Vec::with_capacity(map.len());
-    for (key, &weight) in map {
-        let (field, val) = parse_affinity_key(key)?;
-        parsed.push((field, val, weight));
-    }
-    Ok(parsed)
 }
 
 fn compute_affinity_boost(doc: &IndexedDoc, affinities: &[(&str, i64, f64)]) -> f64 {

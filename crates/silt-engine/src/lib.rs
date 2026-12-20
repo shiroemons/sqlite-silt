@@ -7,6 +7,7 @@ pub mod error;
 pub mod facets;
 pub mod format;
 pub mod index;
+pub mod merchandising;
 pub mod mmap;
 pub mod postings;
 pub mod query;
@@ -22,13 +23,14 @@ pub use format::{
     SectionKind, TermTableEntry, TextFieldMeta, TocEntry,
 };
 pub use index::{Index, IndexInfo, SearchScratch};
+pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
 pub use query::{
     DiversityConfig, FacetBucket, FilterPredicate, MatchKind, NumericRange, Query, ScoreExplain,
     SearchHit, SearchResponse, TermExplain,
 };
 pub use reference::{
-    BoostNorm, ReferenceDocument, ReferenceEngine, ReferenceRule, ReferenceSchema,
-    ReferenceSearchOptions, ReferenceTextField, RuleAction,
+    ReferenceDocument, ReferenceEngine, ReferenceRule, ReferenceSchema, ReferenceSearchOptions,
+    ReferenceTextField,
 };
 pub use synth::{CatalogPreset, SyntheticCatalogIter, SyntheticItem};
 pub use types::{ByteOffset, DocId, FieldId, TermId};

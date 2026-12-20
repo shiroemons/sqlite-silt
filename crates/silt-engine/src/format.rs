@@ -4,9 +4,12 @@
 //! All multi-byte integers and IEEE-754 floats are encoded in Little-Endian byte order,
 //! and every section starts at an 8-byte aligned file offset (`docs/format-spec.md`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
+use crate::merchandising::{BoostNorm, MerchandisingRule};
 use crate::types::{ByteOffset, FieldId};
 use crate::{FOOTER_MAGIC, FOOTER_SIZE, FORMAT_MAGIC, FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE};
 
@@ -550,6 +553,18 @@ pub struct IndexMetadata {
     pub facet_fields: Vec<FacetFieldMeta>,
     /// Columnar Fast Fields inside [`SectionKind::FastFields`].
     pub fast_fields: Vec<FastFieldMeta>,
+    /// `true` when `__external_id` is strictly ascending (enables O(log N) mmap binary search).
+    #[serde(default)]
+    pub external_ids_sorted: bool,
+    /// Boost normalization mode per Fast Field (defaults to [`BoostNorm::Log1p`]).
+    #[serde(default)]
+    pub fast_field_norms: BTreeMap<String, BoostNorm>,
+    /// Normalized synonym map (`term -> synonyms`, `decay = 0.60`).
+    #[serde(default)]
+    pub synonyms: BTreeMap<String, Vec<String>>,
+    /// Default merchandising rules (`boost`, `demote`, `exclude`).
+    #[serde(default)]
+    pub rules: Vec<MerchandisingRule>,
 }
 
 fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {
