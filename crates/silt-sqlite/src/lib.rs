@@ -1,9 +1,17 @@
 //! Thin SQLite loadable extension wrapping `silt-engine`.
 //!
-//! All FFI entry points MUST pass through [`ffi_panic_boundary`] so Rust panics
+//! All FFI entry points and SQLite callbacks pass through [`ffi_panic_boundary`] so Rust panics
 //! can never unwind across the C ABI boundary into SQLite.
 
+use std::ffi::{c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+
+mod ffi;
+pub mod registry;
+mod vtab;
+
+pub use ffi::{Sqlite3, Sqlite3ApiRoutines};
+pub use registry::{IndexRegistry, global_registry};
 
 /// Wraps an FFI handler body so any unexpected panic is converted into an error string.
 ///
@@ -21,6 +29,188 @@ where
 #[must_use]
 pub const fn extension_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// SQLite C-ABI entry point invoked when SQLite loads `libsilt.so` / `libsilt.dylib`.
+///
+/// Registers scalar functions (`silt_open`, `silt_reload`, `silt_info`, `silt_close`,
+/// `silt_search`) and the `silt_hits` eponymous table-valued function.
+///
+/// # Safety
+/// Must only be invoked by SQLite's extension loader with valid `db`, `pz_err_msg`, and `p_api`
+/// pointers conforming to SQLite's loadable extension ABI.
+#[expect(
+    unsafe_code,
+    reason = "SQLite loadable extensions require a C-ABI #[unsafe(no_mangle)] extern \"C\" entry point"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_silt_init(
+    db: *mut Sqlite3,
+    pz_err_msg: *mut *mut c_char,
+    p_api: *const Sqlite3ApiRoutines,
+) -> c_int {
+    let outcome = ffi_panic_boundary(|| {
+        if db.is_null() {
+            return Err("sqlite3_silt_init received null db handle".to_owned());
+        }
+        // SAFETY: `p_api` is provided by SQLite's extension loader.
+        let sqlite = unsafe { ffi::init_api(p_api)? };
+        // SAFETY: `db` is a valid SQLite handle for the duration of extension initialization.
+        unsafe {
+            register_scalar_functions(db, &sqlite)?;
+            vtab::register_silt_hits(db, &sqlite)?;
+        }
+        Ok(())
+    });
+
+    match outcome {
+        Ok(()) => ffi::SQLITE_OK,
+        Err(msg) => {
+            if !pz_err_msg.is_null()
+                && let Ok(sqlite) = ffi::api()
+            {
+                // SAFETY: `pz_err_msg` is writable and SQLite frees `*pz_err_msg` via `sqlite3_free`.
+                unsafe {
+                    *pz_err_msg = sqlite.alloc_sqlite_cstring(&msg);
+                }
+            }
+            ffi::SQLITE_ERROR
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "registering C-ABI SQLite scalar functions via sqlite3_api_routines"
+)]
+unsafe fn register_scalar_functions(
+    db: *mut Sqlite3,
+    sqlite: &ffi::SqliteApi,
+) -> Result<(), String> {
+    let flags = ffi::SQLITE_UTF8;
+    // SAFETY: `db` is valid and all callbacks are static `extern "C"` functions wrapped in `ffi_panic_boundary`.
+    unsafe {
+        sqlite.create_scalar_function(db, c"silt_open", 2, flags, sql_silt_open)?;
+        sqlite.create_scalar_function(db, c"silt_reload", 2, flags, sql_silt_reload)?;
+        sqlite.create_scalar_function(db, c"silt_info", 1, flags, sql_silt_info)?;
+        sqlite.create_scalar_function(db, c"silt_close", 1, flags, sql_silt_close)?;
+        sqlite.create_scalar_function(db, c"silt_search", 2, flags, sql_silt_search)?;
+    }
+    Ok(())
+}
+
+#[expect(unsafe_code, reason = "SQLite scalar function callback ABI")]
+unsafe fn dispatch_text_scalar<F>(ctx: *mut ffi::Sqlite3Context, f: F)
+where
+    F: FnOnce(&ffi::SqliteApi) -> Result<String, String>,
+{
+    let outcome = ffi_panic_boundary(|| {
+        let sqlite = ffi::api()?;
+        let out = f(&sqlite)?;
+        Ok((sqlite, out))
+    });
+    match outcome {
+        Ok((sqlite, text)) => {
+            // SAFETY: `ctx` is a valid SQLite function context.
+            unsafe { sqlite.result_text(ctx, &text) };
+        }
+        Err(msg) => {
+            if let Ok(sqlite) = ffi::api() {
+                // SAFETY: `ctx` is a valid SQLite function context.
+                unsafe { sqlite.result_error(ctx, &msg) };
+            }
+        }
+    }
+}
+
+#[expect(unsafe_code, reason = "SQLite scalar function callback ABI")]
+unsafe extern "C" fn sql_silt_open(
+    ctx: *mut ffi::Sqlite3Context,
+    arg_count: c_int,
+    args: *mut *mut ffi::Sqlite3Value,
+) {
+    // SAFETY: SQLite provides valid `ctx`, `arg_count`, and `args` for the duration of this callback.
+    unsafe {
+        dispatch_text_scalar(ctx, |sqlite| {
+            let alias = sqlite.arg_string(args, arg_count, 0, "silt_open alias")?;
+            let path = sqlite.arg_string(args, arg_count, 1, "silt_open path")?;
+            global_registry().open(&alias, &path)
+        });
+    }
+}
+
+#[expect(unsafe_code, reason = "SQLite scalar function callback ABI")]
+unsafe extern "C" fn sql_silt_reload(
+    ctx: *mut ffi::Sqlite3Context,
+    arg_count: c_int,
+    args: *mut *mut ffi::Sqlite3Value,
+) {
+    // SAFETY: SQLite provides valid `ctx`, `arg_count`, and `args` for the duration of this callback.
+    unsafe {
+        dispatch_text_scalar(ctx, |sqlite| {
+            let alias = sqlite.arg_string(args, arg_count, 0, "silt_reload alias")?;
+            let path = sqlite.arg_string(args, arg_count, 1, "silt_reload path")?;
+            global_registry().reload(&alias, &path)
+        });
+    }
+}
+
+#[expect(unsafe_code, reason = "SQLite scalar function callback ABI")]
+unsafe extern "C" fn sql_silt_info(
+    ctx: *mut ffi::Sqlite3Context,
+    arg_count: c_int,
+    args: *mut *mut ffi::Sqlite3Value,
+) {
+    // SAFETY: SQLite provides valid `ctx`, `arg_count`, and `args` for the duration of this callback.
+    unsafe {
+        dispatch_text_scalar(ctx, |sqlite| {
+            let alias = sqlite.arg_string(args, arg_count, 0, "silt_info alias")?;
+            global_registry().info(&alias)
+        });
+    }
+}
+
+#[expect(unsafe_code, reason = "SQLite scalar function callback ABI")]
+unsafe extern "C" fn sql_silt_close(
+    ctx: *mut ffi::Sqlite3Context,
+    arg_count: c_int,
+    args: *mut *mut ffi::Sqlite3Value,
+) {
+    let outcome = ffi_panic_boundary(|| {
+        let sqlite = ffi::api()?;
+        // SAFETY: SQLite provides valid `arg_count` and `args` for the duration of this callback.
+        let alias = unsafe { sqlite.arg_string(args, arg_count, 0, "silt_close alias")? };
+        let closed = global_registry().close(&alias)?;
+        Ok((sqlite, closed))
+    });
+    match outcome {
+        Ok((sqlite, closed)) => {
+            // SAFETY: `ctx` is a valid SQLite function context.
+            unsafe { sqlite.result_int64(ctx, closed) };
+        }
+        Err(msg) => {
+            if let Ok(sqlite) = ffi::api() {
+                // SAFETY: `ctx` is a valid SQLite function context.
+                unsafe { sqlite.result_error(ctx, &msg) };
+            }
+        }
+    }
+}
+
+#[expect(unsafe_code, reason = "SQLite scalar function callback ABI")]
+unsafe extern "C" fn sql_silt_search(
+    ctx: *mut ffi::Sqlite3Context,
+    arg_count: c_int,
+    args: *mut *mut ffi::Sqlite3Value,
+) {
+    // SAFETY: SQLite provides valid `ctx`, `arg_count`, and `args` for the duration of this callback.
+    unsafe {
+        dispatch_text_scalar(ctx, |sqlite| {
+            let alias = sqlite.arg_string(args, arg_count, 0, "silt_search alias")?;
+            let query_json = sqlite.arg_string(args, arg_count, 1, "silt_search query_json")?;
+            global_registry().search_json(&alias, &query_json)
+        });
+    }
 }
 
 #[cfg(test)]
