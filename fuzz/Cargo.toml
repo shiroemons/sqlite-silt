@@ -1,0 +1,31 @@
+[package]
+name = "silt-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace so `cargo clippy --workspace` / `cargo deny check` stay isolated from libfuzzer-sys.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+silt-builder = { path = "../crates/silt-builder" }
+silt-engine = { path = "../crates/silt-engine" }
+
+[[bin]]
+name = "silt_binary_open"
+path = "fuzz_targets/silt_binary_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "query_json_decode"
+path = "fuzz_targets/query_json_decode.rs"
+test = false
+doc = false
+bench = false
