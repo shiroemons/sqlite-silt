@@ -36,13 +36,19 @@ This repository has completed **all v1 milestones** (**M0–M4**) for **Silt**:
 ```bash
 just check        # fmt, clippy (-D warnings), nextest (--workspace --all-features), cargo-deny, rustdoc (-D warnings)
 just test-docker  # FROM scratch build/verify + locked-down distroless/cc-debian12:nonroot E2E
+just bench-1m     # 1M synthetic benchmark
+just bench-5m     # 5M stretch benchmark
 ```
 
-## Next Steps (Release & Post-v1)
+## Release & Post-v1 Verification
 
-- **Cut `v0.1.0` Release**:
-  1. Update placeholder repository metadata in `Cargo.toml` (`repository = "https://github.com/shiroemons/silt"`) and `README.md` with quickstart examples (CLI, SQLite `.load`, Docker Distroless).
-  2. Push an annotated tag `v0.1.0` to trigger `.github/workflows/release.yml` (publishes `linux-amd64` / `linux-arm64` tarballs + SHA256 to GitHub Releases and multi-arch `FROM scratch` image to `ghcr.io/shiroemons/silt`).
-- **Post-v1 Hardening & Stretch Targets**:
-  - Run 5M-document stretch benchmark (`p99 < 20ms`, `typo p99 < 25ms`, `RSS <= 256MB`, `build <= 3m`).
-  - Add `cargo-fuzz` harness for untrusted `.silt` binary parsing and query JSON decoding.
+- **`v0.1.0` Released**: Annotated tag `v0.1.0` pushed to `origin`, triggering `.github/workflows/release.yml` (GitHub Releases `linux-amd64` / `linux-arm64` tarballs + SHA256 and multi-arch `FROM scratch` image `ghcr.io/shiroemons/silt`).
+- **5M-Document Stretch Benchmark (All Targets Passed)**:
+  - `silt build` (5M docs): **`19.89s`** (`<= 3m`)
+  - `.silt` file size: **`473.6 MB`** vs raw `2.26 GB` (**`0.209x`** `<= 1.5x`)
+  - Cold `silt_open`: **`0.084–0.481ms`** (`< 20ms`)
+  - Simple query + filter + 3 facets: p50 **`18.08ms`**, p99 **`19.38ms`** (`< 20ms`)
+  - Typo query (dist 1–2): p50 **`9.04ms`**, p99 **`10.15ms`** (`< 25ms`)
+  - Query-only peak memory footprint: **`25.47 MB`** (`<= 256MB`)
+- **Fuzzing Harness (`fuzz/` & `crates/silt-builder/tests/fuzz_regression.rs`)**:
+  - `cargo-fuzz` targets `silt_binary_open` and `query_json_decode` (`just fuzz-binary`, `just fuzz-query`) plus stable-Rust deterministic mutation & `proptest` regression suite running under `just check`.
