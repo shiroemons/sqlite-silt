@@ -1,0 +1,44 @@
+# AGENTS.md — Silt Development Rules
+
+## Project Goal
+Silt is a read-only, `mmap`-backed, high-speed search engine and SQLite loadable extension written in Pure Rust.
+Target: 1M–10M short-to-medium documents (Japanese + ASCII first), p99 < 15ms, RSS < 128MB on low-cost VPS/containers, with typo tolerance, faceted filtering, merchandising, and score explainability.
+
+## Container-First Deployment (Docker / Cloud Run / Fly.io)
+Silt is designed to run embedded inside lightweight application containers without external search daemons:
+- **Primary Runtime Targets**: Linux containers (`linux/amd64`, `linux/arm64`) based on glibc (`gcr.io/distroless/cc-debian12:nonroot`, `debian:bookworm-slim`).
+- **Dual Link Strategy**:
+  - `silt` CLI: static `musl` binary so it runs in `FROM scratch` and any container stage.
+  - `libsilt.so`: glibc 2.28 compatible `cdylib` (`panic = "unwind"` for FFI `catch_unwind`), requiring only `libc`, `libgcc_s`, `libm`, `libdl`, `libpthread`.
+- **Format Portability**: `.silt` files MUST be strictly architecture-independent (Little-Endian, fixed widths, 8-byte aligned sections) so indexes built on macOS ARM64 run identically on Linux x86_64 containers.
+- **Cold-Start Friendly**: `silt_open` MUST perform O(1) header/TOC validation + `mmap` only (target < 10ms) to work seamlessly with scale-to-zero platforms like Cloud Run.
+- **Distribution**: Publish a multi-arch `FROM scratch` GHCR artifact image (`ghcr.io/<your-org>/silt`) containing `/usr/local/bin/silt` and `/usr/local/lib/libsilt.so`.
+
+## Non-Goals (DO NOT IMPLEMENT in v1)
+- Real-time SQLite `INSERT`/`UPDATE`/`DELETE` transactional sync or WAL integration.
+- Full-text long-document highlighting/snippet optimization (tens of KB per doc).
+- Built-in LLM inference or dense vector search.
+- Distributed clustering, replication, or Web GUI.
+
+## Architecture Boundaries
+- `silt-engine`: Pure Rust, zero SQLite dependency, zero C dependency. Read-only search, scoring, merchandising, explain.
+- `silt-builder`: Offline `.silt` file generator (may use `rayon` and `rusqlite` for source extraction).
+- `silt-cli`: Standalone CLI (`build`, `query`, `inspect`, `bench`). Only crate where `anyhow` is allowed.
+- `silt-sqlite`: Thin C-ABI SQLite loadable extension wrapping `silt-engine`. Keep search/ranking logic out of this crate.
+
+## Mandatory Rust Guardrails
+1. **No panics in library or FFI code**: Never use `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or unchecked `slice[i]`. Use `.get()`, checked/saturating arithmetic, and structured errors (`thiserror`).
+2. **Isolate `unsafe`**:
+   - `silt-builder` and `silt-cli` MUST keep `#![forbid(unsafe_code)]`.
+   - `silt-engine` MUST keep `#![forbid(unsafe_code)]` on every module EXCEPT `src/mmap.rs`.
+   - Only `silt-engine/src/mmap.rs` and `silt-sqlite` may contain `unsafe`, each with `#[expect(unsafe_code, reason = "...")]` and a `// SAFETY:` block documenting every invariant.
+3. **FFI panic boundary**: Every `extern "C"` or SQLite callback in `silt-sqlite` MUST wrap execution in `std::panic::catch_unwind` and convert panics into SQLite error codes.
+4. **No silent lint bypasses**: Never add `#[allow(...)]`. If genuinely unavoidable, use `#[expect(lint_name, reason = "concrete justification")]`.
+5. **Strong Newtypes**: Use `DocId(u32)`, `TermId(u32)`, `FieldId(u16)`, `ByteOffset(u64)` instead of raw integers across module boundaries.
+6. **Zero-copy & low allocation**: Hot query paths (FST traversal, Block-Max WAND, Roaring intersection) must reuse `Scratch` buffers and avoid per-doc heap allocations.
+7. **Untrusted file safety**: Opening a corrupted, truncated, or malicious `.silt` file MUST return `Err(SiltError::...)` and never panic or trigger UB.
+
+## Verification Protocol
+- Read `docs/architecture.md`, `docs/format-spec.md`, `docs/query-spec.md`, and `docs/milestones.md` before modifying core structures.
+- Any optimization (block compression, WAND pruning, DFA, Roaring) MUST pass differential tests against the brute-force reference engine with 100% agreement on hits, scores (within `1e-5`), and facet counts.
+- Run `just check` after every change. A task is NOT complete until `just check` passes with zero warnings.
