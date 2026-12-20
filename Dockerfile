@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.10
 
 # 1) Cross-build stage (pin @sha256 digest before production release)
-FROM --platform=$BUILDPLATFORM rust:1.88-bookworm AS builder
+FROM --platform=$BUILDPLATFORM rust:1.89-bookworm AS builder
 
 ARG TARGETARCH
 WORKDIR /src
