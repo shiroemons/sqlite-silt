@@ -17,9 +17,10 @@ use silt_engine::format::{
     IndexMetadata, SectionKind, TermTableEntry, TextFieldMeta, TocEntry, align_up_8,
     compute_schema_hash, crc32c, field_length_column_name, quantize_max_score_q16,
 };
+use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
 use silt_engine::postings::{PostingInput, encode_posting_list};
 use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
-use silt_engine::text::tokenize_document;
+use silt_engine::text::{normalize_text, tokenize_document};
 use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SyntheticItem};
 
 use crate::{BuildError, Result, SchemaConfig};
@@ -141,6 +142,12 @@ pub struct BuildSchema {
     pub facet_fields: Vec<BuildFacetField>,
     /// Ordered numeric Fast Fields stored as dense columns.
     pub fast_fields: Vec<BuildFastField>,
+    /// Boost normalization mode per Fast Field (defaults to [`BoostNorm::Log1p`]).
+    pub fast_field_norms: BTreeMap<String, BoostNorm>,
+    /// Normalized synonym map (`term -> synonyms`).
+    pub synonyms: BTreeMap<String, Vec<String>>,
+    /// Default merchandising rules persisted into `.silt` metadata.
+    pub rules: Vec<MerchandisingRule>,
 }
 
 impl BuildSchema {
@@ -203,6 +210,7 @@ impl BuildSchema {
         }
 
         let mut fast_fields = Vec::with_capacity(config.fields.fast.len());
+        let mut fast_field_norms = BTreeMap::new();
         let mut seen_fast = HashSet::with_capacity(config.fields.fast.len());
         for col in &config.fields.fast {
             if !seen_fast.insert(col.name.as_str()) {
@@ -212,10 +220,24 @@ impl BuildSchema {
                 )));
             }
             let kind = parse_fast_field_kind(&col.kind, &col.name)?;
+            if let Some(norm) = col.boost_norm {
+                fast_field_norms.insert(col.name.clone(), norm);
+            }
             fast_fields.push(BuildFastField {
                 name: col.name.clone(),
                 kind,
             });
+        }
+
+        let mut synonyms = BTreeMap::new();
+        for (term, list) in &config.synonyms {
+            let norm_key = normalize_text(term);
+            let norm_vals: Vec<String> = list.iter().map(|s| normalize_text(s)).collect();
+            synonyms.insert(norm_key, norm_vals);
+        }
+
+        for rule in &config.rules {
+            rule.validate()?;
         }
 
         Ok(Self {
@@ -225,6 +247,9 @@ impl BuildSchema {
             text_fields,
             facet_fields,
             fast_fields,
+            fast_field_norms,
+            synonyms,
+            rules: config.rules.clone(),
         })
     }
 
@@ -232,6 +257,16 @@ impl BuildSchema {
     /// [`silt_engine::ReferenceSchema::default_ec_catalog`].
     #[must_use]
     pub fn default_ec_catalog() -> Self {
+        let mut synonyms = BTreeMap::new();
+        synonyms.insert(normalize_text("まぐかっぷ"), vec![normalize_text("かっぷ")]);
+        synonyms.insert(
+            normalize_text("ノートパソコン"),
+            vec![normalize_text("ラップトップ"), normalize_text("macbook")],
+        );
+
+        let mut fast_field_norms = BTreeMap::new();
+        fast_field_norms.insert("freshness".to_owned(), BoostNorm::Linear);
+
         Self {
             tokenizer_preset: "ja_en_default".to_owned(),
             bm25_k1: DEFAULT_BM25_K1,
@@ -289,6 +324,9 @@ impl BuildSchema {
                     kind: FastFieldKind::U32,
                 },
             ],
+            fast_field_norms,
+            synonyms,
+            rules: Vec::new(),
         }
     }
 }
@@ -522,6 +560,22 @@ pub fn build_iter_to_bytes(
         doc_count,
     )?;
 
+    let external_ids_sorted = acc
+        .external_ids
+        .windows(2)
+        .all(|pair| pair.first() < pair.get(1));
+
+    let mut normalized_synonyms = BTreeMap::new();
+    for (term, list) in &schema.synonyms {
+        normalized_synonyms.insert(
+            normalize_text(term),
+            list.iter().map(|s| normalize_text(s)).collect(),
+        );
+    }
+    for rule in &schema.rules {
+        rule.validate()?;
+    }
+
     let metadata = IndexMetadata {
         tokenizer_preset: schema.tokenizer_preset.clone(),
         bm25_k1: schema.bm25_k1,
@@ -529,6 +583,10 @@ pub fn build_iter_to_bytes(
         text_fields: text_field_metas,
         facet_fields: facet_field_metas,
         fast_fields: fast_field_metas,
+        external_ids_sorted,
+        fast_field_norms: schema.fast_field_norms.clone(),
+        synonyms: normalized_synonyms,
+        rules: schema.rules.clone(),
     };
     let metadata_bytes = serde_json::to_vec(&metadata)?;
     let schema_hash = compute_schema_hash(&metadata_bytes);

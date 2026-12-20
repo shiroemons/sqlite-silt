@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 //! Offline `.silt` index builder, TOML schema definitions, and SQLite/JSONL extractors.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use silt_engine::FastFieldKind;
+use silt_engine::{BoostNorm, FastFieldKind, MerchandisingRule};
 use thiserror::Error;
 
 pub mod writer;
@@ -61,6 +62,12 @@ pub struct SchemaConfig {
     pub tokenizer: TokenizerConfig,
     /// Indexed text, facet, and fast fields.
     pub fields: FieldsConfig,
+    /// Optional synonym dictionary (`term -> synonyms`, normalized during build).
+    #[serde(default)]
+    pub synonyms: BTreeMap<String, Vec<String>>,
+    /// Optional default merchandising rules (`boost`, `demote`, `exclude`).
+    #[serde(default)]
+    pub rules: Vec<MerchandisingRule>,
 }
 
 /// Source database query configuration.
@@ -110,6 +117,9 @@ pub struct TypedFieldConfig {
     /// Field scalar type (`"u32"`, `"i64"`, `"f32"`, `"f64"`).
     #[serde(rename = "type")]
     pub kind: String,
+    /// Optional boost normalization mode for Fast Fields (`"log1p"` default or `"linear"`).
+    #[serde(default)]
+    pub boost_norm: Option<BoostNorm>,
 }
 
 impl SchemaConfig {
