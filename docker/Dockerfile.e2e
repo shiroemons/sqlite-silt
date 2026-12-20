@@ -1,0 +1,75 @@
+# syntax=docker/dockerfile:1.10
+
+# 1) Build static musl `silt` CLI, glibc `libsilt.so`, sample SQLite DB, and C E2E harness
+FROM rust:1.100.1-bookworm AS builder
+
+ARG TARGETARCH
+WORKDIR /src
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      musl-tools binutils sqlite3 libsqlite3-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "${TARGETARCH:-amd64}" in \
+         amd64) MUSL_TARGET="x86_64-unknown-linux-musl" ;; \
+         arm64) MUSL_TARGET="aarch64-unknown-linux-musl" ;; \
+         *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+    && rustup target add "${MUSL_TARGET}"
+
+COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY docker ./docker
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) MUSL_TARGET="x86_64-unknown-linux-musl" ;; \
+      arm64) MUSL_TARGET="aarch64-unknown-linux-musl" ;; \
+      *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && CC_x86_64_unknown_linux_musl=musl-gcc \
+       CC_aarch64_unknown_linux_musl=musl-gcc \
+       cargo build --release --locked --target "${MUSL_TARGET}" -p silt-cli \
+    && cargo build --profile release-ext --locked -p silt-sqlite \
+    && install -D -m 0555 "target/${MUSL_TARGET}/release/silt" /out/silt \
+    && install -D -m 0555 "target/release-ext/libsilt.so" /out/libsilt.so
+
+# Build fixture SQLite DB and compile E2E harness statically against libsqlite3.a
+RUN mkdir -p /work \
+    && sqlite3 /work/app.sqlite \
+       "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT, brand_name TEXT, description TEXT, category_id INTEGER, brand_id INTEGER, price_yen INTEGER, sales_30d REAL, stock INTEGER, is_deleted INTEGER); \
+        INSERT INTO items VALUES \
+          (101, '陶器 マグカップ 300ml', 'ハリオ', '電子レンジ対応の定番マグカップ', 10, 1, 1800, 120.0, 0, 0), \
+          (102, '耐熱 ガラス まぐかっぷ 350ml', 'ハリオ', 'ホットもアイスも対応', 10, 1, 2200, 310.0, 15, 0), \
+          (103, 'ソニー WH-1000XM5 ヘッドホン', 'ソニー', 'ノイズキャンセリング対応', 20, 2, 49800, 980.0, 7, 0);" \
+    && gcc -O2 -Wall -Wextra /src/docker/e2e_harness.c \
+       /usr/lib/*/libsqlite3.a -lm -ldl -lpthread -o /out/e2e_harness \
+    && chmod 0555 /out/e2e_harness
+
+# 2) Build & verify immutable .silt snapshot inside `FROM scratch` (proves static musl binary)
+FROM scratch AS index-builder
+COPY --from=builder /out/silt /silt
+COPY --from=builder /src/docker/examples/schema.toml /work/schema.toml
+COPY --from=builder /work/app.sqlite /work/app.sqlite
+RUN ["/silt", "build", "--config", "/work/schema.toml", "--source", "/work/app.sqlite", "--out", "/work/catalog.silt"]
+# hadolint ignore=DL3059
+RUN ["/silt", "inspect", "--verify", "/work/catalog.silt"]
+
+# 3) Hardened Distroless CC runtime (includes libgcc_s.so.1 for Rust unwind)
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+# Ensure `/data` exists with 0755 (root:root) so `--chmod=0444` files remain traversable by 65532:65532.
+USER 0:0
+WORKDIR /data
+WORKDIR /
+
+COPY --from=builder       --chown=0:0 --chmod=0555 /out/libsilt.so     /usr/local/lib/libsilt.so
+COPY --from=builder       --chown=0:0 --chmod=0555 /out/e2e_harness    /usr/local/bin/e2e_harness
+COPY --from=index-builder --chown=0:0 --chmod=0444 /work/app.sqlite    /data/app.sqlite
+COPY --from=index-builder --chown=0:0 --chmod=0444 /work/catalog.silt  /data/catalog.silt
+
+USER 65532:65532
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/e2e_harness"]
