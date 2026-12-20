@@ -1,27 +1,34 @@
 #![forbid(unsafe_code)]
-//! Read-only `.silt` v1 index reader and BM25F search execution.
-//!
-//! Performs O(1) header/TOC/Fast-Field validation on [`Index::open`] and uses reusable
-//! [`SearchScratch`] buffers on the hot query path to minimize allocations.
+//! Read-only `.silt` v1 index reader with FST typo/prefix expansion, Roaring Bitmap
+//! filters/facets, numeric Fast Field range filters, and Block-Max WAND Top-K retrieval.
 
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use fst::Map;
+use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
+use crate::automaton::{ExpandedVocabMatch, expand_fst_token};
 use crate::error::{Result, SiltError};
+use crate::facets::FacetStore;
 use crate::format::{
-    EXTERNAL_ID_COLUMN, FastFieldKind, FileFooter, FileHeader, IndexMetadata, SectionKind,
-    TERM_ENTRY_SIZE, TOC_ENTRY_SIZE, TermTableEntry, TextFieldMeta, TocEntry, compute_schema_hash,
-    crc32c, field_length_column_name, read_i64_le, read_u32_le,
+    EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader, IndexMetadata,
+    SectionKind, TERM_ENTRY_SIZE, TOC_ENTRY_SIZE, TermTableEntry, TextFieldMeta, TocEntry,
+    compute_schema_hash, crc32c, field_length_column_name, read_f32_le, read_i64_le, read_u32_le,
+    read_u64_le,
 };
 use crate::mmap::MappedFile;
-use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, DecodedBlock, decode_block};
-use crate::query::{MatchKind, Query, ScoreExplain, SearchHit, SearchResponse, TermExplain};
+use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids};
+use crate::query::{
+    FacetBucket, FilterPredicate, NumericRange, Query, ScoreExplain, SearchHit, SearchResponse,
+};
 use crate::text::tokenize_query;
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
+use crate::wand::{
+    BitmapAndPredicateFilter, GroupCursor, PostingScorer, TermCursor, WandStats, block_max_wand,
+};
 use crate::{FOOTER_SIZE, HEADER_SIZE};
 
 /// Backing byte storage for an immutable `.silt` snapshot.
@@ -80,6 +87,21 @@ struct RuntimeTextField {
     dl_range: ByteRange,
 }
 
+/// Validated numeric Fast Field column descriptor.
+#[derive(Debug, Clone, Copy)]
+struct RuntimeFastColumn {
+    kind: FastFieldKind,
+    range: ByteRange,
+}
+
+/// Prepared query filter state combining Roaring facet bitmap and numeric range predicates.
+struct PreparedFilters {
+    facet_allowed: Option<RoaringBitmap>,
+    range_filters: Vec<(RuntimeFastColumn, NumericRange)>,
+}
+
+type ExpandedGroup = (String, Vec<(ExpandedVocabMatch, TermTableEntry)>);
+
 /// Diagnostic summary returned by [`Index::info`] (and `silt inspect`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexInfo {
@@ -103,17 +125,17 @@ pub struct IndexInfo {
     pub bm25_b: f64,
     /// Indexed text fields with weights and average lengths.
     pub text_fields: Vec<TextFieldMeta>,
+    /// Categorical facet fields backed by Roaring Bitmaps.
+    pub facet_fields: Vec<FacetFieldMeta>,
     /// TOC entries recorded in the file.
     pub sections: Vec<TocEntry>,
 }
 
-/// Reusable scratch buffers for zero-allocation hot query execution.
+/// Reusable scratch buffers for low-allocation hot query execution.
 #[derive(Debug, Default)]
 pub struct SearchScratch {
-    block: DecodedBlock,
-    doc_scores: HashMap<DocId, f64>,
-    doc_terms: HashMap<DocId, Vec<TermExplain>>,
-    candidates: Vec<(DocId, f64)>,
+    raw_deltas: Vec<u32>,
+    doc_ids: Vec<u32>,
 }
 
 impl SearchScratch {
@@ -124,10 +146,8 @@ impl SearchScratch {
     }
 
     fn clear(&mut self) {
-        self.block.clear();
-        self.doc_scores.clear();
-        self.doc_terms.clear();
-        self.candidates.clear();
+        self.raw_deltas.clear();
+        self.doc_ids.clear();
     }
 }
 
@@ -142,7 +162,11 @@ pub struct Index {
     vocab_range: ByteRange,
     term_table_range: ByteRange,
     postings_range: ByteRange,
+    facets_range: Option<ByteRange>,
+    facet_store: FacetStore,
+    facet_name_to_id: HashMap<String, FieldId>,
     external_id_range: ByteRange,
+    fast_columns: HashMap<String, RuntimeFastColumn>,
     text_fields: Vec<RuntimeTextField>,
 }
 
@@ -194,6 +218,7 @@ impl Index {
         let term_table_range = require_section(&sections, SectionKind::TermTable)?;
         let postings_range = require_section(&sections, SectionKind::Postings)?;
         let fast_fields_range = require_section(&sections, SectionKind::FastFields)?;
+        let facets_range = sections.get(&SectionKind::RoaringFacets).copied();
 
         let meta_bytes = meta_range.slice(bytes)?;
         if compute_schema_hash(meta_bytes) != header.schema_hash {
@@ -232,7 +257,22 @@ impl Index {
             )));
         }
 
-        let (external_id_range, text_fields) =
+        // O(entry_count) directory validation of RoaringFacets (no bitmap deserialization on open).
+        let facet_store = match facets_range {
+            Some(range) => FacetStore::parse(range.slice(bytes)?)?,
+            None => FacetStore::default(),
+        };
+        let mut facet_name_to_id = HashMap::with_capacity(metadata.facet_fields.len());
+        for ff in &metadata.facet_fields {
+            if facet_name_to_id.insert(ff.name.clone(), ff.id).is_some() {
+                return Err(SiltError::InvalidFormat(format!(
+                    "duplicate facet field `{}`",
+                    ff.name
+                )));
+            }
+        }
+
+        let (external_id_range, fast_columns, text_fields) =
             validate_fast_fields(&header, &metadata, fast_fields_range)?;
 
         Ok(Self {
@@ -244,7 +284,11 @@ impl Index {
             vocab_range,
             term_table_range,
             postings_range,
+            facets_range,
+            facet_store,
+            facet_name_to_id,
             external_id_range,
+            fast_columns,
             text_fields,
         })
     }
@@ -301,6 +345,7 @@ impl Index {
             bm25_k1: self.metadata.bm25_k1,
             bm25_b: self.metadata.bm25_b,
             text_fields: self.metadata.text_fields.clone(),
+            facet_fields: self.metadata.facet_fields.clone(),
             sections: self.toc.clone(),
         }
     }
@@ -343,110 +388,322 @@ impl Index {
         Ok(Some((TermId(term_id_u32), entry)))
     }
 
-    /// Executes a BM25F search query using freshly allocated scratch buffers.
+    /// Executes a search query (FST prefix + Damerau-Levenshtein DFA + Roaring filters/facets +
+    /// Block-Max WAND) using freshly allocated scratch buffers.
     ///
     /// # Errors
     /// Returns [`SiltError::InvalidQuery`] on invalid query parameters or
-    /// [`SiltError::InvalidFormat`] if on-disk posting structures are corrupted.
+    /// [`SiltError::InvalidFormat`] if on-disk structures are corrupted.
     pub fn search(&self, query: &Query) -> Result<SearchResponse> {
         let mut scratch = SearchScratch::new();
         self.search_with_scratch(query, &mut scratch)
     }
 
-    /// Executes a BM25F search query reusing caller-provided [`SearchScratch`] buffers.
+    /// Executes a search query reusing caller-provided [`SearchScratch`] buffers.
     ///
     /// # Errors
     /// Returns [`SiltError::InvalidQuery`] on invalid query parameters or
-    /// [`SiltError::InvalidFormat`] if on-disk posting structures are corrupted.
+    /// [`SiltError::InvalidFormat`] if on-disk structures are corrupted.
     pub fn search_with_scratch(
         &self,
         query: &Query,
         scratch: &mut SearchScratch,
     ) -> Result<SearchResponse> {
+        let (response, _stats) = self.search_with_stats(query, scratch)?;
+        Ok(response)
+    }
+
+    /// Executes a search query and also returns Block-Max WAND pruning statistics.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidQuery`] on invalid query parameters or
+    /// [`SiltError::InvalidFormat`] if on-disk structures are corrupted.
+    pub fn search_with_stats(
+        &self,
+        query: &Query,
+        scratch: &mut SearchScratch,
+    ) -> Result<(SearchResponse, WandStats)> {
         query.validate()?;
         scratch.clear();
 
+        let mut stats = WandStats::default();
+        let Some(prepared) = self.prepare_filters(&query.filter)? else {
+            return Ok((self.empty_response_with_facets(&query.facets), stats));
+        };
+
         let query_tokens = tokenize_query(&query.q);
         if query_tokens.is_empty() {
-            return self.build_empty_query_response(query);
+            let resp = self.execute_browse_query(
+                query,
+                prepared.facet_allowed.as_ref(),
+                &prepared.range_filters,
+            )?;
+            return Ok((resp, stats));
         }
 
-        for token in &query_tokens {
-            let Some((_term_id, entry)) = self.lookup_term(token)? else {
-                continue;
-            };
-            self.score_term_postings(token, entry, query.explain, scratch)?;
+        let (expanded_groups, total_expanded_terms) = self.expand_query_groups(&query_tokens)?;
+        if expanded_groups.is_empty() {
+            return Ok((self.empty_response_with_facets(&query.facets), stats));
         }
 
-        scratch.candidates.reserve(scratch.doc_scores.len());
-        for (&doc_id, &score) in &scratch.doc_scores {
-            scratch.candidates.push((doc_id, score));
+        let need_matched_bitmap = !query.facets.is_empty()
+            || prepared.facet_allowed.is_some()
+            || !prepared.range_filters.is_empty()
+            || total_expanded_terms > 1;
+
+        let (total_hits, facets, wand_bitmap) = if need_matched_bitmap {
+            let mut matched = self.collect_matched_doc_ids(&expanded_groups, scratch)?;
+            if let Some(ref allowed) = prepared.facet_allowed {
+                matched &= allowed;
+            }
+            if !prepared.range_filters.is_empty() {
+                matched = self.filter_bitmap_by_ranges(&matched, &prepared.range_filters)?;
+            }
+            let hits_count = matched.len();
+            let facets = self.compute_facets(&matched, &query.facets, query.facet_limit)?;
+            (hits_count, facets, Some(matched))
+        } else {
+            let single_df = expanded_groups
+                .first()
+                .and_then(|(_, list)| list.first())
+                .map_or(0, |(_, e)| u64::from(e.df));
+            (single_df, BTreeMap::new(), None)
+        };
+
+        if total_hits == 0 {
+            return Ok((
+                SearchResponse {
+                    hits: Vec::new(),
+                    total_hits: 0,
+                    facets,
+                },
+                stats,
+            ));
         }
 
-        let total_hits = u64::try_from(scratch.candidates.len()).unwrap_or(u64::MAX);
-        scratch
-            .candidates
-            .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let hits = self.run_wand_and_materialize(
+            query,
+            expanded_groups,
+            wand_bitmap.as_ref(),
+            &mut stats,
+        )?;
 
-        if query.candidate_limit > 0 && scratch.candidates.len() > query.candidate_limit {
-            scratch.candidates.truncate(query.candidate_limit);
+        Ok((
+            SearchResponse {
+                hits,
+                total_hits,
+                facets,
+            },
+            stats,
+        ))
+    }
+
+    fn expand_query_groups(&self, query_tokens: &[String]) -> Result<(Vec<ExpandedGroup>, usize)> {
+        let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
+        let fst_map = Map::new(vocab_bytes)
+            .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
+
+        let mut expanded_groups = Vec::with_capacity(query_tokens.len());
+        let mut total_expanded_terms = 0_usize;
+
+        for (idx, token) in query_tokens.iter().enumerate() {
+            let is_trailing = idx.saturating_add(1) == query_tokens.len();
+            let matches = expand_fst_token(&fst_map, token, is_trailing, self.header.term_count)?;
+            let mut with_entries = Vec::with_capacity(matches.len());
+            for m in matches {
+                let entry = self.read_term_entry(m.term_id)?;
+                if entry.df > 0 && entry.block_count > 0 {
+                    with_entries.push((m, entry));
+                }
+            }
+            total_expanded_terms = total_expanded_terms.saturating_add(with_entries.len());
+            if !with_entries.is_empty() {
+                expanded_groups.push((token.clone(), with_entries));
+            }
         }
+
+        Ok((expanded_groups, total_expanded_terms))
+    }
+
+    fn run_wand_and_materialize(
+        &self,
+        query: &Query,
+        expanded_groups: Vec<ExpandedGroup>,
+        wand_bitmap: Option<&RoaringBitmap>,
+        stats: &mut WandStats,
+    ) -> Result<Vec<SearchHit>> {
+        let target_end = query.offset.saturating_add(query.limit);
+        let top_k = if query.candidate_limit > 0 {
+            query.candidate_limit.min(target_end)
+        } else {
+            target_end
+        };
+
+        if top_k == 0 || query.offset >= top_k {
+            return Ok(Vec::new());
+        }
+
+        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
+        let mut group_cursors = Vec::with_capacity(expanded_groups.len());
+        for (query_pos, (query_term, entries)) in expanded_groups.into_iter().enumerate() {
+            let mut term_cursors = Vec::with_capacity(entries.len());
+            for (matched, entry) in entries {
+                let rel = ByteRange::from_offset_len(
+                    entry.posting_offset,
+                    u64::from(entry.posting_len),
+                    postings_sec.len(),
+                )?;
+                let pbytes = rel.slice(postings_sec)?;
+                let tc = TermCursor::new(
+                    matched.term,
+                    matched.kind,
+                    entry,
+                    pbytes,
+                    self.header.doc_count,
+                    stats,
+                )?;
+                term_cursors.push(tc);
+            }
+            group_cursors.push(GroupCursor::new(query_pos, query_term, term_cursors));
+        }
+
+        let doc_filter = BitmapAndPredicateFilter {
+            allowed_bitmap: wand_bitmap,
+            predicate: |_doc_id| Ok(true),
+        };
+
+        let wand_hits = block_max_wand(
+            group_cursors,
+            top_k,
+            self,
+            &doc_filter,
+            query.explain,
+            stats,
+        )?;
 
         let mut hits = Vec::new();
-        for &(doc_id, score) in scratch
-            .candidates
-            .iter()
-            .skip(query.offset)
-            .take(query.limit)
-        {
-            let external_id = self.read_external_id(doc_id)?;
-            let explain = if query.explain {
-                let terms = scratch.doc_terms.remove(&doc_id).unwrap_or_default();
-                Some(ScoreExplain {
-                    text_score: score,
-                    business_boost: 0.0,
-                    affinity_boost: 0.0,
-                    rule_boost: 0.0,
-                    rule_penalty: 0.0,
-                    total: score,
-                    terms,
-                })
-            } else {
-                None
-            };
-
+        for hit in wand_hits.into_iter().skip(query.offset).take(query.limit) {
+            let external_id = self.read_external_id(hit.doc_id)?;
+            let explain = query.explain.then_some(ScoreExplain {
+                text_score: hit.score,
+                business_boost: 0.0,
+                affinity_boost: 0.0,
+                rule_boost: 0.0,
+                rule_penalty: 0.0,
+                total: hit.score,
+                terms: hit.terms,
+            });
             hits.push(SearchHit {
-                doc_id,
+                doc_id: hit.doc_id,
                 external_id,
-                score,
+                score: hit.score,
                 pinned: false,
                 explain,
             });
         }
 
-        Ok(SearchResponse {
-            hits,
-            total_hits,
-            facets: BTreeMap::new(),
-        })
+        Ok(hits)
     }
 
-    fn build_empty_query_response(&self, query: &Query) -> Result<SearchResponse> {
-        let total_docs = usize::try_from(self.header.doc_count).unwrap_or(0);
-        let pool_len = if query.candidate_limit > 0 {
-            total_docs.min(query.candidate_limit)
-        } else {
-            total_docs
+    /// Evaluates facet `In` filters into an optional [`RoaringBitmap`] and resolves numeric range
+    /// predicates. Returns `Ok(None)` if any filter is unsatisfiable (0 matching docs).
+    fn prepare_filters(
+        &self,
+        filters: &BTreeMap<String, FilterPredicate>,
+    ) -> Result<Option<PreparedFilters>> {
+        let mut facet_allowed: Option<RoaringBitmap> = None;
+        let mut range_filters = Vec::new();
+        let bytes = self.backing.as_bytes();
+        let facets_sec = match self.facets_range {
+            Some(r) => r.slice(bytes)?,
+            None => &[],
         };
 
-        let mut hits = Vec::new();
-        for idx in query.offset..pool_len {
-            if hits.len() >= query.limit {
-                break;
+        for (field, predicate) in filters {
+            match predicate {
+                FilterPredicate::In(values) => {
+                    if values.is_empty() {
+                        return Ok(None);
+                    }
+                    let Some(&field_id) = self.facet_name_to_id.get(field) else {
+                        return Ok(None);
+                    };
+                    let mut field_union = RoaringBitmap::new();
+                    for &val in values {
+                        if let Some(bm) = self.facet_store.get_bitmap(facets_sec, field_id, val)? {
+                            field_union |= bm;
+                        }
+                    }
+                    if field_union.is_empty() {
+                        return Ok(None);
+                    }
+                    match facet_allowed.as_mut() {
+                        Some(existing) => {
+                            *existing &= &field_union;
+                            if existing.is_empty() {
+                                return Ok(None);
+                            }
+                        }
+                        None => facet_allowed = Some(field_union),
+                    }
+                }
+                FilterPredicate::Range(range) => {
+                    let Some(&col) = self.fast_columns.get(field) else {
+                        return Ok(None);
+                    };
+                    range_filters.push((col, *range));
+                }
             }
-            let doc_id_u32 = u32::try_from(idx)
-                .map_err(|_| SiltError::InvalidFormat("doc_id exceeds u32::MAX".to_owned()))?;
-            let doc_id = DocId(doc_id_u32);
+        }
+
+        Ok(Some(PreparedFilters {
+            facet_allowed,
+            range_filters,
+        }))
+    }
+
+    fn execute_browse_query(
+        &self,
+        query: &Query,
+        facet_allowed: Option<&RoaringBitmap>,
+        range_filters: &[(RuntimeFastColumn, NumericRange)],
+    ) -> Result<SearchResponse> {
+        let eligible = match (facet_allowed, range_filters.is_empty()) {
+            (Some(bm), true) => bm.clone(),
+            (Some(bm), false) => self.filter_bitmap_by_ranges(bm, range_filters)?,
+            (None, true) => {
+                let mut all = RoaringBitmap::new();
+                all.insert_range(0..self.header.doc_count);
+                all
+            }
+            (None, false) => {
+                let mut matched = Vec::new();
+                for raw_id in 0..self.header.doc_count {
+                    let doc_id = DocId(raw_id);
+                    if self.matches_ranges(doc_id, range_filters)? {
+                        matched.push(raw_id);
+                    }
+                }
+                RoaringBitmap::from_sorted_iter(matched).map_err(|_| {
+                    SiltError::InvalidFormat("failed to build sorted RoaringBitmap".to_owned())
+                })?
+            }
+        };
+
+        let total_hits = eligible.len();
+        let facets = self.compute_facets(&eligible, &query.facets, query.facet_limit)?;
+
+        let total_usize = usize::try_from(total_hits).unwrap_or(usize::MAX);
+        let pool_len = if query.candidate_limit > 0 {
+            total_usize.min(query.candidate_limit)
+        } else {
+            total_usize
+        };
+        let take_count = pool_len.saturating_sub(query.offset).min(query.limit);
+
+        let mut hits = Vec::with_capacity(take_count);
+        for raw_id in eligible.iter().skip(query.offset).take(take_count) {
+            let doc_id = DocId(raw_id);
             let external_id = self.read_external_id(doc_id)?;
             let explain = query.explain.then_some(ScoreExplain {
                 text_score: 0.0,
@@ -468,9 +725,149 @@ impl Index {
 
         Ok(SearchResponse {
             hits,
-            total_hits: u64::from(self.header.doc_count),
-            facets: BTreeMap::new(),
+            total_hits,
+            facets,
         })
+    }
+
+    fn collect_matched_doc_ids(
+        &self,
+        expanded_groups: &[(String, Vec<(ExpandedVocabMatch, TermTableEntry)>)],
+        scratch: &mut SearchScratch,
+    ) -> Result<RoaringBitmap> {
+        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
+        let mut union_bm = RoaringBitmap::new();
+
+        for (_, entries) in expanded_groups {
+            for (_, entry) in entries {
+                let rel = ByteRange::from_offset_len(
+                    entry.posting_offset,
+                    u64::from(entry.posting_len),
+                    postings_sec.len(),
+                )?;
+                let posting_bytes = rel.slice(postings_sec)?;
+                scratch.doc_ids.clear();
+
+                let mut cursor = 0_usize;
+                let mut prev_last: Option<DocId> = None;
+
+                for _ in 0..entry.block_count {
+                    let hdr_slice = posting_bytes.get(cursor..).ok_or_else(|| {
+                        SiltError::InvalidFormat("truncated posting block".to_owned())
+                    })?;
+                    let header = BlockHeader::decode(hdr_slice)?;
+                    cursor = cursor.saturating_add(BLOCK_HEADER_SIZE);
+
+                    let payload_len = usize::try_from(header.byte_len).map_err(|_| {
+                        SiltError::InvalidFormat("posting block byte_len overflow".to_owned())
+                    })?;
+                    let payload_end = cursor.checked_add(payload_len).ok_or_else(|| {
+                        SiltError::InvalidFormat("posting block end overflow".to_owned())
+                    })?;
+                    let payload = posting_bytes.get(cursor..payload_end).ok_or_else(|| {
+                        SiltError::InvalidFormat("truncated posting block payload".to_owned())
+                    })?;
+                    cursor = payload_end;
+
+                    decode_block_doc_ids(
+                        header,
+                        payload,
+                        prev_last,
+                        &mut scratch.raw_deltas,
+                        &mut scratch.doc_ids,
+                    )?;
+                    prev_last = Some(header.last_doc_id);
+                }
+
+                let term_bm = RoaringBitmap::from_sorted_iter(scratch.doc_ids.iter().copied())
+                    .map_err(|_| {
+                        SiltError::InvalidFormat("non-monotonic doc_ids in posting list".to_owned())
+                    })?;
+                union_bm |= term_bm;
+            }
+        }
+
+        Ok(union_bm)
+    }
+
+    fn filter_bitmap_by_ranges(
+        &self,
+        source: &RoaringBitmap,
+        range_filters: &[(RuntimeFastColumn, NumericRange)],
+    ) -> Result<RoaringBitmap> {
+        let mut kept = Vec::new();
+        for raw_id in source {
+            if self.matches_ranges(DocId(raw_id), range_filters)? {
+                kept.push(raw_id);
+            }
+        }
+        RoaringBitmap::from_sorted_iter(kept)
+            .map_err(|_| SiltError::InvalidFormat("failed to build filtered bitmap".to_owned()))
+    }
+
+    fn matches_ranges(
+        &self,
+        doc_id: DocId,
+        range_filters: &[(RuntimeFastColumn, NumericRange)],
+    ) -> Result<bool> {
+        for &(col, range) in range_filters {
+            let val = self.read_fast_value_f64(col, doc_id)?;
+            if !range.matches(val) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn compute_facets(
+        &self,
+        matched: &RoaringBitmap,
+        requested: &[String],
+        facet_limit: usize,
+    ) -> Result<BTreeMap<String, Vec<FacetBucket>>> {
+        let mut out = BTreeMap::new();
+        if requested.is_empty() {
+            return Ok(out);
+        }
+        let bytes = self.backing.as_bytes();
+        let facets_sec = match self.facets_range {
+            Some(r) => r.slice(bytes)?,
+            None => &[],
+        };
+
+        for field_name in requested {
+            let mut buckets = Vec::new();
+            if let Some(&field_id) = self.facet_name_to_id.get(field_name) {
+                for entry in self.facet_store.entries_for_field(field_id) {
+                    let bm = entry.bitmap(facets_sec)?;
+                    let count = matched.intersection_len(bm);
+                    if count > 0 {
+                        buckets.push(FacetBucket {
+                            value: entry.value_key,
+                            count,
+                        });
+                    }
+                }
+            }
+            buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+            buckets.truncate(facet_limit);
+            out.insert(field_name.clone(), buckets);
+        }
+
+        Ok(out)
+    }
+
+    fn empty_response_with_facets(&self, requested_facets: &[String]) -> SearchResponse {
+        let mut facets = BTreeMap::new();
+        for field in requested_facets {
+            facets.insert(field.clone(), Vec::new());
+        }
+        let _ = self.header.doc_count;
+        SearchResponse {
+            hits: Vec::new(),
+            total_hits: 0,
+            facets,
+        }
     }
 
     fn read_term_entry(&self, term_id: TermId) -> Result<TermTableEntry> {
@@ -503,6 +900,28 @@ impl Index {
         read_i64_le(col, offset)
     }
 
+    fn read_fast_value_f64(&self, col: RuntimeFastColumn, doc_id: DocId) -> Result<f64> {
+        if doc_id.as_u32() >= self.header.doc_count {
+            return Err(SiltError::InvalidFormat(format!(
+                "doc_id {} out of bounds",
+                doc_id.as_u32()
+            )));
+        }
+        let bytes = self.backing.as_bytes();
+        let slice = col.range.slice(bytes)?;
+        let elem = usize::try_from(col.kind.element_size()).unwrap_or(8);
+        let offset = doc_id
+            .as_usize()
+            .checked_mul(elem)
+            .ok_or_else(|| SiltError::InvalidFormat("fast field offset overflow".to_owned()))?;
+        match col.kind {
+            FastFieldKind::I64 => Ok(i64_to_f64(read_i64_le(slice, offset)?)),
+            FastFieldKind::U32 => Ok(f64::from(read_u32_le(slice, offset)?)),
+            FastFieldKind::F32 => Ok(f64::from(read_f32_le(slice, offset)?)),
+            FastFieldKind::F64 => Ok(f64::from_bits(read_u64_le(slice, offset)?)),
+        }
+    }
+
     fn read_field_length(&self, field: &RuntimeTextField, doc_id: DocId) -> Result<u32> {
         let bytes = self.backing.as_bytes();
         let col = field.dl_range.slice(bytes)?;
@@ -513,150 +932,56 @@ impl Index {
         read_u32_le(col, offset)
     }
 
-    fn score_term_postings(
+    fn find_text_field(&self, field_id: FieldId) -> Option<&RuntimeTextField> {
+        self.text_fields.iter().find(|f| f.id == field_id)
+    }
+}
+
+impl PostingScorer for Index {
+    fn score_posting(
         &self,
-        token: &str,
-        entry: TermTableEntry,
-        want_explain: bool,
-        scratch: &mut SearchScratch,
-    ) -> Result<()> {
-        if entry.df == 0 || entry.block_count == 0 {
-            return Ok(());
+        doc_id: DocId,
+        field_mask: u16,
+        field_tfs: &[u32],
+        idf: f64,
+    ) -> Result<f64> {
+        if doc_id.as_u32() >= self.header.doc_count {
+            return Err(SiltError::InvalidFormat(format!(
+                "posting doc_id {} exceeds doc_count {}",
+                doc_id.as_u32(),
+                self.header.doc_count
+            )));
         }
-
-        let bytes = self.backing.as_bytes();
-        let postings_sec = self.postings_range.slice(bytes)?;
-        let rel_range = ByteRange::from_offset_len(
-            entry.posting_offset,
-            u64::from(entry.posting_len),
-            postings_sec.len(),
-        )?;
-        let posting_bytes = rel_range.slice(postings_sec)?;
-
-        let n = f64::from(self.header.doc_count);
-        let df = f64::from(entry.df);
-        let idf = ((n - df + 0.5) / (df + 0.5)).ln_1p();
         let k1 = self.metadata.bm25_k1;
         let b = self.metadata.bm25_b;
 
-        let mut cursor = 0_usize;
-        let mut prev_last: Option<DocId> = None;
-
-        for _ in 0..entry.block_count {
-            let hdr_slice = posting_bytes
-                .get(cursor..)
-                .ok_or_else(|| SiltError::InvalidFormat("truncated posting block".to_owned()))?;
-            let header = BlockHeader::decode(hdr_slice)?;
-            cursor = cursor.saturating_add(BLOCK_HEADER_SIZE);
-
-            let payload_len = usize::try_from(header.byte_len).map_err(|_| {
-                SiltError::InvalidFormat("posting block byte_len overflow".to_owned())
-            })?;
-            let payload_end = cursor
-                .checked_add(payload_len)
-                .ok_or_else(|| SiltError::InvalidFormat("posting block end overflow".to_owned()))?;
-            let payload = posting_bytes.get(cursor..payload_end).ok_or_else(|| {
-                SiltError::InvalidFormat("truncated posting block payload".to_owned())
-            })?;
-            cursor = payload_end;
-
-            decode_block(header, payload, prev_last, &mut scratch.block)?;
-            prev_last = Some(header.last_doc_id);
-
-            self.accumulate_decoded_block(token, idf, k1, b, want_explain, scratch)?;
-        }
-
-        if cursor != posting_bytes.len() {
-            return Err(SiltError::InvalidFormat(
-                "trailing bytes after final posting block".to_owned(),
-            ));
-        }
-
-        Ok(())
-    }
-
-    fn accumulate_decoded_block(
-        &self,
-        token: &str,
-        idf: f64,
-        k1: f64,
-        b: f64,
-        want_explain: bool,
-        scratch: &mut SearchScratch,
-    ) -> Result<()> {
+        let mut weighted_tf = 0.0_f64;
+        let mut remaining = field_mask;
         let mut tf_idx = 0_usize;
-        for (&doc_id, &field_mask) in scratch
-            .block
-            .doc_ids
-            .iter()
-            .zip(scratch.block.field_masks.iter())
-        {
-            if doc_id.as_u32() >= self.header.doc_count {
-                return Err(SiltError::InvalidFormat(format!(
-                    "posting doc_id {} exceeds doc_count {}",
-                    doc_id.as_u32(),
-                    self.header.doc_count
-                )));
-            }
 
-            let mut weighted_tf = 0.0_f64;
-            let mut remaining = field_mask;
-            while remaining != 0 {
-                let bit = u16::try_from(remaining.trailing_zeros()).unwrap_or(0);
-                remaining &= remaining.saturating_sub(1);
-                let tf = scratch
-                    .block
-                    .field_tfs
-                    .get(tf_idx)
-                    .copied()
-                    .ok_or_else(|| {
-                        SiltError::InvalidFormat("missing field_tf entry in block".to_owned())
-                    })?;
-                tf_idx = tf_idx.saturating_add(1);
+        while remaining != 0 {
+            let bit = u16::try_from(remaining.trailing_zeros()).unwrap_or(0);
+            remaining &= remaining.saturating_sub(1);
+            let tf = field_tfs.get(tf_idx).copied().ok_or_else(|| {
+                SiltError::InvalidFormat("missing field_tf entry in block".to_owned())
+            })?;
+            tf_idx = tf_idx.saturating_add(1);
 
-                if let Some(field) = self.find_text_field(FieldId(bit))
-                    && field.avg_length > 0.0
-                {
-                    let dl = f64::from(self.read_field_length(field, doc_id)?);
-                    let norm = b.mul_add(dl / field.avg_length, 1.0 - b);
-                    if norm > 0.0 {
-                        weighted_tf += field.weight * f64::from(tf) / norm;
-                    }
-                }
-            }
-
-            if weighted_tf > 0.0 {
-                let bm25f = idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1);
-                let score_slot = scratch.doc_scores.entry(doc_id).or_insert(0.0);
-                *score_slot += bm25f;
-
-                if want_explain {
-                    scratch
-                        .doc_terms
-                        .entry(doc_id)
-                        .or_default()
-                        .push(TermExplain {
-                            query_term: token.to_owned(),
-                            matched_term: token.to_owned(),
-                            match_kind: MatchKind::Exact,
-                            decay: MatchKind::Exact.decay(),
-                            bm25f,
-                            contribution: bm25f,
-                        });
+            if let Some(field) = self.find_text_field(FieldId(bit))
+                && field.avg_length > 0.0
+            {
+                let dl = f64::from(self.read_field_length(field, doc_id)?);
+                let norm = b.mul_add(dl / field.avg_length, 1.0 - b);
+                if norm > 0.0 {
+                    weighted_tf += field.weight * f64::from(tf) / norm;
                 }
             }
         }
 
-        if tf_idx != scratch.block.field_tfs.len() {
-            return Err(SiltError::InvalidFormat(
-                "unconsumed field_tf entries in decoded block".to_owned(),
-            ));
+        if weighted_tf <= 0.0 {
+            return Ok(0.0);
         }
-        Ok(())
-    }
-
-    fn find_text_field(&self, field_id: FieldId) -> Option<&RuntimeTextField> {
-        self.text_fields.iter().find(|f| f.id == field_id)
+        Ok(idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1))
     }
 }
 
@@ -764,11 +1089,15 @@ fn validate_fast_fields(
     header: &FileHeader,
     metadata: &IndexMetadata,
     fast_fields_range: ByteRange,
-) -> Result<(ByteRange, Vec<RuntimeTextField>)> {
+) -> Result<(
+    ByteRange,
+    HashMap<String, RuntimeFastColumn>,
+    Vec<RuntimeTextField>,
+)> {
     let section_len = fast_fields_range
         .end
         .saturating_sub(fast_fields_range.start);
-    let mut columns: HashMap<&str, (FastFieldKind, ByteRange)> =
+    let mut columns: HashMap<String, RuntimeFastColumn> =
         HashMap::with_capacity(metadata.fast_fields.len());
 
     for col in &metadata.fast_fields {
@@ -792,7 +1121,16 @@ fn validate_fast_fields(
             start: fast_fields_range.start.saturating_add(rel.start),
             end: fast_fields_range.start.saturating_add(rel.end),
         };
-        if columns.insert(col.name.as_str(), (col.kind, abs)).is_some() {
+        if columns
+            .insert(
+                col.name.clone(),
+                RuntimeFastColumn {
+                    kind: col.kind,
+                    range: abs,
+                },
+            )
+            .is_some()
+        {
             return Err(SiltError::InvalidFormat(format!(
                 "duplicate fast field column `{}`",
                 col.name
@@ -800,13 +1138,12 @@ fn validate_fast_fields(
         }
     }
 
-    let (ext_kind, external_id_range) =
-        columns.get(EXTERNAL_ID_COLUMN).copied().ok_or_else(|| {
-            SiltError::InvalidFormat(format!(
-                "missing required fast field `{EXTERNAL_ID_COLUMN}`"
-            ))
-        })?;
-    if ext_kind != FastFieldKind::I64 {
+    let ext_col = columns.get(EXTERNAL_ID_COLUMN).copied().ok_or_else(|| {
+        SiltError::InvalidFormat(format!(
+            "missing required fast field `{EXTERNAL_ID_COLUMN}`"
+        ))
+    })?;
+    if ext_col.kind != FastFieldKind::I64 {
         return Err(SiltError::InvalidFormat(format!(
             "fast field `{EXTERNAL_ID_COLUMN}` must be I64"
         )));
@@ -815,10 +1152,10 @@ fn validate_fast_fields(
     let mut text_fields = Vec::with_capacity(metadata.text_fields.len());
     for tf in &metadata.text_fields {
         let dl_col = field_length_column_name(tf.id);
-        let (dl_kind, dl_range) = columns.get(dl_col.as_str()).copied().ok_or_else(|| {
+        let col = columns.get(dl_col.as_str()).copied().ok_or_else(|| {
             SiltError::InvalidFormat(format!("missing field-length fast field `{dl_col}`"))
         })?;
-        if dl_kind != FastFieldKind::U32 {
+        if col.kind != FastFieldKind::U32 {
             return Err(SiltError::InvalidFormat(format!(
                 "field-length fast field `{dl_col}` must be U32"
             )));
@@ -827,7 +1164,7 @@ fn validate_fast_fields(
             id: tf.id,
             weight: tf.weight,
             avg_length: tf.avg_length,
-            dl_range,
+            dl_range: col.range,
         });
     }
 
@@ -841,5 +1178,19 @@ fn validate_fast_fields(
         ));
     }
 
-    Ok((external_id_range, text_fields))
+    Ok((ext_col.range, columns, text_fields))
+}
+
+fn i64_to_f64(value: i64) -> f64 {
+    i32::try_from(value).map_or_else(
+        |_| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "i64 fast field values beyond i32 range are converted to f64 for range comparisons"
+            )]
+            let v = value as f64;
+            v
+        },
+        f64::from,
+    )
 }

@@ -1,0 +1,809 @@
+#![forbid(unsafe_code)]
+//! Block-Max WAND Top-K retrieval over 128-doc compressed posting blocks.
+//!
+//! Skips entire 128-doc blocks whose `max_block_score` upper bound cannot beat the current K-th
+//! threshold while preserving 100% exact Top-K hits and tie-breaking (`score DESC, DocId ASC`).
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use roaring::RoaringBitmap;
+
+use crate::error::{Result, SiltError};
+use crate::format::TermTableEntry;
+use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, DecodedBlock, decode_block};
+use crate::query::{MatchKind, TermExplain};
+use crate::types::DocId;
+
+/// Sentinel value representing an exhausted posting cursor.
+const EXHAUSTED_DOC: u32 = u32::MAX;
+
+/// Floating-point safety margin so WAND never prunes a tie-breaking candidate.
+const WAND_EPS: f64 = 1e-7;
+
+/// Diagnostic counters proving Block-Max WAND block-skipping behavior.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WandStats {
+    /// Number of 128-doc blocks skipped without decoding their compressed payloads.
+    pub blocks_skipped: u64,
+    /// Number of 128-doc blocks decoded.
+    pub blocks_decoded: u64,
+    /// Number of candidate documents scored.
+    pub docs_scored: u64,
+}
+
+/// Callback trait computing exact BM25F score for a single `(doc_id, field_mask, field_tfs)` posting.
+pub trait PostingScorer {
+    /// Returns exact BM25F score for `doc_id` given `field_mask`, `field_tfs`, and `idf`.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] on out-of-bounds field length reads.
+    fn score_posting(
+        &self,
+        doc_id: DocId,
+        field_mask: u16,
+        field_tfs: &[u32],
+        idf: f64,
+    ) -> Result<f64>;
+}
+
+/// Callback predicate determining whether a candidate [`DocId`] passes query filters.
+pub trait DocFilter {
+    /// Returns `true` if `doc_id` is allowed.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] if reading a Fast Field fails.
+    fn allows(&self, doc_id: DocId) -> Result<bool>;
+
+    /// Optionally returns the smallest allowed `doc_id >= target` (for fast bitmap skipping).
+    #[must_use]
+    fn next_allowed(&self, target: u32) -> Option<u32> {
+        Some(target)
+    }
+}
+
+/// Filter allowing every document.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AllowAllFilter;
+
+impl DocFilter for AllowAllFilter {
+    fn allows(&self, _doc_id: DocId) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+/// Filter backed by an optional [`RoaringBitmap`] plus optional numeric predicate closure.
+pub struct BitmapAndPredicateFilter<'a, F> {
+    /// Optional Roaring bitmap of candidate docs passing facet filters.
+    pub allowed_bitmap: Option<&'a RoaringBitmap>,
+    /// Additional predicate (e.g. Fast Field numeric range checks).
+    pub predicate: F,
+}
+
+impl<F> std::fmt::Debug for BitmapAndPredicateFilter<'_, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BitmapAndPredicateFilter")
+            .field("has_bitmap", &self.allowed_bitmap.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F> DocFilter for BitmapAndPredicateFilter<'_, F>
+where
+    F: Fn(DocId) -> Result<bool>,
+{
+    fn allows(&self, doc_id: DocId) -> Result<bool> {
+        if let Some(bm) = self.allowed_bitmap
+            && !bm.contains(doc_id.as_u32())
+        {
+            return Ok(false);
+        }
+        (self.predicate)(doc_id)
+    }
+
+    fn next_allowed(&self, target: u32) -> Option<u32> {
+        self.allowed_bitmap
+            .map_or(Some(target), |bm| bm.range(target..).next())
+    }
+}
+
+/// Single-term compressed posting list cursor supporting shallow block skipping and lazy decoding.
+#[derive(Debug)]
+pub struct TermCursor<'a> {
+    matched_term: String,
+    match_kind: MatchKind,
+    decay: f64,
+    idf: f64,
+    term_upper_bound: f64,
+    posting_bytes: &'a [u8],
+    block_count: u32,
+    cur_block_idx: u32,
+    cur_block_offset: usize,
+    cur_header: Option<BlockHeader>,
+    prev_block_last: Option<DocId>,
+    decoded: DecodedBlock,
+    block_decoded: bool,
+    pos_in_block: usize,
+    tf_cursor: usize,
+    cur_doc_id: u32,
+}
+
+impl<'a> TermCursor<'a> {
+    /// Initializes a cursor positioned at the first document of a term's posting list.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] if the first block is malformed.
+    pub fn new(
+        matched_term: String,
+        match_kind: MatchKind,
+        entry: TermTableEntry,
+        posting_bytes: &'a [u8],
+        doc_count: u32,
+        stats: &mut WandStats,
+    ) -> Result<Self> {
+        let decay = match_kind.decay();
+        let n = f64::from(doc_count);
+        let df = f64::from(entry.df);
+        let idf = if entry.df > 0 {
+            ((n - df + 0.5) / (df + 0.5)).ln_1p()
+        } else {
+            0.0
+        };
+        // `max_score_q16` is quantized with ceiling (`score * 256`), so adding 1/256 guarantees
+        // a strict upper bound even under float rounding.
+        let term_upper_bound = (f64::from(entry.max_score_q16) + 1.0) / 256.0 * decay;
+
+        let mut cursor = Self {
+            matched_term,
+            match_kind,
+            decay,
+            idf,
+            term_upper_bound,
+            posting_bytes,
+            block_count: entry.block_count,
+            cur_block_idx: 0,
+            cur_block_offset: 0,
+            cur_header: None,
+            prev_block_last: None,
+            decoded: DecodedBlock::default(),
+            block_decoded: false,
+            pos_in_block: 0,
+            tf_cursor: 0,
+            cur_doc_id: EXHAUSTED_DOC,
+        };
+
+        if entry.df == 0 || entry.block_count == 0 {
+            return Ok(cursor);
+        }
+
+        cursor.load_block_header(0, 0, None)?;
+        cursor.decode_current_block(stats)?;
+        Ok(cursor)
+    }
+
+    const fn doc_id(&self) -> u32 {
+        self.cur_doc_id
+    }
+
+    const fn term_upper_bound(&self) -> f64 {
+        self.term_upper_bound
+    }
+
+    fn load_block_header(
+        &mut self,
+        block_idx: u32,
+        offset: usize,
+        prev_last: Option<DocId>,
+    ) -> Result<()> {
+        if block_idx >= self.block_count {
+            self.cur_header = None;
+            self.cur_doc_id = EXHAUSTED_DOC;
+            self.block_decoded = false;
+            return Ok(());
+        }
+        let slice = self
+            .posting_bytes
+            .get(offset..)
+            .ok_or_else(|| SiltError::InvalidFormat("truncated posting block header".to_owned()))?;
+        let header = BlockHeader::decode(slice)?;
+        let payload_len = usize::try_from(header.byte_len)
+            .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
+        let end = offset
+            .checked_add(BLOCK_HEADER_SIZE)
+            .and_then(|v| v.checked_add(payload_len))
+            .ok_or_else(|| SiltError::InvalidFormat("block end offset overflow".to_owned()))?;
+        if end > self.posting_bytes.len() {
+            return Err(SiltError::InvalidFormat(
+                "posting block payload exceeds posting_len".to_owned(),
+            ));
+        }
+
+        self.cur_block_idx = block_idx;
+        self.cur_block_offset = offset;
+        self.cur_header = Some(header);
+        self.prev_block_last = prev_last;
+        self.block_decoded = false;
+        self.pos_in_block = 0;
+        self.tf_cursor = 0;
+        Ok(())
+    }
+
+    fn decode_current_block(&mut self, stats: &mut WandStats) -> Result<()> {
+        let Some(header) = self.cur_header else {
+            self.cur_doc_id = EXHAUSTED_DOC;
+            return Ok(());
+        };
+        if self.block_decoded {
+            return Ok(());
+        }
+
+        let start = self.cur_block_offset.saturating_add(BLOCK_HEADER_SIZE);
+        let len = usize::try_from(header.byte_len)
+            .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
+        let payload = self
+            .posting_bytes
+            .get(start..start.saturating_add(len))
+            .ok_or_else(|| SiltError::InvalidFormat("truncated block payload".to_owned()))?;
+        decode_block(header, payload, self.prev_block_last, &mut self.decoded)?;
+        self.block_decoded = true;
+        self.pos_in_block = 0;
+        self.tf_cursor = 0;
+        self.cur_doc_id = self
+            .decoded
+            .doc_ids
+            .first()
+            .copied()
+            .map_or(EXHAUSTED_DOC, DocId::as_u32);
+        stats.blocks_decoded = stats.blocks_decoded.saturating_add(1);
+        Ok(())
+    }
+
+    /// Shallowly inspects the block containing `target` without decoding payloads or mutating cursor position.
+    ///
+    /// Returns `(block_max_score_decayed, valid_until_doc_id)`.
+    fn shallow_block_max_at(&self, target: u32) -> Result<(f64, u32)> {
+        if self.cur_doc_id == EXHAUSTED_DOC {
+            return Ok((0.0, EXHAUSTED_DOC));
+        }
+        if target < self.cur_doc_id {
+            return Ok((0.0, self.cur_doc_id.saturating_sub(1)));
+        }
+
+        let mut block_idx = self.cur_block_idx;
+        let mut offset = self.cur_block_offset;
+        let mut header_opt = self.cur_header;
+
+        while let Some(header) = header_opt {
+            if header.last_doc_id.as_u32() >= target {
+                return Ok((
+                    f64::from(header.max_block_score) * self.decay,
+                    header.last_doc_id.as_u32(),
+                ));
+            }
+            let payload_len = usize::try_from(header.byte_len)
+                .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
+            offset = offset
+                .checked_add(BLOCK_HEADER_SIZE)
+                .and_then(|v| v.checked_add(payload_len))
+                .ok_or_else(|| SiltError::InvalidFormat("block offset overflow".to_owned()))?;
+            block_idx = block_idx.saturating_add(1);
+            if block_idx >= self.block_count {
+                return Ok((0.0, EXHAUSTED_DOC));
+            }
+            let slice = self.posting_bytes.get(offset..).ok_or_else(|| {
+                SiltError::InvalidFormat("truncated posting block header".to_owned())
+            })?;
+            header_opt = Some(BlockHeader::decode(slice)?);
+        }
+
+        Ok((0.0, EXHAUSTED_DOC))
+    }
+
+    /// Advances the cursor to the first document `>= target`, skipping whole blocks without decoding
+    /// whenever a block ends before `target`, contains no allowed docs, or cannot meet `min_score`.
+    fn advance_to<F: DocFilter>(
+        &mut self,
+        target: u32,
+        min_score: f64,
+        filter: &F,
+        stats: &mut WandStats,
+    ) -> Result<()> {
+        if self.cur_doc_id == EXHAUSTED_DOC {
+            return Ok(());
+        }
+        if self.block_decoded && self.cur_doc_id >= target {
+            let cur_bmax = self
+                .cur_header
+                .map_or(0.0, |h| f64::from(h.max_block_score) * self.decay);
+            if cur_bmax + WAND_EPS >= min_score {
+                return Ok(());
+            }
+        }
+
+        let mut seek_target = target;
+
+        // Shallow block skip without decoding compressed payloads.
+        while let Some(header) = self.cur_header {
+            let last = header.last_doc_id.as_u32();
+            let bmax = f64::from(header.max_block_score) * self.decay;
+
+            let min_doc_in_block = self
+                .prev_block_last
+                .map_or(0, |d| d.as_u32().saturating_add(1));
+            let probe = seek_target.max(min_doc_in_block);
+            let next_ok = filter.next_allowed(probe);
+            let no_allowed_in_block = next_ok.is_none_or(|ok| ok > last);
+            if let Some(ok) = next_ok
+                && ok > seek_target
+            {
+                seek_target = ok;
+            }
+
+            if last >= seek_target && !no_allowed_in_block && bmax + WAND_EPS >= min_score {
+                break;
+            }
+
+            if !self.block_decoded {
+                stats.blocks_skipped = stats.blocks_skipped.saturating_add(1);
+            }
+            if next_ok.is_none() {
+                self.cur_header = None;
+                self.cur_doc_id = EXHAUSTED_DOC;
+                return Ok(());
+            }
+            let payload_len = usize::try_from(header.byte_len)
+                .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
+            let next_offset = self
+                .cur_block_offset
+                .checked_add(BLOCK_HEADER_SIZE)
+                .and_then(|v| v.checked_add(payload_len))
+                .ok_or_else(|| SiltError::InvalidFormat("block offset overflow".to_owned()))?;
+            let next_idx = self.cur_block_idx.saturating_add(1);
+            self.load_block_header(next_idx, next_offset, Some(header.last_doc_id))?;
+        }
+
+        if self.cur_header.is_none() {
+            self.cur_doc_id = EXHAUSTED_DOC;
+            return Ok(());
+        }
+
+        if !self.block_decoded {
+            self.decode_current_block(stats)?;
+        }
+
+        let remaining_docs = self.decoded.doc_ids.get(self.pos_in_block..).unwrap_or(&[]);
+        let rel_pos = remaining_docs.partition_point(|d| d.as_u32() < seek_target);
+        let new_pos = self.pos_in_block.saturating_add(rel_pos);
+
+        if let Some(skipped_masks) = self.decoded.field_masks.get(self.pos_in_block..new_pos) {
+            for &mask in skipped_masks {
+                self.tf_cursor = self
+                    .tf_cursor
+                    .saturating_add(usize::try_from(mask.count_ones()).unwrap_or(0));
+            }
+        }
+        self.pos_in_block = new_pos;
+
+        if let Some(&doc_id) = self.decoded.doc_ids.get(self.pos_in_block) {
+            self.cur_doc_id = doc_id.as_u32();
+        } else {
+            self.cur_doc_id = EXHAUSTED_DOC;
+        }
+        Ok(())
+    }
+
+    /// Computes exact BM25F score if this cursor is positioned on `doc_id`.
+    fn score_at<S: PostingScorer>(&self, doc_id: DocId, scorer: &S) -> Result<Option<(f64, f64)>> {
+        if self.cur_doc_id != doc_id.as_u32() {
+            return Ok(None);
+        }
+        let mask = self
+            .decoded
+            .field_masks
+            .get(self.pos_in_block)
+            .copied()
+            .ok_or_else(|| SiltError::InvalidFormat("missing decoded field_mask".to_owned()))?;
+        let tf_count = usize::try_from(mask.count_ones()).unwrap_or(0);
+        let tfs = self
+            .decoded
+            .field_tfs
+            .get(self.tf_cursor..self.tf_cursor.saturating_add(tf_count))
+            .ok_or_else(|| SiltError::InvalidFormat("missing decoded field_tfs".to_owned()))?;
+        let bm25f = scorer.score_posting(doc_id, mask, tfs, self.idf)?;
+        if bm25f <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some((bm25f, bm25f * self.decay)))
+    }
+}
+
+/// Cursor representing one query token group (combining exact/prefix/typo expansions via `max`).
+#[derive(Debug)]
+pub struct GroupCursor<'a> {
+    query_pos: usize,
+    query_term: String,
+    terms: Vec<TermCursor<'a>>,
+    term_upper_bound: f64,
+    cur_doc_id: u32,
+}
+
+impl<'a> GroupCursor<'a> {
+    /// Creates a query-token group cursor from its expanded [`TermCursor`]s.
+    #[must_use]
+    pub fn new(query_pos: usize, query_term: String, terms: Vec<TermCursor<'a>>) -> Self {
+        let mut upper = 0.0_f64;
+        let mut min_doc = EXHAUSTED_DOC;
+        for tc in &terms {
+            upper = upper.max(tc.term_upper_bound());
+            min_doc = min_doc.min(tc.doc_id());
+        }
+        Self {
+            query_pos,
+            query_term,
+            terms,
+            term_upper_bound: upper,
+            cur_doc_id: min_doc,
+        }
+    }
+
+    const fn doc_id(&self) -> u32 {
+        self.cur_doc_id
+    }
+
+    const fn term_upper_bound(&self) -> f64 {
+        self.term_upper_bound
+    }
+
+    fn shallow_block_max_at(&self, target: u32) -> Result<(f64, u32)> {
+        if self.cur_doc_id == EXHAUSTED_DOC {
+            return Ok((0.0, EXHAUSTED_DOC));
+        }
+        let mut max_score = 0.0_f64;
+        let mut min_valid_until = EXHAUSTED_DOC;
+        for tc in &self.terms {
+            if tc.doc_id() == EXHAUSTED_DOC {
+                continue;
+            }
+            let (b_score, b_until) = tc.shallow_block_max_at(target)?;
+            max_score = max_score.max(b_score);
+            min_valid_until = min_valid_until.min(b_until);
+        }
+        Ok((max_score, min_valid_until))
+    }
+
+    fn advance_to<F: DocFilter>(
+        &mut self,
+        target: u32,
+        min_score: f64,
+        filter: &F,
+        stats: &mut WandStats,
+    ) -> Result<()> {
+        if self.cur_doc_id == EXHAUSTED_DOC {
+            return Ok(());
+        }
+        let mut min_doc = EXHAUSTED_DOC;
+        for tc in &mut self.terms {
+            tc.advance_to(target, min_score, filter, stats)?;
+            min_doc = min_doc.min(tc.doc_id());
+        }
+        self.cur_doc_id = min_doc;
+        Ok(())
+    }
+
+    fn score_at<S: PostingScorer>(
+        &self,
+        doc_id: DocId,
+        scorer: &S,
+        want_explain: bool,
+    ) -> Result<Option<(f64, Option<TermExplain>)>> {
+        if self.cur_doc_id != doc_id.as_u32() {
+            return Ok(None);
+        }
+        let mut best: Option<(f64, f64, &TermCursor<'a>)> = None;
+        for tc in &self.terms {
+            let Some((bm25f, contribution)) = tc.score_at(doc_id, scorer)? else {
+                continue;
+            };
+            let is_better = best.is_none_or(|(_, prev_contrib, prev_tc)| {
+                contribution > prev_contrib
+                    || ((contribution - prev_contrib).abs() <= f64::EPSILON
+                        && tc.matched_term < prev_tc.matched_term)
+            });
+            if is_better {
+                best = Some((bm25f, contribution, tc));
+            }
+        }
+        let Some((bm25f, contribution, chosen)) = best else {
+            return Ok(None);
+        };
+        let explain = want_explain.then(|| TermExplain {
+            query_term: self.query_term.clone(),
+            matched_term: chosen.matched_term.clone(),
+            match_kind: chosen.match_kind,
+            decay: chosen.decay,
+            bm25f,
+            contribution,
+        });
+        Ok(Some((contribution, explain)))
+    }
+}
+
+/// Top-K candidate returned by [`block_max_wand`].
+#[derive(Debug, Clone)]
+pub struct WandHit {
+    /// Internal zero-based document identifier.
+    pub doc_id: DocId,
+    /// Exact BM25F text relevance score.
+    pub score: f64,
+    /// Per-query-token explanations (populated only when `want_explain` is `true`).
+    pub terms: Vec<TermExplain>,
+}
+
+/// Min-heap wrapper ordering the *worst* Top-K hit as greatest so `.peek()` is the eviction target.
+#[derive(Debug, Clone)]
+struct WorstFirstHit(WandHit);
+
+impl PartialEq for WorstFirstHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.doc_id == other.0.doc_id && self.0.score.total_cmp(&other.0.score) == Ordering::Equal
+    }
+}
+
+impl Eq for WorstFirstHit {}
+
+impl PartialOrd for WorstFirstHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for WorstFirstHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Worst = smaller score, or on equal score, larger doc_id.
+        other
+            .0
+            .score
+            .total_cmp(&self.0.score)
+            .then_with(|| self.0.doc_id.cmp(&other.0.doc_id))
+    }
+}
+
+/// Executes exact Block-Max WAND over `groups` to retrieve the Top-`top_k` documents passing `filter`.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if any posting block or Fast Field is malformed.
+pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
+    mut groups: Vec<GroupCursor<'_>>,
+    top_k: usize,
+    scorer: &S,
+    filter: &F,
+    want_explain: bool,
+    stats: &mut WandStats,
+) -> Result<Vec<WandHit>> {
+    groups.retain(|g| g.doc_id() != EXHAUSTED_DOC);
+    if top_k == 0 || groups.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut heap: BinaryHeap<WorstFirstHit> = BinaryHeap::with_capacity(top_k.saturating_add(1));
+
+    loop {
+        groups.retain(|g| g.doc_id() != EXHAUSTED_DOC);
+        if groups.is_empty() {
+            break;
+        }
+        groups.sort_by_key(GroupCursor::doc_id);
+
+        let threshold = current_threshold(&heap, top_k);
+        let total_upper: f64 = groups.iter().map(GroupCursor::term_upper_bound).sum();
+        let Some((pivot_idx, pivot_doc)) = find_pivot(&groups, threshold) else {
+            break;
+        };
+
+        if let Some(next_ok) = filter.next_allowed(pivot_doc) {
+            if next_ok > pivot_doc {
+                advance_prefix(
+                    &mut groups,
+                    pivot_idx.saturating_add(1),
+                    next_ok,
+                    threshold,
+                    total_upper,
+                    filter,
+                    stats,
+                )?;
+                continue;
+            }
+        } else {
+            break;
+        }
+
+        let aligned_end = extend_aligned(&groups, pivot_idx, pivot_doc);
+        let (block_upper_sum, min_block_end) =
+            compute_block_upper(&groups, aligned_end.saturating_add(1), pivot_doc)?;
+
+        if block_upper_sum + WAND_EPS < threshold {
+            let next_after = groups
+                .get(aligned_end.saturating_add(1))
+                .map_or(EXHAUSTED_DOC, GroupCursor::doc_id);
+            let skip_target = min_block_end
+                .saturating_add(1)
+                .min(next_after)
+                .max(pivot_doc.saturating_add(1));
+            advance_prefix(
+                &mut groups,
+                aligned_end.saturating_add(1),
+                skip_target,
+                threshold,
+                total_upper,
+                filter,
+                stats,
+            )?;
+            continue;
+        }
+
+        let first_doc = groups.first().map_or(EXHAUSTED_DOC, GroupCursor::doc_id);
+        if first_doc == pivot_doc {
+            let doc_id = DocId(pivot_doc);
+            if filter.allows(doc_id)? {
+                score_and_insert(
+                    &groups,
+                    aligned_end.saturating_add(1),
+                    doc_id,
+                    scorer,
+                    want_explain,
+                    top_k,
+                    &mut heap,
+                    stats,
+                )?;
+            }
+            let new_threshold = current_threshold(&heap, top_k);
+            advance_prefix(
+                &mut groups,
+                aligned_end.saturating_add(1),
+                pivot_doc.saturating_add(1),
+                new_threshold,
+                total_upper,
+                filter,
+                stats,
+            )?;
+        } else {
+            advance_prefix(
+                &mut groups,
+                pivot_idx,
+                pivot_doc,
+                threshold,
+                total_upper,
+                filter,
+                stats,
+            )?;
+        }
+    }
+
+    let mut results: Vec<WandHit> = heap.into_iter().map(|w| w.0).collect();
+    results.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
+    });
+    Ok(results)
+}
+
+fn find_pivot(groups: &[GroupCursor<'_>], threshold: f64) -> Option<(usize, u32)> {
+    let mut upper_sum = 0.0_f64;
+    for (idx, group) in groups.iter().enumerate() {
+        upper_sum += group.term_upper_bound();
+        if upper_sum + WAND_EPS >= threshold {
+            let doc = group.doc_id();
+            return (doc != EXHAUSTED_DOC).then_some((idx, doc));
+        }
+    }
+    None
+}
+
+fn extend_aligned(groups: &[GroupCursor<'_>], pivot_idx: usize, pivot_doc: u32) -> usize {
+    let mut end = pivot_idx;
+    while let Some(next_g) = groups.get(end.saturating_add(1)) {
+        if next_g.doc_id() == pivot_doc {
+            end = end.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn compute_block_upper(
+    groups: &[GroupCursor<'_>],
+    count: usize,
+    pivot_doc: u32,
+) -> Result<(f64, u32)> {
+    let mut sum = 0.0_f64;
+    let mut min_end = EXHAUSTED_DOC;
+    for group in groups.iter().take(count) {
+        let (b_max, b_end) = group.shallow_block_max_at(pivot_doc)?;
+        sum += b_max;
+        min_end = min_end.min(b_end);
+    }
+    Ok((sum, min_end))
+}
+
+fn advance_prefix<F: DocFilter>(
+    groups: &mut [GroupCursor<'_>],
+    count: usize,
+    target: u32,
+    threshold: f64,
+    total_upper: f64,
+    filter: &F,
+    stats: &mut WandStats,
+) -> Result<()> {
+    for group in groups.iter_mut().take(count) {
+        let min_s = (threshold - (total_upper - group.term_upper_bound())).max(0.0);
+        group.advance_to(target, min_s, filter, stats)?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scoring a WAND pivot passes the active cursor slice, scorer, heap, and stats without extra struct churn"
+)]
+fn score_and_insert<S: PostingScorer>(
+    groups: &[GroupCursor<'_>],
+    count: usize,
+    doc_id: DocId,
+    scorer: &S,
+    want_explain: bool,
+    top_k: usize,
+    heap: &mut BinaryHeap<WorstFirstHit>,
+    stats: &mut WandStats,
+) -> Result<()> {
+    let mut ordered: Vec<(usize, f64, Option<TermExplain>)> = Vec::with_capacity(count);
+    for group in groups.iter().take(count) {
+        if let Some((contrib, maybe_exp)) = group.score_at(doc_id, scorer, want_explain)? {
+            ordered.push((group.query_pos, contrib, maybe_exp));
+        }
+    }
+    ordered.sort_by_key(|&(pos, _, _)| pos);
+
+    let mut total_score = 0.0_f64;
+    let mut term_explains = Vec::new();
+    for (_, contrib, maybe_exp) in ordered {
+        total_score += contrib;
+        if let Some(exp) = maybe_exp {
+            term_explains.push(exp);
+        }
+    }
+    stats.docs_scored = stats.docs_scored.saturating_add(1);
+    if total_score > 0.0 {
+        push_top_k(
+            heap,
+            top_k,
+            WandHit {
+                doc_id,
+                score: total_score,
+                terms: term_explains,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn current_threshold(heap: &BinaryHeap<WorstFirstHit>, top_k: usize) -> f64 {
+    if heap.len() < top_k {
+        0.0
+    } else {
+        heap.peek().map_or(0.0, |worst| worst.0.score)
+    }
+}
+
+fn push_top_k(heap: &mut BinaryHeap<WorstFirstHit>, top_k: usize, candidate: WandHit) {
+    let wrapped = WorstFirstHit(candidate);
+    if heap.len() < top_k {
+        heap.push(wrapped);
+    } else if let Some(worst) = heap.peek()
+        && wrapped < *worst
+    {
+        let _ = heap.pop();
+        heap.push(wrapped);
+    }
+}

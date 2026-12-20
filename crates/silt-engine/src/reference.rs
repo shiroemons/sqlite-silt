@@ -234,6 +234,17 @@ impl ReferenceSearchOptions {
             enable_synonyms: false,
         }
     }
+
+    /// M2 mode: exact + trailing-token prefix + staged Damerau-Levenshtein typo tolerance
+    /// (synonyms are introduced in M3).
+    #[must_use]
+    pub const fn m2_speed_typo_facets() -> Self {
+        Self {
+            enable_prefix: true,
+            enable_typo: true,
+            enable_synonyms: false,
+        }
+    }
 }
 
 /// Brute-force, uncompressed, unpruned search engine serving as the differential test oracle.

@@ -14,6 +14,7 @@ pub mod reference;
 pub mod synth;
 pub mod text;
 pub mod types;
+pub mod wand;
 
 pub use error::{Result, SiltError};
 pub use format::{
@@ -31,6 +32,7 @@ pub use reference::{
 };
 pub use synth::{CatalogPreset, SyntheticCatalogIter, SyntheticItem};
 pub use types::{ByteOffset, DocId, FieldId, TermId};
+pub use wand::WandStats;
 
 /// Magic bytes at the start of every `.silt` v1 file.
 pub const FORMAT_MAGIC: [u8; 8] = *b"SILTIDX\0";
