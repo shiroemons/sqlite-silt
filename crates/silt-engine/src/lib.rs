@@ -4,9 +4,15 @@
 
 pub mod error;
 pub mod mmap;
+pub mod query;
+pub mod text;
 pub mod types;
 
 pub use error::{Result, SiltError};
+pub use query::{
+    DiversityConfig, FacetBucket, FilterPredicate, MatchKind, NumericRange, Query, ScoreExplain,
+    SearchHit, SearchResponse, TermExplain,
+};
 pub use types::{ByteOffset, DocId, FieldId, TermId};
 
 /// Magic bytes at the start of every `.silt` v1 file.
