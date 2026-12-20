@@ -17,4 +17,4 @@ workspace = true
 [dependencies]
 serde_json.workspace = true
 silt-engine.workspace = true
-sqlite-loadable.workspace = true
+rusqlite = { workspace = true, features = ["loadable_extension", "vtab", "functions"] }

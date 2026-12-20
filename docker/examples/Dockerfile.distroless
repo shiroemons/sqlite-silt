@@ -8,6 +8,7 @@ FROM scratch AS index-builder
 COPY --from=silt /usr/local/bin/silt /silt
 COPY schema.toml app.sqlite /work/
 RUN ["/silt", "build", "--config", "/work/schema.toml", "--source", "/work/app.sqlite", "--out", "/work/catalog.silt"]
+# hadolint ignore=DL3059
 RUN ["/silt", "inspect", "--verify", "/work/catalog.silt"]
 
 # 2) Hardened production runtime (Distroless CC includes libgcc_s.so.1 for Rust unwind)

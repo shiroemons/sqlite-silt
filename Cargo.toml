@@ -36,11 +36,8 @@ unicode-normalization = "0.1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 rayon = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = "0.32"
 toml = "0.8"
-
-# SQLite extension only
-sqlite-loadable = "0.0.5"
 
 # Testing / Benchmarking
 proptest = "1"
