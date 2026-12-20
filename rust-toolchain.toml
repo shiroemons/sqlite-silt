@@ -1,5 +1,4 @@
 [toolchain]
-# Pin to an exact release (e.g. "1.88.0") once initialized in CI.
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
