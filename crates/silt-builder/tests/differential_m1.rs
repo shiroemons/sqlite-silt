@@ -127,7 +127,7 @@ fn differential_10k_bm25f_matches_reference_engine_100_percent() {
     ];
 
     let mut scratch = SearchScratch::new();
-    let exact_opts = ReferenceSearchOptions::exact_bm25f();
+    let m2_opts = ReferenceSearchOptions::m2_speed_typo_facets();
 
     for (label, q_text, limit, offset) in queries {
         let query = Query {
@@ -138,7 +138,7 @@ fn differential_10k_bm25f_matches_reference_engine_100_percent() {
             ..Query::default()
         };
         let actual = index.search_with_scratch(&query, &mut scratch).unwrap();
-        let expected = reference.search_with_options(&query, exact_opts).unwrap();
+        let expected = reference.search_with_options(&query, m2_opts).unwrap();
         assert_responses_match(label, &actual, &expected);
     }
 

@@ -1,0 +1,183 @@
+#![forbid(unsafe_code)]
+//! M2 differential verification: FST Prefix + Damerau-Levenshtein DFA, Roaring Bitmap
+//! filters & `and_cardinality` facets, numeric Fast Field range filters, and Block-Max WAND
+//! pruning verified 100% against brute-force `ReferenceEngine` on 10K synthetic items.
+
+use std::collections::BTreeMap;
+
+use silt_builder::{BuildDocument, BuildSchema, build_to_bytes};
+use silt_engine::{
+    CatalogPreset, FilterPredicate, Index, NumericRange, Query, ReferenceDocument, ReferenceEngine,
+    ReferenceSchema, ReferenceSearchOptions, SearchScratch, SyntheticCatalogIter, SyntheticItem,
+};
+
+fn assert_full_agreement(
+    label: &str,
+    actual: &silt_engine::SearchResponse,
+    expected: &silt_engine::SearchResponse,
+) {
+    assert_eq!(
+        actual.total_hits, expected.total_hits,
+        "{label}: total_hits mismatch (got={}, want={})",
+        actual.total_hits, expected.total_hits
+    );
+    assert_eq!(
+        actual.facets, expected.facets,
+        "{label}: facet counts mismatch"
+    );
+    assert_eq!(
+        actual.hits.len(),
+        expected.hits.len(),
+        "{label}: hits.len() mismatch"
+    );
+
+    for (rank, (got, want)) in actual.hits.iter().zip(expected.hits.iter()).enumerate() {
+        assert_eq!(
+            got.doc_id, want.doc_id,
+            "{label}: doc_id mismatch at rank {rank} (got_score={}, want_score={})",
+            got.score, want.score
+        );
+        assert_eq!(
+            got.external_id, want.external_id,
+            "{label}: external_id mismatch at rank {rank}"
+        );
+        let diff = (got.score - want.score).abs();
+        assert!(
+            diff <= 1e-5,
+            "{label}: score mismatch at rank {rank} (got={}, want={}, diff={diff})",
+            got.score,
+            want.score
+        );
+        if let Some(exp) = &got.explain {
+            assert!(
+                (exp.component_sum() - got.score).abs() <= 1e-4,
+                "{label}: explain sum invariant violated at rank {rank}"
+            );
+        }
+    }
+}
+
+fn make_query(q: &str, facets: &[String]) -> Query {
+    Query {
+        q: q.to_owned(),
+        facets: facets.to_vec(),
+        limit: 20,
+        explain: true,
+        ..Query::default()
+    }
+}
+
+fn build_m2_query_cases() -> Vec<(&'static str, Query)> {
+    let all_facets = vec![
+        "category_id".to_owned(),
+        "brand_id".to_owned(),
+        "color_id".to_owned(),
+    ];
+
+    let mut filter_combo = BTreeMap::new();
+    filter_combo.insert("category_id".to_owned(), FilterPredicate::In(vec![10, 50]));
+    filter_combo.insert(
+        "price_yen".to_owned(),
+        FilterPredicate::Range(NumericRange {
+            gte: Some(1_000.0),
+            lte: Some(5_000.0),
+            ..NumericRange::default()
+        }),
+    );
+
+    let mut browse_filter = BTreeMap::new();
+    browse_filter.insert("brand_id".to_owned(), FilterPredicate::In(vec![1, 2, 7]));
+    browse_filter.insert(
+        "price_yen".to_owned(),
+        FilterPredicate::Range(NumericRange {
+            gt: Some(1_500.0),
+            lt: Some(50_000.0),
+            ..NumericRange::default()
+        }),
+    );
+
+    let mut empty_filter = BTreeMap::new();
+    empty_filter.insert("category_id".to_owned(), FilterPredicate::In(vec![9999]));
+
+    vec![
+        ("prefix_ja_trailing", make_query("陶器 まぐか", &all_facets)),
+        ("prefix_ascii_model", make_query("wh-1000", &all_facets)),
+        ("typo_dist1_swap_ascii", make_query("mabcook", &all_facets)),
+        ("typo_dist1_ja", make_query("まぐかっぶ", &all_facets)),
+        (
+            "typo_dist2_long_model",
+            make_query("wh-1000mx5", &all_facets),
+        ),
+        (
+            "short_2char_exact_only_no_typo",
+            make_query("しす", &all_facets),
+        ),
+        (
+            "wand_multi_term_high_df",
+            make_query("日本製 マグカップ 陶器", &all_facets),
+        ),
+        (
+            "wand_single_term_high_df_no_facets",
+            make_query("マグカップ", &[]),
+        ),
+        (
+            "query_plus_facet_and_price_range",
+            Query {
+                filter: filter_combo,
+                facet_limit: 10,
+                ..make_query("まぐかっぷ 陶器", &all_facets)
+            },
+        ),
+        (
+            "browse_facet_and_exclusive_range",
+            Query {
+                filter: browse_filter,
+                limit: 25,
+                offset: 5,
+                ..make_query("", &all_facets)
+            },
+        ),
+        (
+            "unsatisfiable_facet_filter",
+            Query {
+                filter: empty_filter,
+                limit: 10,
+                ..make_query("マグカップ", &all_facets)
+            },
+        ),
+    ]
+}
+
+#[test]
+fn differential_10k_m2_typo_prefix_facets_and_wand_match_reference_100_percent() {
+    let items: Vec<SyntheticItem> =
+        SyntheticCatalogIter::with_default_seed(CatalogPreset::Small10k).collect();
+
+    let ref_docs: Vec<ReferenceDocument> = items
+        .iter()
+        .map(ReferenceDocument::from_synthetic)
+        .collect();
+    let reference = ReferenceEngine::new(ReferenceSchema::default_ec_catalog(), ref_docs);
+
+    let build_docs: Vec<BuildDocument> = items.iter().map(BuildDocument::from_synthetic).collect();
+    let (bytes, _) = build_to_bytes(&BuildSchema::default_ec_catalog(), &build_docs).unwrap();
+    let index = Index::from_bytes(bytes).unwrap();
+    index.verify_payload().unwrap();
+
+    let cases = build_m2_query_cases();
+    let mut scratch = SearchScratch::new();
+    let m2_opts = ReferenceSearchOptions::m2_speed_typo_facets();
+    let mut total_blocks_skipped = 0_u64;
+
+    for (label, query) in &cases {
+        let (actual, stats) = index.search_with_stats(query, &mut scratch).unwrap();
+        let expected = reference.search_with_options(query, m2_opts).unwrap();
+        assert_full_agreement(label, &actual, &expected);
+        total_blocks_skipped = total_blocks_skipped.saturating_add(stats.blocks_skipped);
+    }
+
+    assert!(
+        total_blocks_skipped > 0,
+        "expected Block-Max WAND to skip at least one 128-doc block across 10K queries"
+    );
+}
