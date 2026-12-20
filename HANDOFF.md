@@ -1,6 +1,6 @@
 # Antigravity / Agent Handoff Guide
 
-This repository has completed **M0 (Specs & Oracle)** and **M1 (Core Index & BM25F)** for **Silt**:
+This repository has completed **M0 (Specs & Oracle)**, **M1 (Core Index & BM25F)**, and **M2 (Speed, Typo & Facets)** for **Silt**:
 - Strict Rust workspace configuration (`Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `deny.toml`, `justfile`, Rust `1.100.1`)
 - Engineering constitution (`AGENTS.md`) and core specifications (`docs/architecture.md`, `docs/format-spec.md`, `docs/query-spec.md`, `docs/milestones.md`)
 - Hardened Dockerfiles (`Dockerfile`, `docker/examples/Dockerfile.distroless`) and CI workflow (`.github/workflows/ci.yml`)
@@ -15,7 +15,12 @@ This repository has completed **M0 (Specs & Oracle)** and **M1 (Core Index & BM2
   - `mmap`-backed `Index` reader, FST vocabulary lookup, reusable `SearchScratch`, BM25F scoring, and untrusted/corrupted file hardening (`crates/silt-engine/src/index.rs`)
   - Parallel `.silt` v1 writer with atomic writes and SQLite / JSONL extractors (`crates/silt-builder/src/writer.rs`, `crates/silt-builder/src/lib.rs`)
   - Full `silt build`, `silt inspect [--verify]`, and `silt query` CLI commands (`crates/silt-cli/src/main.rs`, `crates/silt-cli/tests/cli_e2e.rs`)
-  - 10K BM25F differential tests against `ReferenceEngine`, `proptest` corruption fuzzing, and SQLite/JSONL E2E tests (`crates/silt-builder/tests/differential_m1.rs`)
+- **M2 (Speed, Typo & Facets)**:
+  - Zero-allocation FST `PrefixAutomaton` (`0.85`) and stack-allocated UTF-8 `DamerauLevenshteinAutomaton` (`1–3: 0`, `4–7: 1 / 0.70`, `8+: 2 / 0.50`) (`crates/silt-engine/src/automaton.rs`)
+  - Portable `RoaringFacets` binary codec with lazy `OnceLock` bitmap caching and `and_cardinality` facet counts (`crates/silt-engine/src/facets.rs`)
+  - Block-Max WAND Top-K pruning over 128-doc blocks with `AllowedBitmap` skipping (`crates/silt-engine/src/wand.rs`)
+  - 1M streaming chunked parallel builder + 10K M2 differential tests (`crates/silt-builder/tests/differential_m2.rs`)
+  - 1M release benchmark passing all M2 targets (`build`: `3.80s <= 30s`, size: `0.21x <= 1.5x`, cold open: `0.08–0.16ms < 10ms`, simple+filter+3facets p99: `4.01ms < 10ms`, typo dist 1–2 p99: `3.49ms < 15ms`, query-only peak memory footprint: `7.0MB <= 128MB`)
 
 ## Verify Toolchain & Guardrails
 
@@ -25,16 +30,21 @@ just check
 
 *(Runs `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo nextest run` for workspace + isolated `silt-sqlite`, `cargo deny check`, and `RUSTDOCFLAGS="-D warnings" cargo doc`.)*
 
-## Suggested Next Prompt for Antigravity (M2)
+## Suggested Next Prompt for Antigravity (M3)
 
 > `AGENTS.md` と `docs/` 配下の仕様書 4 本（`architecture.md`, `format-spec.md`, `query-spec.md`, `milestones.md`）をすべて読んでから作業を開始してください。
 >
-> まず現在のワークスペースで `just check` が通ることを確認し、続けて **M2（Speed, Typo & Facets）** を実装してください：
-> - FST 語彙に対する **末尾トークン Prefix 検索**（`decay = 0.85`）および **段階的 Damerau-Levenshtein DFA**（1–3文字: 0 / 4–7文字: 1 `0.70` / 8文字以上: 2 `0.50`）
-> - `RoaringFacets` セクションのエンコード／デコード（ポータブル Roaring Bitmap によるファセットフィルタ・`and_cardinality` 高速ファセット集計）と数値 Fast Field レンジフィルタ（`gte`/`gt`/`lte`/`lt`）
-> - 128-doc ブロックの `max_block_score` を活用した **Block-Max WAND** 枝刈りによる Top-K 候補抽出
-> - `ReferenceEngine` に対する 10K 疑似カタログでの差分テスト（Typo / Prefix / フィルタ / ファセット集計 / WAND 枝刈り有効時でヒット・スコア `1e-5`・ファセット件数 100% 一致）
-> - `silt bench --preset 1m` での 1M ドキュメント計測（ビルド時間・ファイルサイズ・cold open・p99 レイテンシ・RSS）と目標達成確認
+> まず現在のワークスペースで `just check` が通ることを確認し、続けて **M3（Merchandising）** を実装してください：
+> - `IndexMetadata` / `BuildSchema` への **シノニム辞書**（`MatchKind::Synonym`, `decay = 0.60`）・**デフォルトルール**（`boost` / `demote` / `exclude`）・Fast Field ブースト正規化設定（`log1p` / `linear`）の永続化と `silt-engine` での読み込み
+> - Top-K 候補に対する **Re-ranking & Merchandising パイプライン**（`docs/query-spec.md` の適用順を厳守）：
+>   1. Fast Field `boost`（デフォルト `log1p(max(0, v))`、設定時 `linear`）
+>   2. クエリ時ユーザー `affinity`（`"field:value" -> additive boost`）
+>   3. ルールによる `rule_boost` / `rule_penalty` / `exclude`
+>   4. `exclude` 最優先（`pin` およびオーガニック結果を必ず上書き）
+>   5. オーガニック上位ウィンドウに対する `diversity` パス（`field`, `max_per_window`, `window`）
+>   6. `pin` 挿入（宣言順・オーガニックからの重複排除・`pin_ignore_filters` 対応）
+>   7. `explain: true` の完全出力（`text_score + business_boost + affinity_boost + rule_boost - rule_penalty == hit.score` を `1e-4` 以内で保証）
+> - `ReferenceEngine::search()`（フル機能オラクル）に対する 10K 疑似カタログでの全機能差分テスト、および `benchmarks/golden_queries.jsonl` 全クエリの `Index` vs `ReferenceEngine` 100% 一致検証
 >
 > すべての変更で `AGENTS.md` の Rust ガードレール（`unwrap`/`expect`/`panic`/unchecked indexing 禁止、`unsafe` 隔離、Newtype 徹底）を厳守し、完了時に `just check` が警告ゼロで通ることを検証してください。
 >
