@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! Offline `.silt` v1 binary compiler using parallel tokenization and atomic file writes.
+//! Offline `.silt` v1 binary compiler with chunked parallel tokenization, portable Roaring
+//! Bitmap facets, columnar Fast Fields, and atomic file writes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -8,11 +9,13 @@ use std::path::Path;
 
 use fst::MapBuilder;
 use rayon::prelude::*;
+use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use silt_engine::facets::encode_facet_store;
 use silt_engine::format::{
-    EXTERNAL_ID_COLUMN, FastFieldKind, FastFieldMeta, FileFooter, FileHeader, IndexMetadata,
-    SectionKind, TermTableEntry, TextFieldMeta, TocEntry, align_up_8, compute_schema_hash, crc32c,
-    field_length_column_name, quantize_max_score_q16,
+    EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FastFieldMeta, FileFooter, FileHeader,
+    IndexMetadata, SectionKind, TermTableEntry, TextFieldMeta, TocEntry, align_up_8,
+    compute_schema_hash, crc32c, field_length_column_name, quantize_max_score_q16,
 };
 use silt_engine::postings::{PostingInput, encode_posting_list};
 use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
@@ -20,6 +23,9 @@ use silt_engine::text::tokenize_document;
 use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SyntheticItem};
 
 use crate::{BuildError, Result, SchemaConfig};
+
+/// Batch size for chunked parallel tokenization (bounds peak string memory on 1M+ builds).
+const TOKENIZE_BATCH_SIZE: usize = 16_384;
 
 /// Single text field definition used during offline index compilation.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +36,94 @@ pub struct BuildTextField {
     pub name: String,
     /// Relative BM25F field weight.
     pub weight: f64,
+}
+
+/// Single categorical facet field definition backed by Roaring Bitmaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildFacetField {
+    /// Zero-based facet field identifier.
+    pub id: FieldId,
+    /// Schema field name (e.g., `"category_id"`).
+    pub name: String,
+}
+
+/// Single numeric Fast Field definition stored as a dense Little-Endian column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildFastField {
+    /// Schema field name (e.g., `"price_yen"`).
+    pub name: String,
+    /// Scalar binary element type.
+    pub kind: FastFieldKind,
+}
+
+/// Scalar numeric value for a Fast Field column in [`BuildDocument`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FastFieldValue {
+    /// Signed 64-bit integer.
+    I64(i64),
+    /// Unsigned 32-bit integer.
+    U32(u32),
+    /// IEEE-754 32-bit float.
+    F32(f32),
+    /// IEEE-754 64-bit float.
+    F64(f64),
+}
+
+impl FastFieldValue {
+    fn encode_as(self, kind: FastFieldKind, out: &mut Vec<u8>) {
+        match (self, kind) {
+            (Self::I64(v), FastFieldKind::I64) => out.extend_from_slice(&v.to_le_bytes()),
+            (Self::U32(v), FastFieldKind::I64) => {
+                out.extend_from_slice(&i64::from(v).to_le_bytes());
+            }
+            (Self::U32(v), FastFieldKind::U32) => out.extend_from_slice(&v.to_le_bytes()),
+            (Self::I64(v), FastFieldKind::U32) => {
+                let clamped = u32::try_from(v).unwrap_or(0);
+                out.extend_from_slice(&clamped.to_le_bytes());
+            }
+            (Self::F32(v), FastFieldKind::F32) => out.extend_from_slice(&v.to_le_bytes()),
+            (Self::F64(v), FastFieldKind::F64) => out.extend_from_slice(&v.to_le_bytes()),
+            (Self::F32(v), FastFieldKind::F64) => {
+                out.extend_from_slice(&f64::from(v).to_le_bytes());
+            }
+            (Self::I64(v), FastFieldKind::F64) => {
+                out.extend_from_slice(&i64_to_f64(v).to_le_bytes());
+            }
+            (Self::U32(v), FastFieldKind::F64) => {
+                out.extend_from_slice(&f64::from(v).to_le_bytes());
+            }
+            (Self::F64(v), FastFieldKind::F32) => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "explicit schema-configured f32 fast field narrowing"
+                )]
+                let narrow = v as f32;
+                out.extend_from_slice(&narrow.to_le_bytes());
+            }
+            (Self::I64(v), FastFieldKind::F32) => {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "explicit schema-configured f32 fast field conversion from i64"
+                )]
+                let narrow = v as f32;
+                out.extend_from_slice(&narrow.to_le_bytes());
+            }
+            (Self::U32(v), FastFieldKind::F32) => {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "explicit schema-configured f32 fast field conversion from u32"
+                )]
+                let narrow = v as f32;
+                out.extend_from_slice(&narrow.to_le_bytes());
+            }
+            (Self::F32(_) | Self::F64(_), FastFieldKind::I64) => {
+                out.extend_from_slice(&0_i64.to_le_bytes());
+            }
+            (Self::F32(_) | Self::F64(_), FastFieldKind::U32) => {
+                out.extend_from_slice(&0_u32.to_le_bytes());
+            }
+        }
+    }
 }
 
 /// Validated build-time schema for compiling `.silt` v1 snapshots.
@@ -43,14 +137,18 @@ pub struct BuildSchema {
     pub bm25_b: f64,
     /// Ordered text fields (`FieldId(0)..FieldId(n)`).
     pub text_fields: Vec<BuildTextField>,
+    /// Ordered categorical facet fields backed by Roaring Bitmaps.
+    pub facet_fields: Vec<BuildFacetField>,
+    /// Ordered numeric Fast Fields stored as dense columns.
+    pub fast_fields: Vec<BuildFastField>,
 }
 
 impl BuildSchema {
     /// Converts a parsed [`SchemaConfig`] into a validated [`BuildSchema`].
     ///
     /// # Errors
-    /// Returns [`BuildError::InvalidSchema`] if text fields exceed 16, contain duplicates,
-    /// or have non-finite/negative weights.
+    /// Returns [`BuildError::InvalidSchema`] if fields exceed limits, contain duplicates,
+    /// or specify invalid types/weights.
     pub fn from_config(config: &SchemaConfig) -> Result<Self> {
         if config.fields.text.is_empty() || config.fields.text.len() > 16 {
             return Err(BuildError::InvalidSchema(format!(
@@ -60,7 +158,7 @@ impl BuildSchema {
         }
 
         let mut text_fields = Vec::with_capacity(config.fields.text.len());
-        let mut seen_names = HashSet::with_capacity(config.fields.text.len());
+        let mut seen_text = HashSet::with_capacity(config.fields.text.len());
 
         for (idx, tf) in config.fields.text.iter().enumerate() {
             let weight = f64::from(tf.weight);
@@ -70,7 +168,7 @@ impl BuildSchema {
                     tf.name
                 )));
             }
-            if !seen_names.insert(tf.name.as_str()) {
+            if !seen_text.insert(tf.name.as_str()) {
                 return Err(BuildError::InvalidSchema(format!(
                     "duplicate text field `{}`",
                     tf.name
@@ -86,11 +184,47 @@ impl BuildSchema {
             });
         }
 
+        let mut facet_fields = Vec::with_capacity(config.fields.facet.len());
+        let mut seen_facets = HashSet::with_capacity(config.fields.facet.len());
+        for (idx, ff) in config.fields.facet.iter().enumerate() {
+            if !seen_facets.insert(ff.name.as_str()) {
+                return Err(BuildError::InvalidSchema(format!(
+                    "duplicate facet field `{}`",
+                    ff.name
+                )));
+            }
+            let id_u16 = u16::try_from(idx).map_err(|_| {
+                BuildError::InvalidSchema("facet field index exceeds u16".to_owned())
+            })?;
+            facet_fields.push(BuildFacetField {
+                id: FieldId(id_u16),
+                name: ff.name.clone(),
+            });
+        }
+
+        let mut fast_fields = Vec::with_capacity(config.fields.fast.len());
+        let mut seen_fast = HashSet::with_capacity(config.fields.fast.len());
+        for col in &config.fields.fast {
+            if !seen_fast.insert(col.name.as_str()) {
+                return Err(BuildError::InvalidSchema(format!(
+                    "duplicate fast field `{}`",
+                    col.name
+                )));
+            }
+            let kind = parse_fast_field_kind(&col.kind, &col.name)?;
+            fast_fields.push(BuildFastField {
+                name: col.name.clone(),
+                kind,
+            });
+        }
+
         Ok(Self {
             tokenizer_preset: config.tokenizer.preset.clone(),
             bm25_k1: DEFAULT_BM25_K1,
             bm25_b: DEFAULT_BM25_B,
             text_fields,
+            facet_fields,
+            fast_fields,
         })
     }
 
@@ -119,17 +253,57 @@ impl BuildSchema {
                     weight: 1.0,
                 },
             ],
+            facet_fields: vec![
+                BuildFacetField {
+                    id: FieldId(0),
+                    name: "category_id".to_owned(),
+                },
+                BuildFacetField {
+                    id: FieldId(1),
+                    name: "brand_id".to_owned(),
+                },
+                BuildFacetField {
+                    id: FieldId(2),
+                    name: "color_id".to_owned(),
+                },
+                BuildFacetField {
+                    id: FieldId(3),
+                    name: "condition_id".to_owned(),
+                },
+            ],
+            fast_fields: vec![
+                BuildFastField {
+                    name: "price_yen".to_owned(),
+                    kind: FastFieldKind::I64,
+                },
+                BuildFastField {
+                    name: "sales_30d".to_owned(),
+                    kind: FastFieldKind::F32,
+                },
+                BuildFastField {
+                    name: "freshness".to_owned(),
+                    kind: FastFieldKind::F32,
+                },
+                BuildFastField {
+                    name: "rating_x10".to_owned(),
+                    kind: FastFieldKind::U32,
+                },
+            ],
         }
     }
 }
 
 /// Input document fed into the offline `.silt` builder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BuildDocument {
     /// External primary key from the source system.
     pub external_id: i64,
     /// Raw text values aligned positionally with [`BuildSchema::text_fields`].
     pub text_fields: Vec<String>,
+    /// Optional categorical facet values aligned positionally with [`BuildSchema::facet_fields`].
+    pub facet_values: Vec<Option<i64>>,
+    /// Numeric fast field values aligned positionally with [`BuildSchema::fast_fields`].
+    pub fast_values: Vec<FastFieldValue>,
 }
 
 impl BuildDocument {
@@ -143,6 +317,18 @@ impl BuildDocument {
                 item.title.clone(),
                 item.brand_name.clone(),
                 item.description.clone(),
+            ],
+            facet_values: vec![
+                Some(i64::from(item.category_id)),
+                Some(i64::from(item.brand_id)),
+                Some(i64::from(item.color_id)),
+                Some(i64::from(item.condition_id)),
+            ],
+            fast_values: vec![
+                FastFieldValue::I64(item.price_yen),
+                FastFieldValue::F32(item.sales_30d),
+                FastFieldValue::F32(item.freshness),
+                FastFieldValue::U32(item.rating_x10),
             ],
         }
     }
@@ -159,15 +345,108 @@ pub struct BuildStats {
     pub file_bytes: u64,
 }
 
-/// Intermediate per-document tokenized representation produced in parallel.
-struct TokenizedDoc {
-    external_id: i64,
+/// Compact flat-vector inverted posting accumulator for a single vocabulary term.
+#[derive(Default)]
+struct TermPostingsAcc {
+    doc_ids: Vec<DocId>,
+    field_masks: Vec<u16>,
+    field_tfs: Vec<u32>,
+}
+
+/// Per-document tokenized result for one parallel batch (raw strings already dropped).
+struct TokenizedBatchDoc {
     field_lengths: Vec<u32>,
-    /// `term -> (field_mask, per_field_tfs in field order)`
     term_postings: Vec<(String, u16, Vec<u32>)>,
 }
 
-/// Compiles `documents` into an in-memory `.silt` v1 binary image.
+/// Streaming index accumulator holding compact columnar arrays, Roaring bitmaps, and flat postings.
+struct BuildAccumulator {
+    doc_count: u32,
+    external_ids: Vec<i64>,
+    field_lengths: Vec<Vec<u32>>,
+    field_len_totals: Vec<u64>,
+    facet_bitmaps: BTreeMap<FieldId, BTreeMap<i64, RoaringBitmap>>,
+    fast_buffers: Vec<Vec<u8>>,
+    inverted: HashMap<String, TermPostingsAcc>,
+}
+
+impl BuildAccumulator {
+    fn new(schema: &BuildSchema) -> Self {
+        let field_count = schema.text_fields.len();
+        let mut facet_bitmaps = BTreeMap::new();
+        for ff in &schema.facet_fields {
+            facet_bitmaps.insert(ff.id, BTreeMap::new());
+        }
+        let fast_buffers = vec![Vec::new(); schema.fast_fields.len()];
+        Self {
+            doc_count: 0,
+            external_ids: Vec::new(),
+            field_lengths: vec![Vec::new(); field_count],
+            field_len_totals: vec![0_u64; field_count],
+            facet_bitmaps,
+            fast_buffers,
+            inverted: HashMap::new(),
+        }
+    }
+
+    fn ingest_batch(&mut self, schema: &BuildSchema, batch: &[BuildDocument]) -> Result<()> {
+        let field_count = schema.text_fields.len();
+        let tokenized: Vec<TokenizedBatchDoc> = batch
+            .par_iter()
+            .map(|doc| tokenize_doc(doc, field_count))
+            .collect();
+
+        for (doc, tdoc) in batch.iter().zip(tokenized) {
+            let doc_id_u32 = self.doc_count;
+            self.doc_count = self.doc_count.checked_add(1).ok_or_else(|| {
+                BuildError::InvalidSchema("document count exceeds u32::MAX".to_owned())
+            })?;
+            let doc_id = DocId(doc_id_u32);
+
+            self.external_ids.push(doc.external_id);
+
+            for (field_idx, &len) in tdoc.field_lengths.iter().enumerate() {
+                if let Some(col) = self.field_lengths.get_mut(field_idx) {
+                    col.push(len);
+                }
+                if let Some(tot) = self.field_len_totals.get_mut(field_idx) {
+                    *tot = tot.saturating_add(u64::from(len));
+                }
+            }
+
+            for (idx, ff) in schema.facet_fields.iter().enumerate() {
+                if let Some(Some(val)) = doc.facet_values.get(idx).copied()
+                    && let Some(val_map) = self.facet_bitmaps.get_mut(&ff.id)
+                {
+                    let bm = val_map.entry(val).or_default();
+                    let _ = bm.push(doc_id_u32);
+                }
+            }
+
+            for (idx, col_spec) in schema.fast_fields.iter().enumerate() {
+                if let Some(buf) = self.fast_buffers.get_mut(idx) {
+                    let val = doc
+                        .fast_values
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(FastFieldValue::I64(0));
+                    val.encode_as(col_spec.kind, buf);
+                }
+            }
+
+            for (term, mask, tfs) in tdoc.term_postings {
+                let acc = self.inverted.entry(term).or_default();
+                acc.doc_ids.push(doc_id);
+                acc.field_masks.push(mask);
+                acc.field_tfs.extend_from_slice(&tfs);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Compiles a slice of [`BuildDocument`]s into an in-memory `.silt` v1 binary image.
 ///
 /// # Errors
 /// Returns [`BuildError`] if schema/document invariants fail or encoding fails.
@@ -175,77 +454,85 @@ pub fn build_to_bytes(
     schema: &BuildSchema,
     documents: &[BuildDocument],
 ) -> Result<(Vec<u8>, BuildStats)> {
+    build_iter_to_bytes(schema, documents.iter().cloned())
+}
+
+/// Compiles a streaming iterator of [`BuildDocument`]s into an in-memory `.silt` v1 binary image,
+/// tokenizing in bounded parallel batches so 1M+ catalogs stay fast and memory-efficient.
+///
+/// # Errors
+/// Returns [`BuildError`] if schema/document invariants fail or encoding fails.
+pub fn build_iter_to_bytes(
+    schema: &BuildSchema,
+    documents: impl IntoIterator<Item = BuildDocument>,
+) -> Result<(Vec<u8>, BuildStats)> {
     if schema.text_fields.is_empty() || schema.text_fields.len() > 16 {
         return Err(BuildError::InvalidSchema(
             "BuildSchema must define 1..=16 text fields".to_owned(),
         ));
     }
 
-    let doc_count = u32::try_from(documents.len())
-        .map_err(|_| BuildError::InvalidSchema("document count exceeds u32::MAX".to_owned()))?;
-    let field_count = schema.text_fields.len();
+    let mut acc = BuildAccumulator::new(schema);
+    let mut batch = Vec::with_capacity(TOKENIZE_BATCH_SIZE);
 
-    // 1. Parallel tokenization preserving deterministic DocId order.
-    let tokenized: Vec<TokenizedDoc> = documents
-        .par_iter()
-        .map(|doc| tokenize_doc(doc, field_count))
-        .collect();
-
-    // 2. Compute average field lengths and assemble FastFields columnar payload.
-    let mut field_len_totals = vec![0_u64; field_count];
-    for tdoc in &tokenized {
-        for (idx, &len) in tdoc.field_lengths.iter().enumerate() {
-            if let Some(slot) = field_len_totals.get_mut(idx) {
-                *slot = slot.saturating_add(u64::from(len));
-            }
+    for doc in documents {
+        batch.push(doc);
+        if batch.len() >= TOKENIZE_BATCH_SIZE {
+            acc.ingest_batch(schema, &batch)?;
+            batch.clear();
         }
     }
+    if !batch.is_empty() {
+        acc.ingest_batch(schema, &batch)?;
+        batch.clear();
+    }
 
+    let doc_count = acc.doc_count;
     let doc_count_f64 = f64::from(doc_count).max(1.0);
-    let mut text_field_metas = Vec::with_capacity(field_count);
+    let mut text_field_metas = Vec::with_capacity(schema.text_fields.len());
     for (idx, tf) in schema.text_fields.iter().enumerate() {
-        let total = field_len_totals.get(idx).copied().unwrap_or(0);
-        let avg_length = u64_to_f64(total) / doc_count_f64;
+        let total = acc.field_len_totals.get(idx).copied().unwrap_or(0);
         text_field_metas.push(TextFieldMeta {
             id: tf.id,
             name: tf.name.clone(),
             weight: tf.weight,
-            avg_length,
+            avg_length: u64_to_f64(total) / doc_count_f64,
         });
     }
 
-    let (fast_fields_bytes, fast_field_metas) = encode_fast_fields(schema, &tokenized)?;
+    let facet_field_metas: Vec<FacetFieldMeta> = schema
+        .facet_fields
+        .iter()
+        .map(|ff| FacetFieldMeta {
+            id: ff.id,
+            name: ff.name.clone(),
+        })
+        .collect();
 
-    // 3. Build lexicographically ordered inverted lists with exact BM25F scores.
-    let mut inverted: BTreeMap<String, Vec<(DocId, u16, Vec<u32>)>> = BTreeMap::new();
-    for (idx, tdoc) in tokenized.iter().enumerate() {
-        let doc_id = DocId(u32::try_from(idx).unwrap_or(u32::MAX));
-        for (term, mask, tfs) in &tdoc.term_postings {
-            inverted
-                .entry(term.clone())
-                .or_default()
-                .push((doc_id, *mask, tfs.clone()));
-        }
-    }
+    let facets_bytes = encode_facet_store(&acc.facet_bitmaps)?;
+    let (fast_fields_bytes, fast_field_metas) = encode_fast_fields(schema, &acc)?;
 
-    let term_count = u32::try_from(inverted.len())
+    let term_count = u32::try_from(acc.inverted.len())
         .map_err(|_| BuildError::InvalidSchema("vocabulary exceeds u32::MAX".to_owned()))?;
+    let (vocab_bytes, term_table_bytes, postings_bytes) = encode_vocab_and_postings_parallel(
+        schema,
+        &text_field_metas,
+        &acc.field_lengths,
+        acc.inverted,
+        doc_count,
+    )?;
 
-    let (vocab_bytes, term_table_bytes, postings_bytes) =
-        encode_vocab_and_postings(schema, &text_field_metas, &tokenized, inverted, doc_count)?;
-
-    // 4. Encode canonical Metadata JSON + 128-bit schema fingerprint.
     let metadata = IndexMetadata {
         tokenizer_preset: schema.tokenizer_preset.clone(),
         bm25_k1: schema.bm25_k1,
         bm25_b: schema.bm25_b,
         text_fields: text_field_metas,
+        facet_fields: facet_field_metas,
         fast_fields: fast_field_metas,
     };
     let metadata_bytes = serde_json::to_vec(&metadata)?;
     let schema_hash = compute_schema_hash(&metadata_bytes);
 
-    // 5. Assemble final 8-byte aligned binary file image.
     let buf = assemble_file_image(
         doc_count,
         term_count,
@@ -254,6 +541,7 @@ pub fn build_to_bytes(
         &vocab_bytes,
         &term_table_bytes,
         &postings_bytes,
+        &facets_bytes,
         &fast_fields_bytes,
     )?;
 
@@ -277,14 +565,37 @@ pub fn build_to_file(
     documents: &[BuildDocument],
     out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
-    let (bytes, stats) = build_to_bytes(schema, documents)?;
+    build_iter_to_file(schema, documents.iter().cloned(), out_path)
+}
+
+/// Compiles a streaming iterator of [`BuildDocument`]s and writes the `.silt` file atomically.
+///
+/// # Errors
+/// Returns [`BuildError`] if compilation or filesystem I/O fails.
+pub fn build_iter_to_file(
+    schema: &BuildSchema,
+    documents: impl IntoIterator<Item = BuildDocument>,
+    out_path: impl AsRef<Path>,
+) -> Result<BuildStats> {
+    let (bytes, stats) = build_iter_to_bytes(schema, documents)?;
     write_file_atomically(out_path.as_ref(), &bytes)?;
     Ok(stats)
 }
 
-fn tokenize_doc(doc: &BuildDocument, field_count: usize) -> TokenizedDoc {
+fn parse_fast_field_kind(raw: &str, name: &str) -> Result<FastFieldKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "i64" => Ok(FastFieldKind::I64),
+        "u32" => Ok(FastFieldKind::U32),
+        "f32" => Ok(FastFieldKind::F32),
+        "f64" => Ok(FastFieldKind::F64),
+        other => Err(BuildError::InvalidSchema(format!(
+            "unsupported fast field type `{other}` for `{name}` (expected i64, u32, f32, or f64)"
+        ))),
+    }
+}
+
+fn tokenize_doc(doc: &BuildDocument, field_count: usize) -> TokenizedBatchDoc {
     let mut field_lengths = vec![0_u32; field_count];
-    // term -> Vec<(field_idx, tf)>
     let mut per_term: HashMap<String, (u16, Vec<(usize, u32)>)> = HashMap::new();
 
     for (field_idx, raw) in doc.text_fields.iter().take(field_count).enumerate() {
@@ -317,8 +628,7 @@ fn tokenize_doc(doc: &BuildDocument, field_count: usize) -> TokenizedDoc {
         term_postings.push((term, mask, tfs));
     }
 
-    TokenizedDoc {
-        external_id: doc.external_id,
+    TokenizedBatchDoc {
         field_lengths,
         term_postings,
     }
@@ -326,15 +636,20 @@ fn tokenize_doc(doc: &BuildDocument, field_count: usize) -> TokenizedDoc {
 
 fn encode_fast_fields(
     schema: &BuildSchema,
-    tokenized: &[TokenizedDoc],
+    acc: &BuildAccumulator,
 ) -> Result<(Vec<u8>, Vec<FastFieldMeta>)> {
     let mut bytes = Vec::new();
-    let mut metas = Vec::with_capacity(schema.text_fields.len().saturating_add(1));
+    let total_cols = schema
+        .text_fields
+        .len()
+        .saturating_add(schema.fast_fields.len())
+        .saturating_add(1);
+    let mut metas = Vec::with_capacity(total_cols);
 
-    // __external_id (i64)
+    // 1. __external_id (i64)
     let ext_offset = pad_to_8(&mut bytes)?;
-    for tdoc in tokenized {
-        bytes.extend_from_slice(&tdoc.external_id.to_le_bytes());
+    for &ext_id in &acc.external_ids {
+        bytes.extend_from_slice(&ext_id.to_le_bytes());
     }
     let ext_len = u64::try_from(bytes.len())
         .unwrap_or(0)
@@ -346,12 +661,13 @@ fn encode_fast_fields(
         len: ext_len,
     });
 
-    // Per-text-field document token lengths (__dl_<field_id>, u32)
+    // 2. Per-text-field document token lengths (__dl_<field_id>, u32)
     for (field_idx, tf) in schema.text_fields.iter().enumerate() {
         let dl_offset = pad_to_8(&mut bytes)?;
-        for tdoc in tokenized {
-            let len = tdoc.field_lengths.get(field_idx).copied().unwrap_or(0);
-            bytes.extend_from_slice(&len.to_le_bytes());
+        if let Some(col) = acc.field_lengths.get(field_idx) {
+            for &len in col {
+                bytes.extend_from_slice(&len.to_le_bytes());
+            }
         }
         let dl_len = u64::try_from(bytes.len())
             .unwrap_or(0)
@@ -364,71 +680,122 @@ fn encode_fast_fields(
         });
     }
 
+    // 3. Schema-declared numeric Fast Fields
+    for (idx, col_spec) in schema.fast_fields.iter().enumerate() {
+        let col_offset = pad_to_8(&mut bytes)?;
+        if let Some(raw) = acc.fast_buffers.get(idx) {
+            bytes.extend_from_slice(raw);
+        }
+        let col_len = u64::try_from(bytes.len())
+            .unwrap_or(0)
+            .saturating_sub(col_offset.as_u64());
+        metas.push(FastFieldMeta {
+            name: col_spec.name.clone(),
+            kind: col_spec.kind,
+            offset: col_offset,
+            len: col_len,
+        });
+    }
+
     Ok((bytes, metas))
 }
 
-fn encode_vocab_and_postings(
+struct EncodedTermPostings {
+    term: String,
+    df: u32,
+    encoded: Vec<u8>,
+    block_count: u32,
+    max_score_q16: u16,
+}
+
+fn encode_vocab_and_postings_parallel(
     schema: &BuildSchema,
     text_field_metas: &[TextFieldMeta],
-    tokenized: &[TokenizedDoc],
-    inverted: BTreeMap<String, Vec<(DocId, u16, Vec<u32>)>>,
+    field_lengths: &[Vec<u32>],
+    inverted: HashMap<String, TermPostingsAcc>,
     doc_count: u32,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-    let mut fst_builder = MapBuilder::memory();
-    let mut term_table_bytes = Vec::with_capacity(inverted.len().saturating_mul(24));
-    let mut postings_bytes = Vec::new();
+    let mut sorted_terms: Vec<(String, TermPostingsAcc)> = inverted.into_iter().collect();
+    sorted_terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let n = f64::from(doc_count);
     let k1 = schema.bm25_k1;
     let b = schema.bm25_b;
 
-    for (term_idx, (term, raw_postings)) in inverted.into_iter().enumerate() {
+    let encoded_terms: Result<Vec<EncodedTermPostings>> = sorted_terms
+        .into_par_iter()
+        .map(|(term, acc)| {
+            let df = u32::try_from(acc.doc_ids.len())
+                .map_err(|_| BuildError::InvalidSchema("posting df exceeds u32".to_owned()))?;
+            let df_f64 = f64::from(df);
+            let idf = ((n - df_f64 + 0.5) / (df_f64 + 0.5)).ln_1p();
+
+            let mut inputs = Vec::with_capacity(acc.doc_ids.len());
+            let mut tf_cursor = 0_usize;
+            for (&doc_id, &field_mask) in acc.doc_ids.iter().zip(acc.field_masks.iter()) {
+                let tf_count = usize::try_from(field_mask.count_ones()).unwrap_or(0);
+                let tfs_slice = acc
+                    .field_tfs
+                    .get(tf_cursor..tf_cursor.saturating_add(tf_count))
+                    .unwrap_or(&[]);
+                tf_cursor = tf_cursor.saturating_add(tf_count);
+
+                let score = compute_posting_bm25f(
+                    field_lengths,
+                    text_field_metas,
+                    doc_id,
+                    field_mask,
+                    tfs_slice,
+                    idf,
+                    k1,
+                    b,
+                );
+                inputs.push(PostingInput {
+                    doc_id,
+                    field_mask,
+                    field_tfs: tfs_slice.to_vec(),
+                    score,
+                });
+            }
+
+            let (encoded, block_count, max_score) = encode_posting_list(&inputs)?;
+            Ok(EncodedTermPostings {
+                term,
+                df,
+                encoded,
+                block_count,
+                max_score_q16: quantize_max_score_q16(max_score),
+            })
+        })
+        .collect();
+    let encoded_terms = encoded_terms?;
+
+    let mut fst_builder = MapBuilder::memory();
+    let mut term_table_bytes = Vec::with_capacity(encoded_terms.len().saturating_mul(24));
+    let total_posting_bytes: usize = encoded_terms.iter().map(|t| t.encoded.len()).sum();
+    let mut postings_bytes = Vec::with_capacity(total_posting_bytes);
+
+    for (term_idx, item) in encoded_terms.into_iter().enumerate() {
         let term_id_u64 = u64::try_from(term_idx)
             .map_err(|_| BuildError::InvalidSchema("TermId exceeds u64".to_owned()))?;
-        fst_builder.insert(term.as_bytes(), term_id_u64)?;
-
-        let df = u32::try_from(raw_postings.len())
-            .map_err(|_| BuildError::InvalidSchema("posting df exceeds u32".to_owned()))?;
-        let df_f64 = f64::from(df);
-        let idf = ((n - df_f64 + 0.5) / (df_f64 + 0.5)).ln_1p();
-
-        let mut inputs = Vec::with_capacity(raw_postings.len());
-        for (doc_id, field_mask, field_tfs) in raw_postings {
-            let score = compute_posting_bm25f(
-                tokenized,
-                text_field_metas,
-                doc_id,
-                field_mask,
-                &field_tfs,
-                idf,
-                k1,
-                b,
-            );
-            inputs.push(PostingInput {
-                doc_id,
-                field_mask,
-                field_tfs,
-                score,
-            });
-        }
+        fst_builder.insert(item.term.as_bytes(), term_id_u64)?;
 
         let posting_offset =
             ByteOffset(u64::try_from(postings_bytes.len()).map_err(|_| {
                 BuildError::InvalidSchema("postings section exceeds u64".to_owned())
             })?);
-        let (encoded, block_count, max_score) = encode_posting_list(&inputs)?;
-        let posting_len = u32::try_from(encoded.len()).map_err(|_| {
+        let posting_len = u32::try_from(item.encoded.len()).map_err(|_| {
             BuildError::InvalidSchema("single term posting list exceeds u32".to_owned())
         })?;
-        postings_bytes.extend_from_slice(&encoded);
+        postings_bytes.extend_from_slice(&item.encoded);
 
         let entry = TermTableEntry {
-            df,
+            df: item.df,
             posting_len,
             posting_offset,
-            max_score_q16: quantize_max_score_q16(max_score),
+            max_score_q16: item.max_score_q16,
             reserved: 0,
-            block_count,
+            block_count: item.block_count,
         };
         term_table_bytes.extend_from_slice(&entry.encode());
     }
@@ -442,7 +809,7 @@ fn encode_vocab_and_postings(
     reason = "exact BM25F scoring requires corpus stats and field descriptors for max_block_score calculation"
 )]
 fn compute_posting_bm25f(
-    tokenized: &[TokenizedDoc],
+    field_lengths: &[Vec<u32>],
     text_field_metas: &[TextFieldMeta],
     doc_id: DocId,
     field_mask: u16,
@@ -451,10 +818,6 @@ fn compute_posting_bm25f(
     k1: f64,
     b: f64,
 ) -> f64 {
-    let Some(tdoc) = tokenized.get(doc_id.as_usize()) else {
-        return 0.0;
-    };
-
     let mut weighted_tf = 0.0_f64;
     let mut remaining = field_mask;
     let mut tf_idx = 0_usize;
@@ -468,8 +831,12 @@ fn compute_posting_bm25f(
         if let Some(meta) = text_field_metas.get(bit)
             && meta.avg_length > 0.0
         {
-            let dl = f64::from(tdoc.field_lengths.get(bit).copied().unwrap_or(0));
-            let norm = b.mul_add(dl / meta.avg_length, 1.0 - b);
+            let dl_u32 = field_lengths
+                .get(bit)
+                .and_then(|col| col.get(doc_id.as_usize()))
+                .copied()
+                .unwrap_or(0);
+            let norm = b.mul_add(f64::from(dl_u32) / meta.avg_length, 1.0 - b);
             if norm > 0.0 {
                 weighted_tf += meta.weight * f64::from(tf) / norm;
             }
@@ -494,6 +861,7 @@ fn assemble_file_image(
     vocab_bytes: &[u8],
     term_table_bytes: &[u8],
     postings_bytes: &[u8],
+    facets_bytes: &[u8],
     fast_fields_bytes: &[u8],
 ) -> Result<Vec<u8>> {
     let mut buf = vec![0_u8; HEADER_SIZE];
@@ -503,7 +871,7 @@ fn assemble_file_image(
     append_section(&mut buf, &mut toc, SectionKind::Vocabulary, vocab_bytes)?;
     append_section(&mut buf, &mut toc, SectionKind::TermTable, term_table_bytes)?;
     append_section(&mut buf, &mut toc, SectionKind::Postings, postings_bytes)?;
-    append_section(&mut buf, &mut toc, SectionKind::RoaringFacets, &[])?;
+    append_section(&mut buf, &mut toc, SectionKind::RoaringFacets, facets_bytes)?;
     append_section(
         &mut buf,
         &mut toc,
@@ -595,6 +963,20 @@ fn u64_to_f64(value: u64) -> f64 {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "average field length denominator tolerates f64 rounding above 2^32"
+            )]
+            let v = value as f64;
+            v
+        },
+        f64::from,
+    )
+}
+
+fn i64_to_f64(value: i64) -> f64 {
+    i32::try_from(value).map_or_else(
+        |_| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "i64 values beyond i32 range are converted to f64 when stored in f64 fast field"
             )]
             let v = value as f64;
             v

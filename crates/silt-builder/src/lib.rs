@@ -7,12 +7,14 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use silt_engine::FastFieldKind;
 use thiserror::Error;
 
 pub mod writer;
 
 pub use writer::{
-    BuildDocument, BuildSchema, BuildStats, BuildTextField, build_to_bytes, build_to_file,
+    BuildDocument, BuildFacetField, BuildFastField, BuildSchema, BuildStats, BuildTextField,
+    FastFieldValue, build_iter_to_bytes, build_iter_to_file, build_to_bytes, build_to_file,
 };
 
 /// Convenience result alias for `silt-builder`.
@@ -105,7 +107,7 @@ pub struct TextFieldConfig {
 pub struct TypedFieldConfig {
     /// Column name.
     pub name: String,
-    /// Field scalar type (`"u32"`, `"i64"`, `"f32"`).
+    /// Field scalar type (`"u32"`, `"i64"`, `"f32"`, `"f64"`).
     #[serde(rename = "type")]
     pub kind: String,
 }
@@ -179,6 +181,28 @@ pub fn build_from_sqlite(
         text_col_indices.push(idx);
     }
 
+    let mut facet_col_indices = Vec::with_capacity(schema.facet_fields.len());
+    for ff in &schema.facet_fields {
+        let idx = stmt.column_index(&ff.name).map_err(|_| {
+            BuildError::InvalidSchema(format!(
+                "facet field column `{}` not found in source.query result",
+                ff.name
+            ))
+        })?;
+        facet_col_indices.push(idx);
+    }
+
+    let mut fast_col_indices = Vec::with_capacity(schema.fast_fields.len());
+    for col in &schema.fast_fields {
+        let idx = stmt.column_index(&col.name).map_err(|_| {
+            BuildError::InvalidSchema(format!(
+                "fast field column `{}` not found in source.query result",
+                col.name
+            ))
+        })?;
+        fast_col_indices.push((idx, col.kind));
+    }
+
     let mut rows = stmt.query([])?;
     let mut docs = Vec::new();
 
@@ -189,9 +213,32 @@ pub fn build_from_sqlite(
             let val: Option<String> = row.get(col_idx)?;
             text_fields.push(val.unwrap_or_default());
         }
+        let mut facet_values = Vec::with_capacity(facet_col_indices.len());
+        for &col_idx in &facet_col_indices {
+            let val: Option<i64> = row.get(col_idx)?;
+            facet_values.push(val);
+        }
+        let mut fast_values = Vec::with_capacity(fast_col_indices.len());
+        for &(col_idx, kind) in &fast_col_indices {
+            let val = match kind {
+                FastFieldKind::I64 => {
+                    FastFieldValue::I64(row.get::<_, Option<i64>>(col_idx)?.unwrap_or(0))
+                }
+                FastFieldKind::U32 => {
+                    let raw = row.get::<_, Option<i64>>(col_idx)?.unwrap_or(0);
+                    FastFieldValue::U32(u32::try_from(raw).unwrap_or(0))
+                }
+                FastFieldKind::F32 | FastFieldKind::F64 => {
+                    FastFieldValue::F64(row.get::<_, Option<f64>>(col_idx)?.unwrap_or(0.0))
+                }
+            };
+            fast_values.push(val);
+        }
         docs.push(BuildDocument {
             external_id,
             text_fields,
+            facet_values,
+            fast_values,
         });
     }
 
@@ -245,9 +292,36 @@ pub fn build_from_jsonl(
                 .to_owned();
             text_fields.push(text);
         }
+
+        let mut facet_values = Vec::with_capacity(schema.facet_fields.len());
+        for ff in &schema.facet_fields {
+            let val = obj.get(&ff.name).and_then(serde_json::Value::as_i64);
+            facet_values.push(val);
+        }
+
+        let mut fast_values = Vec::with_capacity(schema.fast_fields.len());
+        for col in &schema.fast_fields {
+            let raw = obj.get(&col.name);
+            let val = match col.kind {
+                FastFieldKind::I64 => {
+                    FastFieldValue::I64(raw.and_then(serde_json::Value::as_i64).unwrap_or(0))
+                }
+                FastFieldKind::U32 => {
+                    let n = raw.and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    FastFieldValue::U32(u32::try_from(n).unwrap_or(u32::MAX))
+                }
+                FastFieldKind::F32 | FastFieldKind::F64 => {
+                    FastFieldValue::F64(raw.and_then(serde_json::Value::as_f64).unwrap_or(0.0))
+                }
+            };
+            fast_values.push(val);
+        }
+
         docs.push(BuildDocument {
             external_id,
             text_fields,
+            facet_values,
+            fast_values,
         });
     }
 
