@@ -324,6 +324,53 @@ pub fn decode_block(
     Ok(())
 }
 
+/// Decodes only the [`DocId`] stream from a compressed posting block (skipping `field_masks` and
+/// `field_tfs`), appending decoded `u32` doc IDs into `out_doc_ids`.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] on truncation, corrupt bit widths, overflow, or
+/// mismatch against `header.last_doc_id`.
+pub fn decode_block_doc_ids(
+    header: BlockHeader,
+    payload: &[u8],
+    prev_last_doc_id: Option<DocId>,
+    raw_scratch: &mut Vec<u32>,
+    out_doc_ids: &mut Vec<u32>,
+) -> Result<()> {
+    let expected_len = usize::try_from(header.byte_len)
+        .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
+    if payload.len() != expected_len {
+        return Err(SiltError::InvalidFormat(format!(
+            "block payload length mismatch: got {}, expected {expected_len}",
+            payload.len()
+        )));
+    }
+
+    let count = usize::from(header.doc_count);
+    let _consumed = unpack_u32_stream(payload, count, raw_scratch)?;
+
+    out_doc_ids.reserve(count);
+    let mut prev = prev_last_doc_id.map(DocId::as_u32);
+    for &delta in raw_scratch.iter() {
+        let doc_id = match prev {
+            None => delta,
+            Some(p) => p
+                .checked_add(1)
+                .and_then(|v| v.checked_add(delta))
+                .ok_or_else(|| SiltError::InvalidFormat("doc_id delta overflow".to_owned()))?,
+        };
+        prev = Some(doc_id);
+        out_doc_ids.push(doc_id);
+    }
+
+    if prev != Some(header.last_doc_id.as_u32()) {
+        return Err(SiltError::InvalidFormat(
+            "decoded block last_doc_id does not match block header".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Bitpacks `values` into `out`, prefixed by a 1-byte `bit_width` (`0..=32`).
 fn pack_u32_stream(values: &[u32], out: &mut Vec<u8>) {
     let max_val = values.iter().copied().max().unwrap_or(0);

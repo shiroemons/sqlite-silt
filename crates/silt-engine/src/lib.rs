@@ -4,6 +4,7 @@
 
 pub mod automaton;
 pub mod error;
+pub mod facets;
 pub mod format;
 pub mod index;
 pub mod mmap;
@@ -16,8 +17,8 @@ pub mod types;
 
 pub use error::{Result, SiltError};
 pub use format::{
-    FastFieldKind, FastFieldMeta, FileFooter, FileHeader, IndexMetadata, SectionKind,
-    TermTableEntry, TextFieldMeta, TocEntry,
+    FacetFieldMeta, FastFieldKind, FastFieldMeta, FileFooter, FileHeader, IndexMetadata,
+    SectionKind, TermTableEntry, TextFieldMeta, TocEntry,
 };
 pub use index::{Index, IndexInfo, SearchScratch};
 pub use query::{

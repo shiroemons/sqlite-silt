@@ -525,6 +525,15 @@ pub struct FastFieldMeta {
     pub len: u64,
 }
 
+/// Metadata for a single categorical facet field stored in [`SectionKind::RoaringFacets`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FacetFieldMeta {
+    /// Strong facet field identifier (`0..num_facet_fields`).
+    pub id: FieldId,
+    /// Schema field name (e.g., `"category_id"`).
+    pub name: String,
+}
+
 /// Canonical JSON metadata persisted in [`SectionKind::Metadata`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexMetadata {
@@ -536,6 +545,9 @@ pub struct IndexMetadata {
     pub bm25_b: f64,
     /// Indexed text fields in ascending [`FieldId`] order.
     pub text_fields: Vec<TextFieldMeta>,
+    /// Categorical facet fields backed by portable Roaring Bitmaps.
+    #[serde(default)]
+    pub facet_fields: Vec<FacetFieldMeta>,
     /// Columnar Fast Fields inside [`SectionKind::FastFields`].
     pub fast_fields: Vec<FastFieldMeta>,
 }
