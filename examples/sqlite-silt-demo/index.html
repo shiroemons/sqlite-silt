@@ -681,8 +681,8 @@
             <button type="button" class="chip" data-is-query="ふじさん">ふじさん（同義語・かな）</button>
             <button type="button" class="chip" data-is-query="shibyua">shibyua（タイポ許容）</button>
             <button type="button" class="chip" data-is-query="清水寺">清水寺</button>
-            <button type="button" class="chip" data-is-query="空港">空港（17件）</button>
-            <button type="button" class="chip" data-is-query="温泉">温泉（70件）</button>
+            <button type="button" class="chip" data-is-query="空港">空港</button>
+            <button type="button" class="chip" data-is-query="温泉">温泉</button>
             <button type="button" class="chip" data-is-query="北海道">北海道</button>
           </div>
         </div>
@@ -977,15 +977,44 @@
             }),
           ];
 
+          // Standard Japanese geographic order: 8 regions (north to south) & JIS X 0401 prefectures
+          const JP_REGION_ORDER = new Map(
+            ["北海道", "東北", "関東", "中部", "近畿", "中国", "四国", "九州・沖縄", "その他"].map(
+              (name, idx) => [name, idx],
+            ),
+          );
+          const JP_PREFECTURE_ORDER = new Map(
+            [
+              "北海道", "青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県",
+              "茨城県", "栃木県", "群馬県", "埼玉県", "千葉県", "東京都", "神奈川県",
+              "新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県", "岐阜県", "静岡県", "愛知県",
+              "三重県", "滋賀県", "京都府", "大阪府", "兵庫県", "奈良県", "和歌山県",
+              "鳥取県", "島根県", "岡山県", "広島県", "山口県",
+              "徳島県", "香川県", "愛媛県", "高知県",
+              "福岡県", "佐賀県", "長崎県", "熊本県", "大分県", "宮崎県", "鹿児島県", "沖縄県",
+              "その他",
+            ].map((name, idx) => [name, idx]),
+          );
+          const sortJapaneseGeoOrCount = (a, b) => {
+            const ra = JP_REGION_ORDER.get(a.name);
+            const rb = JP_REGION_ORDER.get(b.name);
+            if (ra !== undefined && rb !== undefined) return ra - rb;
+            const pa = JP_PREFECTURE_ORDER.get(a.name);
+            const pb = JP_PREFECTURE_ORDER.get(b.name);
+            if (pa !== undefined && pb !== undefined) return pa - pb;
+            return (b.count ?? 0) - (a.count ?? 0) || a.name.localeCompare(b.name, "ja");
+          };
+
           if (areaHier) {
             widgets.push(
               window.instantsearch.widgets.hierarchicalMenu({
                 container: "#is-hier-area",
                 attributes: areaHier.attributes,
                 separator: areaHier.separator,
-                limit: 8,
+                limit: 10,
                 showMore: true,
                 showMoreLimit: 50,
+                sortBy: sortJapaneseGeoOrCount,
               }),
               window.instantsearch.widgets.breadcrumb({
                 container: "#is-breadcrumb",
@@ -1006,11 +1035,13 @@
               searchablePlaceholder: "都道府県を絞り込み...",
               limit: 8,
               showMore: true,
+              sortBy: ["isRefined", "count:desc", "name:asc"],
             }),
             window.instantsearch.widgets.refinementList({
               container: "#is-facet-cat",
               attribute: "category",
               limit: 10,
+              sortBy: ["isRefined", "count:desc", "name:asc"],
             }),
             window.instantsearch.widgets.rangeInput({
               container: "#is-range-elev",

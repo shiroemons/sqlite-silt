@@ -217,7 +217,7 @@
         background: var(--chip-bg); border: 1px solid var(--border); color: var(--text);
       }
       .card-desc { font-size: 0.88rem; color: var(--muted); margin: 4px 0 0; }
-      .field-row { font-size: 0.86rem; margin: 3px 0; }
+      .field-row { font-size: 0.86rem; margin: 3px 0; overflow-wrap: anywhere; }
       .field-key { color: var(--muted); font-weight: 600; margin-right: 6px; }
       .card-foot {
         margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -260,8 +260,8 @@
 
       <div class="layout">
         <aside class="sidebar-stack">
-          <div id="ranges-panel" class="panel" hidden></div>
           <div id="facets-panel" class="panel"></div>
+          <div id="ranges-panel" class="panel" hidden></div>
         </aside>
         <main>
           <div id="active-filters" class="active-filters"></div>
@@ -302,15 +302,64 @@
       };
 
       const FIELD_LABELS = {
+        area: "Area",
+        address: "Address",
+        region: "Region",
+        prefecture: "Prefecture",
+        city: "City",
         category: "Category",
+        feature_code: "Feature Code",
         brand: "Brand",
         color: "Color",
         condition: "Condition",
         price_yen: "Price",
+        population: "Population",
+        elevation_m: "Elevation (m)",
         sales_30d: "30d Sales",
         freshness: "Freshness",
         rating_x10: "Rating",
       };
+
+      const JP_REGION_ORDER = new Map(
+        ["北海道", "東北", "関東", "中部", "近畿", "中国", "四国", "九州・沖縄", "その他"].map(
+          (name, idx) => [name, idx],
+        ),
+      );
+
+      const JP_PREFECTURE_ORDER = new Map(
+        [
+          "北海道", "青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県",
+          "茨城県", "栃木県", "群馬県", "埼玉県", "千葉県", "東京都", "神奈川県",
+          "新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県", "岐阜県", "静岡県", "愛知県",
+          "三重県", "滋賀県", "京都府", "大阪府", "兵庫県", "奈良県", "和歌山県",
+          "鳥取県", "島根県", "岡山県", "広島県", "山口県",
+          "徳島県", "香川県", "愛媛県", "高知県",
+          "福岡県", "佐賀県", "長崎県", "熊本県", "大分県", "宮崎県", "鹿児島県", "沖縄県",
+          "その他",
+        ].map((name, idx) => [name, idx]),
+      );
+
+      function sortFacetBucketsStandard(buckets, getLabel) {
+        if (!Array.isArray(buckets) || buckets.length <= 1) return buckets;
+        const labels = buckets.map((b) => getLabel(b));
+        const isRegions = labels.every((l) => JP_REGION_ORDER.has(l));
+        const isPrefectures = !isRegions && labels.every((l) => JP_PREFECTURE_ORDER.has(l));
+        if (isRegions) {
+          return [...buckets].sort(
+            (a, b) =>
+              (JP_REGION_ORDER.get(getLabel(a)) ?? 999) -
+              (JP_REGION_ORDER.get(getLabel(b)) ?? 999),
+          );
+        }
+        if (isPrefectures) {
+          return [...buckets].sort(
+            (a, b) =>
+              (JP_PREFECTURE_ORDER.get(getLabel(a)) ?? 999) -
+              (JP_PREFECTURE_ORDER.get(getLabel(b)) ?? 999),
+          );
+        }
+        return buckets;
+      }
 
       const COLOR_SWATCHES = {
         "ブラック": "#18181b",
@@ -352,7 +401,15 @@
         khaki: "#8c8256",
       };
 
-      const BADGE_FIELDS = new Set(["brand_name", "category", "color", "condition"]);
+      const BADGE_FIELDS = new Set([
+        "region",
+        "prefecture",
+        "brand_name",
+        "category",
+        "feature_code",
+        "color",
+        "condition",
+      ]);
 
       function formatFieldLabel(name) {
         if (FIELD_LABELS[name]) return FIELD_LABELS[name];
@@ -678,9 +735,14 @@
       function renderHierarchicalLevel(container, def, levelBuckets, level, parentPrefix) {
         const sep = def.separator || " > ";
         const rawBuckets = levelBuckets[level] || [];
-        const buckets = parentPrefix
+        const filteredBuckets = parentPrefix
           ? rawBuckets.filter((b) => String(b.label ?? "").startsWith(parentPrefix + sep))
           : rawBuckets;
+        const buckets = sortFacetBucketsStandard(filteredBuckets, (b) => {
+          const full = b.label != null ? String(b.label) : String(b.value);
+          const parts = full.split(sep);
+          return parts[parts.length - 1] || full;
+        });
 
         const sel = state.selectedHierarchical[def.name] || null;
         const selectedParts = sel ? sel.path.split(sep) : [];
@@ -760,7 +822,9 @@
         }
 
         for (const field of flatFacetFields) {
-          const buckets = facets[field] || [];
+          const buckets = sortFacetBucketsStandard(facets[field] || [], (b) =>
+            b.label != null ? String(b.label) : String(b.value),
+          );
           const group = document.createElement("div");
           group.className = "facet-group";
           group.innerHTML = `<div class="facet-title">${esc(formatFieldLabel(field))}</div>`;
@@ -902,14 +966,39 @@
           .map((hit, idx) => {
             const fields = hit.fields || {};
             const hl = hit.highlights || {};
-            const titleRaw = hl.title ?? fields.title ?? `doc #${hit.external_id}`;
+            const titleKey =
+              fields.title != null
+                ? "title"
+                : fields.name_ja != null
+                  ? "name_ja"
+                  : fields.name != null
+                    ? "name"
+                    : null;
+            const titleRaw = titleKey
+              ? (hl[titleKey] ?? fields[titleKey])
+              : `doc #${hit.external_id}`;
+            const subKey =
+              titleKey === "name_ja" && fields.name != null && fields.name !== fields.name_ja
+                ? "name"
+                : null;
+            const subHtml = subKey
+              ? `<p class="card-desc">${renderHighlightSafe(hl[subKey] ?? fields[subKey])}</p>`
+              : "";
             const priceHtml =
               typeof fields.price_yen === "number"
                 ? `<span class="card-price">¥${fields.price_yen.toLocaleString()}</span>`
                 : "";
 
             const badges = [];
-            for (const key of ["brand_name", "category", "color", "condition"]) {
+            for (const key of [
+              "region",
+              "prefecture",
+              "brand_name",
+              "category",
+              "feature_code",
+              "color",
+              "condition",
+            ]) {
               if (fields[key] != null) {
                 const text = hl[key] != null ? renderHighlightSafe(hl[key]) : esc(fields[key]);
                 const dot = swatchHtml(resolveColorSwatch(key, fields[key]));
@@ -921,10 +1010,37 @@
             const descRaw = hl.description ?? fields.description;
             const descHtml = descRaw != null ? `<p class="card-desc">${renderHighlightSafe(descRaw)}</p>` : "";
 
-            const extraRows = Object.entries(fields)
-              .filter(([k]) => k !== "title" && k !== "price_yen" && k !== "description" && !BADGE_FIELDS.has(k))
+            const extraEntries = Object.entries(fields).filter(
+              ([k]) =>
+                k !== titleKey &&
+                k !== subKey &&
+                k !== "price_yen" &&
+                k !== "description" &&
+                !BADGE_FIELDS.has(k),
+            );
+            extraEntries.sort(([a], [b]) => {
+              const rank = (k) =>
+                k === "population"
+                  ? 1
+                  : k === "elevation_m"
+                    ? 2
+                    : k === "latitude"
+                      ? 3
+                      : k === "longitude"
+                        ? 4
+                        : k === "alternatenames"
+                          ? 99
+                          : 50;
+              return rank(a) - rank(b) || a.localeCompare(b);
+            });
+
+            const extraRows = extraEntries
               .map(([k, v]) => {
-                const rendered = hl[k] != null ? renderHighlightSafe(hl[k]) : esc(v);
+                let rawVal = hl[k] != null ? hl[k] : String(v);
+                if (k === "alternatenames" && !rawVal.includes("<mark>") && rawVal.length > 120) {
+                  rawVal = `${rawVal.slice(0, 120)}…`;
+                }
+                const rendered = hl[k] != null ? renderHighlightSafe(rawVal) : esc(rawVal);
                 return `<div class="field-row"><span class="field-key">${esc(formatFieldLabel(k))}:</span>${rendered}</div>`;
               })
               .join("");
@@ -939,6 +1055,7 @@
                   <h3 class="card-title">#${idx + 1} ${renderHighlightSafe(titleRaw)}</h3>
                   ${priceHtml}
                 </div>
+                ${subHtml}
                 ${badgesHtml}
                 ${descHtml}
                 ${extraRows}
