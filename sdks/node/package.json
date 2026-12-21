@@ -1,0 +1,39 @@
+{
+  "name": "@shiroemons/silt",
+  "version": "0.1.0",
+  "description": "Thin TypeScript/Node.js SQLite adapter SDK for the Silt read-only mmap search engine",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/silt.test.mjs"
+  },
+  "keywords": [
+    "silt",
+    "sqlite",
+    "search",
+    "full-text-search",
+    "japanese",
+    "facets",
+    "merchandising"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shiroemons/silt.git",
+    "directory": "sdks/node"
+  }
+}
