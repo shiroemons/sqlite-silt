@@ -14,6 +14,7 @@ use crate::geo::{
     AroundPrecision, AroundRadius, GeoPoint, compute_minimum_around_radius_cutoff,
     haversine_distance_u64,
 };
+use crate::language::{apply_stop_word_removal, expand_plural_and_variant_forms};
 pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, RuleAction};
 use crate::merchandising::{
     EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options, parse_affinity_entries,
@@ -976,6 +977,7 @@ impl ReferenceEngine {
         let min_2 = query
             .min_word_size_for_2_typos
             .unwrap_or(DEFAULT_MIN_WORD_SIZE_2_TYPOS);
+        let plural_langs = query.ignore_plurals.resolve(&query.query_languages);
 
         query_tokens
             .iter()
@@ -1001,6 +1003,11 @@ impl ReferenceEngine {
                 let max_dist = typo_cap.map_or(base_typo, |cap| base_typo.min(cap));
                 let enable_syns =
                     !token_spec.exact_only && options.enable_synonyms && query.enable_synonyms;
+                let extra_variants = if !token_spec.exact_only && plural_langs.any() {
+                    expand_plural_and_variant_forms(token, plural_langs)
+                } else {
+                    Vec::new()
+                };
                 let required = !force_all_optional
                     && (token_spec.from_phrase || !optional_set.contains(token.as_str()));
                 let candidates = self.expand_query_token(
@@ -1008,6 +1015,7 @@ impl ReferenceEngine {
                     allow_prefix,
                     max_dist,
                     enable_syns,
+                    &extra_variants,
                     allowed_field_mask,
                     disable_typo_field_mask,
                 );
@@ -1020,16 +1028,27 @@ impl ReferenceEngine {
             .collect()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reference token expansion mirrors automaton expansion with exact language variants and field masks"
+    )]
     fn expand_query_token(
         &self,
         token: &str,
         allow_prefix: bool,
         max_dist: usize,
         enable_synonyms: bool,
+        extra_exact_variants: &[String],
         allowed_field_mask: u16,
         disable_typo_field_mask: u16,
     ) -> Vec<ExpandedTerm> {
         let mut best_by_term: BTreeMap<String, MatchKind> = BTreeMap::new();
+
+        for variant in extra_exact_variants {
+            if self.doc_freqs.contains_key(variant) {
+                update_best_match(&mut best_by_term, variant, MatchKind::Exact);
+            }
+        }
 
         for vocab_term in self.doc_freqs.keys() {
             let candidate_kind = if vocab_term == token {
@@ -1433,22 +1452,32 @@ fn apply_reference_relevancy_strictness(
 }
 
 fn parse_reference_query_tokens(query: &Query) -> ParsedAdvancedQuery {
-    if query.advanced_syntax {
-        return parse_advanced_query(&query.q);
+    let mut parsed = if query.advanced_syntax {
+        parse_advanced_query(&query.q)
+    } else {
+        ParsedAdvancedQuery {
+            positive_tokens: tokenize_query(&query.q)
+                .into_iter()
+                .map(|text| QueryTokenSpec {
+                    text,
+                    exact_only: false,
+                    from_phrase: false,
+                })
+                .collect(),
+            phrases: Vec::new(),
+            excluded_tokens: Vec::new(),
+            excluded_phrases: Vec::new(),
+        }
+    };
+    let stop_langs = query.remove_stop_words.resolve(&query.query_languages);
+    if stop_langs.any() {
+        parsed.positive_tokens = apply_stop_word_removal(
+            &parsed.positive_tokens,
+            !parsed.phrases.is_empty(),
+            stop_langs,
+        );
     }
-    ParsedAdvancedQuery {
-        positive_tokens: tokenize_query(&query.q)
-            .into_iter()
-            .map(|text| QueryTokenSpec {
-                text,
-                exact_only: false,
-                from_phrase: false,
-            })
-            .collect(),
-        phrases: Vec::new(),
-        excluded_tokens: Vec::new(),
-        excluded_phrases: Vec::new(),
-    }
+    parsed
 }
 
 fn doc_matches_query_exclusions(

@@ -12,6 +12,7 @@ pub mod format;
 pub mod geo;
 pub mod highlight;
 pub mod index;
+pub mod language;
 pub mod merchandising;
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 pub mod mmap;
@@ -54,6 +55,10 @@ pub use highlight::{
     SnippetNode, escape_html, highlight_text, highlight_text_escaped, parse_snippet_attribute_spec,
 };
 pub use index::{Index, IndexInfo, SearchScratch};
+pub use language::{
+    ActiveLanguages, LanguageOption, apply_stop_word_removal, expand_plural_and_variant_forms,
+    is_stop_word, parse_language_option_str,
+};
 pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
 pub use positions::PositionEntryInput;
 pub use query::{

@@ -15,7 +15,7 @@ use fst::Map;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use crate::automaton::{ExpandedVocabMatch, TokenExpandOptions, expand_fst_token_with_options};
+use crate::automaton::{ExpandedVocabMatch, TokenExpandOptions, expand_fst_token_with_variants};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
 use crate::facets::FacetStore;
@@ -34,6 +34,7 @@ use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
     HighlightNode, HighlightPlan, SnippetNode, parse_snippet_attribute_spec,
 };
+use crate::language::{apply_stop_word_removal, expand_plural_and_variant_forms};
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options,
     parse_affinity_entries,
@@ -1713,6 +1714,7 @@ impl Index {
         let min_2 = query
             .min_word_size_for_2_typos
             .unwrap_or(DEFAULT_MIN_WORD_SIZE_2_TYPOS);
+        let plural_langs = query.ignore_plurals.resolve(&query.query_languages);
 
         let mut expanded_groups = Vec::with_capacity(query_tokens.len());
         let mut per_group_required = Vec::with_capacity(query_tokens.len());
@@ -1744,8 +1746,13 @@ impl Index {
             };
             let max_typo_dist = typo_cap.map_or(base_typo, |cap| base_typo.min(cap));
             let enable_synonyms = query.enable_synonyms && !token_spec.exact_only;
+            let extra_variants = if !token_spec.exact_only && plural_langs.any() {
+                expand_plural_and_variant_forms(token, plural_langs)
+            } else {
+                Vec::new()
+            };
 
-            let matches = expand_fst_token_with_options(
+            let matches = expand_fst_token_with_variants(
                 &fst_map,
                 token,
                 TokenExpandOptions {
@@ -1754,6 +1761,7 @@ impl Index {
                     enable_synonyms,
                 },
                 &self.metadata.synonyms,
+                &extra_variants,
                 self.header.term_count,
             )?;
 
@@ -4224,22 +4232,32 @@ const fn effective_term_field_mask(
 }
 
 fn parse_query_tokens(query: &Query) -> ParsedAdvancedQuery {
-    if query.advanced_syntax {
-        return parse_advanced_query(&query.q);
+    let mut parsed = if query.advanced_syntax {
+        parse_advanced_query(&query.q)
+    } else {
+        ParsedAdvancedQuery {
+            positive_tokens: tokenize_query(&query.q)
+                .into_iter()
+                .map(|text| QueryTokenSpec {
+                    text,
+                    exact_only: false,
+                    from_phrase: false,
+                })
+                .collect(),
+            phrases: Vec::new(),
+            excluded_tokens: Vec::new(),
+            excluded_phrases: Vec::new(),
+        }
+    };
+    let stop_langs = query.remove_stop_words.resolve(&query.query_languages);
+    if stop_langs.any() {
+        parsed.positive_tokens = apply_stop_word_removal(
+            &parsed.positive_tokens,
+            !parsed.phrases.is_empty(),
+            stop_langs,
+        );
     }
-    ParsedAdvancedQuery {
-        positive_tokens: tokenize_query(&query.q)
-            .into_iter()
-            .map(|text| QueryTokenSpec {
-                text,
-                exact_only: false,
-                from_phrase: false,
-            })
-            .collect(),
-        phrases: Vec::new(),
-        excluded_tokens: Vec::new(),
-        excluded_phrases: Vec::new(),
-    }
+    parsed
 }
 
 fn build_optional_word_set(optional_words: &[String]) -> HashSet<String> {

@@ -927,6 +927,16 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
   if (relStrict !== null) {
     siltQuery.relevancy_strictness = relStrict;
   }
+  if (params.removeStopWords !== undefined && params.removeStopWords !== null) {
+    siltQuery.remove_stop_words = params.removeStopWords;
+  }
+  if (params.ignorePlurals !== undefined && params.ignorePlurals !== null) {
+    siltQuery.ignore_plurals = params.ignorePlurals;
+  }
+  const queryLanguages = parseStringListParam(params.queryLanguages);
+  if (queryLanguages && queryLanguages.length > 0) {
+    siltQuery.query_languages = queryLanguages;
+  }
 
   // GeoSearch parameters (`aroundLatLng`, `aroundRadius`, `aroundPrecision`,
   // `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`).

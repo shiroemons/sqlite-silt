@@ -13,6 +13,7 @@ use crate::geo::{
     MAX_GEO_POLYGONS, MatchedGeoLocation,
 };
 use crate::highlight::{HighlightNode, SnippetNode, parse_snippet_attribute_spec};
+use crate::language::LanguageOption;
 use crate::text::tokenize_query;
 use crate::types::DocId;
 
@@ -861,6 +862,12 @@ impl SearchPolicy {
                 query.disable_typo_tolerance_on_attributes.len()
             )));
         }
+        if query.query_languages.len() > 16 {
+            return Err(SiltError::InvalidQuery(format!(
+                "query_languages count {} exceeds limit 16",
+                query.query_languages.len()
+            )));
+        }
         Ok(())
     }
 
@@ -1256,6 +1263,22 @@ pub struct Query {
     /// queries (Algolia `relevantSort` / `relevancyStrictness` parity).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relevancy_strictness: Option<u32>,
+    /// Per-query stop-word removal toggle (`false`, `true`, or `["en", "ja"]`; Algolia
+    /// `removeStopWords` parity).
+    #[serde(default, skip_serializing_if = "language_option_is_disabled")]
+    pub remove_stop_words: LanguageOption,
+    /// Per-query singular/plural and Japanese orthographic variant expansion (`false`, `true`, or
+    /// `["en", "ja"]`; Algolia `ignorePlurals` parity).
+    #[serde(default, skip_serializing_if = "language_option_is_disabled")]
+    pub ignore_plurals: LanguageOption,
+    /// ISO 639-1 language codes applied when `remove_stop_words` or `ignore_plurals` is `true`
+    /// (Algolia `queryLanguages` parity; defaults to `["en", "ja"]` when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_languages: Vec<String>,
+}
+
+const fn language_option_is_disabled(opt: &LanguageOption) -> bool {
+    !opt.is_enabled()
 }
 
 impl Default for Query {
@@ -1315,6 +1338,9 @@ impl Default for Query {
             inside_polygon: Vec::new(),
             advanced_syntax: false,
             relevancy_strictness: None,
+            remove_stop_words: LanguageOption::Disabled,
+            ignore_plurals: LanguageOption::Disabled,
+            query_languages: Vec::new(),
         }
     }
 }

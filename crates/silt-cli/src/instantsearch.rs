@@ -15,7 +15,7 @@ use serde::ser::SerializeMap;
 use serde_json::{Map, Value, json};
 use silt_engine::{
     AroundPrecision, AroundRadius, DistinctConfig, FacetBucket, FacetOrderingFacets,
-    FacetSortOrder, FilterExpr, FilterValue, GeoPoint, IndexInfo, OptionalFilter,
+    FacetSortOrder, FilterExpr, FilterValue, GeoPoint, IndexInfo, LanguageOption, OptionalFilter,
     OptionalFilterGroup, Query, QueryType, RatingFacetSpec, RemoveWordsIfNoResults,
     RenderingContent, SearchHit, SearchResponse, SearchScratch, SortSpec, TypoToleranceMode,
     escape_html, highlight_text_escaped, parse_facet_filter_atom, parse_inside_bounding_box_value,
@@ -676,8 +676,25 @@ fn apply_matching_control_params(
             }
         };
     }
+    if let Some(val) = params.get("removeStopWords")
+        && !val.is_null()
+    {
+        query.remove_stop_words = parse_language_option_param(val)?;
+    }
+    if let Some(val) = params.get("ignorePlurals")
+        && !val.is_null()
+    {
+        query.ignore_plurals = parse_language_option_param(val)?;
+    }
+    if let Some(langs) = parse_string_list_param(params.get("queryLanguages")) {
+        query.query_languages = langs;
+    }
     apply_geo_params(params, query)?;
     Ok(())
+}
+
+fn parse_language_option_param(val: &Value) -> Result<LanguageOption, String> {
+    serde_json::from_value(val.clone()).map_err(|e| format!("invalid language option: {e}"))
 }
 
 fn apply_geo_params(params: &Map<String, Value>, query: &mut Query) -> Result<(), String> {

@@ -360,9 +360,26 @@ pub fn expand_fst_token_with_options(
     synonyms: &BTreeMap<String, Vec<String>>,
     term_count: u32,
 ) -> Result<Vec<ExpandedVocabMatch>> {
+    expand_fst_token_with_variants(fst_map, token, options, synonyms, &[], term_count)
+}
+
+/// Expands a single normalized query token against `fst_map` with explicit prefix, typo distance,
+/// synonym toggles, and extra exact-decay language variants (such as `ignorePlurals` forms).
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if FST traversal encounters corrupted bytes or out-of-range
+/// term IDs.
+pub fn expand_fst_token_with_variants(
+    fst_map: &Map<&[u8]>,
+    token: &str,
+    options: TokenExpandOptions,
+    synonyms: &BTreeMap<String, Vec<String>>,
+    extra_exact_variants: &[String],
+    term_count: u32,
+) -> Result<Vec<ExpandedVocabMatch>> {
     let mut best_by_term: BTreeMap<String, (TermId, MatchKind)> = BTreeMap::new();
 
-    // 1. Exact lookup
+    // 1. Exact lookup (original token + any exact-decay language variants)
     let exact_opt = catch_unwind(AssertUnwindSafe(|| fst_map.get(token)))
         .map_err(|_| SiltError::InvalidFormat("corrupted FST traversal state".to_owned()))?;
     if let Some(raw_id) = exact_opt {
@@ -373,6 +390,19 @@ pub fn expand_fst_token_with_options(
             term_id,
             MatchKind::Exact,
         );
+    }
+    for variant in extra_exact_variants {
+        let var_opt = catch_unwind(AssertUnwindSafe(|| fst_map.get(variant)))
+            .map_err(|_| SiltError::InvalidFormat("corrupted FST traversal state".to_owned()))?;
+        if let Some(raw_id) = var_opt {
+            let term_id = validate_term_id(raw_id, term_count)?;
+            insert_best(
+                &mut best_by_term,
+                variant.clone(),
+                term_id,
+                MatchKind::Exact,
+            );
+        }
     }
 
     // 2. Prefix search (when allowed by `QueryType`)
