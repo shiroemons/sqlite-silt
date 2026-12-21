@@ -329,7 +329,10 @@ pub fn unquote_filter_token(s: &str) -> String {
 }
 
 /// Parses a single Algolia `facetFilters` string atom (e.g. `"brand:Apple"`, `"-status:sold"`,
-/// `"area.lvl0:\\-Special"`).
+/// `"status:-sold"`, `"area.lvl0:\\-Special"`).
+///
+/// Supports both `-field:value` and Algolia helper's `field:-value` negation forms while
+/// preserving escaped leading hyphens (`field:\-value` -> literal `"-value"`).
 ///
 /// Returns `Some((negated, field, value))` or `None` when the atom is empty or lacks `:`.
 #[must_use]
@@ -338,12 +341,21 @@ pub fn parse_facet_filter_atom(raw: &str) -> Option<(bool, String, String)> {
     if trimmed.is_empty() {
         return None;
     }
-    let (negated, rest) = trimmed
+    let (mut negated, rest) = trimmed
         .strip_prefix('-')
         .map_or((false, trimmed), |stripped| (true, stripped));
-    let (raw_field, raw_val) = rest.split_once(':')?;
+    let (raw_field, raw_val_untrimmed) = rest.split_once(':')?;
     let field = unquote_filter_token(raw_field.trim());
-    let val = unescape_algolia_value(&unquote_filter_token(raw_val.trim()));
+    let mut raw_val = raw_val_untrimmed.trim();
+    if !negated
+        && !raw_val.starts_with('"')
+        && !raw_val.starts_with('\'')
+        && let Some(stripped) = raw_val.strip_prefix('-')
+    {
+        negated = true;
+        raw_val = stripped;
+    }
+    let val = unescape_algolia_value(&unquote_filter_token(raw_val));
     if field.is_empty() || val.is_empty() {
         return None;
     }
@@ -443,15 +455,23 @@ pub fn parse_optional_filter_atom(raw: &str) -> Result<Option<OptionalFilter>> {
         return Ok(None);
     }
 
-    let (negate, rest) = body
+    let (mut negate, rest) = body
         .strip_prefix('-')
         .map_or((false, body), |stripped| (true, stripped));
 
-    let (field, raw_val) = if let Some((f, v)) = rest.split_once(':') {
+    let (field, mut raw_val) = if let Some((f, v)) = rest.split_once(':') {
         (unquote_filter_token(f.trim()), v.trim())
     } else {
         ("_tags".to_owned(), rest.trim())
     };
+    if !negate
+        && !raw_val.starts_with('"')
+        && !raw_val.starts_with('\'')
+        && let Some(stripped) = raw_val.strip_prefix('-')
+    {
+        negate = true;
+        raw_val = stripped;
+    }
     let val_str = unescape_algolia_value(&unquote_filter_token(raw_val));
     if field.is_empty() || val_str.is_empty() {
         return Ok(None);
@@ -961,8 +981,25 @@ mod tests {
             Some((true, "status".to_owned(), "sold".to_owned()))
         );
         assert_eq!(
+            parse_facet_filter_atom("status:-sold"),
+            Some((true, "status".to_owned(), "sold".to_owned()))
+        );
+        assert_eq!(
             parse_facet_filter_atom(r"area.lvl0:\-Special"),
             Some((false, "area.lvl0".to_owned(), "-Special".to_owned()))
+        );
+        assert_eq!(
+            parse_facet_filter_atom(r"-area.lvl0:\-Special"),
+            Some((true, "area.lvl0".to_owned(), "-Special".to_owned()))
+        );
+        assert_eq!(
+            parse_optional_filter_atom("brand:-Sony<score=2.5>")?,
+            Some(OptionalFilter {
+                field: "brand".to_owned(),
+                value: FilterValue::Str("Sony".to_owned()),
+                score: 2.5,
+                negate: true,
+            })
         );
         assert_eq!(
             parse_tag_filter_atom("-archived"),

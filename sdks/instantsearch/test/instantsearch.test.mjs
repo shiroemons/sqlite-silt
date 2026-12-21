@@ -566,7 +566,12 @@ test("Phase 1 tri-mode parity: HTTP (silt serve), Wasm (SiltWasm), and Local (Si
             : i % 5 === 3
               ? ["gift", "sale", "featured"]
               : ["standard"];
-    const city = i === 135 ? "ホッカイドウ札幌" : `City-${String(i).padStart(3, "0")}`;
+    const city =
+      i === 135
+        ? "ホッカイドウ札幌"
+        : i === 136
+          ? "A & <Special> City"
+          : `City-${String(i).padStart(3, "0")}`;
     const priceYen = (i + 1) * 100;
     const title =
       i === 0
@@ -892,15 +897,160 @@ stored = ["brand", "status", "tags", "author", "secret", "price_yen"]
         "<em>MacBook</em> specialist &amp; &lt;reviewer&gt;",
       );
 
-      // E) Standalone `searchForFacetValues` full-bucket scan beyond policy limit
+      // E) Standalone `searchForFacetValues` full-bucket scan beyond policy limit + HTML escape + scoped query
       const sffv = await client.searchForFacetValues([
         {
           indexName: "catalog",
           params: { facetName: "city", facetQuery: "ほっかい", maxFacetHits: 5 },
         },
+        {
+          indexName: "catalog",
+          params: { facetName: "city", facetQuery: "special", maxFacetHits: 5 },
+        },
+        {
+          indexName: "catalog",
+          params: { facetName: "brand", facetQuery: "", filters: "status:sold", maxFacetHits: 5 },
+        },
+        {
+          indexName: "catalog",
+          params: { facetName: "brand", facetQuery: "", maxFacetHits: 0 },
+        },
       ]);
       assert.equal(sffv[0].facetHits.length, 1);
       assert.equal(sffv[0].facetHits[0].value, "ホッカイドウ札幌");
+      assert.equal(sffv[1].facetHits.length, 1);
+      assert.equal(sffv[1].facetHits[0].value, "A & <Special> City");
+      assert.equal(
+        sffv[1].facetHits[0].highlighted,
+        "A &amp; &lt;<em>Special</em>&gt; City",
+        `${name}: searchForFacetValues must HTML-escape label`,
+      );
+      const soldTotal = sffv[2].facetHits.reduce((acc, h) => acc + h.count, 0);
+      assert.equal(soldTotal, 35, `${name}: searchForFacetValues must respect active filters`);
+      assert.deepEqual(sffv[3].facetHits, [], `${name}: maxFacetHits=0 returns empty facetHits`);
+
+      // F) Edge cases: Algolia helper `field:-value` negation, nested OR+AND `facetFilters`,
+      //    string-form `tagFilters`, 0-hit `facets_stats` omission, `attributesToHighlight: []`,
+      //    exclusions-only `attributesToRetrieve: ["-secret"]`, and empty-query `_highlightResult`.
+      const edgeBatch = await client.search([
+        {
+          indexName: "catalog",
+          params: {
+            query: "",
+            facetFilters: [["brand:Apple", "brand:Sony"], "tags:gift", "status:-sold"],
+            hitsPerPage: 20,
+          },
+        },
+        {
+          indexName: "catalog",
+          params: {
+            query: "",
+            tagFilters: "sale,(featured,new),-archived",
+            hitsPerPage: 20,
+          },
+        },
+        {
+          indexName: "catalog",
+          params: {
+            query: "",
+            tagFilters: ["sale", ["featured", "new"], "-archived"],
+            hitsPerPage: 20,
+          },
+        },
+        {
+          indexName: "catalog",
+          params: {
+            query: "nonexistent_term_xyz_999",
+            facets: ["*"],
+            hitsPerPage: 5,
+          },
+        },
+        {
+          indexName: "catalog",
+          params: {
+            query: "apple macbook",
+            attributesToRetrieve: ["-secret"],
+            attributesToHighlight: [],
+            hitsPerPage: 3,
+          },
+        },
+        {
+          indexName: "catalog",
+          params: {
+            query: "",
+            filters: "brand:Apple AND price_yen = 100",
+            attributesToRetrieve: ["title", "tags", "author"],
+            hitsPerPage: 1,
+          },
+        },
+        {
+          indexName: "catalog",
+          params: {
+            query: "gadget",
+            optionalFilters: ["brand:-Sony<score=3>", "tags:featured<score=2>"],
+            hitsPerPage: 3,
+          },
+        },
+      ]);
+
+      // `field:-value` + nested OR + AND
+      const rHelperNeg = edgeBatch.results[0];
+      assert.ok(rHelperNeg.nbHits > 0, `${name}: nested OR + field:-value should match`);
+      for (const h of rHelperNeg.hits) {
+        assert.ok(h.brand === "Apple" || h.brand === "Sony");
+        assert.ok(h.tags.includes("gift"));
+        assert.notEqual(h.status, "sold", `${name}: status:-sold must exclude sold`);
+      }
+
+      // String-form vs nested-array `tagFilters` must agree 100%
+      assert.equal(
+        edgeBatch.results[1].nbHits,
+        edgeBatch.results[2].nbHits,
+        `${name}: string and array tagFilters must agree`,
+      );
+      assert.ok(edgeBatch.results[1].nbHits > 0);
+
+      // Zero-hit query MUST omit `facets_stats` (never return stale index-wide bounds)
+      assert.equal(edgeBatch.results[3].nbHits, 0);
+      assert.equal(
+        edgeBatch.results[3].facets_stats,
+        undefined,
+        `${name}: 0-hit query must omit facets_stats`,
+      );
+
+      // `attributesToRetrieve: ["-secret"]` (exclusions only) + `attributesToHighlight: []`
+      const rNoHl = edgeBatch.results[4].hits[0];
+      assert.ok(rNoHl.title, `${name}: exclusions-only attributesToRetrieve keeps other fields`);
+      assert.equal(rNoHl.secret, undefined, `${name}: -secret excluded`);
+      assert.equal(
+        rNoHl._highlightResult,
+        undefined,
+        `${name}: attributesToHighlight: [] must omit _highlightResult`,
+      );
+
+      // Empty query still produces HTML-escaped `matchLevel: "none"` `_highlightResult` for string/array/object
+      const rEmptyQHit = edgeBatch.results[5].hits[0];
+      assert.equal(rEmptyQHit._highlightResult.title.matchLevel, "none");
+      assert.deepEqual(rEmptyQHit._highlightResult.title.matchedWords, []);
+      assert.equal(rEmptyQHit._highlightResult.title.value, "&lt;b&gt;Apple &amp; MacBook&lt;/b&gt; Pro 14");
+      assert.ok(Array.isArray(rEmptyQHit._highlightResult.tags));
+      assert.equal(rEmptyQHit._highlightResult.author.bio.value, "MacBook specialist &amp; &lt;reviewer&gt;");
+
+      // Negative `optionalFilters` `brand:-Sony<score=3>` boosts non-Sony docs
+      assert.notEqual(
+        edgeBatch.results[6].hits[0].brand,
+        "Sony",
+        `${name}: brand:-Sony optional filter should rank non-Sony first`,
+      );
+
+      // HTTP-specific policy enforcement check: out-of-window page=3 (offset 60 >= 45) returns 400
+      if (name === "http") {
+        await assert.rejects(
+          () => client.search([{ indexName: "catalog", params: { query: "", page: 3, hitsPerPage: 20 } }]),
+          /HTTP error \(400\)/,
+          "http: out-of-window page must be rejected with 400",
+        );
+      }
 
       snapshots[name] = {
         rAndNbHits: rAnd.nbHits,
@@ -911,6 +1061,10 @@ stored = ["brand", "status", "tags", "author", "secret", "price_yen"]
         v5Facet: rV5Facet.facetHits,
         hlTop: topHit._highlightResult,
         offsetIds: pageBatch.results[2].hits.map((h) => h.objectID),
+        helperNegIds: rHelperNeg.hits.map((h) => h.objectID),
+        tagStrNbHits: edgeBatch.results[1].nbHits,
+        emptyQHitHl: rEmptyQHit._highlightResult,
+        sffvEscaped: sffv[1].facetHits,
       };
     }
 

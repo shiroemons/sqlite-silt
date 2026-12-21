@@ -169,7 +169,12 @@ function parseFacetFilterAtom(raw, stringFacetSet) {
   const colonIdx = rest.indexOf(":");
   if (colonIdx <= 0) return null;
   const field = unquote(rest.slice(0, colonIdx).trim());
-  const valStr = unescapeAlgoliaFacetValue(unquote(rest.slice(colonIdx + 1).trim()));
+  let rawVal = rest.slice(colonIdx + 1).trim();
+  if (!negated && !rawVal.startsWith('"') && !rawVal.startsWith("'") && rawVal.startsWith("-")) {
+    negated = true;
+    rawVal = rawVal.slice(1);
+  }
+  const valStr = unescapeAlgoliaFacetValue(unquote(rawVal));
   if (!field || !valStr) return null;
 
   const isStringFacet = stringFacetSet.has(field);
@@ -346,7 +351,11 @@ function parseOptionalFilterAtom(raw, stringFacetSet) {
   }
   const colonIdx = body.indexOf(":");
   const field = colonIdx > 0 ? unquote(body.slice(0, colonIdx).trim()) : "_tags";
-  const rawVal = colonIdx > 0 ? body.slice(colonIdx + 1).trim() : body.trim();
+  let rawVal = colonIdx > 0 ? body.slice(colonIdx + 1).trim() : body.trim();
+  if (!negate && !rawVal.startsWith('"') && !rawVal.startsWith("'") && rawVal.startsWith("-")) {
+    negate = true;
+    rawVal = rawVal.slice(1);
+  }
   const valStr = unescapeAlgoliaFacetValue(unquote(rawVal));
   if (!field || !valStr) return null;
   const isStringFacet = stringFacetSet.has(field);
@@ -748,6 +757,7 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     page: reportedPage,
     hitsPerPage: effectiveHpp,
     offsetLength: useOffsetLength ? { offset: queryOffset, length: queryLimit } : null,
+    disableHighlight: !siltQuery.highlight,
     requestedFacets,
     preTag,
     postTag,
@@ -843,13 +853,14 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
     out._score = hit.score;
     out._pinned = Boolean(hit.pinned);
 
-    if (
-      hit.highlight_result &&
-      typeof hit.highlight_result === "object" &&
-      Object.keys(hit.highlight_result).length > 0
-    ) {
-      out._highlightResult = hit.highlight_result;
-    } else if (fields) {
+    if (hit.highlight_result !== undefined && hit.highlight_result !== null) {
+      if (
+        typeof hit.highlight_result === "object" &&
+        Object.keys(hit.highlight_result).length > 0
+      ) {
+        out._highlightResult = hit.highlight_result;
+      }
+    } else if (!meta.disableHighlight && fields) {
       const highlights = hit.highlights && typeof hit.highlights === "object" ? hit.highlights : null;
       /** @type {Record<string, any>} */
       const highlightResult = {};
@@ -1426,6 +1437,7 @@ function createInProcessSearchClient(driver, options = {}) {
           page: translated.page,
           hitsPerPage: translated.hitsPerPage,
           offsetLength: translated.offsetLength,
+          disableHighlight: translated.disableHighlight,
           maxTotalWindow: options.maxTotalWindow,
           processingTimeMS: elapsedMs,
           preTag: translated.preTag,
