@@ -7,6 +7,12 @@ Zero-dependency thin adapter for [Silt](../../README.md). Works with:
 
 > **No SQL required**: Standard search, filtering, sorting, facets, stored attributes, highlighting, and hot reloads are called directly as typed JS/TS methods (even with an `:memory:` SQLite handle). You only write SQL if you opt in to a live-table `JOIN` (below).
 
+## Install
+
+```bash
+npm install @shiroemons/silt
+```
+
 ## Quick Start (No SQL Required)
 
 ### Node.js (`node:sqlite`)

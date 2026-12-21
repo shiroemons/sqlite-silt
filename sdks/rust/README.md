@@ -1,5 +1,19 @@
 # Silt Rust SDK (`silt-rusqlite` & `silt-engine`)
 
+## Install
+
+```bash
+# Pure-Rust embedded engine (no SQLite, no C dependency)
+cargo add silt-engine
+
+# Optional: offline .silt index builder or SQLite JOIN adapter
+cargo add silt-builder
+cargo add silt-rusqlite
+
+# Standalone CLI (`silt`)
+cargo install silt-cli
+```
+
 Rust applications have two ways to embed Silt:
 
 1. **Direct pure-Rust (`silt-engine`) — No SQL, zero SQLite dependency, zero C**:

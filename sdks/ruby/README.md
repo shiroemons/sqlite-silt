@@ -4,6 +4,18 @@ Thin Ruby adapter for [Silt](../../README.md). Works with the standard `sqlite3`
 
 > **No SQL required**: Standard search, filtering, sorting, facets, stored attributes, highlighting, and hot reloads use Ruby methods (even with `SQLite3::Database.new(":memory:")`). You only write SQL if you opt in to a live-table `JOIN` (`query_join`).
 
+## Install
+
+```bash
+gem install silt-search
+```
+
+Or in your `Gemfile`:
+
+```ruby
+gem "silt-search", "~> 0.3"
+```
+
 ## Quick Start (No SQL Required)
 
 ```ruby
