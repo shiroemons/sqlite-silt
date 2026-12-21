@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
@@ -21,8 +21,8 @@ keywords = ["sqlite", "search", "full-text-search", "fst", "roaring"]
 categories = ["database", "text-processing"]
 
 [workspace.dependencies]
-silt-engine = { path = "crates/silt-engine", version = "0.2.0" }
-silt-builder = { path = "crates/silt-builder", version = "0.2.0" }
+silt-engine = { path = "crates/silt-engine", version = "0.3.0" }
+silt-builder = { path = "crates/silt-builder", version = "0.3.0" }
 
 # Core Pure-Rust dependencies
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }

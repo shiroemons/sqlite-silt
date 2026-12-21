@@ -2,11 +2,11 @@
 
 ## SDK Distribution & Install Status
 
-> **Current status (`v0.2.0`)**: Official binary releases (`silt` CLI + `libsilt.so`) are published via GitHub Releases and GHCR, while language package registries (**npm / RubyGems / crates.io**) are **not published yet**. Use the install methods below until registry publishing is enabled.
+> **Current status (`v0.3.0`)**: Official binary releases (`silt` CLI + `libsilt.so`) are published via GitHub Releases and GHCR, while language package registries (**npm / RubyGems / crates.io**) are **not published yet**. Use the install methods below until registry publishing is enabled.
 
 | Target / SDK | Directory | Package Status | How to Use Today |
 | :--- | :--- | :--- | :--- |
-| **CLI & `libsilt.so`** (Linux amd64/arm64) | [Dockerfile](../Dockerfile) | Published via GitHub Releases & GHCR on `v*.*.*` tags | Download release tarball or `COPY --from=ghcr.io/shiroemons/sqlite-silt:v0.2` |
+| **CLI & `libsilt.so`** (Linux amd64/arm64) | [Dockerfile](../Dockerfile) | Published via GitHub Releases & GHCR on `v*.*.*` tags | Download release tarball or `COPY --from=ghcr.io/shiroemons/sqlite-silt:v0.3` |
 | **CLI & `libsilt.dylib`** (macOS / local build) | `crates/silt-cli`, `crates/silt-sqlite` | Local Cargo build | `cargo build --release -p silt-cli && just build-ext` |
 | **Swift (iOS / iPadOS / macOS)** | [`sdks/swift`](../sdks/swift/README.md) | SwiftPM package ready (`SiltFFI.xcframework` via `just build-xcframework`) | Local SwiftPM path / XCFramework (supports `XChaCha20-Poly1305` HKDF & Argon2id) |
 | **Android (Kotlin / JNI)** | [`sdks/android`](../sdks/android/README.md) | Gradle module ready (`just build-android` builds 16 KB page-aligned `.so`) | Local Gradle module (supports `XChaCha20-Poly1305` HKDF & Argon2id) |
@@ -60,11 +60,11 @@ SELECT silt_close('catalog');
 
 ## Docker / Distroless Deployment
 
-Copy `silt` and `libsilt.so` from the multi-arch `FROM scratch` artifact image (`ghcr.io/shiroemons/sqlite-silt:v0.2`) into a locked-down `gcr.io/distroless/cc-debian12:nonroot` container — see [docker/examples/Dockerfile.distroless](../docker/examples/Dockerfile.distroless):
+Copy `silt` and `libsilt.so` from the multi-arch `FROM scratch` artifact image (`ghcr.io/shiroemons/sqlite-silt:v0.3`) into a locked-down `gcr.io/distroless/cc-debian12:nonroot` container — see [docker/examples/Dockerfile.distroless](../docker/examples/Dockerfile.distroless):
 
 ```dockerfile
 # syntax=docker/dockerfile:1.10
-FROM ghcr.io/shiroemons/sqlite-silt:v0.2 AS silt
+FROM ghcr.io/shiroemons/sqlite-silt:v0.3 AS silt
 
 FROM scratch AS index-builder
 COPY --from=silt /usr/local/bin/silt /silt
