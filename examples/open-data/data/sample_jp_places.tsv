@@ -1,0 +1,41 @@
+geonameid	name	name_ja	alternatenames	prefecture	category	feature_code	population	elevation_m	latitude	longitude
+1850147	Tokyo	東京都	東京,とうきょう,トウキョウ,Tokyo Metropolis	東京都	都市・集落	PPLC	9733276	40	35.6895	139.6917
+1863967	Shibuya	渋谷	渋谷区,しぶや,シブヤ,Shibuya-ku	東京都	都市・集落	PPL	243883	35	35.6580	139.7016
+1852044	Shinjuku	新宿	新宿区,しんじゅく,シンジュク,Shinjuku-ku	東京都	都市・集落	PPL	349385	38	35.6938	139.7034
+6955753	Tokyo Station	東京駅	とうきょうえき,トウキョウエキ,JR Tokyo Station	東京都	施設・駅・寺社	RSTN	0	5	35.6812	139.7671
+6955754	Shinjuku Station	新宿駅	しんじゅくえき,シンジュクエキ,JR Shinjuku Station	東京都	施設・駅・寺社	RSTN	0	37	35.6896	139.7006
+6301297	Tokyo Haneda Airport	羽田空港	東京国際空港,はねだくうこう,HND,Haneda	東京都	施設・駅・寺社	AIRP	0	6	35.5494	139.7798
+1850865	Mount Takao	高尾山	たかおさん,タカオサン,Takaosan	東京都	山・島・地形	MT	0	599	35.6251	139.2436
+6949576	Senso-ji Temple	浅草寺	せんそうじ,センソウジ,Asakusa Kannon	東京都	施設・駅・寺社	TMPL	0	4	35.7148	139.7967
+1863958	Mount Fuji	富士山	ふじさん,フジサン,Fujisan,Mt. Fuji	静岡県	山・島・地形	MT	0	3776	35.3606	138.7274
+1861387	Mount Kita	北岳	きただけ,キタダケ,Kitadake,Southern Alps	山梨県	山・島・地形	MT	0	3193	35.6745	138.2388
+1863426	Hakone	箱根	はこね,ハコネ,Hakone Onsen,箱根温泉	神奈川県	都市・集落	PPL	11293	420	35.2324	139.1069
+1848354	Yokohama	横浜市	よこはま,ヨコハマ,Yokohama-shi	神奈川県	都市・集落	PPLA	3777491	12	35.4437	139.6380
+1860673	Kamakura	鎌倉市	かまくら,カマクラ,Kamakura-shi	神奈川県	都市・集落	PPL	172710	15	35.3192	139.5467
+6301294	Narita International Airport	成田国際空港	なりたくうこう,NRT,Narita Airport	千葉県	施設・駅・寺社	AIRP	0	43	35.7647	140.3864
+1855395	Nikko	日光市	にっこう,ニッコウ,Nikko Toshogu,日光東照宮	栃木県	都市・集落	PPL	77661	540	36.7199	139.6982
+1858311	Kusatsu Onsen	草津温泉	くさつおんせん,クサツオンセン,Kusatsu Hot Spring	群馬県	都市・集落	PPL	6049	1170	36.6207	138.5961
+1857910	Kyoto	京都市	きょうと,キョウト,Kyoto-shi	京都府	都市・集落	PPLA	1463723	50	35.0116	135.7681
+6949578	Kiyomizu-dera	清水寺	きよみずでら,キヨミズデラ,Kiyomizu Temple	京都府	施設・駅・寺社	TMPL	0	150	34.9949	135.7850
+6949579	Fushimi Inari Taisha	伏見稲荷大社	ふしみいなりたいしゃ,Fushimi Inari Shrine	京都府	施設・駅・寺社	SHRN	0	75	34.9671	135.7727
+1853909	Osaka	大阪市	おおさか,オオサカ,Osaka-shi	大阪府	都市・集落	PPLA	2752412	12	34.6937	135.5023
+6301286	Kansai International Airport	関西国際空港	かんさいくうこう,KIX,Kansai Airport	大阪府	施設・駅・寺社	AIRP	0	5	34.4347	135.2440
+1859171	Kobe	神戸市	こうべ,コウベ,Kobe-shi	兵庫県	都市・集落	PPLA	1525152	18	34.6901	135.1956
+1855612	Nara	奈良市	なら,ナラ,Nara-shi,東大寺	奈良県	都市・集落	PPLA	354630	90	34.6851	135.8048
+1864166	Lake Biwa	琵琶湖	びわこ,ビワコ,Biwako	滋賀県	河川・湖沼	LK	0	85	35.3458	136.1069
+1856057	Nagoya	名古屋市	なごや,ナゴヤ,Nagoya-shi	愛知県	都市・集落	PPLA	2332176	15	35.1815	136.9066
+1860243	Kanazawa	金沢市	かなざわ,カナザワ,Kanazawa-shi,兼六園	石川県	都市・集落	PPLA	463254	25	36.5613	136.6562
+1856215	Matsumoto	松本市	まつもと,マツモト,Matsumoto Castle,松本城	長野県	都市・集落	PPL	241145	592	36.2380	137.9720
+2128295	Sapporo	札幌市	さっぽろ,サッポロ,Sapporo-shi	北海道	都市・集落	PPLA	1973395	26	43.0618	141.3545
+6301288	New Chitose Airport	新千歳空港	しんちとせくうこう,CTS,Chitose Airport	北海道	施設・駅・寺社	AIRP	0	25	42.7752	141.6923
+2130188	Hakodate	函館市	はこだて,ハコダテ,Hakodate-shi	北海道	都市・集落	PPL	251084	10	41.7687	140.7288
+2128179	Mount Asahi	旭岳	あさひだけ,アサヒダケ,Asahidake,大雪山	北海道	山・島・地形	MT	0	2291	43.6636	142.8542
+2111149	Sendai	仙台市	せんだい,センダイ,Sendai-shi	宮城県	都市・集落	PPLA	1096704	45	38.2682	140.8694
+1862415	Hiroshima	広島市	ひろしま,ヒロシマ,Hiroshima-shi	広島県	都市・集落	PPLA	1200754	8	34.3853	132.4553
+1856717	Itsukushima	厳島	いつくしま,宮島,みやじま,Miyajima,厳島神社	広島県	山・島・地形	ISL	1500	535	34.2733	132.3197
+18639671	Dogo Onsen	道後温泉	どうごおんせん,ドウゴオンセン,Matsuyama	愛媛県	施設・駅・寺社	SPA	0	45	33.8520	132.7864
+18639672	Fukuoka	福岡市	ふくおか,フクオカ,Fukuoka-shi,博多	福岡県	都市・集落	PPLA	1612392	10	33.5902	130.4017
+1857843	Kumamoto	熊本市	くまもと,クマモト,Kumamoto-shi,熊本城	熊本県	都市・集落	PPLA	738567	22	32.8031	130.7079
+1864809	Mount Aso	阿蘇山	あそさん,アソサン,Asosan	熊本県	山・島・地形	MT	0	1592	32.8842	131.1040
+1860827	Kagoshima	鹿児島市	かごしま,カゴシマ,Kagoshima-shi,桜島	鹿児島県	都市・集落	PPLA	593128	12	31.5966	130.5571
+1856035	Naha	那覇市	なは,ナハ,Naha-shi,首里城	沖縄県	都市・集落	PPLA	317625	15	26.2124	127.6809

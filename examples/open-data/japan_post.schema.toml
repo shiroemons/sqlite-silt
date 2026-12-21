@@ -1,0 +1,52 @@
+# Silt schema for Japan Post UTF-8 Postal Code Open Data (CSV)
+# Source: https://www.post.japanpost.jp/zipcode/dl/utf/zip/utf_ken_all.zip
+
+[source]
+id_column = "_row"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[fields]
+stored = ["zipcode", "prefecture", "city", "town", "prefecture_kana", "city_kana", "town_kana"]
+
+[[fields.text]]
+name = "zipcode"
+weight = 4.0
+store = true
+
+[[fields.text]]
+name = "town"
+weight = 3.0
+store = true
+
+[[fields.text]]
+name = "city"
+weight = 2.5
+store = true
+
+[[fields.text]]
+name = "town_kana"
+weight = 2.0
+store = true
+
+[[fields.text]]
+name = "city_kana"
+weight = 1.5
+store = true
+
+[[fields.text]]
+name = "prefecture"
+weight = 1.0
+
+[[fields.facet]]
+name = "prefecture"
+type = "string"
+
+[[fields.facet]]
+name = "city"
+type = "string"
+
+[[fields.fast]]
+name = "zipcode_num"
+type = "i64"

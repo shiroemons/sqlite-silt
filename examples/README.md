@@ -6,6 +6,7 @@ Every example below uses the same 12-item Japanese + English e-commerce catalog 
 
 | Example | Dataset Size | Runtime / Mode | Command |
 | :--- | :--- | :--- | :--- |
+| **Open Data + Algolia InstantSearch (GeoNames JP / Japan Post)** | **40 (sample) / ~95,000 (GeoNames TSV) / ~124,000 (Japan Post CSV)** | Real public open data + Algolia InstantSearch.js UI (`http://127.0.0.1:4174`) with HTTP & Wasm toggle | `just example-open-data` / `just example-open-data-full` / `just example-japan-post` |
 | **HTTP Search Server & Playground (`silt serve`)** | **10,000 docs** (configurable: `50k` / `100k`) | Zero-dep HTTP API + browser playground (`http://127.0.0.1:7700`) with sort, facets & `<mark>` highlights | `just example-serve` (or `just example-serve 50k`) |
 | **Scale Comparison (SQLite LIKE vs Native vs Wasm)** | **100,000 docs** (configurable: `50k` / `500k` / `1m`) | Side-by-side latency & speedup table | `just example-scale` (or `just example-scale 500k`) |
 | **Wasm (Browser + SQLite Wasm)** | **10,000 docs** (configurable: `50k` / `100k`) | Interactive UI (`sql.js` + `silt-wasm` + LIKE bench) | `just example-wasm-browser` (or `just example-wasm-browser 50k`) |
@@ -27,3 +28,4 @@ Every example below uses the same 12-item Japanese + English e-commerce catalog 
 - [`go/main.go`](go/main.go) — Go `database/sql` (`mattn/go-sqlite3`) example using `sdks/go`
 - [`ruby/demo.rb`](ruby/demo.rb) — Ruby `sqlite3` gem example using `sdks/ruby`
 - [`wasm/`](wasm/README.md) — Node.js and interactive browser (`http://127.0.0.1:4173`) WebAssembly + SQLite Wasm demos
+- [`open-data/`](open-data/README.md) — Public open-data (GeoNames Japan TSV & Japan Post UTF-8 CSV) + Algolia InstantSearch.js UI (`http://127.0.0.1:4174`)

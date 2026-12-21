@@ -1,0 +1,606 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Silt + Algolia InstantSearch — Japan Open Data</title>
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css"
+    />
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #64748b;
+        --accent: #2563eb;
+        --accent-soft: #eff6ff;
+        --mark-bg: #fef08a;
+        --mark-text: #713f12;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN",
+          "Noto Sans JP", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+      }
+
+      header {
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+        padding: 1.25rem 1.5rem;
+      }
+
+      .header-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1rem;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .brand h1 {
+        margin: 0;
+        font-size: 1.25rem;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+
+      .brand p {
+        margin: 0.2rem 0 0;
+        font-size: 0.85rem;
+        color: var(--muted);
+      }
+
+      .mode-switch {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        font-size: 0.82rem;
+      }
+
+      .mode-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.3rem 0.65rem;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      .mode-switch select {
+        padding: 0.35rem 0.6rem;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        font-size: 0.82rem;
+      }
+
+      .container {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 1.25rem 1.5rem 3rem;
+      }
+
+      .search-bar-wrap {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 1rem;
+        margin-bottom: 1.25rem;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      }
+
+      .chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        margin-top: 0.7rem;
+        align-items: center;
+        font-size: 0.8rem;
+        color: var(--muted);
+      }
+
+      .chip {
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        border-radius: 999px;
+        padding: 0.2rem 0.65rem;
+        font-size: 0.8rem;
+        cursor: pointer;
+        transition: border-color 0.15s, background 0.15s;
+      }
+
+      .chip:hover {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+
+      .layout {
+        display: grid;
+        grid-template-columns: 270px 1fr;
+        gap: 1.25rem;
+        align-items: start;
+      }
+
+      @media (max-width: 820px) {
+        .layout {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .sidebar {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 1rem;
+        display: flex;
+        flex-direction: column;
+        gap: 1.25rem;
+      }
+
+      .facet-section h2 {
+        margin: 0 0 0.6rem;
+        font-size: 0.85rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+      }
+
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        margin-bottom: 0.85rem;
+      }
+
+      .refinements-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+        margin-bottom: 0.85rem;
+      }
+
+      .ais-Hits-list {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+        gap: 0.85rem;
+      }
+
+      .ais-Hits-item {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 0.95rem 1rem;
+        box-shadow: none;
+        width: auto;
+      }
+
+      .hit-title {
+        font-size: 1.05rem;
+        font-weight: 700;
+        margin: 0;
+        color: var(--text);
+      }
+
+      .hit-sub {
+        font-size: 0.85rem;
+        color: var(--muted);
+        margin: 0.15rem 0 0.5rem;
+      }
+
+      .hit-badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.35rem;
+        margin-bottom: 0.55rem;
+      }
+
+      .badge {
+        font-size: 0.75rem;
+        padding: 0.12rem 0.5rem;
+        border-radius: 6px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        color: var(--text);
+      }
+
+      .badge-primary {
+        background: var(--accent-soft);
+        border-color: #bfdbfe;
+        color: var(--accent);
+      }
+
+      .hit-metrics {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        font-size: 0.78rem;
+        color: var(--muted);
+      }
+
+      .ais-Highlight-highlighted {
+        background: var(--mark-bg);
+        color: var(--mark-text);
+        border-radius: 3px;
+        padding: 0 2px;
+        font-style: normal;
+        font-weight: 600;
+      }
+
+      #pagination {
+        margin-top: 1.25rem;
+        display: flex;
+        justify-content: center;
+      }
+
+      footer {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 1.5rem 2rem;
+        font-size: 0.8rem;
+        color: var(--muted);
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+      }
+
+      .error-banner {
+        background: #fef2f2;
+        border: 1px solid #fecaca;
+        color: #991b1b;
+        padding: 0.85rem 1rem;
+        border-radius: 10px;
+        margin-bottom: 1rem;
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="header-inner">
+        <div class="brand">
+          <h1 id="page-title">Silt + Algolia InstantSearch</h1>
+          <p id="page-subtitle">Loading open-data snapshot metadata...</p>
+        </div>
+        <div class="mode-switch">
+          <span class="mode-badge" id="mode-indicator">HTTP (silt serve)</span>
+          <label for="backend-mode">Backend:</label>
+          <select id="backend-mode">
+            <option value="http">HTTP (`silt serve`)</option>
+            <option value="wasm">Browser Wasm (`silt-wasm`)</option>
+          </select>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="error-banner" class="error-banner" role="alert"></div>
+
+      <section class="search-bar-wrap" aria-label="Search">
+        <div id="searchbox"></div>
+        <div class="chips" id="sample-chips">
+          <span>Try:</span>
+        </div>
+      </section>
+
+      <div class="layout">
+        <aside class="sidebar" aria-label="Filters">
+          <div class="facet-section">
+            <h2 id="facet1-title">都道府県 (Prefecture)</h2>
+            <div id="facet-1"></div>
+          </div>
+          <div class="facet-section">
+            <h2 id="facet2-title">種別 (Category)</h2>
+            <div id="facet-2"></div>
+          </div>
+          <div class="facet-section" id="range-section">
+            <h2>標高 (Elevation m)</h2>
+            <div id="elevation-range"></div>
+          </div>
+          <div id="clear-refinements"></div>
+        </aside>
+
+        <section aria-label="Search results">
+          <div class="toolbar">
+            <div id="stats"></div>
+            <div id="sort-by"></div>
+          </div>
+          <div class="refinements-row">
+            <div id="current-refinements"></div>
+          </div>
+          <div id="hits"></div>
+          <div id="pagination"></div>
+        </section>
+      </div>
+    </main>
+
+    <footer>
+      <span id="attribution"></span>
+      <span>Powered by Silt + @shiroemons/silt-instantsearch + Algolia InstantSearch.js</span>
+    </footer>
+
+    <script src="https://cdn.jsdelivr.net/npm/instantsearch.js@4.78.0/dist/instantsearch.production.min.js"></script>
+    <script type="module">
+      import {
+        createSiltHttpSearchClient,
+        createSiltWasmSearchClient,
+      } from "/sdk/instantsearch/src/index.mjs";
+
+      const errorBanner = document.getElementById("error-banner");
+      const modeSelect = document.getElementById("backend-mode");
+      const modeIndicator = document.getElementById("mode-indicator");
+
+      function showError(msg) {
+        errorBanner.textContent = msg;
+        errorBanner.style.display = "block";
+      }
+
+      if (typeof window.instantsearch !== "function") {
+        showError(
+          "Could not load instantsearch.js from jsDelivr CDN (offline?). " +
+            "The Silt Algolia API is still live at POST /1/indexes/*/queries.",
+        );
+        throw new Error("instantsearch.js CDN unavailable");
+      }
+
+      const meta = await fetch("/api/meta").then((r) => r.json());
+      document.getElementById("page-title").textContent = `Silt + Algolia InstantSearch — ${meta.title}`;
+      document.getElementById("page-subtitle").textContent =
+        `Index alias: "${meta.alias}" • Dataset: ${meta.dataset} • Japanese kana folding, typo tolerance, Roaring facets & highlight`;
+      document.getElementById("attribution").textContent = meta.attribution;
+
+      if (!meta.wasmAvailable) {
+        const wasmOpt = modeSelect.querySelector('option[value="wasm"]');
+        if (wasmOpt) {
+          wasmOpt.disabled = true;
+          wasmOpt.textContent = "Browser Wasm (run `just build-wasm` first)";
+        }
+      }
+
+      const isJapanPost = meta.dataset === "japan-post";
+      const sampleQueries = isJapanPost
+        ? ["1000001", "しぶや", "銀座", "京都", "札幌"]
+        : ["ふじさん", "shibyua", "清水寺", "空港", "温泉", "東京駅"];
+
+      let activeSearch = null;
+      let cachedWasmClient = null;
+
+      async function getWasmSearchClient() {
+        if (cachedWasmClient) return cachedWasmClient;
+        const { initSiltWasm, SiltWasm } = await import("/sdk/wasm/src/index.mjs");
+        await initSiltWasm("/sdk/wasm/pkg/silt_wasm_bg.wasm");
+        const silt = new SiltWasm();
+        await silt.openUrl(meta.alias, "/data/index.silt");
+        cachedWasmClient = createSiltWasmSearchClient(silt, { defaultAlias: meta.alias });
+        return cachedWasmClient;
+      }
+
+      function renderSampleChips(onSelect) {
+        const chipsEl = document.getElementById("sample-chips");
+        chipsEl.innerHTML = "<span>Try:</span>";
+        for (const q of sampleQueries) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip";
+          btn.textContent = q;
+          btn.addEventListener("click", () => onSelect(q));
+          chipsEl.appendChild(btn);
+        }
+      }
+
+      async function mountInstantSearch(mode) {
+        errorBanner.style.display = "none";
+        if (activeSearch) {
+          activeSearch.dispose();
+          activeSearch = null;
+        }
+
+        let searchClient;
+        if (mode === "wasm") {
+          modeIndicator.textContent = "Loading Wasm...";
+          searchClient = await getWasmSearchClient();
+          modeIndicator.textContent = "Browser Wasm (zero server)";
+        } else {
+          searchClient = createSiltHttpSearchClient({ url: window.location.origin });
+          modeIndicator.textContent = "HTTP (silt serve)";
+        }
+
+        const search = window.instantsearch({
+          indexName: meta.alias,
+          searchClient,
+        });
+
+        const widgets = [
+          window.instantsearch.widgets.searchBox({
+            container: "#searchbox",
+            placeholder: isJapanPost
+              ? "郵便番号・市区町村・町域・かなで検索 (例: 1000001, しぶや, 銀座)"
+              : "地名・山・駅・空港を検索 (例: ふじさん, shibyua, 清水寺, 空港)",
+          }),
+          window.instantsearch.widgets.stats({
+            container: "#stats",
+            templates: {
+              text(data, { html }) {
+                return html`<strong>${data.nbHits.toLocaleString()}</strong>件 (${data.processingTimeMS}ms)`;
+              },
+            },
+          }),
+          window.instantsearch.widgets.currentRefinements({
+            container: "#current-refinements",
+          }),
+          window.instantsearch.widgets.clearRefinements({
+            container: "#clear-refinements",
+            templates: { resetLabel: "フィルタをリセット" },
+          }),
+          window.instantsearch.widgets.pagination({
+            container: "#pagination",
+          }),
+        ];
+
+        if (isJapanPost) {
+          document.getElementById("facet1-title").textContent = "都道府県 (Prefecture)";
+          document.getElementById("facet2-title").textContent = "市区町村 (City)";
+          document.getElementById("range-section").style.display = "none";
+
+          widgets.push(
+            window.instantsearch.widgets.refinementList({
+              container: "#facet-1",
+              attribute: "prefecture",
+              searchable: true,
+              searchablePlaceholder: "都道府県を絞り込み...",
+              limit: 8,
+              showMore: true,
+            }),
+            window.instantsearch.widgets.refinementList({
+              container: "#facet-2",
+              attribute: "city",
+              searchable: true,
+              searchablePlaceholder: "市区町村を絞り込み...",
+              limit: 8,
+              showMore: true,
+            }),
+            window.instantsearch.widgets.sortBy({
+              container: "#sort-by",
+              items: [
+                { label: "関連度順", value: meta.alias },
+                { label: "郵便番号 (昇順)", value: `${meta.alias}:zipcode_num:asc` },
+                { label: "郵便番号 (降順)", value: `${meta.alias}:zipcode_num:desc` },
+              ],
+            }),
+            window.instantsearch.widgets.hits({
+              container: "#hits",
+              templates: {
+                item(hit, { html, components }) {
+                  return html`
+                    <article>
+                      <h3 class="hit-title">
+                        〒${components.Highlight({ attribute: "zipcode", hit })}
+                        ${" "}
+                        ${components.Highlight({ attribute: "city", hit })}
+                        ${components.Highlight({ attribute: "town", hit })}
+                      </h3>
+                      <p class="hit-sub">
+                        ${hit.prefecture ?? ""} • ${hit.city_kana ?? ""} ${hit.town_kana ?? ""}
+                      </p>
+                    </article>
+                  `;
+                },
+                empty(results, { html }) {
+                  return html`<p>「${results.query}」に一致する郵便番号が見つかりませんでした。</p>`;
+                },
+              },
+            }),
+          );
+        } else {
+          document.getElementById("facet1-title").textContent = "都道府県 (Prefecture)";
+          document.getElementById("facet2-title").textContent = "種別 (Category)";
+          document.getElementById("range-section").style.display = "block";
+
+          widgets.push(
+            window.instantsearch.widgets.refinementList({
+              container: "#facet-1",
+              attribute: "prefecture",
+              searchable: true,
+              searchablePlaceholder: "都道府県を絞り込み...",
+              limit: 8,
+              showMore: true,
+            }),
+            window.instantsearch.widgets.refinementList({
+              container: "#facet-2",
+              attribute: "category",
+              limit: 10,
+            }),
+            window.instantsearch.widgets.rangeInput({
+              container: "#elevation-range",
+              attribute: "elevation_m",
+              templates: {
+                separatorText: "〜",
+                submitText: "適用",
+              },
+            }),
+            window.instantsearch.widgets.sortBy({
+              container: "#sort-by",
+              items: [
+                { label: "関連度順 (Relevance)", value: meta.alias },
+                { label: "人口の多い順 (Population)", value: `${meta.alias}:population:desc` },
+                { label: "標高の高い順 (Elevation ↓)", value: `${meta.alias}:elevation_m:desc` },
+                { label: "標高の低い順 (Elevation ↑)", value: `${meta.alias}:elevation_m:asc` },
+              ],
+            }),
+            window.instantsearch.widgets.hits({
+              container: "#hits",
+              templates: {
+                item(hit, { html, components }) {
+                  const pop =
+                    typeof hit.population === "number" && hit.population > 0
+                      ? `人口 ${hit.population.toLocaleString()}`
+                      : null;
+                  const elev =
+                    typeof hit.elevation_m === "number" ? `標高 ${hit.elevation_m.toLocaleString()}m` : null;
+                  const coords =
+                    typeof hit.latitude === "number" && typeof hit.longitude === "number"
+                      ? `${hit.latitude.toFixed(3)}, ${hit.longitude.toFixed(3)}`
+                      : null;
+                  return html`
+                    <article>
+                      <h3 class="hit-title">${components.Highlight({ attribute: "name_ja", hit })}</h3>
+                      <p class="hit-sub">${components.Highlight({ attribute: "name", hit })}</p>
+                      <div class="hit-badges">
+                        ${hit.prefecture ? html`<span class="badge badge-primary">${hit.prefecture}</span>` : ""}
+                        ${hit.category ? html`<span class="badge">${hit.category}</span>` : ""}
+                        ${hit.feature_code ? html`<span class="badge">${hit.feature_code}</span>` : ""}
+                      </div>
+                      <div class="hit-metrics">
+                        ${pop ? html`<span>${pop}</span>` : ""}
+                        ${elev ? html`<span>${elev}</span>` : ""}
+                        ${coords ? html`<span>${coords}</span>` : ""}
+                      </div>
+                    </article>
+                  `;
+                },
+                empty(results, { html }) {
+                  return html`<p>「${results.query}」に一致する場所が見つかりませんでした。</p>`;
+                },
+              },
+            }),
+          );
+        }
+
+        search.addWidgets(widgets);
+        search.start();
+        activeSearch = search;
+
+        renderSampleChips((q) => {
+          search.helper?.setQuery(q).search();
+        });
+      }
+
+      modeSelect.addEventListener("change", () => {
+        mountInstantSearch(modeSelect.value).catch((err) => showError(String(err)));
+      });
+
+      await mountInstantSearch("http");
+    </script>
+  </body>
+</html>

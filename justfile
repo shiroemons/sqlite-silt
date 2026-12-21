@@ -96,6 +96,21 @@ example-serve preset="10k" port="7700":
 	target/release/silt sample --preset {{preset}} --out target/demo/serve_{{preset}}.silt --store
 	target/release/silt serve target/demo/serve_{{preset}}.silt --alias catalog --port {{port}}
 
+# Public open-data + Algolia InstantSearch UI (bundled sample by default; pass `geonames-jp` or `japan-post` to download full live data)
+example-open-data dataset="sample":
+	cargo build --release -p silt-cli
+	node examples/open-data/instantsearch/server.mjs --dataset {{dataset}}
+
+# Download full GeoNames Japan (~95k places, TSV, CC BY 4.0) and launch Algolia InstantSearch UI
+example-open-data-full:
+	cargo build --release -p silt-cli
+	node examples/open-data/instantsearch/server.mjs --dataset geonames-jp
+
+# Download full Japan Post UTF-8 Postal Codes (~124k rows, CSV) and launch Algolia InstantSearch UI
+example-japan-post:
+	cargo build --release -p silt-cli
+	node examples/open-data/instantsearch/server.mjs --dataset japan-post
+
 # Run 1M benchmark preset
 bench-1m:
 	cargo run --release -p silt-cli -- bench --preset 1m

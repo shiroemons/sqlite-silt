@@ -5,7 +5,7 @@ Read-only, `mmap`-backed, typo-tolerant search engine and SQLite extension writt
 ## How Silt Works (30-Second Overview)
 
 ```text
-SQLite / JSONL ──(schema.toml)──▶ `silt build` ──▶ catalog.silt (single read-only index)
+SQLite / JSONL / CSV / TSV / Excel (.xlsx) ──(schema.toml or auto)──▶ `silt build` ──▶ catalog.silt
                                                         │
                      ┌──────────────────────────────────┼──────────────────────────────────┐
                      ▼                                  ▼                                  ▼
@@ -23,11 +23,13 @@ SQLite / JSONL ──(schema.toml)──▶ `silt build` ──▶ catalog.silt 
 ## Quick Start (3 Commands)
 
 ```bash
-# 1) Generate a starter schema.toml from your existing SQLite DB, JSONL, or template (ec | blog | docs)
+# 1) Generate a starter schema.toml from SQLite, JSONL, CSV, TSV, Excel (.xlsx), or template (ec | blog | docs)
 cargo run --release -p silt-cli -- init --source examples/data/catalog.jsonl --out schema.toml
 
-# 2) Compile into a single immutable .silt snapshot
+# 2) Compile into a single immutable .silt snapshot (or omit `--config` for zero-config CSV/TSV/Excel import!)
 cargo run --release -p silt-cli -- build --config schema.toml --source examples/data/catalog.jsonl --out catalog.silt
+# One-command CSV/TSV/Excel import:
+# cargo run --release -p silt-cli -- build --source data.xlsx --store --out catalog.silt
 
 # 3) Run a Japanese + typo-tolerant query with facet counts (or start `silt serve catalog.silt`)
 cargo run --release -p silt-cli -- query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}'
@@ -38,6 +40,9 @@ cargo run --release -p silt-cli -- query catalog.silt '{"q":"まぐかっぷ","f
 Run any example in one command — including **10K–100K+ synthetic datasets** comparing SQLite `LIKE`, Native `libsilt`, and WebAssembly `silt-wasm`. See [`examples/README.md`](examples/README.md) for full details.
 
 ```bash
+just example-open-data        # Public open data (GeoNames Japan TSV) + Algolia InstantSearch UI (http://127.0.0.1:4174)
+just example-open-data-full   # Downloads full ~95,000-row GeoNames Japan TSV + Algolia InstantSearch UI
+just example-japan-post       # Downloads full ~124,000-row Japan Post UTF-8 CSV + Algolia InstantSearch UI
 just example-serve            # 10,000 docs: zero-dep HTTP API + embedded playground UI (http://127.0.0.1:7700)
 just example-scale            # 100,000 docs: SQLite LIKE vs Native mmap vs Wasm latency table
 just example-wasm-browser     # 10,000 docs: interactive browser UI + SQLite Wasm (http://127.0.0.1:4173)
@@ -61,7 +66,8 @@ just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
 | **Go** | [`sdks/go/README.md`](sdks/go/README.md) | No (`:memory:` OK) | Typed `client.Search(...)` over `database/sql` (`mattn/go-sqlite3`, etc.) |
 | **Ruby** | [`sdks/ruby/README.md`](sdks/ruby/README.md) | No (`:memory:` OK) | `silt.search(...)` for `sqlite3` gem & ActiveRecord |
 | **Rust** | [`sdks/rust/README.md`](sdks/rust/README.md) | No (zero SQLite) | Direct `silt-engine` (zero SQLite) or `silt-rusqlite` optional `JOIN` |
-| **HTTP (`silt serve`)** | [`docs/query-spec.md`](docs/query-spec.md#embedded-http-api-silt-serve) | No (zero SQLite) | Any language via `POST /indexes/:alias/search` + built-in Playground UI |
+| **Algolia InstantSearch (`sdks/instantsearch`)** | [`sdks/instantsearch/README.md`](sdks/instantsearch/README.md) | No (zero SQLite) | `instantsearch.js` / React / Vue InstantSearch via `silt serve` HTTP or browser `silt-wasm` |
+| **HTTP (`silt serve`)** | [`docs/query-spec.md`](docs/query-spec.md#embedded-http-api-silt-serve) | No (zero SQLite) | Any language via `POST /indexes/:alias/search`, `POST /1/indexes/*/queries` & Playground UI |
 
 ## Benchmarks (1M & 5M Docs)
 

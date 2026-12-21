@@ -1,0 +1,73 @@
+# Silt schema for GeoNames Japan Open Data (TSV)
+# Source: https://download.geonames.org/export/dump/JP.zip (CC BY 4.0 — GeoNames)
+
+[source]
+id_column = "geonameid"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[fields]
+stored = [
+    "prefecture",
+    "category",
+    "feature_code",
+    "population",
+    "elevation_m",
+    "latitude",
+    "longitude",
+]
+
+[[fields.text]]
+name = "name_ja"
+weight = 3.5
+store = true
+
+[[fields.text]]
+name = "name"
+weight = 3.0
+store = true
+
+[[fields.text]]
+name = "alternatenames"
+weight = 1.5
+store = true
+
+[[fields.text]]
+name = "prefecture"
+weight = 1.2
+
+[[fields.facet]]
+name = "prefecture"
+type = "string"
+
+[[fields.facet]]
+name = "category"
+type = "string"
+
+[[fields.facet]]
+name = "feature_code"
+type = "string"
+
+[[fields.fast]]
+name = "population"
+type = "i64"
+boost_norm = "log1p"
+
+[[fields.fast]]
+name = "elevation_m"
+type = "i64"
+
+[[fields.fast]]
+name = "latitude"
+type = "f64"
+
+[[fields.fast]]
+name = "longitude"
+type = "f64"
+
+[synonyms]
+"富士山" = ["ふじさん", "fuji", "mt fuji"]
+"空港" = ["airport", "くうこう"]
+"駅" = ["station", "えき"]
+"温泉" = ["onsen", "hot spring", "おんせん"]
