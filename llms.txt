@@ -51,6 +51,7 @@ Key facts to know before integrating or modifying Silt:
 
 - [`.silt` Binary Format Specification](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/format-spec.md): Exact Little-Endian v1 header/section/TOC/footer byte layout, integrity invariants, and `SILTENC\0` v1 encrypted envelope specification.
 - [Milestones & Verification Targets](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/milestones.md): Quantitative 1M/5M latency, RSS, size, and build-time pass lines plus the 3-layer verification harness.
+- [Roadmap](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/roadmap.md): Phased search feature roadmap and Algolia InstantSearch.js parity checklist (filter logic, dynamic `facets_stats`, `snippet`, `distinct`, `geoSearch`, and out-of-scope boundaries).
 - [Benchmarks](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/benchmarks/README.md): Synthetic catalog generator presets, golden query suite, and measured plaintext vs `XChaCha20-Poly1305` encryption overhead.
 - [Fuzzing Harness](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/fuzz/README.md): `cargo-fuzz` targets (`silt_binary_open`, `query_json_decode`) for untrusted binary and adversarial query JSON safety.
 - [Engineering & Agent Guardrails](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/AGENTS.md): Workspace crate boundaries, `#![forbid(unsafe_code)]` rules, no-panic/no-`unwrap` invariants, FFI `catch_unwind` rules, and the `just check` quality gate.

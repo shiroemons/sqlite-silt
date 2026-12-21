@@ -97,6 +97,7 @@ Measured on Apple Silicon (`--release`, deterministic JA + ASCII synthetic e-com
 - **[`docs/architecture.md`](docs/architecture.md)** — System architecture, reload safety, container & Wasm patterns
 - **[`docs/format-spec.md`](docs/format-spec.md)** — `.silt` binary format v1 specification
 - **[`docs/milestones.md`](docs/milestones.md)** — Verification harness & benchmark targets
+- **[`docs/roadmap.md`](docs/roadmap.md)** — Planned search features & InstantSearch.js parity roadmap
 - **[`AGENTS.md`](AGENTS.md)** — Engineering guardrails & quality gate (`just check`)
 - **[`llms.txt`](llms.txt)** — LLM-friendly index of documentation, SDK guides, and specifications (`llmstxt.org`)
 
