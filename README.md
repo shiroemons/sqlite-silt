@@ -14,26 +14,6 @@ Designed for **1M–10M short-to-medium documents** (Japanese + ASCII first), **
 - **SQLite Hybrid Queries**: Fetch top-K hits via `silt_hits()` and `JOIN` live SQLite tables for real-time stock, pricing, and visibility. Version-safe SQLite 3.3.7+ C-ABI (`libsilt.so` / `libsilt.dylib`) loads cleanly from Debian 12 (`3.40.1`) through modern SQLite (`3.54+`).
 - **Container-First & Minimal**: Multi-arch `FROM scratch` GHCR artifact image (`ghcr.io/shiroemons/silt`) containing static musl `/usr/local/bin/silt` and glibc `/usr/local/lib/libsilt.so` ready for `gcr.io/distroless/cc-debian12:nonroot`.
 
-## Benchmarks
-
-Measured on Apple Silicon (`--release`, deterministic JA + ASCII synthetic e-commerce catalog ~450–500B/doc, 3 text fields, 4 Roaring facets, 4 numeric Fast Fields, warm OS page cache):
-
-| Metric | 1M Target | 1M Measured | 5M Stretch Target | 5M Measured |
-| :--- | :--- | :--- | :--- | :--- |
-| `silt build` | <= 30s | **3.80s** | <= 3m (180s) | **19.89s** |
-| `.silt` file size (vs raw) | <= 1.5x | **94.8 MB (0.21x)** | <= 1.5x | **473.6 MB (0.21x)** |
-| Cold `silt_open` (O(1) `mmap`) | < 10ms | **0.08–0.16ms** | < 20ms | **0.08–0.48ms** |
-| Simple + filter + 3 facets (p99) | < 10ms | **4.01ms** | < 20ms | **19.38ms** (p50 18.08ms) |
-| Typo dist 1–2 (p99) | < 15ms | **3.49ms** | < 25ms | **10.15ms** (p50 9.04ms) |
-| Query-only Peak Memory Footprint | <= 128MB | **7.0 MB** | <= 256MB | **25.5 MB** |
-
-Reproduce locally:
-
-```bash
-just bench-1m   # 1,000,000 documents
-just bench-5m   # 5,000,000 documents
-```
-
 ## Quick Start (CLI)
 
 Build an immutable `.silt` snapshot from SQLite (or `.jsonl`), verify its CRC32C checksum, and run a query:
@@ -244,6 +224,26 @@ COPY --from=index-builder --chown=0:0 --chmod=0444 /work/catalog.silt        /da
 COPY                      --chown=0:0 --chmod=0555 ./my-app                  /usr/local/bin/my-app
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/my-app"]
+```
+
+## Benchmarks
+
+Measured on Apple Silicon (`--release`, deterministic JA + ASCII synthetic e-commerce catalog ~450–500B/doc, 3 text fields, 4 Roaring facets, 4 numeric Fast Fields, warm OS page cache):
+
+| Metric | 1M Target | 1M Measured | 5M Stretch Target | 5M Measured |
+| :--- | :--- | :--- | :--- | :--- |
+| `silt build` | <= 30s | **3.80s** | <= 3m (180s) | **19.89s** |
+| `.silt` file size (vs raw) | <= 1.5x | **94.8 MB (0.21x)** | <= 1.5x | **473.6 MB (0.21x)** |
+| Cold `silt_open` (O(1) `mmap`) | < 10ms | **0.08–0.16ms** | < 20ms | **0.08–0.48ms** |
+| Simple + filter + 3 facets (p99) | < 10ms | **4.01ms** | < 20ms | **19.38ms** (p50 18.08ms) |
+| Typo dist 1–2 (p99) | < 15ms | **3.49ms** | < 25ms | **10.15ms** (p50 9.04ms) |
+| Query-only Peak Memory Footprint | <= 128MB | **7.0 MB** | <= 256MB | **25.5 MB** |
+
+Reproduce locally:
+
+```bash
+just bench-1m   # 1,000,000 documents
+just bench-5m   # 5,000,000 documents
 ```
 
 ## Development & Verification
