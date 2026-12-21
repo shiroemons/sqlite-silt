@@ -8,14 +8,16 @@ This document describes Silt's security architecture, its honest threat model re
 
 Understanding where the `.silt` file lives determines what an attacker can extract:
 
-### A. `.silt` File Format on Disk (Plaintext Structured Binary)
-A `.silt` file is a **read-only, unencrypted binary index** designed for zero-copy `mmap` speed:
-- **Metadata section**: JSON schema, field names, `facet_dictionaries`, synonyms, and merchandising rules.
-- **Vocabulary (FST)**: Every normalized search term present in the corpus.
-- **Postings / Roaring Bitmaps / Fast Fields**: Document IDs, term frequencies, facet memberships, and numeric columns.
-- **Optional `StoredDocs` (omitted by default)**: Raw JSON display attributes when `store = true` or `fields.stored` is configured.
+### A. `.silt` File Encryption by Default (`SILTENC\0` v1)
+Starting with encrypted-by-default `silt build`, every generated `.silt` file is wrapped in an authenticated **`XChaCha20-Poly1305` (64 KiB STREAM)** envelope (`SILTENC\0` v1):
+- **32-byte raw key mode (default, HKDF-SHA256)**: `silt build` automatically generates a fresh CSPRNG 256-bit key into `<out>.key` (`0600` permissions) unless `--key-file` / `--key-hex` / `SILT_KEY` is provided.
+- **Passphrase mode (Argon2id)**: `silt build --passphrase ...` derives the key using OWASP baseline Argon2id (`m = 19 MiB, t = 2, p = 1`).
+- **Plaintext opt-out**: Pass `--no-encrypt` to emit a plaintext `SILTIDX\0` v1 file for large server-side `mmap` deployments where OS-level disk encryption (LUKS / Cloud KMS) is used.
+- **Zeroize on Close**: Decrypted index payloads live strictly in RAM inside `zeroize::Zeroizing<Vec<u8>>` — plaintext never touches disk and is wiped from memory when `close()` / `drop` runs.
 
-**Consequence**: Anyone who has direct filesystem read access to a `.silt` file (including anyone who unpacks an iOS `.ipa`, macOS `.app`, Android `.apk`/`.aab`, or downloads a public `.silt` file in a browser Wasm app) **can inspect its terms, fast fields, and any stored fields**. Client-side static encryption with a key embedded inside an app binary only raises the bar against casual inspection — it cannot stop a determined reverse engineer with a debugger or Frida.
+**Important Security Boundary for App-Bundled `.silt` Files**:
+- **Mode 1 (Recommended — High Security)**: Bundle the encrypted `.silt` file in the iOS/Android/macOS app, and **fetch the 32-byte key from your authenticated server on first login, storing it in iOS Keychain / Android Keystore**. Because no key exists anywhere inside `.ipa` / `.apk` / `.app`, unpacking the app binary yields zero plaintext; once cached in Keychain/Keystore, search works 100% offline.
+- **Mode 2 (Fully Offline)**: Bundle the encrypted `.silt` and unlock with an offline key or Argon2id passphrase. This stops casual unpacking, `strings`, backup theft, and tampering (1-bit tamper fails Poly1305 authentication), though any fully offline app with an embedded static key remains theoretically inspectable via runtime memory debuggers (Frida/lldb). Keep highly confidential columns out of `StoredDocs`.
 
 ### B. External API / Network Access (`silt serve`)
 When `.silt` stays on a backend server (Docker / Cloud Run / Fly.io / VPS) behind `silt serve`, external attackers **never touch the `.silt` file**. Instead, their primary extraction vectors are:
@@ -85,5 +87,5 @@ Choose the architecture matching your data sensitivity:
 | Data Classification | Recommended Architecture |
 | :--- | :--- |
 | **Confidential / Proprietary / Paid-only data** (must not be extractable) | **Keep `.silt` on a server** behind `silt serve --strict-public --api-key ... --disable-introspection --disable-playground` (or an authenticated backend using `silt-engine` / `silt-sqlite` with `SearchPolicy::strict_public()`). Never ship confidential `.silt` files in the app bundle. |
-| **Per-user private offline search** (user's own notes, messages, history) | Build or download the user's `.silt` snapshot into app-private storage protected by OS encryption (**iOS**: `Application Support` + `URLFileProtection.complete` + `isExcludedFromBackup = true`; **Android**: `context.filesDir` mode `0600`). For extra at-rest defense, encrypt the file with **CryptoKit + Keychain** (Apple) or **Android Keystore AES-GCM**, decrypt in memory, and open via `SiltIndex(data:verify: true)` / `SiltIndex.openBytes(bytes, verify = true)` so plaintext never touches flash storage. |
+| **Per-user private or bundled offline search** | Encrypt `.silt` (default in `silt build`) with **XChaCha20-Poly1305**. **Mode 1 (Recommended)**: bundle/download the encrypted `.silt`, fetch the 32-byte key after login and store it in **iOS Keychain / Android Keystore**, then open via `SiltIndex(fileURL: url, key: keyData, verify: true)` / `SiltIndex.openFile(file, key, verify = true)` (HKDF-SHA256, zeroized RAM on `close()`). **Mode 2 (Offline Passphrase)**: open via `SiltIndex(fileURL: url, passphrase: ..., verify: true)` / `SiltIndex.openFile(file, passphrase, verify = true)` (Argon2id). |
 | **Public offline catalog** (open data, product catalog, dictionary, docs) | Bundle or download `.silt` and open directly via O(1) `mmap` (`SiltIndex(fileURL:)` / `SiltIndex.openFile(...)`). Omit `StoredDocs` (default) if display rows live in an encrypted local DB (e.g. SQLCipher) or server API, and join by `external_id`. |

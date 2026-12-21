@@ -33,9 +33,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
-// 1. Copy bundled asset or downloaded snapshot to app-private filesDir, then open via mmap
+// 1a. Recommended (High Security): Bundle encrypted .silt, fetch 32-byte key from your API
+//     into Android Keystore, and decrypt into zeroized RAM (plaintext never touches flash):
 val indexFile = File(context.filesDir, "catalog_v1.silt")
-val index = SiltIndex.openFile(indexFile, verify = true)
+val index = SiltIndex.openFile(indexFile, key = keystoreKey32Bytes, verify = true)
+
+// 1b. Offline Passphrase mode (Argon2id + XChaCha20-Poly1305):
+// val index = SiltIndex.openFile(indexFile, passphrase = userPassphrase, verify = true)
+
+// 1c. Plaintext `--no-encrypt` catalog (O(1) OS mmap):
+// val index = SiltIndex.openFile(indexFile, verify = true)
 
 // 2. Run search off the main thread
 val responseJson = withContext(Dispatchers.Default) {

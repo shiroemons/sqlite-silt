@@ -44,3 +44,32 @@
 6. Fast Field array byte lengths strictly equal `doc_count * element_size`.
 7. When `StoredDocs` (section kind `7`) is present, its offset table has exactly `doc_count + 1` monotonically non-decreasing `u64` entries bounded by the payload byte length, and every document slice is validated on read.
 8. Full payload checksum verification is run in `silt inspect --verify` (and optional strict mode on open).
+
+---
+
+## Encrypted `.silt` Envelope Specification (`SILTENC\0` v1 — Default in `silt build`)
+
+By default, `silt build` wraps the `.silt` v1 payload inside a **64-byte Little-Endian authenticated STREAM envelope** using Pure-Rust audited cryptography:
+
+- **AEAD Cipher**: `XChaCha20-Poly1305` (NCC Group audited `chacha20poly1305` crate, constant-time across `x86_64`, ARM64 mobile, and WebAssembly) in **64 KiB chunked STREAM mode**.
+- **Key Derivation**:
+  - `kdf_id = 1` (**HKDF-SHA256**, RFC 5869): For 32-byte (256-bit) high-entropy keys (auto-generated into `<out>.key`, or provisioned from iOS Keychain / Android Keystore / server KMS).
+  - `kdf_id = 2` (**Argon2id**, RFC 9106 / OWASP baseline `m = 19_456 KiB`, `t = 2`, `p = 1`): For human-chosen passphrases (`--passphrase`).
+- **Per-Chunk 192-bit Nonce**: `nonce_prefix[0..16] || chunk_index_be_7bytes[16..23] || final_flag[23]` (`0x00` non-final, `0x01` final) — prevents chunk reordering, duplication, substitution, and stream truncation.
+- **AAD**: Every chunk authenticates the entire 64-byte header as AEAD Associated Data.
+- **Memory Scrubbing**: Keys, derived subkeys, and decrypted index buffers are wrapped in `zeroize::Zeroizing` so plaintext is wiped from RAM when the index is closed/dropped.
+
+### Encrypted Header Layout (64 bytes, 8-byte aligned)
+- `0..8`: Magic bytes = `b"SILTENC\0"`
+- `8..10`: `envelope_version: u16` (`1`)
+- `10`: `cipher_id: u8` (`1` = `XChaCha20-Poly1305`)
+- `11`: `kdf_id: u8` (`1` = `HKDF-SHA256`, `2` = `Argon2id`)
+- `12..16`: `chunk_size: u32` (`65_536`, bounded `4_096..=1_048_576` on open)
+- `16..24`: `plaintext_len: u64` (verified against exact ciphertext size before allocation)
+- `24..40`: `salt: [u8; 16]` (CSPRNG per file)
+- `40..56`: `nonce_prefix: [u8; 16]` (CSPRNG per file)
+- `56..60`: `argon2_m_kib: u32` (`0` for HKDF, `19_456` for Argon2id; bounded `<= 262_144` KiB on open)
+- `60..62`: `argon2_t_cost: u16` (`0` for HKDF, `2` for Argon2id; bounded `<= 16` on open)
+- `62..64`: `argon2_p_cost: u16` (`0` for HKDF, `1` for Argon2id; bounded `<= 16` on open)
+
+Followed by `ceil(plaintext_len / chunk_size)` sequential ciphertext chunks, each with a 16-byte Poly1305 authentication tag. Pass `--no-encrypt` to `silt build` to emit a plaintext `SILTIDX\0` v1 file when OS-level disk encryption + zero-copy `mmap` is preferred.

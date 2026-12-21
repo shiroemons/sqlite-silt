@@ -31,11 +31,15 @@ Once `Artifacts/SiltFFI.xcframework` exists, `Package.swift` automatically switc
 import Foundation
 import Silt
 
-// 1. Open an immutable .silt file via read-only mmap (from App Bundle or Application Support)
-guard let url = Bundle.main.url(forResource: "catalog", withExtension: "silt") else {
-    fatalError("Missing catalog.silt")
-}
-let index = try SiltIndex(fileURL: url, verify: true)
+// 1a. Recommended (High Security): Bundle encrypted .silt, fetch 32-byte key from your API
+//     into iOS/macOS Keychain, and decrypt into zeroized RAM (plaintext never touches flash):
+let index = try SiltIndex(fileURL: url, key: keychainKey32Bytes, verify: true)
+
+// 1b. Offline Passphrase mode (Argon2id + XChaCha20-Poly1305):
+// let index = try SiltIndex(fileURL: url, passphrase: userPassphrase, verify: true)
+
+// 1c. Plaintext `--no-encrypt` catalog (O(1) OS mmap):
+// let index = try SiltIndex(fileURL: url, verify: true)
 
 // 2. Run a Japanese + typo-tolerant search with facets, sorting, and highlights
 let query = SiltQuery(
