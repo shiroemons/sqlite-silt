@@ -475,19 +475,41 @@ function highlightFacetValue(label, facetQuery, preTag, postTag) {
     }
   }
 
-  const idx = normStr.indexOf(normQ);
-  if (idx < 0) return label;
-  const startSpan = normToOrig[idx];
-  const endSpan = normToOrig[idx + normQ.length - 1];
-  if (!startSpan || !endSpan || startSpan[0] >= endSpan[1]) return label;
+  /** @type {Array<[number, number]>} */
+  const spans = [];
+  let searchFrom = 0;
+  while (searchFrom < normStr.length) {
+    const idx = normStr.indexOf(normQ, searchFrom);
+    if (idx < 0) break;
+    const startSpan = normToOrig[idx];
+    const endSpan = normToOrig[idx + normQ.length - 1];
+    if (startSpan && endSpan && startSpan[0] < endSpan[1]) {
+      spans.push([startSpan[0], endSpan[1]]);
+    }
+    searchFrom = idx + 1;
+  }
 
-  return (
-    label.slice(0, startSpan[0]) +
-    preTag +
-    label.slice(startSpan[0], endSpan[1]) +
-    postTag +
-    label.slice(endSpan[1])
-  );
+  if (spans.length === 0) return label;
+  spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  /** @type {Array<[number, number]>} */
+  const merged = [];
+  for (const [start, end] of spans) {
+    const last = merged[merged.length - 1];
+    if (last && start <= last[1]) {
+      if (end > last[1]) last[1] = end;
+    } else {
+      merged.push([start, end]);
+    }
+  }
+
+  let out = "";
+  let cursor = 0;
+  for (const [start, end] of merged) {
+    out += label.slice(cursor, start) + preTag + label.slice(start, end) + postTag;
+    cursor = end;
+  }
+  out += label.slice(cursor);
+  return out;
 }
 
 /**

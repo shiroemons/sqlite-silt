@@ -277,17 +277,18 @@ test("createSiltLocalSearchClient & createSiltWasmSearchClient shape", async () 
       alias: "demo",
       info: {
         facet_fields: [{ name: "city_kana" }],
-        facet_dictionaries: { city_kana: ["ホッカイドウ", "ﾏｸﾞｶｯﾌﾟ"] },
+        facet_dictionaries: { city_kana: ["ホッカイドウ", "ﾏｸﾞｶｯﾌﾟ", "トキオ トキオ"] },
         stored_fields: ["city_kana"],
       },
     }),
     search: () => ({
-      total_hits: 2,
+      total_hits: 3,
       hits: [],
       facets: {
         city_kana: [
           { value: 0, label: "ホッカイドウ", count: 5 },
           { value: 1, label: "ﾏｸﾞｶｯﾌﾟ", count: 3 },
+          { value: 2, label: "トキオ トキオ", count: 2 },
         ],
       },
     }),
@@ -296,7 +297,9 @@ test("createSiltLocalSearchClient & createSiltWasmSearchClient shape", async () 
   const kanaSffv = await kanaClient.searchForFacetValues([
     { indexName: "demo", params: { facetName: "city_kana", facetQuery: "ほっかい" } },
     { indexName: "demo", params: { facetName: "city_kana", facetQuery: "まぐ" } },
+    { indexName: "demo", params: { facetName: "city_kana", facetQuery: "ときお" } },
   ]);
   assert.equal(kanaSffv[0].facetHits[0].highlighted, "<em>ホッカイ</em>ドウ");
   assert.equal(kanaSffv[1].facetHits[0].highlighted, "<em>ﾏｸﾞ</em>ｶｯﾌﾟ");
+  assert.equal(kanaSffv[2].facetHits[0].highlighted, "<em>トキオ</em> <em>トキオ</em>");
 });
