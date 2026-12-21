@@ -119,13 +119,15 @@ jobs:
           node-version: '24'
       - name: Clippy silt-wasm for wasm32-unknown-unknown
         run: cargo clippy -p silt-wasm --target wasm32-unknown-unknown --lib -- -D warnings
-      - name: Build Wasm bundle and silt CLI
+      - name: Build Wasm bundle, SQLite extension, and silt CLI
         run: |
           cargo build -p silt-wasm --target wasm32-unknown-unknown --profile release-wasm
           wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --out-dir sdks/wasm/pkg
-          cargo build -p silt-cli
-      - name: Run Wasm & SQLite Wasm adapter E2E tests
-        run: node --test sdks/wasm/test/silt_wasm.test.mjs
+          cargo build -p silt-sqlite -p silt-cli
+      - name: Run Wasm, SQLite Wasm, and tri-mode InstantSearch E2E tests
+        run: |
+          node --test sdks/wasm/test/silt_wasm.test.mjs
+          SILT_REQUIRE_WASM=1 node --test sdks/instantsearch/test/instantsearch.test.mjs
 
   swift-macos:
     name: Swift SDK E2E (macOS / iOS-compatible C ABI)

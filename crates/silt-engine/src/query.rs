@@ -1546,9 +1546,12 @@ pub struct TermExplain {
     pub contribution: f64,
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if passes field by reference"
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde skip_serializing_if passes field by reference"
+    )
 )]
 fn is_zero_f64(value: &f64) -> bool {
     value.partial_cmp(&0.0) == Some(std::cmp::Ordering::Equal)

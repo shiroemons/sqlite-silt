@@ -1309,21 +1309,26 @@ user_data = { badge = "Editor Pick" }
     });
 
     const wasmFilePath = path.resolve(repoRoot, "sdks", "wasm", "pkg", "silt_wasm_bg.wasm");
-    assert.ok(
-      fs.existsSync(wasmFilePath),
-      "expected built wasm binary at sdks/wasm/pkg/silt_wasm_bg.wasm for tri-mode verification",
-    );
-    const wasmMod = await import("../../wasm/src/index.mjs");
-    await wasmMod.initSiltWasm(fs.readFileSync(wasmFilePath));
-    wasmRegistry = new wasmMod.SiltWasm();
-    wasmRegistry.openBytes("shop", fs.readFileSync(indexPath));
-    const wasmClient = createSiltWasmSearchClient(wasmRegistry, { defaultAlias: "shop" });
-
     const clients = [
       { name: "http", client: httpClient },
       { name: "local", client: localClient },
-      { name: "wasm", client: wasmClient },
     ];
+    if (process.env.SILT_REQUIRE_WASM === "1") {
+      assert.ok(
+        fs.existsSync(wasmFilePath),
+        "SILT_REQUIRE_WASM=1 but sdks/wasm/pkg/silt_wasm_bg.wasm was not found",
+      );
+    }
+    if (fs.existsSync(wasmFilePath)) {
+      const wasmMod = await import("../../wasm/src/index.mjs");
+      await wasmMod.initSiltWasm(fs.readFileSync(wasmFilePath));
+      wasmRegistry = new wasmMod.SiltWasm();
+      wasmRegistry.openBytes("shop", fs.readFileSync(indexPath));
+      clients.push({
+        name: "wasm",
+        client: createSiltWasmSearchClient(wasmRegistry, { defaultAlias: "shop" }),
+      });
+    }
 
     /** @type {Record<string, any>} */
     const snapshots = {};
@@ -1553,7 +1558,9 @@ user_data = { badge = "Editor Pick" }
     }
 
     assert.deepEqual(snapshots.local, snapshots.http, "Phase 2: Local and HTTP must match 100%");
-    assert.deepEqual(snapshots.wasm, snapshots.http, "Phase 2: Wasm and HTTP must match 100%");
+    if (snapshots.wasm) {
+      assert.deepEqual(snapshots.wasm, snapshots.http, "Phase 2: Wasm and HTTP must match 100%");
+    }
 
     // Verify single-index HTTP endpoint `POST /1/indexes/:indexName/query`
     const singleRes = await fetch(`${baseUrl}/1/indexes/shop/query`, {
