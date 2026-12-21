@@ -54,7 +54,7 @@ FROM scratch AS index-builder
 COPY --from=builder /out/silt /silt
 COPY --from=builder /src/docker/examples/schema.toml /work/schema.toml
 COPY --from=builder /work/app.sqlite /work/app.sqlite
-RUN ["/silt", "build", "--config", "/work/schema.toml", "--source", "/work/app.sqlite", "--out", "/work/catalog.silt"]
+RUN ["/silt", "build", "--no-encrypt", "--config", "/work/schema.toml", "--source", "/work/app.sqlite", "--out", "/work/catalog.silt"]
 # hadolint ignore=DL3059
 RUN ["/silt", "inspect", "--verify", "/work/catalog.silt"]
 

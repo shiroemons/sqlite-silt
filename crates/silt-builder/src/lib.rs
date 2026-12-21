@@ -26,8 +26,10 @@ pub use tabular::{
 };
 pub use writer::{
     BuildDocument, BuildFacetField, BuildFastField, BuildSchema, BuildStats, BuildTextField,
-    FacetFieldKind, FacetInput, FastFieldValue, build_iter_to_bytes, build_iter_to_file,
-    build_to_bytes, build_to_file,
+    FacetFieldKind, FacetInput, FastFieldValue, build_iter_to_bytes, build_iter_to_bytes_encrypted,
+    build_iter_to_file, build_iter_to_file_encrypted, build_to_bytes, build_to_bytes_encrypted,
+    build_to_file, build_to_file_encrypted, default_key_path_for, encrypt_silt_file_atomically,
+    write_key_file_restricted,
 };
 
 /// Convenience result alias for `silt-builder`.

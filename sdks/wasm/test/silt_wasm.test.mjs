@@ -67,6 +67,7 @@ function createTestFixtures() {
 
   execFileSync(siltBin, [
     "build",
+    "--no-encrypt",
     "--config",
     schemaPath,
     "--source",
@@ -81,6 +82,7 @@ function createTestFixtures() {
   );
   execFileSync(siltBin, [
     "build",
+    "--no-encrypt",
     "--config",
     schemaPath,
     "--source",

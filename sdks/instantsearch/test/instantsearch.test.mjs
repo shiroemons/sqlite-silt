@@ -151,7 +151,7 @@ test("createSiltHttpSearchClient E2E against `silt serve`", async () => {
     "utf8",
   );
 
-  execFileSync(siltBin, ["build", "--source", csvPath, "--store", "--out", indexPath]);
+  execFileSync(siltBin, ["build", "--no-encrypt", "--source", csvPath, "--store", "--out", indexPath]);
 
   const port = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;

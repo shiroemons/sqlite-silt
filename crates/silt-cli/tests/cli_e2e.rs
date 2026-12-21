@@ -16,8 +16,18 @@ fn temp_path(stem: &str, ext: &str) -> PathBuf {
     std::env::temp_dir().join(format!("silt_cli_{stem}_{pid}_{nanos}.{ext}"))
 }
 
+fn run_silt_json(bin: &str, args: &[&str]) -> anyhow::Result<Value> {
+    let out = Command::new(bin).args(args).output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "silt {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
 #[test]
-fn cli_build_inspect_and_query_jsonl_roundtrip() {
+fn cli_build_inspect_and_query_jsonl_roundtrip() -> anyhow::Result<()> {
     let bin = env!("CARGO_BIN_EXE_silt");
     let schema_path = temp_path("schema", "toml");
     let jsonl_path = temp_path("items", "jsonl");
@@ -26,8 +36,7 @@ fn cli_build_inspect_and_query_jsonl_roundtrip() {
     fs::write(
         &schema_path,
         include_str!("../../../docker/examples/schema.toml"),
-    )
-    .unwrap();
+    )?;
     fs::write(
         &jsonl_path,
         concat!(
@@ -36,65 +45,71 @@ fn cli_build_inspect_and_query_jsonl_roundtrip() {
             r#"{"id":1002,"title":"ソニー WH-1000XM5 ワイヤレス ヘッドホン","brand_name":"ソニー","description":"ノイズキャンセリング"}"#,
             "\n"
         ),
-    )
-    .unwrap();
+    )?;
 
-    // 1. silt build
-    let build_out = Command::new(bin)
-        .args([
+    let idx_s = index_path.to_str().unwrap_or("");
+    let build_json = run_silt_json(
+        bin,
+        &[
             "build",
             "--config",
-            schema_path.to_str().unwrap(),
+            schema_path.to_str().unwrap_or(""),
             "--source",
-            jsonl_path.to_str().unwrap(),
+            jsonl_path.to_str().unwrap_or(""),
             "--out",
-            index_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        build_out.status.success(),
-        "silt build failed: {}",
-        String::from_utf8_lossy(&build_out.stderr)
-    );
-    let build_json: Value = serde_json::from_slice(&build_out.stdout).unwrap();
+            idx_s,
+        ],
+    )?;
     assert_eq!(build_json["doc_count"], 2);
+    assert_eq!(build_json["encrypted"], true);
+    assert_eq!(build_json["cipher"], "xchacha20-poly1305");
+    assert_eq!(build_json["kdf"], "hkdf-sha256");
+    let key_file_str = build_json["key_file"].as_str().unwrap_or("").to_owned();
+    let key_path = PathBuf::from(&key_file_str);
+    assert!(key_path.exists());
 
-    // 2. silt inspect --verify
-    let inspect_out = Command::new(bin)
-        .args(["inspect", index_path.to_str().unwrap(), "--verify"])
-        .output()
-        .unwrap();
-    assert!(
-        inspect_out.status.success(),
-        "silt inspect failed: {}",
-        String::from_utf8_lossy(&inspect_out.stderr)
-    );
-    let inspect_json: Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+    // Raw file must NOT contain plaintext terms on disk.
+    let raw_disk_bytes = fs::read(&index_path)?;
+    assert!(raw_disk_bytes.starts_with(b"SILTENC\0"));
+    assert!(!String::from_utf8_lossy(&raw_disk_bytes).contains("マグカップ"));
+
+    // Querying without key fails cleanly; inspect without key reports envelope metadata.
+    let unauthed = Command::new(bin)
+        .args(["query", idx_s, r#"{"q":"まぐかっぷ"}"#])
+        .output()?;
+    assert!(!unauthed.status.success());
+    let env_json = run_silt_json(bin, &["inspect", idx_s])?;
+    assert_eq!(env_json["encrypted"], true);
+    assert_eq!(env_json["envelope"]["cipher"], "xchacha20-poly1305");
+
+    // 2. silt inspect --verify --key-file
+    let inspect_json = run_silt_json(
+        bin,
+        &["inspect", idx_s, "--verify", "--key-file", &key_file_str],
+    )?;
     assert_eq!(inspect_json["verified"], true);
+    assert_eq!(inspect_json["encrypted"], true);
     assert_eq!(inspect_json["info"]["doc_count"], 2);
 
-    // 3. silt query
-    let query_out = Command::new(bin)
-        .args([
+    // 3. silt query --key-file
+    let query_json = run_silt_json(
+        bin,
+        &[
             "query",
-            index_path.to_str().unwrap(),
+            idx_s,
             r#"{"q":"まぐかっぷ","explain":true}"#,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        query_out.status.success(),
-        "silt query failed: {}",
-        String::from_utf8_lossy(&query_out.stderr)
-    );
-    let query_json: Value = serde_json::from_slice(&query_out.stdout).unwrap();
+            "--key-file",
+            &key_file_str,
+        ],
+    )?;
     assert_eq!(query_json["total_hits"], 1);
     assert_eq!(query_json["hits"][0]["external_id"], 1001);
 
     let _ = fs::remove_file(&schema_path);
     let _ = fs::remove_file(&jsonl_path);
     let _ = fs::remove_file(&index_path);
+    let _ = fs::remove_file(&key_path);
+    Ok(())
 }
 
 #[test]
@@ -137,13 +152,15 @@ fn cli_zero_config_build_and_init_for_csv_and_tsv() {
     assert!(schema_text.contains("id_column = \"_row\""));
     assert!(schema_text.contains("store = true"));
 
-    // 2. Zero-config `silt build --source places.csv --store --out places.silt`
+    // 2. Zero-config `silt build --source places.csv --store --passphrase ... --out places.silt` (Argon2id)
     let build_out = Command::new(bin)
         .args([
             "build",
             "--source",
             csv_path.to_str().unwrap(),
             "--store",
+            "--passphrase",
+            "offline-mobile-passphrase-2026",
             "--out",
             index_path.to_str().unwrap(),
         ])
@@ -158,13 +175,17 @@ fn cli_zero_config_build_and_init_for_csv_and_tsv() {
     assert_eq!(build_json["doc_count"], 3);
     assert_eq!(build_json["format"], "csv");
     assert_eq!(build_json["auto_inferred_schema"], true);
+    assert_eq!(build_json["encrypted"], true);
+    assert_eq!(build_json["kdf"], "argon2id");
 
-    // 3. Query with stored attributes and highlight
+    // 3. Query with stored attributes and highlight using passphrase
     let query_out = Command::new(bin)
         .args([
             "query",
             index_path.to_str().unwrap(),
             r#"{"q":"富士山","attributes_to_retrieve":["name","elevation_m"],"highlight":true}"#,
+            "--passphrase",
+            "offline-mobile-passphrase-2026",
         ])
         .output()
         .unwrap();
@@ -177,7 +198,26 @@ fn cli_zero_config_build_and_init_for_csv_and_tsv() {
     assert_eq!(query_json["total_hits"], 1);
     assert_eq!(query_json["hits"][0]["fields"]["elevation_m"], 3776);
 
+    // 4. Opt-out `--no-encrypt` writes plaintext `.silt` v1
+    let plain_path = temp_path("places_plain", "silt");
+    let plain_out = Command::new(bin)
+        .args([
+            "build",
+            "--source",
+            csv_path.to_str().unwrap(),
+            "--no-encrypt",
+            "--out",
+            plain_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(plain_out.status.success());
+    let plain_json: Value = serde_json::from_slice(&plain_out.stdout).unwrap();
+    assert_eq!(plain_json["encrypted"], false);
+    assert!(fs::read(&plain_path).unwrap().starts_with(b"SILTIDX\0"));
+
     let _ = fs::remove_file(&csv_path);
     let _ = fs::remove_file(&schema_path);
     let _ = fs::remove_file(&index_path);
+    let _ = fs::remove_file(&plain_path);
 }

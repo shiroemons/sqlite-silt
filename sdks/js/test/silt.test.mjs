@@ -59,6 +59,7 @@ test("node:sqlite E2E: loadSilt, open, search, live-stock JOIN, reload, close", 
 
     execFileSync(siltBin, [
       "build",
+      "--no-encrypt",
       "--config",
       schemaPath,
       "--source",
@@ -107,6 +108,7 @@ test("node:sqlite E2E: loadSilt, open, search, live-stock JOIN, reload, close", 
     );
     execFileSync(siltBin, [
       "build",
+      "--no-encrypt",
       "--config",
       schemaPath,
       "--source",

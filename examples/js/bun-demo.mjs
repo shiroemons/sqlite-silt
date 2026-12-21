@@ -97,7 +97,7 @@ function main() {
       );
     }
 
-    execFileSync(siltBin, ["build", "--config", schemaPath, "--source", dbPath, "--out", indexPath]);
+    execFileSync(siltBin, ["build", "--no-encrypt", "--config", schemaPath, "--source", dbPath, "--out", indexPath]);
 
     const silt = loadSilt(db);
     const opened = silt.open("catalog", indexPath);

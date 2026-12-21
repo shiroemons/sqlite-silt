@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use silt_engine::{Index, Query, SearchPolicy, SearchScratch, SortSpec};
+use silt_engine::{Index, Query, SearchPolicy, SearchScratch, SiltKey, SortSpec};
 
 use crate::instantsearch::{handle_algolia_facet_values_query, handle_algolia_multi_queries};
 
@@ -50,6 +50,8 @@ pub(crate) struct ServeConfig {
     pub(crate) search_policy: SearchPolicy,
     /// Maximum concurrent TCP worker threads allowed simultaneously.
     pub(crate) max_concurrent_connections: usize,
+    /// Optional decryption key for encrypted (`SILTENC\0`) `.silt` snapshots.
+    pub(crate) decryption_key: Option<Arc<SiltKey>>,
 }
 
 impl Default for ServeConfig {
@@ -64,6 +66,7 @@ impl Default for ServeConfig {
             disable_introspection: false,
             search_policy: SearchPolicy::default(),
             max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            decryption_key: None,
         }
     }
 }
@@ -131,22 +134,25 @@ impl ServeConfig {
 )]
 pub(crate) struct ServeRegistry {
     indices: RwLock<HashMap<String, Arc<Index>>>,
+    decryption_key: Option<Arc<SiltKey>>,
 }
 
 impl ServeRegistry {
-    /// Opens an initial `.silt` file under `alias`.
+    /// Opens an initial `.silt` file under `alias` (decrypting automatically when `key` is set).
     ///
     /// # Errors
     /// Returns an error if the index file fails validation or cannot be opened.
-    fn open_initial(alias: &str, path: &Path) -> Result<Self> {
-        let index = Arc::new(
-            Index::open(path)
-                .with_context(|| format!("failed to open index `{}`", path.display()))?,
-        );
+    fn open_initial(alias: &str, path: &Path, key: Option<Arc<SiltKey>>) -> Result<Self> {
+        let opened = key
+            .as_deref()
+            .map_or_else(|| Index::open(path), |k| Index::open_with_key(path, k));
+        let index =
+            Arc::new(opened.with_context(|| format!("failed to open index `{}`", path.display()))?);
         let mut map = HashMap::new();
         map.insert(alias.to_owned(), index);
         Ok(Self {
             indices: RwLock::new(map),
+            decryption_key: key,
         })
     }
 
@@ -187,7 +193,11 @@ impl ServeRegistry {
         } else {
             PathBuf::from(path)
         };
-        let next = Arc::new(Index::open(&resolved_path).map_err(|err| {
+        let opened = self.decryption_key.as_deref().map_or_else(
+            || Index::open(&resolved_path),
+            |k| Index::open_with_key(&resolved_path, k),
+        );
+        let next = Arc::new(opened.map_err(|err| {
             (
                 400,
                 "Bad Request",
@@ -418,7 +428,11 @@ pub(crate) fn run_server(
     out: &mut impl Write,
 ) -> Result<()> {
     let config = Arc::new(config.validate()?);
-    let registry = Arc::new(ServeRegistry::open_initial(alias, index_path)?);
+    let registry = Arc::new(ServeRegistry::open_initial(
+        alias,
+        index_path,
+        config.decryption_key.clone(),
+    )?);
     let active_connections = Arc::new(AtomicUsize::new(0));
     let addr = format!("{host}:{port}");
     let listener =
@@ -965,7 +979,7 @@ mod tests {
             &silt_path,
             true,
         )?;
-        let reg = ServeRegistry::open_initial("default", &silt_path)?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
         let cfg = ServeConfig::default();
 
         let home = dispatch_request(&test_req("GET", "/", "", Vec::new()), &reg, &cfg);
@@ -1066,7 +1080,7 @@ mod tests {
             &silt_path,
             true,
         )?;
-        let reg = ServeRegistry::open_initial("default", &silt_path)?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
         let cfg = ServeConfig::default();
 
         // Algolia InstantSearch multi-search batch (URL-encoded params + virtual replica sort + disjunctive facets)
@@ -1175,7 +1189,7 @@ mod tests {
         )?;
         std::fs::copy(&inside_silt, &outside_silt)?;
 
-        let reg = ServeRegistry::open_initial("default", &inside_silt)?;
+        let reg = ServeRegistry::open_initial("default", &inside_silt, None)?;
         let cfg = ServeConfig {
             api_key: Some("search-secret-123".to_owned()),
             admin_key: Some("admin-secret-999".to_owned()),

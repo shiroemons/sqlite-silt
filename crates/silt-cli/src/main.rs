@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -16,12 +17,14 @@ mod serve;
 use serde_json::json;
 use silt_builder::{
     BuildDocument, BuildSchema, ImportOptions, SchemaConfig, SchemaTemplate, SourceFormat,
-    build_from_path, build_iter_to_file, export_synthetic_dataset_with_options,
-    infer_schema_from_path, parse_delimiter_str,
+    build_from_path, build_iter_to_file, default_key_path_for, encrypt_silt_file_atomically,
+    export_synthetic_dataset_with_options, infer_schema_from_path, parse_delimiter_str,
+    write_key_file_restricted,
 };
 use silt_engine::{
-    CatalogPreset, FilterPredicate, Index, NumericRange, Query, SearchPolicy, SearchScratch,
-    SyntheticCatalogIter, WandStats,
+    CatalogPreset, CipherKind, FilterPredicate, Index, NumericRange, Query, SearchPolicy,
+    SearchScratch, SiltKey, SyntheticCatalogIter, WandStats, inspect_encrypted_header,
+    is_encrypted_silt,
 };
 
 #[derive(Debug, Parser)]
@@ -29,6 +32,45 @@ use silt_engine::{
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Shared encryption/decryption key flags (`XChaCha20-Poly1305` + `HKDF-SHA256` / `Argon2id`).
+#[derive(Debug, Clone, Default, clap::Args)]
+struct KeyArgs {
+    /// Path to a 32-byte raw or 64-char hex symmetric key file.
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    /// 64-char hex symmetric key (or set `SILT_KEY` environment variable).
+    #[arg(long)]
+    key_hex: Option<String>,
+    /// Passphrase stretched via Argon2id (or set `SILT_PASSPHRASE` environment variable).
+    #[arg(long)]
+    passphrase: Option<String>,
+}
+
+impl KeyArgs {
+    fn resolve_optional(&self) -> Result<Option<SiltKey>> {
+        if let Some(path) = &self.key_file {
+            return Ok(Some(SiltKey::from_key_file(path)?));
+        }
+        if let Some(hex) = &self.key_hex {
+            return Ok(Some(SiltKey::from_hex(hex)?));
+        }
+        if let Some(pass) = &self.passphrase {
+            return Ok(Some(SiltKey::from_passphrase(pass.clone())?));
+        }
+        if let Ok(env_hex) = std::env::var("SILT_KEY")
+            && !env_hex.trim().is_empty()
+        {
+            return Ok(Some(SiltKey::from_hex(&env_hex)?));
+        }
+        if let Ok(env_pass) = std::env::var("SILT_PASSPHRASE")
+            && !env_pass.is_empty()
+        {
+            return Ok(Some(SiltKey::from_passphrase(env_pass)?));
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -60,36 +102,17 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Compile SQLite, JSONL, CSV, TSV, or Excel (`.xlsx`/`.xls`/`.ods`) into an immutable `.silt` snapshot.
-    Build {
-        /// Path to `schema.toml` (optional: when omitted, schema is auto-inferred from `--source`).
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Path to source file (`.sqlite`, `.db`, `.jsonl`, `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`).
-        #[arg(long)]
-        source: PathBuf,
-        /// Destination `.silt` output path.
-        #[arg(long)]
-        out: PathBuf,
-        /// SQLite table name when `--config` is omitted on a multi-table database.
-        #[arg(long)]
-        table: Option<String>,
-        /// Worksheet name override for `.xlsx` / `.xls` / `.ods` sources (defaults to first sheet).
-        #[arg(long)]
-        sheet: Option<String>,
-        /// Delimiter override for `.csv` / `.tsv` sources (e.g. `,`, `;`, `|`, `\t`, or `tab`).
-        #[arg(long)]
-        delimiter: Option<String>,
-        /// When `--config` is omitted, embed stored display fields (`store = true` / `fields.stored`).
-        #[arg(long)]
-        store: bool,
-    },
+    /// Compile SQLite, JSONL, CSV, TSV, or Excel (`.xlsx`/`.xls`/`.ods`) into an immutable `.silt` snapshot (encrypted by default).
+    Build(Box<BuildArgs>),
     /// Execute a JSON query directly against a `.silt` snapshot.
     Query {
         /// Path to `.silt` file.
         index: PathBuf,
         /// Query JSON string.
         query_json: String,
+        /// Decryption key options for encrypted `.silt` snapshots.
+        #[command(flatten)]
+        key: KeyArgs,
     },
     /// Inspect `.silt` header metadata and optionally verify full payload checksum.
     Inspect {
@@ -98,6 +121,9 @@ enum Command {
         /// Verify full payload CRC32C checksum.
         #[arg(long)]
         verify: bool,
+        /// Decryption key options for encrypted `.silt` snapshots.
+        #[command(flatten)]
+        key: KeyArgs,
     },
     /// Generate a deterministic synthetic Japanese + ASCII catalog (`.silt` + optional SQLite DB).
     Sample {
@@ -113,6 +139,12 @@ enum Command {
         /// Embed stored display fields (`title`, `brand_name`, `description`, `price_yen`) in `.silt`.
         #[arg(long)]
         store: bool,
+        /// Encrypt the generated `.silt` sample (auto-generates `<out>.key` unless a key/passphrase is given).
+        #[arg(long)]
+        encrypt: bool,
+        /// Optional encryption key or passphrase (implies `--encrypt`).
+        #[command(flatten)]
+        key: KeyArgs,
     },
     /// Start a lightweight HTTP search server & embedded playground UI (Meilisearch/Algolia-style).
     Serve(Box<ServeArgs>),
@@ -158,26 +190,29 @@ fn main() -> Result<()> {
                 &mut out,
             )?;
         }
-        Command::Build {
-            config,
-            source,
-            out: dest,
-            table,
-            sheet,
-            delimiter,
-            store,
-        } => {
-            let options = build_import_options(table, sheet, delimiter.as_deref(), store)?;
-            cmd_build(config.as_deref(), &source, &options, &dest, &mut out)?;
-        }
-        Command::Query { index, query_json } => cmd_query(&index, &query_json, &mut out)?,
-        Command::Inspect { index, verify } => cmd_inspect(&index, verify, &mut out)?,
+        Command::Build(args) => cmd_build(*args, &mut out)?,
+        Command::Query {
+            index,
+            query_json,
+            key,
+        } => cmd_query(&index, &query_json, &key, &mut out)?,
+        Command::Inspect { index, verify, key } => cmd_inspect(&index, verify, &key, &mut out)?,
         Command::Sample {
             preset,
             sqlite,
             out: dest,
             store,
-        } => cmd_sample(&preset, sqlite.as_deref(), &dest, store, &mut out)?,
+            encrypt,
+            key,
+        } => cmd_sample(
+            &preset,
+            sqlite.as_deref(),
+            &dest,
+            store,
+            encrypt,
+            &key,
+            &mut out,
+        )?,
         Command::Serve(args) => cmd_serve(*args, &mut out)?,
         Command::Bench {
             preset,
@@ -197,6 +232,40 @@ fn main() -> Result<()> {
 }
 
 #[derive(Debug, clap::Args)]
+struct BuildArgs {
+    /// Path to `schema.toml` (optional: when omitted, schema is auto-inferred from `--source`).
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Path to source file (`.sqlite`, `.db`, `.jsonl`, `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`).
+    #[arg(long)]
+    source: PathBuf,
+    /// Destination `.silt` output path.
+    #[arg(long)]
+    out: PathBuf,
+    /// SQLite table name when `--config` is omitted on a multi-table database.
+    #[arg(long)]
+    table: Option<String>,
+    /// Worksheet name override for `.xlsx` / `.xls` / `.ods` sources (defaults to first sheet).
+    #[arg(long)]
+    sheet: Option<String>,
+    /// Delimiter override for `.csv` / `.tsv` sources (e.g. `,`, `;`, `|`, `\t`, or `tab`).
+    #[arg(long)]
+    delimiter: Option<String>,
+    /// When `--config` is omitted, embed stored display fields (`store = true` / `fields.stored`).
+    #[arg(long)]
+    store: bool,
+    /// Disable default XChaCha20-Poly1305 encryption and write a plaintext `.silt` v1 file.
+    #[arg(long)]
+    no_encrypt: bool,
+    /// Optional path to write the auto-generated key file (defaults to `<out>.key`).
+    #[arg(long)]
+    key_out: Option<PathBuf>,
+    /// Encryption key or passphrase (default: auto-generates a 256-bit key into `<out>.key`).
+    #[command(flatten)]
+    key: KeyArgs,
+}
+
+#[derive(Debug, clap::Args)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "CLI security flags map one-to-one to independent serve hardening switches"
@@ -213,6 +282,9 @@ struct ServeArgs {
     /// Bind TCP port.
     #[arg(long, default_value_t = 7700)]
     port: u16,
+    /// Decryption key or passphrase for encrypted `.silt` snapshots.
+    #[command(flatten)]
+    key: KeyArgs,
     /// Require an API key (`Authorization: Bearer`, `X-API-Key`, or `x-algolia-api-key`) for API calls.
     #[arg(long)]
     api_key: Option<String>,
@@ -294,6 +366,7 @@ fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
             .ok()
             .filter(|v| !v.trim().is_empty())
     });
+    let decryption_key = args.key.resolve_optional()?.map(Arc::new);
     let config = serve::ServeConfig {
         api_key: api_key_resolved,
         admin_key: admin_key_resolved,
@@ -303,6 +376,7 @@ fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
         disable_playground: args.disable_playground,
         disable_introspection: args.disable_introspection,
         search_policy,
+        decryption_key,
         ..serve::ServeConfig::default()
     };
     serve::run_server(&args.index, &args.alias, &args.host, args.port, config, out)
@@ -372,56 +446,134 @@ fn cmd_init(
     Ok(())
 }
 
-fn cmd_build(
-    config_path: Option<&Path>,
-    source: &Path,
-    options: &ImportOptions,
-    dest: &Path,
-    out: &mut impl Write,
-) -> Result<()> {
+fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
     let start = Instant::now();
-    let (config, auto_inferred) = if let Some(path) = config_path {
+    let options = build_import_options(
+        args.table,
+        args.sheet,
+        args.delimiter.as_deref(),
+        args.store,
+    )?;
+    let (config, auto_inferred) = if let Some(path) = args.config.as_deref() {
         (SchemaConfig::from_toml_file(path)?, false)
     } else {
-        let inferred = infer_schema_from_path(source, options)?;
+        let inferred = infer_schema_from_path(&args.source, &options)?;
         let cfg = SchemaConfig::from_toml_str(&inferred.render_toml())?;
         (cfg, true)
     };
 
-    let format = SourceFormat::from_path(source);
-    let stats = build_from_path(&config, source, options, dest)?;
+    let format = SourceFormat::from_path(&args.source);
+    let mut stats = build_from_path(&config, &args.source, &options, &args.out)?;
+
+    let (encrypted, cipher_name, kdf_name, generated_key_file) = if args.no_encrypt {
+        (false, None, None, None)
+    } else {
+        let (enc_key, key_file_written) = if let Some(explicit) = args.key.resolve_optional()? {
+            (explicit, None)
+        } else {
+            let generated = SiltKey::generate_random()?;
+            let key_dest = args
+                .key_out
+                .unwrap_or_else(|| default_key_path_for(&args.out));
+            write_key_file_restricted(&key_dest, &generated)?;
+            (generated, Some(key_dest))
+        };
+        let enc_bytes = encrypt_silt_file_atomically(&args.out, &enc_key)?;
+        stats.file_bytes = enc_bytes;
+        (
+            true,
+            Some(CipherKind::XChaCha20Poly1305.as_str()),
+            Some(enc_key.kdf_kind().as_str()),
+            key_file_written.map(|p| p.display().to_string()),
+        )
+    };
+
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let report = json!({
         "status": "ok",
         "format": format.as_str(),
         "auto_inferred_schema": auto_inferred,
-        "out": dest.display().to_string(),
+        "out": args.out.display().to_string(),
         "doc_count": stats.doc_count,
         "term_count": stats.term_count,
         "file_bytes": stats.file_bytes,
+        "encrypted": encrypted,
+        "cipher": cipher_name,
+        "kdf": kdf_name,
+        "key_file": generated_key_file,
         "elapsed_ms": elapsed_ms,
     });
     writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
     Ok(())
 }
 
-fn cmd_query(index_path: &Path, query_json: &str, out: &mut impl Write) -> Result<()> {
-    let index = Index::open(index_path)?;
+fn open_index_with_optional_key(index_path: &Path, key_args: &KeyArgs) -> Result<Index> {
+    let key = key_args.resolve_optional()?;
+    let index = match key.as_ref() {
+        Some(k) => Index::open_with_key(index_path, k)?,
+        None => Index::open(index_path)?,
+    };
+    Ok(index)
+}
+
+fn cmd_query(
+    index_path: &Path,
+    query_json: &str,
+    key_args: &KeyArgs,
+    out: &mut impl Write,
+) -> Result<()> {
+    let index = open_index_with_optional_key(index_path, key_args)?;
     let query = Query::from_json_str(query_json)?;
     let response = index.search(&query)?;
     writeln!(out, "{}", serde_json::to_string_pretty(&response)?)?;
     Ok(())
 }
 
-fn cmd_inspect(index_path: &Path, verify: bool, out: &mut impl Write) -> Result<()> {
-    let index = Index::open(index_path)?;
+fn cmd_inspect(
+    index_path: &Path,
+    verify: bool,
+    key_args: &KeyArgs,
+    out: &mut impl Write,
+) -> Result<()> {
+    let key = key_args.resolve_optional()?;
+    if key.is_none() {
+        let raw = fs::read(index_path)?;
+        if is_encrypted_silt(&raw) {
+            let hdr = inspect_encrypted_header(&raw)?;
+            if verify {
+                anyhow::bail!(
+                    "encrypted .silt requires --key-file, --key-hex (SILT_KEY), or --passphrase (SILT_PASSPHRASE) to verify payload"
+                );
+            }
+            let report = json!({
+                "verified": false,
+                "encrypted": true,
+                "envelope": {
+                    "version": hdr.envelope_version,
+                    "cipher": hdr.cipher.as_str(),
+                    "kdf": hdr.kdf.as_str(),
+                    "chunk_size": hdr.chunk_size,
+                    "plaintext_len": hdr.plaintext_len,
+                    "file_bytes": raw.len(),
+                }
+            });
+            writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+            return Ok(());
+        }
+    }
+
+    let index = match key.as_ref() {
+        Some(k) => Index::open_with_key(index_path, k)?,
+        None => Index::open(index_path)?,
+    };
     if verify {
         index.verify_payload()?;
     }
     let info = index.info();
     let report = json!({
         "verified": verify,
+        "encrypted": index.is_encrypted(),
         "info": info,
     });
     writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
@@ -433,11 +585,31 @@ fn cmd_sample(
     sqlite_path: Option<&Path>,
     dest: &Path,
     include_stored: bool,
+    encrypt: bool,
+    key_args: &KeyArgs,
     out: &mut impl Write,
 ) -> Result<()> {
     let start = Instant::now();
     let preset = CatalogPreset::parse(preset_raw)?;
-    let stats = export_synthetic_dataset_with_options(preset, sqlite_path, dest, include_stored)?;
+    let mut stats =
+        export_synthetic_dataset_with_options(preset, sqlite_path, dest, include_stored)?;
+
+    let explicit_key = key_args.resolve_optional()?;
+    let (encrypted, key_file_written) = if encrypt || explicit_key.is_some() {
+        let (enc_key, written) = if let Some(k) = explicit_key {
+            (k, None)
+        } else {
+            let generated = SiltKey::generate_random()?;
+            let key_dest = default_key_path_for(dest);
+            write_key_file_restricted(&key_dest, &generated)?;
+            (generated, Some(key_dest))
+        };
+        stats.file_bytes = encrypt_silt_file_atomically(dest, &enc_key)?;
+        (true, written.map(|p| p.display().to_string()))
+    } else {
+        (false, None)
+    };
+
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let sqlite_bytes = sqlite_path
         .and_then(|p| fs::metadata(p).ok())
@@ -450,6 +622,8 @@ fn cmd_sample(
         "term_count": stats.term_count,
         "silt_out": dest.display().to_string(),
         "silt_bytes": stats.file_bytes,
+        "encrypted": encrypted,
+        "key_file": key_file_written,
         "sqlite_out": sqlite_path.map(|p| p.display().to_string()),
         "sqlite_bytes": sqlite_bytes,
         "elapsed_ms": elapsed_ms,

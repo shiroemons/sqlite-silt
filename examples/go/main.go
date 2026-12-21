@@ -148,7 +148,7 @@ func main() {
 	}
 	_ = stmt.Close()
 
-	cmd := exec.Command(siltBin, "build", "--config", schemaPath, "--source", dbPath, "--out", indexPath)
+	cmd := exec.Command(siltBin, "build", "--no-encrypt", "--config", schemaPath, "--source", dbPath, "--out", indexPath)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {

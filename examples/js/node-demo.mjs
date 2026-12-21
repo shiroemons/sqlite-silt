@@ -86,7 +86,7 @@ function main() {
       );
     }
 
-    execFileSync(siltBin, ["build", "--config", schemaPath, "--source", dbPath, "--out", indexV1]);
+    execFileSync(siltBin, ["build", "--no-encrypt", "--config", schemaPath, "--source", dbPath, "--out", indexV1]);
 
     const silt = loadSilt(db);
     const opened = silt.open("catalog", indexV1);
@@ -140,7 +140,7 @@ function main() {
       15,
       0,
     );
-    execFileSync(siltBin, ["build", "--config", schemaPath, "--source", dbPath, "--out", indexV2]);
+    execFileSync(siltBin, ["build", "--no-encrypt", "--config", schemaPath, "--source", dbPath, "--out", indexV2]);
     const reloaded = silt.reload("catalog", indexV2);
     console.log(`Reloaded: status=${reloaded.status} doc_count=${reloaded.doc_count}`);
 

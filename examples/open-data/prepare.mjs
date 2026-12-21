@@ -144,7 +144,7 @@ export async function prepareGeoNamesJapan(opts = {}) {
   if (!opts.download) {
     const tsvPath = path.join(__dirname, "data", "sample_jp_places.tsv");
     const indexPath = path.join(workDir, "places_sample.silt");
-    execFileSync(siltBin, ["build", "--config", schemaPath, "--source", tsvPath, "--out", indexPath], {
+    execFileSync(siltBin, ["build", "--no-encrypt", "--config", schemaPath, "--source", tsvPath, "--out", indexPath], {
       stdio: "inherit",
     });
     return {
@@ -212,7 +212,7 @@ export async function prepareGeoNamesJapan(opts = {}) {
   }
 
   if (!fs.existsSync(indexPath) || opts.force) {
-    execFileSync(siltBin, ["build", "--config", schemaPath, "--source", tsvPath, "--out", indexPath], {
+    execFileSync(siltBin, ["build", "--no-encrypt", "--config", schemaPath, "--source", tsvPath, "--out", indexPath], {
       stdio: "inherit",
     });
   }
@@ -269,7 +269,7 @@ export async function prepareJapanPost(opts = {}) {
   }
 
   if (!fs.existsSync(indexPath) || opts.force) {
-    execFileSync(siltBin, ["build", "--config", schemaPath, "--source", csvPath, "--out", indexPath], {
+    execFileSync(siltBin, ["build", "--no-encrypt", "--config", schemaPath, "--source", csvPath, "--out", indexPath], {
       stdio: "inherit",
     });
   }

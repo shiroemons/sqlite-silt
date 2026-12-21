@@ -3,14 +3,15 @@
 //! Bitmap facets, columnar Fast Fields, and atomic file writes.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fst::MapBuilder;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use silt_engine::crypto::{SiltKey, encrypt_silt_bytes};
 use silt_engine::facets::encode_facet_store;
 use silt_engine::format::{
     EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FastFieldMeta, FileFooter, FileHeader,
@@ -839,6 +840,111 @@ pub fn build_iter_to_file(
     let (bytes, stats) = build_iter_to_bytes(schema, documents)?;
     write_file_atomically(out_path.as_ref(), &bytes)?;
     Ok(stats)
+}
+
+/// Compiles `documents` and encrypts the `.silt` payload into a `SILTENC\0` v1 STREAM envelope.
+///
+/// # Errors
+/// Returns [`BuildError`] if compilation or AEAD encryption fails.
+pub fn build_to_bytes_encrypted(
+    schema: &BuildSchema,
+    documents: &[BuildDocument],
+    key: &SiltKey,
+) -> Result<(Vec<u8>, BuildStats)> {
+    build_iter_to_bytes_encrypted(schema, documents.iter().cloned(), key)
+}
+
+/// Compiles a streaming iterator of [`BuildDocument`]s and encrypts the resulting `.silt` bytes.
+///
+/// # Errors
+/// Returns [`BuildError`] if compilation or AEAD encryption fails.
+pub fn build_iter_to_bytes_encrypted(
+    schema: &BuildSchema,
+    documents: impl IntoIterator<Item = BuildDocument>,
+    key: &SiltKey,
+) -> Result<(Vec<u8>, BuildStats)> {
+    let (plain, mut stats) = build_iter_to_bytes(schema, documents)?;
+    let encrypted = encrypt_silt_bytes(&plain, key)?;
+    stats.file_bytes = u64::try_from(encrypted.len()).unwrap_or(u64::MAX);
+    Ok((encrypted, stats))
+}
+
+/// Compiles `documents`, encrypts them in memory, and writes the `SILTENC\0` file atomically
+/// (plaintext never touches disk).
+///
+/// # Errors
+/// Returns [`BuildError`] if compilation, encryption, or filesystem I/O fails.
+pub fn build_to_file_encrypted(
+    schema: &BuildSchema,
+    documents: &[BuildDocument],
+    key: &SiltKey,
+    out_path: impl AsRef<Path>,
+) -> Result<BuildStats> {
+    build_iter_to_file_encrypted(schema, documents.iter().cloned(), key, out_path)
+}
+
+/// Compiles a streaming iterator of [`BuildDocument`]s, encrypts in memory, and writes atomically.
+///
+/// # Errors
+/// Returns [`BuildError`] if compilation, encryption, or filesystem I/O fails.
+pub fn build_iter_to_file_encrypted(
+    schema: &BuildSchema,
+    documents: impl IntoIterator<Item = BuildDocument>,
+    key: &SiltKey,
+    out_path: impl AsRef<Path>,
+) -> Result<BuildStats> {
+    let (encrypted, stats) = build_iter_to_bytes_encrypted(schema, documents, key)?;
+    write_file_atomically(out_path.as_ref(), &encrypted)?;
+    Ok(stats)
+}
+
+/// Encrypts an existing plaintext `.silt` file at `path` into a `SILTENC\0` envelope atomically.
+///
+/// # Errors
+/// Returns [`BuildError`] if reading, encryption, or atomic replacement fails.
+pub fn encrypt_silt_file_atomically(path: impl AsRef<Path>, key: &SiltKey) -> Result<u64> {
+    let target = path.as_ref();
+    let plain = fs::read(target)?;
+    let encrypted = encrypt_silt_bytes(&plain, key)?;
+    let len = u64::try_from(encrypted.len()).unwrap_or(u64::MAX);
+    write_file_atomically(target, &encrypted)?;
+    Ok(len)
+}
+
+/// Returns the default sidecar key path (`<index_path>.key`) for an encrypted `.silt` file.
+#[must_use]
+pub fn default_key_path_for(index_path: &Path) -> PathBuf {
+    let mut os = index_path.as_os_str().to_os_string();
+    os.push(".key");
+    PathBuf::from(os)
+}
+
+/// Writes a 64-character hex symmetric key file with owner-only (`0600`) permissions on Unix.
+///
+/// # Errors
+/// Returns [`BuildError`] if `key` is not a raw 32-byte key or filesystem I/O fails.
+pub fn write_key_file_restricted(path: impl AsRef<Path>, key: &SiltKey) -> Result<()> {
+    let hex = key.to_hex().ok_or_else(|| {
+        BuildError::InvalidSchema("cannot write key file for passphrase-based SiltKey".to_owned())
+    })?;
+    let dest = path.as_ref();
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(dest)?;
+    file.write_all(hex.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn collect_stored_field_names(config: &SchemaConfig) -> Vec<String> {

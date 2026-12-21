@@ -68,7 +68,7 @@ Dir.mktmpdir("silt-ruby-example-") do |tmp_dir|
   end
 
   _out, err, status = Open3.capture3(
-    silt_bin, "build", "--config", schema_path, "--source", db_path, "--out", index_path
+    silt_bin, "build", "--no-encrypt", "--config", schema_path, "--source", db_path, "--out", index_path
   )
   abort "silt build failed: #{err}" unless status.success?
 
