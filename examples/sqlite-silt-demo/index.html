@@ -8,6 +8,9 @@
       name="description"
       content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン sqlite-silt のインタラクティブデモ。Algolia InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験できます。"
     />
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm" as="fetch" crossorigin />
+    <link rel="preload" href="./data/places_jp.silt.gz" as="fetch" crossorigin />
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css"
@@ -840,7 +843,10 @@
       </div>
     </footer>
 
-    <script src="https://cdn.jsdelivr.net/npm/instantsearch.js@4.75.5/dist/instantsearch.production.min.js"></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/instantsearch.js@4.75.5/dist/instantsearch.production.min.js"
+      defer
+    ></script>
     <script type="module">
       import {
         SiltWasm,
@@ -876,6 +882,29 @@
       // Shared Wasm instance across both tabs
       let wasmReadyPromise = null;
       let sharedSilt = null;
+
+      /**
+       * Fetches a binary asset preferring its pre-compressed `.gz` sibling (decompressed via
+       * `DecompressionStream("gzip")`) because CDNs do not auto-compress `application/octet-stream`.
+       * Falls back transparently to the uncompressed URL when unavailable.
+       * @param {string} baseUrl
+       * @returns {Promise<Uint8Array>}
+       */
+      async function fetchBinaryAsset(baseUrl) {
+        if (typeof DecompressionStream === "function") {
+          const gzResp = await fetch(`${baseUrl}.gz`);
+          if (gzResp.ok && gzResp.body) {
+            const decompressed = gzResp.body.pipeThrough(new DecompressionStream("gzip"));
+            const buf = await new Response(decompressed).arrayBuffer();
+            return new Uint8Array(buf);
+          }
+        }
+        const resp = await fetch(baseUrl);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch ${baseUrl}: HTTP ${resp.status}`);
+        }
+        return new Uint8Array(await resp.arrayBuffer());
+      }
 
       async function ensureWasm() {
         if (!wasmReadyPromise) {
@@ -933,10 +962,13 @@
         isBootPromise = (async () => {
           const badge = document.getElementById("is-status-badge");
           badge.textContent = "places_jp.silt 読込中...";
-          const silt = await ensureWasm();
 
           const t0 = performance.now();
-          const opened = await silt.openUrl("places", "./data/places_jp.silt");
+          const [silt, placesBytes] = await Promise.all([
+            ensureWasm(),
+            fetchBinaryAsset("./data/places_jp.silt"),
+          ]);
+          const opened = silt.openBytes("places", placesBytes);
           const openMs = performance.now() - t0;
 
           badge.textContent = `${opened.doc_count.toLocaleString("ja-JP")} 件 / open ${openMs.toFixed(0)} ms`;
@@ -1328,21 +1360,21 @@
         if (sqState.bootPromise) return sqState.bootPromise;
         sqState.bootPromise = (async () => {
           sqEl.badge.textContent = "catalog.silt & sql.js 読込中...";
-          const silt = await ensureWasm();
 
-          const [metaResp, _, sqlMod, sqliteResp] = await Promise.all([
+          const [silt, metaResp, catalogBytes, sqlMod, sqliteBytes] = await Promise.all([
+            ensureWasm(),
             fetch("./data/catalog_meta.json"),
-            silt.openUrl("catalog", "./data/catalog.silt"),
+            fetchBinaryAsset("./data/catalog.silt"),
             import("https://esm.sh/sql.js@1.13.0"),
-            fetch("./data/app.sqlite"),
+            fetchBinaryAsset("./data/app.sqlite"),
           ]);
 
+          silt.openBytes("catalog", catalogBytes);
           sqState.meta = await metaResp.json();
           const initSqlJs = sqlMod.default;
           const SQL = await initSqlJs({
             locateFile: (file) => `https://cdn.jsdelivr.net/npm/sql.js@1.13.0/dist/${file}`,
           });
-          const sqliteBytes = new Uint8Array(await sqliteResp.arrayBuffer());
           const db = new SQL.Database(sqliteBytes);
           sqState.sqlDb = db;
           sqState.sqlAdapter = registerWithSqlJs(db, silt);

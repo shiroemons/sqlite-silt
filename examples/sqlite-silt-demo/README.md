@@ -26,10 +26,11 @@ node examples/sqlite-silt-demo/prepare.mjs --download --force
 
 ---
 
-## Deploy to Cloudflare Pages (Static Bundle)
+## Deploy to Cloudflare Workers Static Assets
 
-`data/` and `sdk/` are gitignored generated artifacts populated by `prepare.mjs`. After running `prepare.mjs`, this directory (including `_headers`) can be deployed directly:
+`data/` and `sdk/` are gitignored generated artifacts populated by `prepare.mjs` (including pre-compressed `.gz` siblings for `.silt` / `.sqlite` so CDNs transfer ~2.7 MB instead of 10.3 MB, decompressed in-browser via `DecompressionStream`). After running `prepare.mjs`, stage the static files (`index.html`, `_headers`, `data/`, `sdk/`) and deploy with `cf deploy`:
 
 ```bash
-npx wrangler pages deploy examples/sqlite-silt-demo --project-name sqlite-silt-demo
+node examples/sqlite-silt-demo/prepare.mjs
+cf deploy examples/sqlite-silt-demo
 ```

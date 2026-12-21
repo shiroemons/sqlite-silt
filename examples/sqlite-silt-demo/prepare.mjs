@@ -15,6 +15,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 
 import {
   findSiltCli,
@@ -63,6 +64,24 @@ const NOTABLE_FEATURE_CODES = new Set([
 function copyFileEnsuringDir(src, dest) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   fs.copyFileSync(src, dest);
+}
+
+/**
+ * Writes a pre-compressed `.gz` sibling for large binary assets (`.silt`, `.sqlite`) because
+ * static CDNs (including Cloudflare) do not auto-compress `application/octet-stream`.
+ * The browser decompresses it on the fly via `DecompressionStream("gzip")`.
+ */
+function ensureGzipAsset(srcPath, force = false) {
+  const gzPath = `${srcPath}.gz`;
+  const srcStat = fs.statSync(srcPath);
+  if (!force && fs.existsSync(gzPath) && fs.statSync(gzPath).mtimeMs >= srcStat.mtimeMs) {
+    return gzPath;
+  }
+  const compressed = zlib.gzipSync(fs.readFileSync(srcPath), {
+    level: zlib.constants.Z_BEST_COMPRESSION,
+  });
+  fs.writeFileSync(gzPath, compressed);
+  return gzPath;
 }
 
 /**
@@ -176,6 +195,7 @@ export async function prepareDemo(opts = {}) {
       { stdio: "inherit" },
     );
   }
+  ensureGzipAsset(placesOut, opts.force);
 
   // 2. Build `data/catalog.silt`, `data/app.sqlite`, and `data/catalog_meta.json`
   const catalogSilt = path.join(dataDir, "catalog.silt");
@@ -212,6 +232,8 @@ export async function prepareDemo(opts = {}) {
       "utf8",
     );
   }
+  ensureGzipAsset(catalogSilt, opts.force);
+  ensureGzipAsset(catalogSqlite, opts.force);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

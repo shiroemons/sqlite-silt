@@ -1,6 +1,16 @@
-/*.wasm
+/sdk/wasm/pkg/*.wasm
   Content-Type: application/wasm
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: public, max-age=86400
+
+/sdk/*.mjs
+  Cache-Control: public, max-age=86400
+
+/sdk/*.js
+  Cache-Control: public, max-age=86400
+
+/data/*.gz
+  Content-Type: application/octet-stream
+  Cache-Control: public, max-age=86400
 
 /data/*.silt
   Content-Type: application/octet-stream
@@ -8,7 +18,4 @@
 
 /data/*.sqlite
   Content-Type: application/octet-stream
-  Cache-Control: public, max-age=86400
-
-/sdk/*
   Cache-Control: public, max-age=86400
