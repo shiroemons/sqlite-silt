@@ -2,6 +2,7 @@
 //! Deterministic Japanese + ASCII text normalization, tokenization, and edit distance.
 
 use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::canonical_combining_class;
 
 /// Character class used by the `ja_en_default` tokenizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +116,117 @@ fn tokenize_inner(input: &str, emit_kanji_bigrams: bool) -> Vec<String> {
     }
 
     tokens
+}
+
+/// A normalized character-class token run together with original UTF-8 byte spans per character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TokenRun {
+    pub(crate) text: String,
+    pub(crate) char_spans: Vec<(usize, usize)>,
+    pub(crate) is_kanji: bool,
+}
+
+/// Returns `true` when `ch` can combine with the preceding character under Unicode NFKC
+/// (combining marks, half-width Katakana voiced/semi-voiced marks `ﾞ`/`ﾟ`, or Hangul Jamo V/T).
+fn attaches_to_prev_nfkc_cluster(ch: char) -> bool {
+    if matches!(ch, '\u{FF9E}' | '\u{FF9F}' | '\u{1161}'..='\u{1175}' | '\u{11A8}'..='\u{11C2}') {
+        return true;
+    }
+    if canonical_combining_class(ch) != 0 {
+        return true;
+    }
+    ch.nfkd()
+        .next()
+        .is_some_and(|first| canonical_combining_class(first) != 0)
+}
+
+/// Normalizes `input` identically to [`normalize_text`] while recording the original UTF-8 byte
+/// span `(orig_start, orig_end)` for every emitted normalized character.
+///
+/// Groups combining sequences (such as half-width Katakana `ｸﾞ` or NFD `か\u{3099}`) before
+/// applying NFKC so voiced/accented characters compose identically to whole-string normalization.
+#[must_use]
+pub(crate) fn normalize_with_char_spans(input: &str) -> Vec<(char, usize, usize)> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut iter = input.char_indices().peekable();
+
+    while let Some((cluster_start, _)) = iter.next() {
+        let mut cluster_end = iter
+            .peek()
+            .map_or(input.len(), |&(next_start, _)| next_start);
+
+        while let Some(&(_, next_ch)) = iter.peek() {
+            if !attaches_to_prev_nfkc_cluster(next_ch) {
+                break;
+            }
+            let _ = iter.next();
+            cluster_end = iter
+                .peek()
+                .map_or(input.len(), |&(after_start, _)| after_start);
+        }
+
+        if let Some(cluster_slice) = input.get(cluster_start..cluster_end) {
+            let norm_piece = normalize_text(cluster_slice);
+            for norm_ch in norm_piece.chars() {
+                out.push((norm_ch, cluster_start, cluster_end));
+            }
+        }
+    }
+
+    out
+}
+
+/// Tokenizes `input` into character-class runs matching [`tokenize_document`], preserving each
+/// normalized character's byte span in `input` for accurate match highlighting.
+#[must_use]
+pub(crate) fn tokenize_with_spans(input: &str) -> Vec<TokenRun> {
+    let norm_chars = normalize_with_char_spans(input);
+    let mut runs = Vec::new();
+    let mut i = 0_usize;
+
+    while let Some(&(ch, _, _)) = norm_chars.get(i) {
+        let class = classify_char(ch);
+        if class == CharClass::Delimiter {
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        let start = i;
+        i = i.saturating_add(1);
+        while let Some(&(next, _, _)) = norm_chars.get(i) {
+            let next_class = classify_char(next);
+            if next_class == class {
+                i = i.saturating_add(1);
+                continue;
+            }
+            if class == CharClass::AsciiAlnum
+                && is_ascii_connector(next)
+                && norm_chars
+                    .get(i.saturating_add(1))
+                    .is_some_and(|&(after, _, _)| classify_char(after) == CharClass::AsciiAlnum)
+            {
+                i = i.saturating_add(1);
+                continue;
+            }
+            break;
+        }
+
+        if let Some(slice) = norm_chars.get(start..i) {
+            let mut text = String::with_capacity(slice.len());
+            let mut char_spans = Vec::with_capacity(slice.len());
+            for &(c, orig_start, orig_end) in slice {
+                text.push(c);
+                char_spans.push((orig_start, orig_end));
+            }
+            runs.push(TokenRun {
+                text,
+                char_spans,
+                is_kanji: class == CharClass::Kanji,
+            });
+        }
+    }
+
+    runs
 }
 
 /// Tokenizes document text for indexing (character-class runs + 2-grams for 3+ char Kanji runs).

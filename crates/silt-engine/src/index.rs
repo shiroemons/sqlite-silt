@@ -25,7 +25,7 @@ use crate::format::{
     compute_schema_hash, crc32c, field_length_column_name, read_f32_le, read_i64_le, read_u32_le,
     read_u64_le,
 };
-use crate::highlight::{DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, highlight_text};
+use crate::highlight::{DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, HighlightPlan};
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
 };
@@ -33,8 +33,8 @@ use crate::merchandising::{
 use crate::mmap::MappedFile;
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids};
 use crate::query::{
-    FacetBucket, FilterPredicate, NumericRange, Query, ScoreExplain, SearchHit, SearchPolicy,
-    SearchResponse, SortOrder, SortSpec,
+    FacetBucket, FilterPredicate, MatchKind, NumericRange, Query, ScoreExplain, SearchHit,
+    SearchPolicy, SearchResponse, SortOrder, SortSpec,
 };
 use crate::text::{normalize_text, tokenize_query};
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
@@ -1613,10 +1613,10 @@ impl Index {
             .as_deref()
             .unwrap_or(DEFAULT_HIGHLIGHT_POST_TAG);
 
-        let matched_terms: Vec<String> = if query.highlight {
-            collect_highlight_terms(expanded_groups)
+        let highlight_plan = if query.highlight {
+            build_highlight_plan(expanded_groups)
         } else {
-            Vec::new()
+            HighlightPlan::new()
         };
 
         for hit in hits {
@@ -1629,7 +1629,7 @@ impl Index {
                     if let Some(raw_str) = val.as_str() {
                         highlighted.insert(
                             field.clone(),
-                            highlight_text(raw_str, &matched_terms, pre_tag, post_tag),
+                            highlight_plan.highlight(raw_str, pre_tag, post_tag),
                         );
                     }
                 }
@@ -1900,19 +1900,25 @@ fn validate_stored_docs_header(bytes: &[u8], range: ByteRange, doc_count: u32) -
     Ok(())
 }
 
-fn collect_highlight_terms(expanded_groups: &[ExpandedGroup]) -> Vec<String> {
-    let mut terms = BTreeSet::new();
+fn build_highlight_plan(expanded_groups: &[ExpandedGroup]) -> HighlightPlan {
+    let mut plan = HighlightPlan::new();
     for (query_term, matches) in expanded_groups {
-        if !query_term.is_empty() {
-            terms.insert(query_term.clone());
-        }
+        let mut has_prefix_match = false;
         for (m, _) in matches {
-            if !m.term.is_empty() {
-                terms.insert(m.term.clone());
+            match m.kind {
+                MatchKind::Prefix => {
+                    has_prefix_match = true;
+                }
+                MatchKind::Exact | MatchKind::Typo1 | MatchKind::Typo2 | MatchKind::Synonym => {
+                    plan.add_exact_term(&m.term);
+                }
             }
         }
+        if has_prefix_match && !query_term.is_empty() {
+            plan.add_prefix(query_term);
+        }
     }
-    terms.into_iter().collect()
+    plan
 }
 
 fn build_facet_label_index(

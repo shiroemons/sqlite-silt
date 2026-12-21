@@ -123,3 +123,112 @@ fn retrieves_stored_fields_and_highlights_kana_and_typo_matches() -> Result<(), 
     let _ = std::fs::remove_file(&silt_path);
     Ok(())
 }
+
+#[test]
+fn highlights_only_matched_prefix_and_halfwidth_kana_without_false_substrings() -> Result<(), String>
+{
+    let jsonl = concat!(
+        r#"{"id":1,"title":"福岡市城南区 荒江","brand_name":"フクオカシジョウナンク","description":"8140100","price_yen":8140100}"#,
+        "\n",
+        r#"{"id":2,"title":"千代田区 内幸町 1000011","brand_name":"シブヤク","description":"1000011","price_yen":1000011}"#,
+        "\n",
+        r#"{"id":3,"title":"陶器 ﾏｸﾞｶｯﾌﾟ 本革長財布","brand_name":"Main Window in Stock","description":"8140100","price_yen":1800}"#,
+        "\n",
+    );
+    let jsonl_path = std::env::temp_dir().join("silt_prefix_highlight.jsonl");
+    let silt_path = std::env::temp_dir().join("silt_prefix_highlight.silt");
+    std::fs::write(&jsonl_path, jsonl).map_err(|e| e.to_string())?;
+
+    let cfg = SchemaConfig::from_toml_str(STORED_SCHEMA).map_err(|e| e.to_string())?;
+    build_from_jsonl(&cfg, &jsonl_path, &silt_path).map_err(|e| e.to_string())?;
+
+    let idx = Index::open(&silt_path).map_err(|e| e.to_string())?;
+
+    // 1) Kanji prefix match highlights only the matched prefix ("福岡市"), not "福岡市城南区".
+    let res_fukuoka = idx
+        .search(&Query {
+            q: "福岡市".to_owned(),
+            attributes_to_retrieve: Some(vec!["*".to_owned()]),
+            highlight: true,
+            ..Query::default()
+        })
+        .map_err(|e| e.to_string())?;
+    let hit_fukuoka = res_fukuoka.hits.first().ok_or("expected 福岡市 hit")?;
+    assert_eq!(hit_fukuoka.external_id, 1);
+    assert_eq!(
+        hit_fukuoka
+            .highlights
+            .as_ref()
+            .and_then(|h| h.get("title"))
+            .map(String::as_str),
+        Some("<em>福岡市</em>城南区 荒江")
+    );
+
+    // 2) Kana prefix match highlights only the matched prefix ("シブヤ"), not "シブヤク".
+    let res_shibuya = idx
+        .search(&Query {
+            q: "しぶや".to_owned(),
+            attributes_to_retrieve: Some(vec!["*".to_owned()]),
+            highlight: true,
+            ..Query::default()
+        })
+        .map_err(|e| e.to_string())?;
+    let hit_shibuya = res_shibuya.hits.first().ok_or("expected しぶや hit")?;
+    assert_eq!(hit_shibuya.external_id, 2);
+    assert_eq!(
+        hit_shibuya
+            .highlights
+            .as_ref()
+            .and_then(|h| h.get("brand_name"))
+            .map(String::as_str),
+        Some("<em>シブヤ</em>ク")
+    );
+
+    // 3) Numeric prefix match highlights only "100" inside "1000011", not the entire zip code.
+    let res_zip = idx
+        .search(&Query {
+            q: "100".to_owned(),
+            attributes_to_retrieve: Some(vec!["*".to_owned()]),
+            highlight: true,
+            ..Query::default()
+        })
+        .map_err(|e| e.to_string())?;
+    let hit_zip = res_zip.hits.first().ok_or("expected 100 hit")?;
+    assert_eq!(hit_zip.external_id, 2);
+    assert_eq!(
+        hit_zip
+            .highlights
+            .as_ref()
+            .and_then(|h| h.get("title"))
+            .map(String::as_str),
+        Some("千代田区 内幸町 <em>100</em>0011")
+    );
+
+    // 4) Half-width Katakana with dakuten + Kanji 2-gram + short exact ASCII token.
+    let res_hw = idx
+        .search(&Query {
+            q: "まぐかっぷ 財布 in".to_owned(),
+            attributes_to_retrieve: Some(vec!["*".to_owned()]),
+            highlight: true,
+            ..Query::default()
+        })
+        .map_err(|e| e.to_string())?;
+    let hit_hw = res_hw.hits.first().ok_or("expected halfwidth kana hit")?;
+    assert_eq!(hit_hw.external_id, 3);
+    let hl_hw = hit_hw
+        .highlights
+        .as_ref()
+        .ok_or("expected halfwidth highlights")?;
+    assert_eq!(
+        hl_hw.get("title").map(String::as_str),
+        Some("陶器 <em>ﾏｸﾞｶｯﾌﾟ</em> 本革長<em>財布</em>")
+    );
+    assert_eq!(
+        hl_hw.get("brand_name").map(String::as_str),
+        Some("Main Window <em>in</em> Stock")
+    );
+
+    let _ = std::fs::remove_file(&jsonl_path);
+    let _ = std::fs::remove_file(&silt_path);
+    Ok(())
+}
