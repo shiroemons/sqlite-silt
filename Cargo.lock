@@ -878,7 +878,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "silt-builder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "calamine",
  "crc32fast",
@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "silt-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "silt-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "silt-rusqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "silt-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fst",
  "serde_json",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "silt-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -95,8 +95,10 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - name: Build SQLite extension and CLI
         run: cargo build -p silt-sqlite -p silt-cli
-      - name: Run JS/TS SDK E2E tests
-        run: node --test sdks/js/test/silt.test.mjs
+      - name: Run JS/TS & InstantSearch SDK E2E tests
+        run: |
+          node --test sdks/js/test/silt.test.mjs
+          node --test sdks/instantsearch/test/instantsearch.test.mjs
 
   wasm:
     name: WebAssembly Build & SQLite Wasm Adapter E2E

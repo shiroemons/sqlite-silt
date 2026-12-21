@@ -12,7 +12,7 @@ Works in three modes using the exact same InstantSearch widgets:
 
 ## Install Status
 
-> **Note (`v0.1.0`)**: Not yet published to npm. Install from a local clone or import `src/index.mjs` directly (zero runtime dependencies):
+> **Note (`v0.2.0`)**: Not yet published to npm. Install from a local clone or import `src/index.mjs` directly (zero runtime dependencies):
 >
 > ```bash
 > npm install /path/to/silt/sdks/instantsearch

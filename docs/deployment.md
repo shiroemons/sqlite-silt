@@ -2,11 +2,11 @@
 
 ## SDK Distribution & Install Status
 
-> **Current status (`v0.1.0`)**: Official binary releases (`silt` CLI + `libsilt.so`) are published via GitHub Releases and GHCR, while language package registries (**npm / RubyGems / crates.io**) are **not published yet**. Use the install methods below until registry publishing is enabled.
+> **Current status (`v0.2.0`)**: Official binary releases (`silt` CLI + `libsilt.so`) are published via GitHub Releases and GHCR, while language package registries (**npm / RubyGems / crates.io**) are **not published yet**. Use the install methods below until registry publishing is enabled.
 
 | Target / SDK | Directory | Package Status | How to Use Today |
 | :--- | :--- | :--- | :--- |
-| **CLI & `libsilt.so`** (Linux amd64/arm64) | [Dockerfile](../Dockerfile) | Published via GitHub Releases & GHCR on `v*.*.*` tags | Download release tarball or `COPY --from=ghcr.io/shiroemons/silt:v0.1` |
+| **CLI & `libsilt.so`** (Linux amd64/arm64) | [Dockerfile](../Dockerfile) | Published via GitHub Releases & GHCR on `v*.*.*` tags | Download release tarball or `COPY --from=ghcr.io/shiroemons/silt:v0.2` |
 | **CLI & `libsilt.dylib`** (macOS / local build) | `crates/silt-cli`, `crates/silt-sqlite` | Local Cargo build | `cargo build --release -p silt-cli && just build-ext` |
 | **JS / TS (Node.js & Bun)** (`@shiroemons/silt`) | [`sdks/js`](../sdks/js/README.md) | Not yet on npm (`package.json` ready) | Local path (`npm i /path/to/silt/sdks/js`) or `git` dependency |
 | **WebAssembly** (`@shiroemons/silt-wasm`) | [`sdks/wasm`](../sdks/wasm/README.md) | Not yet on npm (requires `just build-wasm` to generate `pkg/`) | Run `just build-wasm`, then `npm i /path/to/silt/sdks/wasm` |
@@ -51,11 +51,11 @@ SELECT silt_close('catalog');
 
 ## Docker / Distroless Deployment
 
-Copy `silt` and `libsilt.so` from the multi-arch `FROM scratch` artifact image (`ghcr.io/shiroemons/silt:v0.1`) into a locked-down `gcr.io/distroless/cc-debian12:nonroot` container — see [docker/examples/Dockerfile.distroless](../docker/examples/Dockerfile.distroless):
+Copy `silt` and `libsilt.so` from the multi-arch `FROM scratch` artifact image (`ghcr.io/shiroemons/silt:v0.2`) into a locked-down `gcr.io/distroless/cc-debian12:nonroot` container — see [docker/examples/Dockerfile.distroless](../docker/examples/Dockerfile.distroless):
 
 ```dockerfile
 # syntax=docker/dockerfile:1.10
-FROM ghcr.io/shiroemons/silt:v0.1 AS silt
+FROM ghcr.io/shiroemons/silt:v0.2 AS silt
 
 FROM scratch AS index-builder
 COPY --from=silt /usr/local/bin/silt /silt
