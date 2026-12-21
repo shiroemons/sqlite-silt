@@ -291,6 +291,8 @@ fn validate_alias(alias: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use silt_builder::{
         BuildDocument, BuildSchema, FacetInput, FastFieldValue, SchemaConfig, build_to_bytes,
@@ -327,12 +329,14 @@ type = "i64"
                 text_fields: vec!["有田焼 マグカップ 陶器".to_owned()],
                 facet_values: vec![FacetInput::Int(10)],
                 fast_values: vec![FastFieldValue::I64(1800)],
+                stored_fields: BTreeMap::new(),
             },
             BuildDocument {
                 external_id: 102,
                 text_fields: vec!["ステンレス タンブラー 保温".to_owned()],
                 facet_values: vec![FacetInput::Int(20)],
                 fast_values: vec![FastFieldValue::I64(2500)],
+                stored_fields: BTreeMap::new(),
             },
         ];
 

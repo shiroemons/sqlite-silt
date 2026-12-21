@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real `rusqlite` `load_extension` integration test for `silt-rusqlite`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +35,7 @@ fn sample_doc(ext_id: i64, title: &str, desc: &str, price: i64) -> BuildDocument
             FastFieldValue::F32(0.8),
             FastFieldValue::U32(45),
         ],
+        stored_fields: BTreeMap::new(),
     }
 }
 

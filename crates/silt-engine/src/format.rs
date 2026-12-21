@@ -142,6 +142,8 @@ pub enum SectionKind {
     RoaringFacets = 5,
     /// Columnar dense Fast Fields indexed by `DocId`.
     FastFields = 6,
+    /// Optional stored document fields for attribute retrieval and highlighting.
+    StoredDocs = 7,
 }
 
 impl SectionKind {
@@ -157,6 +159,7 @@ impl SectionKind {
             4 => Ok(Self::Postings),
             5 => Ok(Self::RoaringFacets),
             6 => Ok(Self::FastFields),
+            7 => Ok(Self::StoredDocs),
             other => Err(SiltError::InvalidFormat(format!(
                 "unknown TOC section kind: {other}"
             ))),
@@ -571,6 +574,9 @@ pub struct IndexMetadata {
     /// Default merchandising rules (`boost`, `demote`, `exclude`).
     #[serde(default)]
     pub rules: Vec<MerchandisingRule>,
+    /// Field names stored in the optional [`SectionKind::StoredDocs`] section.
+    #[serde(default)]
+    pub stored_fields: Vec<String>,
 }
 
 fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {

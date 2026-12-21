@@ -24,6 +24,7 @@ use crate::format::{
     compute_schema_hash, crc32c, field_length_column_name, read_f32_le, read_i64_le, read_u32_le,
     read_u64_le,
 };
+use crate::highlight::{DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, highlight_text};
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
 };
@@ -191,6 +192,9 @@ pub struct IndexInfo {
     /// Optional string dictionaries for string / `string[]` facet fields.
     #[serde(default)]
     pub facet_dictionaries: BTreeMap<String, Vec<String>>,
+    /// Field names stored in the optional `StoredDocs` section.
+    #[serde(default)]
+    pub stored_fields: Vec<String>,
     /// TOC entries recorded in the file.
     pub sections: Vec<TocEntry>,
 }
@@ -227,6 +231,7 @@ pub struct Index {
     term_table_range: ByteRange,
     postings_range: ByteRange,
     facets_range: Option<ByteRange>,
+    stored_docs_range: Option<ByteRange>,
     facet_store: FacetStore,
     facet_name_to_id: HashMap<String, FieldId>,
     facet_label_to_id: HashMap<String, HashMap<String, i64>>,
@@ -289,6 +294,10 @@ impl Index {
         let postings_range = require_section(&sections, SectionKind::Postings)?;
         let fast_fields_range = require_section(&sections, SectionKind::FastFields)?;
         let facets_range = sections.get(&SectionKind::RoaringFacets).copied();
+        let stored_docs_range = sections.get(&SectionKind::StoredDocs).copied();
+        if let Some(range) = stored_docs_range {
+            validate_stored_docs_header(bytes, range, header.doc_count)?;
+        }
 
         let meta_bytes = meta_range.slice(bytes)?;
         if compute_schema_hash(meta_bytes) != header.schema_hash {
@@ -352,6 +361,7 @@ impl Index {
             term_table_range,
             postings_range,
             facets_range,
+            stored_docs_range,
             facet_store,
             facet_name_to_id,
             facet_label_to_id,
@@ -416,6 +426,7 @@ impl Index {
             text_fields: self.metadata.text_fields.clone(),
             facet_fields: self.metadata.facet_fields.clone(),
             facet_dictionaries: self.metadata.facet_dictionaries.clone(),
+            stored_fields: self.metadata.stored_fields.clone(),
             sections: self.toc.clone(),
         }
     }
@@ -580,11 +591,15 @@ impl Index {
             prepared.as_ref(),
         )?;
 
-        let hits: Vec<SearchHit> = combined
+        let mut hits: Vec<SearchHit> = combined
             .into_iter()
             .skip(query.offset)
             .take(query.limit)
             .collect();
+
+        if query.attributes_to_retrieve.is_some() || query.highlight {
+            self.populate_stored_and_highlights(query, &expanded_groups, &mut hits)?;
+        }
 
         Ok((
             SearchResponse {
@@ -879,6 +894,8 @@ impl Index {
                     score: c.score,
                     pinned: false,
                     explain: c.explain,
+                    fields: None,
+                    highlights: None,
                 })
                 .collect());
         }
@@ -915,6 +932,8 @@ impl Index {
                     score: existing.score,
                     pinned: true,
                     explain: existing.explain.clone(),
+                    fields: None,
+                    highlights: None,
                 });
             } else {
                 let (text_score, term_explains) = if expanded_groups.is_empty() {
@@ -950,6 +969,8 @@ impl Index {
                     score: total,
                     pinned: true,
                     explain,
+                    fields: None,
+                    highlights: None,
                 });
             }
         }
@@ -965,6 +986,8 @@ impl Index {
                 score: cand.score,
                 pinned: false,
                 explain: cand.explain,
+                fields: None,
+                highlights: None,
             });
         }
         Ok(final_hits)
@@ -1364,6 +1387,123 @@ impl Index {
         facets
     }
 
+    /// Reads the stored field map for `doc_id` from the optional `StoredDocs` section.
+    ///
+    /// Returns `Ok(None)` when the index was built without stored fields.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] if the stored document section or offsets are corrupt.
+    pub fn read_stored_doc(
+        &self,
+        doc_id: DocId,
+    ) -> Result<Option<BTreeMap<String, serde_json::Value>>> {
+        let Some(range) = self.stored_docs_range else {
+            return Ok(None);
+        };
+        if doc_id.as_u32() >= self.header.doc_count {
+            return Err(SiltError::InvalidFormat(format!(
+                "doc_id {} out of bounds",
+                doc_id.as_u32()
+            )));
+        }
+        let sec = range.slice(self.backing.as_bytes())?;
+        let table_entries = usize::try_from(self.header.doc_count)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| SiltError::InvalidFormat("stored_docs table overflow".to_owned()))?;
+        let payload_base = table_entries.checked_mul(8).ok_or_else(|| {
+            SiltError::InvalidFormat("stored_docs table byte overflow".to_owned())
+        })?;
+        let off_pos = doc_id
+            .as_usize()
+            .checked_mul(8)
+            .ok_or_else(|| SiltError::InvalidFormat("stored_docs offset overflow".to_owned()))?;
+
+        let rel_start = usize::try_from(read_u64_le(sec, off_pos)?)
+            .map_err(|_| SiltError::InvalidFormat("stored_docs start exceeds usize".to_owned()))?;
+        let rel_end = usize::try_from(read_u64_le(sec, off_pos.saturating_add(8))?)
+            .map_err(|_| SiltError::InvalidFormat("stored_docs end exceeds usize".to_owned()))?;
+        if rel_start > rel_end {
+            return Err(SiltError::InvalidFormat(
+                "stored_docs offsets are non-monotonic".to_owned(),
+            ));
+        }
+        let abs_start = payload_base
+            .checked_add(rel_start)
+            .ok_or_else(|| SiltError::InvalidFormat("stored_docs start overflow".to_owned()))?;
+        let abs_end = payload_base
+            .checked_add(rel_end)
+            .ok_or_else(|| SiltError::InvalidFormat("stored_docs end overflow".to_owned()))?;
+        let doc_bytes = sec.get(abs_start..abs_end).ok_or_else(|| {
+            SiltError::InvalidFormat("stored_docs slice out of bounds".to_owned())
+        })?;
+        if doc_bytes.is_empty() {
+            return Ok(Some(BTreeMap::new()));
+        }
+        let map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(doc_bytes)
+            .map_err(|err| SiltError::InvalidFormat(format!("invalid stored doc JSON: {err}")))?;
+        Ok(Some(map))
+    }
+
+    fn populate_stored_and_highlights(
+        &self,
+        query: &Query,
+        expanded_groups: &[ExpandedGroup],
+        hits: &mut [SearchHit],
+    ) -> Result<()> {
+        if self.stored_docs_range.is_none() || hits.is_empty() {
+            return Ok(());
+        }
+        let pre_tag = query
+            .highlight_pre_tag
+            .as_deref()
+            .unwrap_or(DEFAULT_HIGHLIGHT_PRE_TAG);
+        let post_tag = query
+            .highlight_post_tag
+            .as_deref()
+            .unwrap_or(DEFAULT_HIGHLIGHT_POST_TAG);
+
+        let matched_terms: Vec<String> = if query.highlight {
+            collect_highlight_terms(expanded_groups)
+        } else {
+            Vec::new()
+        };
+
+        for hit in hits {
+            let Some(doc_map) = self.read_stored_doc(hit.doc_id)? else {
+                continue;
+            };
+            if query.highlight {
+                let mut highlighted = BTreeMap::new();
+                for (field, val) in &doc_map {
+                    if let Some(raw_str) = val.as_str() {
+                        highlighted.insert(
+                            field.clone(),
+                            highlight_text(raw_str, &matched_terms, pre_tag, post_tag),
+                        );
+                    }
+                }
+                hit.highlights = Some(highlighted);
+            }
+            if let Some(ref requested) = query.attributes_to_retrieve {
+                let want_all = requested.iter().any(|name| name == "*");
+                let selected = if want_all {
+                    doc_map
+                } else {
+                    let mut filtered = BTreeMap::new();
+                    for name in requested {
+                        if let Some(v) = doc_map.get(name) {
+                            filtered.insert(name.clone(), v.clone());
+                        }
+                    }
+                    filtered
+                };
+                hit.fields = Some(selected);
+            }
+        }
+        Ok(())
+    }
+
     fn facets_section_slice(&self) -> Result<&[u8]> {
         self.facets_range
             .map_or(Ok(&[]), |r| r.slice(self.backing.as_bytes()))
@@ -1575,6 +1715,54 @@ impl PostingScorer for Index {
         }
         Ok(idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1))
     }
+}
+
+fn validate_stored_docs_header(bytes: &[u8], range: ByteRange, doc_count: u32) -> Result<()> {
+    let sec = range.slice(bytes)?;
+    let table_entries = usize::try_from(doc_count)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| SiltError::InvalidFormat("stored_docs doc_count overflow".to_owned()))?;
+    let table_bytes = table_entries
+        .checked_mul(8)
+        .ok_or_else(|| SiltError::InvalidFormat("stored_docs table size overflow".to_owned()))?;
+    if sec.len() < table_bytes {
+        return Err(SiltError::InvalidFormat(format!(
+            "stored_docs section too small: {} bytes (need at least {table_bytes})",
+            sec.len()
+        )));
+    }
+    let last_offset_pos = usize::try_from(doc_count)
+        .ok()
+        .and_then(|n| n.checked_mul(8))
+        .ok_or_else(|| SiltError::InvalidFormat("stored_docs offset overflow".to_owned()))?;
+    let total_payload = usize::try_from(read_u64_le(sec, last_offset_pos)?)
+        .map_err(|_| SiltError::InvalidFormat("stored_docs payload size overflow".to_owned()))?;
+    let required = table_bytes
+        .checked_add(total_payload)
+        .ok_or_else(|| SiltError::InvalidFormat("stored_docs size overflow".to_owned()))?;
+    if required > sec.len() {
+        return Err(SiltError::InvalidFormat(format!(
+            "stored_docs payload length {required} exceeds section length {}",
+            sec.len()
+        )));
+    }
+    Ok(())
+}
+
+fn collect_highlight_terms(expanded_groups: &[ExpandedGroup]) -> Vec<String> {
+    let mut terms = BTreeSet::new();
+    for (query_term, matches) in expanded_groups {
+        if !query_term.is_empty() {
+            terms.insert(query_term.clone());
+        }
+        for (m, _) in matches {
+            if !m.term.is_empty() {
+                terms.insert(m.term.clone());
+            }
+        }
+    }
+    terms.into_iter().collect()
 }
 
 fn build_facet_label_index(

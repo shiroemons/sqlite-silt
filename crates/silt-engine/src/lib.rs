@@ -7,6 +7,7 @@ pub mod automaton;
 pub mod error;
 pub mod facets;
 pub mod format;
+pub mod highlight;
 pub mod index;
 pub mod merchandising;
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
@@ -24,6 +25,7 @@ pub use format::{
     FacetFieldMeta, FastFieldKind, FastFieldMeta, FileFooter, FileHeader, IndexMetadata,
     SectionKind, TermTableEntry, TextFieldMeta, TocEntry,
 };
+pub use highlight::{DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, highlight_text};
 pub use index::{Index, IndexInfo, SearchScratch};
 pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
 pub use query::{

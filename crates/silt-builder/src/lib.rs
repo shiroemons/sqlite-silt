@@ -103,6 +103,9 @@ pub struct FieldsConfig {
     /// Columnar fast fields for range filters and business boosts.
     #[serde(default)]
     pub fast: Vec<TypedFieldConfig>,
+    /// Additional non-text columns to store for retrieval (`attributes_to_retrieve`).
+    #[serde(default)]
+    pub stored: Vec<String>,
 }
 
 /// Configuration for a searchable text field.
@@ -112,6 +115,9 @@ pub struct TextFieldConfig {
     pub name: String,
     /// Relative BM25F field weight.
     pub weight: f32,
+    /// When `true`, store this field in the `.silt` `StoredDocs` section for retrieval & highlighting.
+    #[serde(default)]
+    pub store: bool,
 }
 
 /// Configuration for a typed facet or fast field.
@@ -218,6 +224,16 @@ pub fn build_from_sqlite(
         fast_col_indices.push((idx, col.kind));
     }
 
+    let mut stored_col_indices = Vec::with_capacity(schema.stored_fields.len());
+    for name in &schema.stored_fields {
+        let idx = stmt.column_index(name).map_err(|_| {
+            BuildError::InvalidSchema(format!(
+                "stored field column `{name}` not found in source.query result"
+            ))
+        })?;
+        stored_col_indices.push((idx, name.clone()));
+    }
+
     let mut rows = stmt.query([])?;
     let mut docs = Vec::new();
 
@@ -248,11 +264,18 @@ pub fn build_from_sqlite(
             };
             fast_values.push(val);
         }
+        let mut stored_fields = BTreeMap::new();
+        for (col_idx, name) in &stored_col_indices {
+            if let Some(val) = read_sqlite_json_value(row, *col_idx)? {
+                stored_fields.insert(name.clone(), val);
+            }
+        }
         docs.push(BuildDocument {
             external_id,
             text_fields,
             facet_values,
             fast_values,
+            stored_fields,
         });
     }
 
@@ -330,15 +353,42 @@ pub fn build_from_jsonl(
             fast_values.push(val);
         }
 
+        let mut stored_fields = BTreeMap::new();
+        for name in &schema.stored_fields {
+            if let Some(val) = obj.get(name)
+                && !val.is_null()
+            {
+                stored_fields.insert(name.clone(), val.clone());
+            }
+        }
+
         docs.push(BuildDocument {
             external_id,
             text_fields,
             facet_values,
             fast_values,
+            stored_fields,
         });
     }
 
     build_to_file(&schema, &docs, out_path)
+}
+
+fn read_sqlite_json_value(
+    row: &rusqlite::Row<'_>,
+    col_idx: usize,
+) -> Result<Option<serde_json::Value>> {
+    match row.get_ref(col_idx)? {
+        rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Blob(_) => Ok(None),
+        rusqlite::types::ValueRef::Integer(v) => Ok(Some(serde_json::Value::from(v))),
+        rusqlite::types::ValueRef::Real(v) => {
+            Ok(serde_json::Number::from_f64(v).map(serde_json::Value::Number))
+        }
+        rusqlite::types::ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).unwrap_or("");
+            Ok(Some(serde_json::Value::String(s.to_owned())))
+        }
+    }
 }
 
 fn read_sqlite_facet_input(
@@ -444,12 +494,36 @@ pub fn export_synthetic_dataset(
     sqlite_out_path: Option<&Path>,
     silt_out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
+    export_synthetic_dataset_with_options(preset, sqlite_out_path, silt_out_path, false)
+}
+
+/// Exports a synthetic dataset with optional stored fields (`title`, `brand_name`, `description`,
+/// `price_yen`) embedded in the `.silt` file for standalone retrieval and highlighting.
+///
+/// # Errors
+/// Returns [`BuildError`] if SQLite creation/insertion or `.silt` compilation fails.
+pub fn export_synthetic_dataset_with_options(
+    preset: CatalogPreset,
+    sqlite_out_path: Option<&Path>,
+    silt_out_path: impl AsRef<Path>,
+    include_stored: bool,
+) -> Result<BuildStats> {
     if let Some(db_path) = sqlite_out_path {
         write_synthetic_sqlite(preset, db_path)?;
     }
-    let docs_iter = SyntheticCatalogIter::with_default_seed(preset)
-        .map(|item| BuildDocument::from_synthetic(&item));
-    build_iter_to_file(&BuildSchema::default_ec_catalog(), docs_iter, silt_out_path)
+    if include_stored {
+        let docs_iter = SyntheticCatalogIter::with_default_seed(preset)
+            .map(|item| BuildDocument::from_synthetic_with_stored(&item));
+        build_iter_to_file(
+            &BuildSchema::default_ec_catalog_with_stored(),
+            docs_iter,
+            silt_out_path,
+        )
+    } else {
+        let docs_iter = SyntheticCatalogIter::with_default_seed(preset)
+            .map(|item| BuildDocument::from_synthetic(&item));
+        build_iter_to_file(&BuildSchema::default_ec_catalog(), docs_iter, silt_out_path)
+    }
 }
 
 fn write_synthetic_sqlite(preset: CatalogPreset, db_path: &Path) -> Result<()> {

@@ -288,6 +288,18 @@ pub struct Query {
     /// When `true`, populate per-hit [`ScoreExplain`] breakdowns.
     #[serde(default)]
     pub explain: bool,
+    /// Optional stored field names to include in each [`SearchHit::fields`] (`["*"]` returns all).
+    #[serde(default)]
+    pub attributes_to_retrieve: Option<Vec<String>>,
+    /// When `true`, highlight matched terms in stored string fields inside [`SearchHit::highlights`].
+    #[serde(default)]
+    pub highlight: bool,
+    /// Opening tag inserted before highlighted terms (defaults to `"<em>"`).
+    #[serde(default)]
+    pub highlight_pre_tag: Option<String>,
+    /// Closing tag inserted after highlighted terms (defaults to `"</em>"`).
+    #[serde(default)]
+    pub highlight_post_tag: Option<String>,
 }
 
 impl Default for Query {
@@ -308,6 +320,10 @@ impl Default for Query {
             offset: 0,
             candidate_limit: DEFAULT_CANDIDATE_LIMIT,
             explain: false,
+            attributes_to_retrieve: None,
+            highlight: false,
+            highlight_pre_tag: None,
+            highlight_post_tag: None,
         }
     }
 }
@@ -455,6 +471,12 @@ pub struct SearchHit {
     /// Optional score breakdown populated when `Query::explain` is `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explain: Option<ScoreExplain>,
+    /// Optional stored fields populated when `Query::attributes_to_retrieve` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<BTreeMap<String, serde_json::Value>>,
+    /// Optional highlighted field snippets populated when `Query::highlight` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlights: Option<BTreeMap<String, String>>,
 }
 
 /// Single facet value count bucket.

@@ -192,6 +192,8 @@ pub struct BuildSchema {
     pub synonyms: BTreeMap<String, Vec<String>>,
     /// Default merchandising rules persisted into `.silt` metadata.
     pub rules: Vec<MerchandisingRule>,
+    /// Field names stored in the optional `StoredDocs` section (`attributes_to_retrieve` / `highlight`).
+    pub stored_fields: Vec<String>,
 }
 
 impl BuildSchema {
@@ -286,6 +288,8 @@ impl BuildSchema {
             rule.validate()?;
         }
 
+        let stored_fields = collect_stored_field_names(config);
+
         Ok(Self {
             tokenizer_preset: config.tokenizer.preset.clone(),
             bm25_k1: DEFAULT_BM25_K1,
@@ -296,6 +300,7 @@ impl BuildSchema {
             fast_field_norms,
             synonyms,
             rules: config.rules.clone(),
+            stored_fields,
         })
     }
 
@@ -377,7 +382,22 @@ impl BuildSchema {
             fast_field_norms,
             synonyms,
             rules: Vec::new(),
+            stored_fields: Vec::new(),
         }
+    }
+
+    /// Returns [`Self::default_ec_catalog`] with `title`, `brand_name`, `description`, and
+    /// `price_yen` stored inside the `.silt` file for standalone retrieval and highlighting.
+    #[must_use]
+    pub fn default_ec_catalog_with_stored() -> Self {
+        let mut schema = Self::default_ec_catalog();
+        schema.stored_fields = vec![
+            "title".to_owned(),
+            "brand_name".to_owned(),
+            "description".to_owned(),
+            "price_yen".to_owned(),
+        ];
+        schema
     }
 }
 
@@ -392,6 +412,8 @@ pub struct BuildDocument {
     pub facet_values: Vec<FacetInput>,
     /// Numeric fast field values aligned positionally with [`BuildSchema::fast_fields`].
     pub fast_values: Vec<FastFieldValue>,
+    /// Optional stored field key-value map persisted when [`BuildSchema::stored_fields`] is non-empty.
+    pub stored_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl BuildDocument {
@@ -418,7 +440,32 @@ impl BuildDocument {
                 FastFieldValue::F32(item.freshness),
                 FastFieldValue::U32(item.rating_x10),
             ],
+            stored_fields: BTreeMap::new(),
         }
+    }
+
+    /// Converts a [`SyntheticItem`] into a [`BuildDocument`] with stored display fields
+    /// matching [`BuildSchema::default_ec_catalog_with_stored`].
+    #[must_use]
+    pub fn from_synthetic_with_stored(item: &SyntheticItem) -> Self {
+        let mut doc = Self::from_synthetic(item);
+        doc.stored_fields.insert(
+            "title".to_owned(),
+            serde_json::Value::String(item.title.clone()),
+        );
+        doc.stored_fields.insert(
+            "brand_name".to_owned(),
+            serde_json::Value::String(item.brand_name.clone()),
+        );
+        doc.stored_fields.insert(
+            "description".to_owned(),
+            serde_json::Value::String(item.description.clone()),
+        );
+        doc.stored_fields.insert(
+            "price_yen".to_owned(),
+            serde_json::Value::from(item.price_yen),
+        );
+        doc
     }
 }
 
@@ -456,6 +503,8 @@ struct BuildAccumulator {
     facet_bitmaps: BTreeMap<FieldId, BTreeMap<i64, RoaringBitmap>>,
     string_facet_bitmaps: BTreeMap<FieldId, BTreeMap<String, RoaringBitmap>>,
     fast_buffers: Vec<Vec<u8>>,
+    stored_offsets: Vec<u64>,
+    stored_payload: Vec<u8>,
     inverted: HashMap<String, TermPostingsAcc>,
 }
 
@@ -471,6 +520,11 @@ impl BuildAccumulator {
             }
         }
         let fast_buffers = vec![Vec::new(); schema.fast_fields.len()];
+        let stored_offsets = if schema.stored_fields.is_empty() {
+            Vec::new()
+        } else {
+            vec![0_u64]
+        };
         Self {
             doc_count: 0,
             external_ids: Vec::new(),
@@ -479,6 +533,8 @@ impl BuildAccumulator {
             facet_bitmaps,
             string_facet_bitmaps,
             fast_buffers,
+            stored_offsets,
+            stored_payload: Vec::new(),
             inverted: HashMap::new(),
         }
     }
@@ -564,6 +620,15 @@ impl BuildAccumulator {
                 }
             }
 
+            if !schema.stored_fields.is_empty() {
+                let encoded = serde_json::to_vec(&doc.stored_fields)?;
+                self.stored_payload.extend_from_slice(&encoded);
+                let end_off = u64::try_from(self.stored_payload.len()).map_err(|_| {
+                    BuildError::InvalidSchema("stored_docs payload exceeds u64".to_owned())
+                })?;
+                self.stored_offsets.push(end_off);
+            }
+
             for (term, mask, tfs) in tdoc.term_postings {
                 let acc = self.inverted.entry(term).or_default();
                 acc.doc_ids.push(doc_id);
@@ -642,6 +707,11 @@ pub fn build_iter_to_bytes(
     let facet_dictionaries = finalize_string_facets(schema, &mut acc)?;
     let facets_bytes = encode_facet_store(&acc.facet_bitmaps)?;
     let (fast_fields_bytes, fast_field_metas) = encode_fast_fields(schema, &acc)?;
+    let stored_docs_bytes = if schema.stored_fields.is_empty() {
+        None
+    } else {
+        Some(encode_stored_docs(&acc.stored_offsets, &acc.stored_payload))
+    };
 
     let term_count = u32::try_from(acc.inverted.len())
         .map_err(|_| BuildError::InvalidSchema("vocabulary exceeds u32::MAX".to_owned()))?;
@@ -657,14 +727,7 @@ pub fn build_iter_to_bytes(
         .external_ids
         .windows(2)
         .all(|pair| pair.first() < pair.get(1));
-
-    let mut normalized_synonyms = BTreeMap::new();
-    for (term, list) in &schema.synonyms {
-        normalized_synonyms.insert(
-            normalize_text(term),
-            list.iter().map(|s| normalize_text(s)).collect(),
-        );
-    }
+    let normalized_synonyms = normalize_synonym_map(&schema.synonyms);
     for rule in &schema.rules {
         rule.validate()?;
     }
@@ -681,6 +744,7 @@ pub fn build_iter_to_bytes(
         fast_field_norms: schema.fast_field_norms.clone(),
         synonyms: normalized_synonyms,
         rules: schema.rules.clone(),
+        stored_fields: schema.stored_fields.clone(),
     };
     let metadata_bytes = serde_json::to_vec(&metadata)?;
     let schema_hash = compute_schema_hash(&metadata_bytes);
@@ -695,6 +759,7 @@ pub fn build_iter_to_bytes(
         &postings_bytes,
         &facets_bytes,
         &fast_fields_bytes,
+        stored_docs_bytes.as_deref(),
     )?;
 
     let file_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
@@ -732,6 +797,35 @@ pub fn build_iter_to_file(
     let (bytes, stats) = build_iter_to_bytes(schema, documents)?;
     write_file_atomically(out_path.as_ref(), &bytes)?;
     Ok(stats)
+}
+
+fn collect_stored_field_names(config: &SchemaConfig) -> Vec<String> {
+    let mut stored_fields = Vec::new();
+    let mut seen_stored = HashSet::new();
+    for tf in &config.fields.text {
+        if tf.store && seen_stored.insert(tf.name.as_str()) {
+            stored_fields.push(tf.name.clone());
+        }
+    }
+    for name in &config.fields.stored {
+        if seen_stored.insert(name.as_str()) {
+            stored_fields.push(name.clone());
+        }
+    }
+    stored_fields
+}
+
+fn normalize_synonym_map(
+    synonyms: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (term, list) in synonyms {
+        out.insert(
+            normalize_text(term),
+            list.iter().map(|s| normalize_text(s)).collect(),
+        );
+    }
+    out
 }
 
 fn parse_facet_field_kind(raw: &str, name: &str) -> Result<FacetFieldKind> {
@@ -1039,6 +1133,16 @@ fn compute_posting_bm25f(
     idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1)
 }
 
+fn encode_stored_docs(offsets: &[u64], payload: &[u8]) -> Vec<u8> {
+    let table_bytes = offsets.len().saturating_mul(8);
+    let mut out = Vec::with_capacity(table_bytes.saturating_add(payload.len()));
+    for &off in offsets {
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "assembling the v1 file image takes each already-encoded section slice directly"
@@ -1053,9 +1157,10 @@ fn assemble_file_image(
     postings_bytes: &[u8],
     facets_bytes: &[u8],
     fast_fields_bytes: &[u8],
+    stored_docs_bytes: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let mut buf = vec![0_u8; HEADER_SIZE];
-    let mut toc = Vec::with_capacity(6);
+    let mut toc = Vec::with_capacity(7);
 
     append_section(&mut buf, &mut toc, SectionKind::Metadata, metadata_bytes)?;
     append_section(&mut buf, &mut toc, SectionKind::Vocabulary, vocab_bytes)?;
@@ -1068,6 +1173,9 @@ fn assemble_file_image(
         SectionKind::FastFields,
         fast_fields_bytes,
     )?;
+    if let Some(stored) = stored_docs_bytes {
+        append_section(&mut buf, &mut toc, SectionKind::StoredDocs, stored)?;
+    }
 
     let toc_offset = pad_to_8(&mut buf)?;
     for entry in &toc {

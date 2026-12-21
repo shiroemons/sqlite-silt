@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 use silt_builder::{
     BuildDocument, BuildSchema, SchemaConfig, SchemaTemplate, build_from_jsonl, build_from_sqlite,
-    build_iter_to_file, export_synthetic_dataset, infer_schema_from_jsonl,
+    build_iter_to_file, export_synthetic_dataset_with_options, infer_schema_from_jsonl,
     infer_schema_from_sqlite,
 };
 use silt_engine::{
@@ -86,6 +86,9 @@ enum Command {
         /// Destination `.silt` index output path.
         #[arg(long)]
         out: PathBuf,
+        /// Embed stored display fields (`title`, `brand_name`, `description`, `price_yen`) in `.silt`.
+        #[arg(long)]
+        store: bool,
     },
     /// Run latency, build-time, file-size, and RSS benchmarks.
     Bench {
@@ -134,7 +137,8 @@ fn main() -> Result<()> {
             preset,
             sqlite,
             out: dest,
-        } => cmd_sample(&preset, sqlite.as_deref(), &dest, &mut out)?,
+            store,
+        } => cmd_sample(&preset, sqlite.as_deref(), &dest, store, &mut out)?,
         Command::Bench {
             preset,
             index,
@@ -262,11 +266,12 @@ fn cmd_sample(
     preset_raw: &str,
     sqlite_path: Option<&Path>,
     dest: &Path,
+    include_stored: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     let start = Instant::now();
     let preset = CatalogPreset::parse(preset_raw)?;
-    let stats = export_synthetic_dataset(preset, sqlite_path, dest)?;
+    let stats = export_synthetic_dataset_with_options(preset, sqlite_path, dest, include_stored)?;
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let sqlite_bytes = sqlite_path
         .and_then(|p| fs::metadata(p).ok())

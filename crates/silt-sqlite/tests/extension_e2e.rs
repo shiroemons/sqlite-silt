@@ -85,6 +85,7 @@ fn write_minimal_silt(path: &Path, docs: &[(i64, &str)]) -> silt_engine::Result<
         fast_field_norms: BTreeMap::new(),
         synonyms: BTreeMap::new(),
         rules: Vec::new(),
+        stored_fields: Vec::new(),
     };
     let meta_bytes = serde_json::to_vec(&metadata)
         .map_err(|err| silt_engine::SiltError::InvalidFormat(err.to_string()))?;

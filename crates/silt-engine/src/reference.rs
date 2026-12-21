@@ -689,6 +689,8 @@ impl ReferenceEngine {
                     score: existing.score,
                     pinned: true,
                     explain: existing.explain.clone(),
+                    fields: None,
+                    highlights: None,
                 });
             } else {
                 let (text_score, term_explains) = self
@@ -725,6 +727,8 @@ impl ReferenceEngine {
                     score: total,
                     pinned: true,
                     explain,
+                    fields: None,
+                    highlights: None,
                 });
             }
         }
@@ -740,6 +744,8 @@ impl ReferenceEngine {
                 score: cand.score,
                 pinned: false,
                 explain: cand.explain,
+                fields: None,
+                highlights: None,
             });
         }
         final_hits
