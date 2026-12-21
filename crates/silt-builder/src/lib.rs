@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use silt_engine::{
     BoostNorm, CatalogPreset, DEFAULT_HIERARCHICAL_SEPARATOR, FastFieldKind, MerchandisingRule,
-    SyntheticCatalogIter,
+    RenderingContent, SyntheticCatalogIter,
 };
 use thiserror::Error;
 
@@ -95,6 +95,9 @@ pub struct SchemaConfig {
     /// Optional default grouping attribute for `Query::distinct` (facet or Fast Field name).
     #[serde(default)]
     pub attribute_for_distinct: Option<String>,
+    /// Optional `renderingContent` metadata (`facetOrdering` for `InstantSearch` `dynamicWidgets`).
+    #[serde(default)]
+    pub rendering_content: Option<RenderingContent>,
 }
 
 /// Source database or tabular file extraction configuration.

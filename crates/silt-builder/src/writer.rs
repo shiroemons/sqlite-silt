@@ -15,8 +15,8 @@ use silt_engine::crypto::{SiltKey, encrypt_silt_bytes};
 use silt_engine::facets::encode_facet_store;
 use silt_engine::format::{
     DEFAULT_HIERARCHICAL_SEPARATOR, EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind,
-    FastFieldMeta, FileFooter, FileHeader, HierarchicalFacetMeta, IndexMetadata, SectionKind,
-    TermTableEntry, TextFieldMeta, TocEntry, align_up_8, compute_schema_hash, crc32c,
+    FastFieldMeta, FileFooter, FileHeader, HierarchicalFacetMeta, IndexMetadata, RenderingContent,
+    SectionKind, TermTableEntry, TextFieldMeta, TocEntry, align_up_8, compute_schema_hash, crc32c,
     field_length_column_name, quantize_max_score_q16,
 };
 use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
@@ -339,6 +339,8 @@ pub struct BuildSchema {
     pub stored_fields: Vec<String>,
     /// Optional default attribute name used by `Query::distinct` (facet or Fast Field name).
     pub attribute_for_distinct: Option<String>,
+    /// Optional `renderingContent` metadata persisted into `.silt` metadata.
+    pub rendering_content: Option<RenderingContent>,
 }
 
 impl BuildSchema {
@@ -471,6 +473,7 @@ impl BuildSchema {
             rules: config.rules.clone(),
             stored_fields,
             attribute_for_distinct: config.attribute_for_distinct.clone(),
+            rendering_content: config.rendering_content.clone(),
         })
     }
 
@@ -557,6 +560,7 @@ impl BuildSchema {
             rules: Vec::new(),
             stored_fields: Vec::new(),
             attribute_for_distinct: None,
+            rendering_content: None,
         }
     }
 
@@ -953,6 +957,7 @@ pub fn build_iter_to_bytes(
         rules: schema.rules.clone(),
         stored_fields: schema.stored_fields.clone(),
         attribute_for_distinct: schema.attribute_for_distinct.clone(),
+        rendering_content: schema.rendering_content.clone(),
     };
     let metadata_bytes = serde_json::to_vec(&metadata)?;
     let schema_hash = compute_schema_hash(&metadata_bytes);

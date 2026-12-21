@@ -696,6 +696,38 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     siltQuery.facet_stats = siltFacetStats;
   }
 
+  let explicitSortFacets = null;
+  if (typeof params.sortFacetValuesBy === "string" && params.sortFacetValuesBy.trim()) {
+    const sf = params.sortFacetValuesBy.trim().toLowerCase();
+    if (sf === "count" || sf === "alpha") {
+      siltQuery.sort_facet_values_by = sf;
+      explicitSortFacets = sf;
+    }
+  }
+
+  if (params.ratingFacets != null) {
+    const ratingSpecs = [];
+    if (typeof params.ratingFacets === "string") {
+      for (const part of params.ratingFacets.split(",")) {
+        const trimmed = part.trim();
+        if (trimmed) ratingSpecs.push({ field: trimmed, max: 5 });
+      }
+    } else if (Array.isArray(params.ratingFacets)) {
+      for (const item of params.ratingFacets) {
+        if (typeof item === "string" && item.trim()) {
+          ratingSpecs.push({ field: item.trim(), max: 5 });
+        } else if (item && typeof item === "object") {
+          const field = String(item.field ?? item.attribute ?? "").trim();
+          const max = parseOptionalUint(item.max) ?? 5;
+          if (field) ratingSpecs.push({ field, max });
+        }
+      }
+    }
+    if (ratingSpecs.length > 0) {
+      siltQuery.rating_facets = ratingSpecs;
+    }
+  }
+
   if (Object.keys(filter).length > 0) {
     siltQuery.filter = filter;
   }
@@ -831,6 +863,7 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     offsetLength: useOffsetLength ? { offset: queryOffset, length: queryLimit } : null,
     disableHighlight: !siltQuery.highlight,
     requestedFacets,
+    explicitSortFacets,
     preTag,
     postTag,
     rawParams,
@@ -973,6 +1006,43 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
     }
   }
 
+  /** @type {Record<string, Record<string, number>>} */
+  const ratingFacets = {};
+  if (siltResponse?.rating_facets && typeof siltResponse.rating_facets === "object") {
+    for (const [field, buckets] of Object.entries(siltResponse.rating_facets)) {
+      if (!Array.isArray(buckets)) continue;
+      /** @type {Record<string, number>} */
+      const cumMap = {};
+      /** @type {Map<number, number>} */
+      const byStar = new Map();
+      let maxStar = 0;
+      for (const bucket of buckets) {
+        const star = Number(bucket.value);
+        const count = Number(bucket.count);
+        cumMap[String(star)] = count;
+        byStar.set(star, count);
+        if (star > maxStar) maxStar = star;
+      }
+      ratingFacets[field] = cumMap;
+
+      if (!(field in facets) && maxStar > 0) {
+        /** @type {Record<string, number>} */
+        const perStar = {};
+        for (let star = maxStar; star >= 1; star -= 1) {
+          const cur = byStar.get(star) ?? 0;
+          const above = byStar.get(star + 1) ?? 0;
+          const exact = Math.max(0, cur - above);
+          if (exact > 0) {
+            perStar[String(star)] = exact;
+          }
+        }
+        if (Object.keys(perStar).length > 0) {
+          facets[field] = perStar;
+        }
+      }
+    }
+  }
+
   const nbHits = Number(siltResponse?.total_hits ?? 0);
   const maxTotalWindow =
     typeof meta.maxTotalWindow === "number" && meta.maxTotalWindow >= 0
@@ -1041,6 +1111,50 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
     if (Object.keys(facetsStats).length > 0) {
       result.facets_stats = facetsStats;
     }
+  }
+
+  if (Object.keys(ratingFacets).length > 0) {
+    result.ratingFacets = ratingFacets;
+  }
+
+  const baseRc = siltResponse?.rendering_content ?? meta.indexInfo?.rendering_content ?? null;
+  const baseOrdering = baseRc?.facetOrdering && typeof baseRc.facetOrdering === "object"
+    ? baseRc.facetOrdering
+    : {};
+  const configuredOrder = Array.isArray(baseOrdering?.facets?.order)
+    ? baseOrdering.facets.order.map(String)
+    : [];
+  const fallbackOrder = Array.isArray(meta.indexInfo?.facet_fields)
+    ? meta.indexInfo.facet_fields.map((f) => String(f.name))
+    : [];
+  const facetOrder = configuredOrder.length > 0 ? configuredOrder : fallbackOrder;
+  /** @type {Record<string, any>} */
+  const valuesOrdering = {};
+  if (baseOrdering.values && typeof baseOrdering.values === "object") {
+    for (const [k, v] of Object.entries(baseOrdering.values)) {
+      if (v && typeof v === "object") {
+        valuesOrdering[k] = { ...v };
+      }
+    }
+  }
+  if (meta.explicitSortFacets) {
+    for (const facetName of Object.keys(facets)) {
+      valuesOrdering[facetName] = {
+        ...(valuesOrdering[facetName] ?? {}),
+        sortRemainingBy: meta.explicitSortFacets,
+      };
+    }
+  }
+  if (facetOrder.length > 0 || Object.keys(valuesOrdering).length > 0) {
+    /** @type {Record<string, any>} */
+    const facetOrdering = {};
+    if (facetOrder.length > 0) {
+      facetOrdering.facets = { order: facetOrder };
+    }
+    if (Object.keys(valuesOrdering).length > 0) {
+      facetOrdering.values = valuesOrdering;
+    }
+    result.renderingContent = { facetOrdering };
   }
 
   return result;
@@ -1442,6 +1556,7 @@ function createInProcessSearchClient(driver, options = {}) {
       highlight: false,
     };
     delete siltQuery.facet_stats;
+    delete siltQuery.rating_facets;
     if (facetQuery.trim().length > 0) {
       siltQuery.facet_query = facetQuery;
     }
@@ -1524,6 +1639,8 @@ function createInProcessSearchClient(driver, options = {}) {
           processingTimeMS: elapsedMs,
           preTag: translated.preTag,
           requestedFacets: translated.requestedFacets,
+          explicitSortFacets: translated.explicitSortFacets,
+          indexInfo,
           fastFieldBounds,
           transformHit: options.transformHit,
         });

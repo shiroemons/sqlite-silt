@@ -560,6 +560,49 @@ pub struct HierarchicalFacetMeta {
     pub separator: String,
 }
 
+/// Ordered facet attribute list for `InstantSearch` `dynamicWidgets`
+/// (`renderingContent.facetOrdering.facets`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FacetOrderingFacets {
+    /// Ordered facet attribute names to display in `dynamicWidgets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+}
+
+/// Per-facet value ordering directive (`renderingContent.facetOrdering.values.<facet>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FacetOrderingValues {
+    /// Optional pinned facet values displayed before remaining values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    /// Sort order for remaining values not listed in `order` (`"count"` or `"alpha"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_remaining_by: Option<String>,
+}
+
+/// Facet display ordering metadata (`renderingContent.facetOrdering`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FacetOrdering {
+    /// Top-level facet attribute display order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facets: Option<FacetOrderingFacets>,
+    /// Optional per-facet value ordering rules keyed by facet name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, FacetOrderingValues>,
+}
+
+/// Algolia-compatible `renderingContent` metadata powering `InstantSearch` `dynamicWidgets`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderingContent {
+    /// Facet and facet-value ordering directives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facet_ordering: Option<FacetOrdering>,
+}
+
 /// Canonical JSON metadata persisted in [`SectionKind::Metadata`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexMetadata {
@@ -603,6 +646,9 @@ pub struct IndexMetadata {
     /// Optional default attribute name used by `Query::distinct` (facet or Fast Field name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribute_for_distinct: Option<String>,
+    /// Optional Algolia-compatible `renderingContent` metadata (e.g. `facetOrdering` for `dynamicWidgets`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendering_content: Option<RenderingContent>,
 }
 
 fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {

@@ -9,13 +9,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::Result;
 use crate::filter::{FilterExpr, FilterValue, OptionalFilterGroup, parse_algolia_filters};
+use crate::format::RenderingContent;
 pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, RuleAction};
 use crate::merchandising::{
     EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
 };
 use crate::query::{
-    FacetBucket, FacetStats, FilterPredicate, MatchKind, Query, QueryType, RemoveWordsIfNoResults,
-    ScoreExplain, SearchHit, SearchResponse, SortOrder, SortSpec, TermExplain, TypoToleranceMode,
+    FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, Query, QueryType,
+    RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchResponse, SortOrder,
+    SortSpec, TermExplain, TypoToleranceMode,
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
@@ -58,6 +60,8 @@ pub struct ReferenceSchema {
     pub rules: Vec<ReferenceRule>,
     /// Optional default attribute name used by `Query::distinct`.
     pub attribute_for_distinct: Option<String>,
+    /// Optional `renderingContent` metadata (`facetOrdering`).
+    pub rendering_content: Option<RenderingContent>,
 }
 
 impl ReferenceSchema {
@@ -98,6 +102,7 @@ impl ReferenceSchema {
             synonyms,
             rules: Vec::new(),
             attribute_for_distinct: None,
+            rendering_content: None,
         }
     }
 }
@@ -402,6 +407,7 @@ impl ReferenceEngine {
         let stats_requested: BTreeSet<&str> =
             query.facet_stats.iter().map(String::as_str).collect();
         let mut stats_acc: BTreeMap<String, (f64, f64, f64, u64)> = BTreeMap::new();
+        let mut rating_acc = init_rating_acc(&query.rating_facets);
 
         if distinct_target.is_none() {
             for cand in &text_candidates {
@@ -414,6 +420,9 @@ impl ReferenceEngine {
                             &stats_requested,
                             &mut stats_acc,
                         );
+                    }
+                    if !query.rating_facets.is_empty() {
+                        accumulate_rating_facets(doc, &query.rating_facets, &mut rating_acc);
                     }
                 }
             }
@@ -431,6 +440,7 @@ impl ReferenceEngine {
                     &stats_requested,
                     &mut facet_counts,
                     &mut stats_acc,
+                    &mut rating_acc,
                 )
             } else {
                 self.rank_standard_candidates(query, text_candidates, &affinities, &rules)
@@ -468,14 +478,18 @@ impl ReferenceEngine {
             &self.string_facet_dicts,
             query.facet_limit,
             query.facet_query.as_deref(),
+            query.sort_facet_values_by,
         );
         let facets_stats = finalize_facets_stats(stats_acc);
+        let rating_facets = finalize_rating_facets(rating_acc);
 
         Ok(SearchResponse {
             hits,
             total_hits,
             facets,
             facets_stats,
+            rating_facets,
+            rendering_content: self.schema.rendering_content.clone(),
         })
     }
 
@@ -521,6 +535,7 @@ impl ReferenceEngine {
         stats_requested: &BTreeSet<&str>,
         facet_counts: &mut BTreeMap<String, BTreeMap<i64, u64>>,
         stats_acc: &mut BTreeMap<String, (f64, f64, f64, u64)>,
+        rating_acc: &mut BTreeMap<String, Vec<u64>>,
     ) -> (u64, Vec<ScoredCandidate>) {
         let mut deduped = Vec::with_capacity(ranked.len());
         let mut counts: HashMap<DistinctGroupKey, usize> = HashMap::new();
@@ -540,6 +555,9 @@ impl ReferenceEngine {
                 accumulate_facets(doc, &self.string_facet_label_to_id, facet_counts);
                 if !query.facet_stats.is_empty() {
                     accumulate_facets_stats(doc, stats_wants_all, stats_requested, stats_acc);
+                }
+                if !query.rating_facets.is_empty() {
+                    accumulate_rating_facets(doc, &query.rating_facets, rating_acc);
                 }
                 deduped.push(cand);
             }
@@ -1427,11 +1445,71 @@ fn finalize_facets_stats(
     out
 }
 
+fn init_rating_acc(specs: &[RatingFacetSpec]) -> BTreeMap<String, Vec<u64>> {
+    let mut acc = BTreeMap::new();
+    for spec in specs {
+        let len = usize::try_from(spec.max).unwrap_or(5);
+        acc.insert(spec.field.clone(), vec![0_u64; len]);
+    }
+    acc
+}
+
+fn accumulate_rating_facets(
+    doc: &IndexedDoc,
+    specs: &[RatingFacetSpec],
+    acc: &mut BTreeMap<String, Vec<u64>>,
+) {
+    for spec in specs {
+        let Some(counts) = acc.get_mut(&spec.field) else {
+            continue;
+        };
+        if let Some(&val) = doc.fast_fields.get(&spec.field) {
+            if val.is_finite() && val >= 1.0 {
+                for (idx, slot) in counts.iter_mut().enumerate() {
+                    let threshold = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
+                    if val >= f64::from(threshold) {
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
+        } else if let Some(&int_val) = doc.facet_fields.get(&spec.field)
+            && int_val >= 1
+        {
+            for (idx, slot) in counts.iter_mut().enumerate() {
+                let threshold = i64::try_from(idx.saturating_add(1)).unwrap_or(i64::MAX);
+                if int_val >= threshold {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+fn finalize_rating_facets(acc: BTreeMap<String, Vec<u64>>) -> BTreeMap<String, Vec<FacetBucket>> {
+    let mut out = BTreeMap::new();
+    for (field, counts) in acc {
+        let mut buckets = Vec::with_capacity(counts.len());
+        for (idx, count) in counts.into_iter().enumerate() {
+            if count > 0 {
+                let star = i64::try_from(idx.saturating_add(1)).unwrap_or(i64::MAX);
+                buckets.push(FacetBucket {
+                    value: star,
+                    label: None,
+                    count,
+                });
+            }
+        }
+        out.insert(field, buckets);
+    }
+    out
+}
+
 fn finalize_facets(
     counts: BTreeMap<String, BTreeMap<i64, u64>>,
     string_dicts: &BTreeMap<String, Vec<String>>,
     facet_limit: usize,
     facet_query: Option<&str>,
+    sort_by: FacetSortOrder,
 ) -> BTreeMap<String, Vec<FacetBucket>> {
     let norm_fq = facet_query
         .map(|q| normalize_text(q.trim()))
@@ -1464,7 +1542,20 @@ fn finalize_facets(
                 })
             })
             .collect();
-        buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+        match sort_by {
+            FacetSortOrder::Count => {
+                buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+            }
+            FacetSortOrder::Alpha => {
+                buckets.sort_by(|a, b| {
+                    let ord = match (&a.label, &b.label) {
+                        (Some(la), Some(lb)) => la.cmp(lb),
+                        _ => a.value.to_string().cmp(&b.value.to_string()),
+                    };
+                    ord.then_with(|| a.value.cmp(&b.value))
+                });
+            }
+        }
         buckets.truncate(facet_limit);
         out.insert(field, buckets);
     }

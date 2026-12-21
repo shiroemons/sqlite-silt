@@ -52,6 +52,13 @@ export interface AlgoliaFacetStats {
   sum: number;
 }
 
+export interface AlgoliaRenderingContent {
+  facetOrdering?: {
+    facets?: { order?: string[] };
+    values?: Record<string, { order?: string[]; sortRemainingBy?: "count" | "alpha" }>;
+  };
+}
+
 export interface AlgoliaSearchResult {
   index: string;
   hits: AlgoliaHit[];
@@ -68,6 +75,8 @@ export interface AlgoliaSearchResult {
   params: string;
   facets: Record<string, Record<string, number>>;
   facets_stats?: Record<string, AlgoliaFacetStats>;
+  ratingFacets?: Record<string, Record<string, number>>;
+  renderingContent?: AlgoliaRenderingContent;
 }
 
 export interface AlgoliaFacetHit {

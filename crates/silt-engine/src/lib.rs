@@ -35,9 +35,10 @@ pub use filter::{
     unescape_algolia_value, unquote_filter_token,
 };
 pub use format::{
-    DEFAULT_HIERARCHICAL_SEPARATOR, FacetFieldMeta, FastFieldKind, FastFieldMeta, FileFooter,
-    FileHeader, HierarchicalFacetMeta, IndexMetadata, SectionKind, TermTableEntry, TextFieldMeta,
-    TocEntry,
+    DEFAULT_HIERARCHICAL_SEPARATOR, FacetFieldMeta, FacetOrdering, FacetOrderingFacets,
+    FacetOrderingValues, FastFieldKind, FastFieldMeta, FileFooter, FileHeader,
+    HierarchicalFacetMeta, IndexMetadata, RenderingContent, SectionKind, TermTableEntry,
+    TextFieldMeta, TocEntry,
 };
 pub use highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
@@ -47,9 +48,10 @@ pub use highlight::{
 pub use index::{Index, IndexInfo, SearchScratch};
 pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
 pub use query::{
-    DistinctConfig, DiversityConfig, FacetBucket, FacetStats, FilterPredicate, MatchKind,
-    NumericRange, Query, QueryType, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy,
-    SearchResponse, SortOrder, SortSpec, TermExplain, TypoToleranceMode,
+    DEFAULT_RATING_FACET_MAX, DistinctConfig, DiversityConfig, FacetBucket, FacetSortOrder,
+    FacetStats, FilterPredicate, MAX_RATING_FACET_STARS, MatchKind, NumericRange, Query, QueryType,
+    RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy, SearchResponse,
+    SortOrder, SortSpec, TermExplain, TypoToleranceMode,
 };
 pub use reference::{
     ReferenceDocument, ReferenceEngine, ReferenceRule, ReferenceSchema, ReferenceSearchOptions,

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
 use crate::filter::{FilterExpr, OptionalFilterGroup, parse_algolia_filters};
+use crate::format::RenderingContent;
 use crate::highlight::{HighlightNode, SnippetNode, parse_snippet_attribute_spec};
 use crate::text::tokenize_query;
 use crate::types::DocId;
@@ -169,6 +170,113 @@ pub enum QueryType {
     /// Prefix matching is disabled for all query tokens.
     #[serde(alias = "prefix_none")]
     PrefixNone,
+}
+
+/// Sort order for facet value buckets returned in [`SearchResponse::facets`]
+/// (Algolia `sortFacetValuesBy` parity).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FacetSortOrder {
+    /// Sort by descending document count, breaking ties by ascending key (default).
+    #[default]
+    Count,
+    /// Sort lexicographically ascending by facet value label/key.
+    Alpha,
+}
+
+impl FacetSortOrder {
+    /// Returns the lowercase wire name (`"count"` or `"alpha"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Count => "count",
+            Self::Alpha => "alpha",
+        }
+    }
+}
+
+/// Default maximum star rating threshold (`1..=5`) for [`RatingFacetSpec`].
+pub const DEFAULT_RATING_FACET_MAX: u32 = 5;
+
+/// Maximum allowed star threshold for [`RatingFacetSpec`] to prevent excessive loops.
+pub const MAX_RATING_FACET_STARS: u32 = 20;
+
+/// Cumulative `>= N` numeric rating aggregation specification (`InstantSearch` `ratingMenu` parity).
+///
+/// Deserializes from either a compact field name string (`"rating"`, defaulting to `max = 5`)
+/// or an explicit `{ "field": "rating", "max": 5 }` object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatingFacetSpec {
+    /// Numeric Fast Field or integer facet field name (e.g., `"rating"`).
+    pub field: String,
+    /// Maximum integer star threshold (`1..=max`, default `5`, capped at `20`).
+    pub max: u32,
+}
+
+impl RatingFacetSpec {
+    /// Creates a [`RatingFacetSpec`] with the default `max = 5` star scale.
+    #[must_use]
+    pub fn new(field: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            max: DEFAULT_RATING_FACET_MAX,
+        }
+    }
+
+    /// Creates a [`RatingFacetSpec`] with an explicit maximum star threshold.
+    #[must_use]
+    pub fn with_max(field: impl Into<String>, max: u32) -> Self {
+        Self {
+            field: field.into(),
+            max,
+        }
+    }
+}
+
+impl Serialize for RatingFacetSpec {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct SpecObj<'a> {
+            field: &'a str,
+            max: u32,
+        }
+        SpecObj {
+            field: &self.field,
+            max: self.max,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RatingFacetSpec {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawSpec {
+            Name(String),
+            Object {
+                field: String,
+                #[serde(default)]
+                max: Option<u32>,
+            },
+        }
+        match RawSpec::deserialize(deserializer)? {
+            RawSpec::Name(field) => Ok(Self {
+                field,
+                max: DEFAULT_RATING_FACET_MAX,
+            }),
+            RawSpec::Object { field, max } => Ok(Self {
+                field,
+                max: max.unwrap_or(DEFAULT_RATING_FACET_MAX),
+            }),
+        }
+    }
 }
 
 /// Fallback strategy when a multi-token `AND` query produces zero results
@@ -800,6 +908,13 @@ impl SearchPolicy {
                 self.max_facets
             )));
         }
+        if query.rating_facets.len() > self.max_facets {
+            return Err(SiltError::InvalidQuery(format!(
+                "rating_facets field count {} exceeds policy max_facets {}",
+                query.rating_facets.len(),
+                self.max_facets
+            )));
+        }
         if let Some(fq) = &query.facet_query
             && fq.len() > self.max_query_bytes
         {
@@ -969,6 +1084,14 @@ pub struct Query {
     /// `facet_limit` (NFKC + lowercase + Katakana-to-Hiragana folded, used by `searchForFacetValues`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facet_query: Option<String>,
+    /// Sort order applied to facet value buckets before `facet_limit` truncation
+    /// (`"count"` default or `"alpha"`).
+    #[serde(default)]
+    pub sort_facet_values_by: FacetSortOrder,
+    /// Optional numeric Fast Fields or integer facets to aggregate cumulative `>= N` star counts
+    /// for `InstantSearch` `ratingMenu` (`1..=max`, default `max = 5`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rating_facets: Vec<RatingFacetSpec>,
     /// Optional explicit sort order (e.g., `["price_yen:asc", "_score:desc"]`).
     ///
     /// When empty, hits are ordered by relevance + merchandising score descending.
@@ -1084,6 +1207,8 @@ impl Default for Query {
             facet_stats: Vec::new(),
             facet_limit: DEFAULT_FACET_LIMIT,
             facet_query: None,
+            sort_facet_values_by: FacetSortOrder::Count,
+            rating_facets: Vec::new(),
             sort: Vec::new(),
             boost: BTreeMap::new(),
             affinity: BTreeMap::new(),
@@ -1207,6 +1332,19 @@ impl Query {
             return Err(SiltError::InvalidQuery(
                 "min_word_size_for_2_typos must be >= 1".to_owned(),
             ));
+        }
+        for spec in &self.rating_facets {
+            if spec.field.trim().is_empty() {
+                return Err(SiltError::InvalidQuery(
+                    "rating_facets field name must not be empty".to_owned(),
+                ));
+            }
+            if spec.max == 0 || spec.max > MAX_RATING_FACET_STARS {
+                return Err(SiltError::InvalidQuery(format!(
+                    "rating_facets `{}` max {} must be in 1..={MAX_RATING_FACET_STARS}",
+                    spec.field, spec.max
+                )));
+            }
         }
         Ok(())
     }
@@ -1498,6 +1636,12 @@ pub struct SearchResponse {
     /// matched document set.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub facets_stats: BTreeMap<String, FacetStats>,
+    /// Cumulative `>= N` star rating counts keyed by field name (for `InstantSearch` `ratingMenu`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rating_facets: BTreeMap<String, Vec<FacetBucket>>,
+    /// Optional Algolia-compatible `renderingContent` metadata (`facetOrdering` for `dynamicWidgets`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendering_content: Option<RenderingContent>,
 }
 
 #[cfg(test)]

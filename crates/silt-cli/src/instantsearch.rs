@@ -6,13 +6,16 @@
 //!   sort suffix `<alias>:<field>:asc|desc`, URL-encoded `params` strings and JSON params objects)
 //! - `POST /1/indexes/:indexName/facets/:facetName/query` (`searchForFacetValues`)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+use serde::Serialize;
+use serde::ser::SerializeMap;
 use serde_json::{Map, Value, json};
 use silt_engine::{
-    DistinctConfig, FilterExpr, FilterValue, IndexInfo, OptionalFilter, OptionalFilterGroup, Query,
-    QueryType, RemoveWordsIfNoResults, SearchHit, SearchResponse, SearchScratch, SortSpec,
+    DistinctConfig, FacetBucket, FacetOrderingFacets, FacetSortOrder, FilterExpr, FilterValue,
+    IndexInfo, OptionalFilter, OptionalFilterGroup, Query, QueryType, RatingFacetSpec,
+    RemoveWordsIfNoResults, RenderingContent, SearchHit, SearchResponse, SearchScratch, SortSpec,
     TypoToleranceMode, escape_html, highlight_text_escaped, parse_facet_filter_atom,
     parse_numeric_filter_atom, parse_optional_filter_atom, parse_tag_filter_atom,
 };
@@ -22,6 +25,62 @@ use crate::serve::{HttpResponse, ServeRegistry, percent_decode};
 const DEFAULT_HITS_PER_PAGE: usize = 20;
 const DEFAULT_MAX_VALUES_PER_FACET: usize = 20;
 const MAX_ALGOLIA_BATCH_REQUESTS: usize = 32;
+
+/// JSON object wrapper preserving exact key insertion order without requiring `serde_json/preserve_order`.
+struct OrderedCountMap(Vec<(String, u64)>);
+
+impl Serialize for OrderedCountMap {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AlgoliaBatchItem {
+    Search(Box<AlgoliaSearchPayload>),
+    Facet(Value),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AlgoliaSearchPayload {
+    index: String,
+    hits: Vec<Value>,
+    nb_hits: u64,
+    page: usize,
+    nb_pages: u64,
+    hits_per_page: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    length: Option<usize>,
+    #[serde(rename = "processingTimeMS")]
+    processing_time_ms: u64,
+    exhaustive_nb_hits: bool,
+    exhaustive_facets_count: bool,
+    query: String,
+    params: String,
+    facets: BTreeMap<String, OrderedCountMap>,
+    #[serde(rename = "facets_stats", skip_serializing_if = "Option::is_none")]
+    facets_stats: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rating_facets: Option<BTreeMap<String, OrderedCountMap>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rendering_content: Option<RenderingContent>,
+}
+
+#[derive(Serialize)]
+struct AlgoliaMultiResponse {
+    results: Vec<AlgoliaBatchItem>,
+}
 
 /// Handles `POST /1/indexes/*/queries` (Algolia `InstantSearch` multi-search batch).
 #[must_use]
@@ -65,12 +124,12 @@ pub(crate) fn handle_algolia_multi_queries(
 
     for req_val in requests {
         match execute_single_algolia_request(req_val, registry, policy, &mut scratch) {
-            Ok(result_json) => results.push(result_json),
+            Ok(result_item) => results.push(result_item),
             Err((status, reason, msg)) => return HttpResponse::error(status, reason, &msg),
         }
     }
 
-    HttpResponse::json(200, "OK", &json!({ "results": results }))
+    HttpResponse::json_serializable(200, "OK", &AlgoliaMultiResponse { results })
 }
 
 /// Handles `POST /1/indexes/:indexName/facets/:facetName/query` (`searchForFacetValues`).
@@ -158,6 +217,7 @@ fn execute_algolia_facet_request(
     silt_query.offset = 0;
     silt_query.facets = vec![facet_name.to_owned()];
     silt_query.facet_stats.clear();
+    silt_query.rating_facets.clear();
     silt_query.facet_limit = max_facet_hits;
     silt_query.facet_query = (!facet_query.trim().is_empty()).then(|| facet_query.clone());
     silt_query.attributes_to_retrieve = None;
@@ -207,7 +267,7 @@ fn execute_single_algolia_request(
     registry: &ServeRegistry,
     policy: &silt_engine::SearchPolicy,
     scratch: &mut SearchScratch,
-) -> Result<Value, (u16, &'static str, String)> {
+) -> Result<AlgoliaBatchItem, (u16, &'static str, String)> {
     let raw_index_name = req_val
         .get("indexName")
         .and_then(Value::as_str)
@@ -229,7 +289,8 @@ fn execute_single_algolia_request(
             registry,
             policy,
             scratch,
-        );
+        )
+        .map(AlgoliaBatchItem::Facet);
     }
 
     let (alias, replica_sort) = resolve_index_name_and_sort(raw_index_name, registry);
@@ -294,6 +355,7 @@ fn execute_single_algolia_request(
         .map_err(|err| (400, "Bad Request", err.to_string()))?;
     let processing_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let explicit_sort_facets = params.contains_key("sortFacetValuesBy");
     let offset_length = use_offset_length.then_some((query_offset, query_limit));
     let algolia_resp = format_algolia_response(
         raw_index_name,
@@ -304,10 +366,12 @@ fn execute_single_algolia_request(
         offset_length,
         policy.max_total_window,
         processing_ms,
+        &info,
+        explicit_sort_facets.then_some(silt_query.sort_facet_values_by),
         &search_resp,
     );
 
-    Ok(algolia_resp)
+    Ok(AlgoliaBatchItem::Search(Box::new(algolia_resp)))
 }
 
 /// Resolves an `InstantSearch` `indexName` into `(alias, optional SortSpec)`.
@@ -426,6 +490,12 @@ fn build_silt_query(
 
     query.facet_limit =
         get_usize_param(params, "maxValuesPerFacet").unwrap_or(DEFAULT_MAX_VALUES_PER_FACET);
+    if let Some(sort_facets_raw) = get_str_param(params, "sortFacetValuesBy") {
+        query.sort_facet_values_by = parse_sort_facet_values_by(&sort_facets_raw)?;
+    }
+    if let Some(rating_val) = params.get("ratingFacets") {
+        query.rating_facets = parse_rating_facets_param(rating_val)?;
+    }
 
     if let Some(sort_spec) = replica_sort {
         query.sort.push(sort_spec);
@@ -898,7 +968,7 @@ fn parse_optional_filters_groups(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Algolia response assembly collects request pagination, policy window, facets, and engine response"
+    reason = "Algolia response assembly collects request pagination, policy window, facets, renderingContent, and engine response"
 )]
 fn format_algolia_response(
     index_name: &str,
@@ -909,18 +979,40 @@ fn format_algolia_response(
     offset_length: Option<(usize, usize)>,
     max_total_window: usize,
     processing_ms: u64,
+    info: &IndexInfo,
+    explicit_sort_facets: Option<FacetSortOrder>,
     resp: &SearchResponse,
-) -> Value {
+) -> AlgoliaSearchPayload {
     let hits: Vec<Value> = resp.hits.iter().map(format_algolia_hit).collect();
 
-    let mut facets_obj = Map::new();
+    let mut facets: BTreeMap<String, OrderedCountMap> = BTreeMap::new();
     for (facet_field, buckets) in &resp.facets {
-        let mut bucket_map = Map::new();
-        for b in buckets {
-            let key = b.label.clone().unwrap_or_else(|| b.value.to_string());
-            bucket_map.insert(key, Value::from(b.count));
+        let pairs: Vec<(String, u64)> = buckets
+            .iter()
+            .map(|b| {
+                let key = b.label.clone().unwrap_or_else(|| b.value.to_string());
+                (key, b.count)
+            })
+            .collect();
+        facets.insert(facet_field.clone(), OrderedCountMap(pairs));
+    }
+
+    let mut rating_facets_map: BTreeMap<String, OrderedCountMap> = BTreeMap::new();
+    for (field, buckets) in &resp.rating_facets {
+        let cumulative_pairs: Vec<(String, u64)> = buckets
+            .iter()
+            .map(|b| (b.value.to_string(), b.count))
+            .collect();
+        rating_facets_map.insert(field.clone(), OrderedCountMap(cumulative_pairs));
+
+        // Populate non-cumulative per-star buckets in `facets[field]` when not already backed by
+        // a Roaring facet so InstantSearch's `ratingMenu` sums exact `>= N` counts on Fast Fields.
+        if !facets.contains_key(field) && !buckets.is_empty() {
+            let per_star = cumulative_to_per_star_buckets(buckets);
+            if !per_star.is_empty() {
+                facets.insert(field.clone(), OrderedCountMap(per_star));
+            }
         }
-        facets_obj.insert(facet_field.clone(), Value::Object(bucket_map));
     }
 
     let mut facets_stats = Map::new();
@@ -945,31 +1037,138 @@ fn format_algolia_response(
         capped_hits.div_ceil(hpp_u64)
     };
 
-    let mut out = json!({
-        "index": index_name,
-        "hits": hits,
-        "nbHits": resp.total_hits,
-        "page": page,
-        "nbPages": nb_pages,
-        "hitsPerPage": hits_per_page,
-        "processingTimeMS": processing_ms,
-        "exhaustiveNbHits": true,
-        "exhaustiveFacetsCount": true,
-        "query": query_text,
-        "params": raw_params,
-        "facets": facets_obj,
-    });
+    let rendering_content = build_algolia_rendering_content(
+        resp.rendering_content
+            .as_ref()
+            .or(info.rendering_content.as_ref()),
+        info,
+        &facets,
+        explicit_sort_facets,
+    );
 
-    if let Some(obj) = out.as_object_mut() {
-        if let Some((offset, length)) = offset_length {
-            obj.insert("offset".to_owned(), Value::from(offset));
-            obj.insert("length".to_owned(), Value::from(length));
-        }
-        if !facets_stats.is_empty() {
-            obj.insert("facets_stats".to_owned(), Value::Object(facets_stats));
+    AlgoliaSearchPayload {
+        index: index_name.to_owned(),
+        hits,
+        nb_hits: resp.total_hits,
+        page,
+        nb_pages,
+        hits_per_page,
+        offset: offset_length.map(|(o, _)| o),
+        length: offset_length.map(|(_, l)| l),
+        processing_time_ms: processing_ms,
+        exhaustive_nb_hits: true,
+        exhaustive_facets_count: true,
+        query: query_text.to_owned(),
+        params: raw_params.to_owned(),
+        facets,
+        facets_stats: (!facets_stats.is_empty()).then_some(facets_stats),
+        rating_facets: (!rating_facets_map.is_empty()).then_some(rating_facets_map),
+        rendering_content,
+    }
+}
+
+fn cumulative_to_per_star_buckets(cumulative: &[FacetBucket]) -> Vec<(String, u64)> {
+    let by_star: BTreeMap<i64, u64> = cumulative.iter().map(|b| (b.value, b.count)).collect();
+    let max_star = by_star.keys().next_back().copied().unwrap_or(0);
+    let mut out = Vec::new();
+    for star in (1..=max_star).rev() {
+        let cur = by_star.get(&star).copied().unwrap_or(0);
+        let above = by_star.get(&star.saturating_add(1)).copied().unwrap_or(0);
+        let exact = cur.saturating_sub(above);
+        if exact > 0 {
+            out.push((star.to_string(), exact));
         }
     }
     out
+}
+
+fn build_algolia_rendering_content(
+    base: Option<&RenderingContent>,
+    info: &IndexInfo,
+    facets: &BTreeMap<String, OrderedCountMap>,
+    explicit_sort_facets: Option<FacetSortOrder>,
+) -> Option<RenderingContent> {
+    let mut ordering = base
+        .and_then(|rc| rc.facet_ordering.clone())
+        .unwrap_or_default();
+
+    let has_configured_order = ordering
+        .facets
+        .as_ref()
+        .is_some_and(|f| !f.order.is_empty());
+    if !has_configured_order && !info.facet_fields.is_empty() {
+        ordering.facets = Some(FacetOrderingFacets {
+            order: info.facet_fields.iter().map(|f| f.name.clone()).collect(),
+        });
+    }
+
+    if let Some(sort_order) = explicit_sort_facets {
+        let sort_str = sort_order.as_str().to_owned();
+        for facet_name in facets.keys() {
+            let entry = ordering.values.entry(facet_name.clone()).or_default();
+            entry.sort_remaining_by = Some(sort_str.clone());
+        }
+    }
+
+    let has_facets = ordering
+        .facets
+        .as_ref()
+        .is_some_and(|f| !f.order.is_empty());
+    let has_values = !ordering.values.is_empty();
+    (has_facets || has_values).then_some(RenderingContent {
+        facet_ordering: Some(ordering),
+    })
+}
+
+fn parse_sort_facet_values_by(raw: &str) -> Result<FacetSortOrder, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "count" => Ok(FacetSortOrder::Count),
+        "alpha" => Ok(FacetSortOrder::Alpha),
+        other => Err(format!(
+            "invalid sortFacetValuesBy `{other}` (expected \"count\" or \"alpha\")"
+        )),
+    }
+}
+
+fn parse_rating_facets_param(val: &Value) -> Result<Vec<RatingFacetSpec>, String> {
+    match val {
+        Value::String(s) => Ok(s
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(RatingFacetSpec::new)
+            .collect()),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item {
+                    Value::String(name) if !name.trim().is_empty() => {
+                        out.push(RatingFacetSpec::new(name.trim()));
+                    }
+                    Value::Object(obj) => {
+                        let field = obj
+                            .get("field")
+                            .or_else(|| obj.get("attribute"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "ratingFacets object requires non-empty `field`".to_owned()
+                            })?;
+                        let max = obj
+                            .get("max")
+                            .and_then(Value::as_u64)
+                            .and_then(|u| u32::try_from(u).ok())
+                            .unwrap_or(silt_engine::DEFAULT_RATING_FACET_MAX);
+                        out.push(RatingFacetSpec::with_max(field, max));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 fn format_algolia_hit(hit: &SearchHit) -> Value {

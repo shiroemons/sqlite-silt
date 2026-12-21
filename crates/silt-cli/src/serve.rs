@@ -379,6 +379,14 @@ pub(crate) struct HttpResponse {
 
 impl HttpResponse {
     pub(crate) fn json(status: u16, reason: &'static str, value: &serde_json::Value) -> Self {
+        Self::json_serializable(status, reason, value)
+    }
+
+    pub(crate) fn json_serializable<T: serde::Serialize>(
+        status: u16,
+        reason: &'static str,
+        value: &T,
+    ) -> Self {
         let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
         Self {
             status,
