@@ -14,7 +14,7 @@ use crate::merchandising::{
 };
 use crate::query::{
     FacetBucket, FilterPredicate, MatchKind, Query, ScoreExplain, SearchHit, SearchResponse,
-    TermExplain,
+    SortOrder, SortSpec, TermExplain,
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
@@ -381,18 +381,25 @@ impl ReferenceEngine {
         }
 
         let total_hits = u64::try_from(text_candidates.len()).unwrap_or(u64::MAX);
-        text_candidates.sort_by(|a, b| {
-            b.text_score
-                .total_cmp(&a.text_score)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
-
-        if query.candidate_limit > 0 && text_candidates.len() > query.candidate_limit {
-            text_candidates.truncate(query.candidate_limit);
+        if query.sort.is_empty() {
+            text_candidates.sort_by(|a, b| {
+                b.text_score
+                    .total_cmp(&a.text_score)
+                    .then_with(|| a.doc_id.cmp(&b.doc_id))
+            });
+            if query.candidate_limit > 0 && text_candidates.len() > query.candidate_limit {
+                text_candidates.truncate(query.candidate_limit);
+            }
         }
 
         // Stage 5 (Top-K Merchandising & Re-ranking per `docs/query-spec.md`).
         let mut organic = self.rerank_candidates(query, text_candidates, &affinities, &rules);
+        if !query.sort.is_empty()
+            && query.candidate_limit > 0
+            && organic.len() > query.candidate_limit
+        {
+            organic.truncate(query.candidate_limit);
+        }
 
         // Stage 6a: Diversity pass on organic hits before pinning.
         if let Some(div) = &query.diversity {
@@ -467,7 +474,14 @@ impl ReferenceEngine {
                 explain,
             });
         }
-        organic.sort_by(compare_candidates);
+        if query.sort.is_empty() {
+            organic.sort_by(compare_candidates);
+        } else {
+            organic.sort_by(|a, b| {
+                compare_candidates_with_sort(&self.docs, a, b, &query.sort)
+                    .then_with(|| compare_candidates(a, b))
+            });
+        }
         organic
     }
 
@@ -803,6 +817,40 @@ fn compute_affinity_boost(doc: &IndexedDoc, affinities: &[(&str, i64, f64)]) -> 
         }
     }
     sum
+}
+
+fn compare_candidates_with_sort(
+    docs: &[IndexedDoc],
+    a: &ScoredCandidate,
+    b: &ScoredCandidate,
+    sort_specs: &[SortSpec],
+) -> Ordering {
+    let doc_a = docs.get(a.doc_idx);
+    let doc_b = docs.get(b.doc_idx);
+    for spec in sort_specs {
+        let (va, vb) = if spec.field == "_score" {
+            (a.score, b.score)
+        } else {
+            (
+                doc_a
+                    .and_then(|d| d.fast_fields.get(&spec.field))
+                    .copied()
+                    .unwrap_or(0.0),
+                doc_b
+                    .and_then(|d| d.fast_fields.get(&spec.field))
+                    .copied()
+                    .unwrap_or(0.0),
+            )
+        };
+        let ord = match spec.order {
+            SortOrder::Asc => va.total_cmp(&vb),
+            SortOrder::Desc => vb.total_cmp(&va),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
 }
 
 fn compare_candidates(a: &ScoredCandidate, b: &ScoredCandidate) -> Ordering {

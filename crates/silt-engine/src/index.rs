@@ -32,6 +32,7 @@ use crate::mmap::MappedFile;
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids};
 use crate::query::{
     FacetBucket, FilterPredicate, NumericRange, Query, ScoreExplain, SearchHit, SearchResponse,
+    SortOrder, SortSpec,
 };
 use crate::text::{normalize_text, tokenize_query};
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
@@ -111,6 +112,31 @@ struct RuntimeTextField {
 struct RuntimeFastColumn {
     kind: FastFieldKind,
     range: ByteRange,
+}
+
+/// Resolved explicit sort clause.
+#[derive(Debug, Clone, Copy)]
+enum ResolvedSort {
+    Score(SortOrder),
+    FastField(RuntimeFastColumn, SortOrder),
+}
+
+/// Comparable Fast Field value preserving exact `i64` precision for integer columns.
+#[derive(Debug, Clone, Copy)]
+enum SortKey {
+    I64(i64),
+    F64(f64),
+}
+
+impl SortKey {
+    fn cmp_asc(self, other: Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::I64(a), Self::I64(b)) => a.cmp(&b),
+            (Self::F64(a), Self::F64(b)) => a.total_cmp(&b),
+            (Self::I64(a), Self::F64(b)) => i64_to_f64(a).total_cmp(&b),
+            (Self::F64(a), Self::I64(b)) => a.total_cmp(&i64_to_f64(b)),
+        }
+    }
 }
 
 /// Prepared query filter state combining Roaring facet bitmap and numeric range predicates.
@@ -468,6 +494,7 @@ impl Index {
         let excluded_bm = self.resolve_excluded_bitmap(&rules)?;
         let affinities = parse_affinity_entries(&query.affinity)?;
         let resolved_affinities = self.resolve_affinity_bitmaps(&affinities)?;
+        let resolved_sorts = self.resolve_sort_specs(&query.sort)?;
         let prepared = self.prepare_filters(&query.filter)?;
 
         let query_tokens = tokenize_query(&query.q);
@@ -480,11 +507,18 @@ impl Index {
         let needs_rerank = !query.boost.is_empty()
             || !affinities.is_empty()
             || rules.has_score_modifiers()
-            || query.diversity.is_some();
+            || query.diversity.is_some()
+            || !resolved_sorts.is_empty();
 
         let retrieval = if let Some(ref filters) = prepared {
             if query_tokens.is_empty() {
-                self.retrieve_browse_candidates(query, filters, &excluded_bm, needs_rerank)?
+                self.retrieve_browse_candidates(
+                    query,
+                    filters,
+                    &excluded_bm,
+                    &resolved_sorts,
+                    needs_rerank,
+                )?
             } else if expanded_groups.is_empty() {
                 RetrievalResult {
                     total_hits: 0,
@@ -498,6 +532,7 @@ impl Index {
                     total_expanded_terms,
                     filters,
                     &excluded_bm,
+                    &resolved_sorts,
                     needs_rerank,
                     scratch,
                     &mut stats,
@@ -511,12 +546,13 @@ impl Index {
             }
         };
 
-        // Stage 5: Re-rank Top-K organic candidates with Fast Field boosts, affinity, and rules.
+        // Stage 5: Re-rank Top-K organic candidates with Fast Field boosts, affinity, rules, and sort.
         let mut organic = self.rerank_organic(
             query,
             retrieval.candidates,
             &resolved_affinities,
             &rules,
+            &resolved_sorts,
             needs_rerank,
         )?;
 
@@ -588,7 +624,7 @@ impl Index {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "text retrieval combines expanded groups, prepared filters, exclusions, scratch, and WAND stats"
+        reason = "text retrieval combines expanded groups, prepared filters, exclusions, sort, scratch, and WAND stats"
     )]
     fn retrieve_text_candidates(
         &self,
@@ -597,15 +633,21 @@ impl Index {
         total_expanded_terms: usize,
         filters: &PreparedFilters,
         excluded_bm: &RoaringBitmap,
+        resolved_sorts: &[ResolvedSort],
         needs_rerank: bool,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<RetrievalResult> {
+        let fast_field_primary_sort = !resolved_sorts.is_empty()
+            && resolved_sorts
+                .first()
+                .is_some_and(|s| matches!(s, ResolvedSort::FastField(_, _)));
         let need_matched_bitmap = !query.facets.is_empty()
             || filters.facet_allowed.is_some()
             || !filters.range_filters.is_empty()
             || !excluded_bm.is_empty()
-            || total_expanded_terms > 1;
+            || total_expanded_terms > 1
+            || fast_field_primary_sort;
 
         let (total_hits, facets, wand_bitmap) = if need_matched_bitmap {
             let mut matched = self.collect_matched_doc_ids(expanded_groups, scratch)?;
@@ -646,6 +688,25 @@ impl Index {
             });
         }
 
+        if fast_field_primary_sort && let Some(ref matched) = wand_bitmap {
+            let selected = self.select_top_k_by_fast_sort(matched, resolved_sorts, top_k)?;
+            let mut candidates = Vec::with_capacity(selected.len());
+            for doc_id in selected {
+                let cursors = self.build_group_cursors(expanded_groups, stats)?;
+                let (score, terms) = score_single_doc(cursors, doc_id, self, query.explain)?;
+                candidates.push(WandHit {
+                    doc_id,
+                    score,
+                    terms,
+                });
+            }
+            return Ok(RetrievalResult {
+                total_hits,
+                facets,
+                candidates,
+            });
+        }
+
         let group_cursors = self.build_group_cursors(expanded_groups, stats)?;
         let doc_filter = BitmapFilter {
             allowed_bitmap: wand_bitmap.as_ref(),
@@ -671,6 +732,7 @@ impl Index {
         query: &Query,
         filters: &PreparedFilters,
         excluded_bm: &RoaringBitmap,
+        resolved_sorts: &[ResolvedSort],
         needs_rerank: bool,
     ) -> Result<RetrievalResult> {
         let mut eligible = match (&filters.facet_allowed, filters.range_filters.is_empty()) {
@@ -702,15 +764,25 @@ impl Index {
         let facets = self.compute_facets(&eligible, &query.facets, query.facet_limit)?;
         let top_k = compute_retrieval_top_k(query, total_hits, needs_rerank);
 
-        let mut candidates =
-            Vec::with_capacity(top_k.min(usize::try_from(total_hits).unwrap_or(0)));
-        for raw_id in eligible.iter().take(top_k) {
-            candidates.push(WandHit {
-                doc_id: DocId(raw_id),
+        let fast_field_primary_sort = !resolved_sorts.is_empty()
+            && resolved_sorts
+                .first()
+                .is_some_and(|s| matches!(s, ResolvedSort::FastField(_, _)));
+
+        let doc_ids: Vec<DocId> = if fast_field_primary_sort {
+            self.select_top_k_by_fast_sort(&eligible, resolved_sorts, top_k)?
+        } else {
+            eligible.iter().take(top_k).map(DocId).collect()
+        };
+
+        let candidates = doc_ids
+            .into_iter()
+            .map(|doc_id| WandHit {
+                doc_id,
                 score: 0.0,
                 terms: Vec::new(),
-            });
-        }
+            })
+            .collect();
 
         Ok(RetrievalResult {
             total_hits,
@@ -725,6 +797,7 @@ impl Index {
         organic_raw: Vec<WandHit>,
         resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
         rules: &EvaluatedRules,
+        resolved_sorts: &[ResolvedSort],
         needs_rerank: bool,
     ) -> Result<Vec<RankedCandidate>> {
         let mut ranked = Vec::with_capacity(organic_raw.len());
@@ -755,6 +828,20 @@ impl Index {
                 score: total,
                 explain,
             });
+        }
+
+        if !resolved_sorts.is_empty() {
+            let mut keyed: Vec<(Vec<SortKey>, RankedCandidate)> = Vec::with_capacity(ranked.len());
+            for cand in ranked {
+                let keys = self.eval_sort_keys(cand.doc_id, cand.score, resolved_sorts)?;
+                keyed.push((keys, cand));
+            }
+            keyed.sort_by(|(ka, ca), (kb, cb)| {
+                compare_sort_key_slices(ka, kb, resolved_sorts)
+                    .then_with(|| cb.score.total_cmp(&ca.score))
+                    .then_with(|| ca.doc_id.cmp(&cb.doc_id))
+            });
+            return Ok(keyed.into_iter().map(|(_, c)| c).collect());
         }
 
         if needs_rerank {
@@ -1265,6 +1352,96 @@ impl Index {
         read_i64_le(col, offset)
     }
 
+    fn resolve_sort_specs(&self, specs: &[SortSpec]) -> Result<Vec<ResolvedSort>> {
+        let mut resolved = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if spec.field == "_score" {
+                resolved.push(ResolvedSort::Score(spec.order));
+                continue;
+            }
+            let Some(&col) = self.fast_columns.get(&spec.field) else {
+                return Err(SiltError::InvalidQuery(format!(
+                    "unknown sort field `{}` (must be a numeric Fast Field or `_score`)",
+                    spec.field
+                )));
+            };
+            resolved.push(ResolvedSort::FastField(col, spec.order));
+        }
+        Ok(resolved)
+    }
+
+    fn read_fast_sort_key(&self, col: RuntimeFastColumn, doc_id: DocId) -> Result<SortKey> {
+        if doc_id.as_u32() >= self.header.doc_count {
+            return Err(SiltError::InvalidFormat(format!(
+                "doc_id {} out of bounds",
+                doc_id.as_u32()
+            )));
+        }
+        let bytes = self.backing.as_bytes();
+        let slice = col.range.slice(bytes)?;
+        let elem = usize::try_from(col.kind.element_size()).unwrap_or(8);
+        let offset = doc_id
+            .as_usize()
+            .checked_mul(elem)
+            .ok_or_else(|| SiltError::InvalidFormat("fast field offset overflow".to_owned()))?;
+        match col.kind {
+            FastFieldKind::I64 => Ok(SortKey::I64(read_i64_le(slice, offset)?)),
+            FastFieldKind::U32 => Ok(SortKey::I64(i64::from(read_u32_le(slice, offset)?))),
+            FastFieldKind::F32 => Ok(SortKey::F64(f64::from(read_f32_le(slice, offset)?))),
+            FastFieldKind::F64 => Ok(SortKey::F64(f64::from_bits(read_u64_le(slice, offset)?))),
+        }
+    }
+
+    fn eval_sort_keys(
+        &self,
+        doc_id: DocId,
+        score: f64,
+        resolved_sorts: &[ResolvedSort],
+    ) -> Result<Vec<SortKey>> {
+        let mut keys = Vec::with_capacity(resolved_sorts.len());
+        for &spec in resolved_sorts {
+            match spec {
+                ResolvedSort::Score(_) => keys.push(SortKey::F64(score)),
+                ResolvedSort::FastField(col, _) => keys.push(self.read_fast_sort_key(col, doc_id)?),
+            }
+        }
+        Ok(keys)
+    }
+
+    fn select_top_k_by_fast_sort(
+        &self,
+        matched: &RoaringBitmap,
+        resolved_sorts: &[ResolvedSort],
+        top_k: usize,
+    ) -> Result<Vec<DocId>> {
+        if top_k == 0 || matched.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fast_only: Vec<ResolvedSort> = resolved_sorts
+            .iter()
+            .take_while(|s| matches!(s, ResolvedSort::FastField(_, _)))
+            .copied()
+            .collect();
+        let total_usize = usize::try_from(matched.len()).unwrap_or(usize::MAX);
+        let mut entries: Vec<(Vec<SortKey>, DocId)> = Vec::with_capacity(total_usize);
+        for raw_id in matched {
+            let doc_id = DocId(raw_id);
+            let keys = self.eval_sort_keys(doc_id, 0.0, &fast_only)?;
+            entries.push((keys, doc_id));
+        }
+        let keep = top_k.min(entries.len());
+        if keep < entries.len() {
+            entries.select_nth_unstable_by(keep, |(ka, da), (kb, db)| {
+                compare_sort_key_slices(ka, kb, &fast_only).then_with(|| da.cmp(db))
+            });
+            entries.truncate(keep);
+        }
+        entries.sort_by(|(ka, da), (kb, db)| {
+            compare_sort_key_slices(ka, kb, &fast_only).then_with(|| da.cmp(db))
+        });
+        Ok(entries.into_iter().map(|(_, id)| id).collect())
+    }
+
     fn read_fast_value_f64(&self, col: RuntimeFastColumn, doc_id: DocId) -> Result<f64> {
         if doc_id.as_u32() >= self.header.doc_count {
             return Err(SiltError::InvalidFormat(format!(
@@ -1351,6 +1528,26 @@ impl PostingScorer for Index {
         }
         Ok(idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1))
     }
+}
+
+fn compare_sort_key_slices(
+    ka: &[SortKey],
+    kb: &[SortKey],
+    resolved_sorts: &[ResolvedSort],
+) -> std::cmp::Ordering {
+    for ((a, b), spec) in ka.iter().zip(kb.iter()).zip(resolved_sorts.iter()) {
+        let order = match *spec {
+            ResolvedSort::Score(o) | ResolvedSort::FastField(_, o) => o,
+        };
+        let ord = match order {
+            SortOrder::Asc => a.cmp_asc(*b),
+            SortOrder::Desc => b.cmp_asc(*a),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
 }
 
 fn compute_retrieval_top_k(query: &Query, total_hits: u64, needs_rerank: bool) -> usize {

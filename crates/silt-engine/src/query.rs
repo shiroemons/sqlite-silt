@@ -107,6 +107,102 @@ impl NumericRange {
     }
 }
 
+/// Sort direction for explicit [`SortSpec`] ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    /// Ascending order (smallest first).
+    Asc,
+    /// Descending order (largest first).
+    Desc,
+}
+
+/// Explicit sort clause on a numeric Fast Field or `"_score"`.
+///
+/// Deserializes from either compact `"field:asc"` / `"field:desc"` strings (Meilisearch-style)
+/// or structured `{ "field": "price_yen", "order": "asc" }` objects.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SortSpec {
+    /// Fast Field name (e.g. `"price_yen"`) or `"_score"` for relevance score.
+    pub field: String,
+    /// Sort direction (`asc` or `desc`).
+    pub order: SortOrder,
+}
+
+impl SortSpec {
+    /// Parses a `"<field>:asc"` or `"<field>:desc"` sort clause.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidQuery`] if the syntax or order keyword is invalid.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let Some((field, dir)) = raw.rsplit_once(':') else {
+            return Err(SiltError::InvalidQuery(format!(
+                "sort clause `{raw}` must be formatted as `<field>:asc` or `<field>:desc`"
+            )));
+        };
+        let trimmed = field.trim();
+        if trimmed.is_empty() {
+            return Err(SiltError::InvalidQuery(format!(
+                "sort clause `{raw}` has an empty field name"
+            )));
+        }
+        let order = match dir.trim().to_ascii_lowercase().as_str() {
+            "asc" => SortOrder::Asc,
+            "desc" => SortOrder::Desc,
+            other => {
+                return Err(SiltError::InvalidQuery(format!(
+                    "sort clause `{raw}` has invalid order `{other}` (expected `asc` or `desc`)"
+                )));
+            }
+        };
+        Ok(Self {
+            field: trimmed.to_owned(),
+            order,
+        })
+    }
+}
+
+impl Serialize for SortSpec {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let dir = match self.order {
+            SortOrder::Asc => "asc",
+            SortOrder::Desc => "desc",
+        };
+        serializer.serialize_str(&format!("{}:{dir}", self.field))
+    }
+}
+
+impl<'de> Deserialize<'de> for SortSpec {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawSortSpec {
+            Compact(String),
+            Object { field: String, order: SortOrder },
+        }
+
+        match RawSortSpec::deserialize(deserializer)? {
+            RawSortSpec::Compact(s) => Self::parse(&s).map_err(serde::de::Error::custom),
+            RawSortSpec::Object { field, order } => {
+                let trimmed = field.trim();
+                if trimmed.is_empty() {
+                    return Err(serde::de::Error::custom("sort.field must not be empty"));
+                }
+                Ok(Self {
+                    field: trimmed.to_owned(),
+                    order,
+                })
+            }
+        }
+    }
+}
+
 /// Single field filter predicate in `Query::filter`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -155,6 +251,11 @@ pub struct Query {
     /// Maximum number of buckets returned per facet field.
     #[serde(default = "default_facet_limit")]
     pub facet_limit: usize,
+    /// Optional explicit sort order (e.g., `["price_yen:asc", "_score:desc"]`).
+    ///
+    /// When empty, hits are ordered by relevance + merchandising score descending.
+    #[serde(default)]
+    pub sort: Vec<SortSpec>,
     /// Fast Field business boosts (`field_name -> weight`).
     #[serde(default)]
     pub boost: BTreeMap<String, f64>,
@@ -194,6 +295,7 @@ impl Default for Query {
             filter: BTreeMap::new(),
             facets: Vec::new(),
             facet_limit: DEFAULT_FACET_LIMIT,
+            sort: Vec::new(),
             boost: BTreeMap::new(),
             affinity: BTreeMap::new(),
             diversity: None,
@@ -228,6 +330,13 @@ impl Query {
         for (field, predicate) in &self.filter {
             if let FilterPredicate::Range(range) = predicate {
                 range.validate(field)?;
+            }
+        }
+        for spec in &self.sort {
+            if spec.field.trim().is_empty() {
+                return Err(SiltError::InvalidQuery(
+                    "sort field name must not be empty".to_owned(),
+                ));
             }
         }
         for (field, &weight) in &self.boost {
@@ -403,5 +512,43 @@ mod tests {
     fn rejects_invalid_affinity_key() {
         let raw = r#"{ "affinity": { "brand_id_no_colon": 1.0 } }"#;
         assert!(Query::from_json_str(raw).is_err());
+    }
+
+    #[test]
+    fn parses_compact_and_object_sort_specs() -> Result<()> {
+        let raw = r#"{
+            "q": "まぐかっぷ",
+            "sort": [
+                "price_yen:asc",
+                { "field": "sales_30d", "order": "desc" },
+                "_score:desc"
+            ]
+        }"#;
+        let parsed = Query::from_json_str(raw)?;
+        assert_eq!(parsed.sort.len(), 3);
+        assert_eq!(
+            parsed.sort.first(),
+            Some(&SortSpec {
+                field: "price_yen".to_owned(),
+                order: SortOrder::Asc
+            })
+        );
+        assert_eq!(
+            parsed.sort.get(1),
+            Some(&SortSpec {
+                field: "sales_30d".to_owned(),
+                order: SortOrder::Desc
+            })
+        );
+        assert_eq!(
+            parsed.sort.get(2),
+            Some(&SortSpec {
+                field: "_score".to_owned(),
+                order: SortOrder::Desc
+            })
+        );
+        assert!(Query::from_json_str(r#"{ "sort": ["price_yen:sideways"] }"#).is_err());
+        assert!(Query::from_json_str(r#"{ "sort": [":asc"] }"#).is_err());
+        Ok(())
     }
 }
