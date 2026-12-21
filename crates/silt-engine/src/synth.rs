@@ -116,6 +116,36 @@ impl SyntheticItem {
             .saturating_add(self.description.len())
             .saturating_add(48)
     }
+
+    /// Returns the human-readable Japanese category label for [`Self::category_id`].
+    #[must_use]
+    pub fn category_label(&self) -> &'static str {
+        CATEGORIES
+            .iter()
+            .find(|c| c.id == self.category_id)
+            .map_or("その他", |c| c.label)
+    }
+
+    /// Returns the human-readable Japanese color label for [`Self::color_id`].
+    #[must_use]
+    pub fn color_label(&self) -> &'static str {
+        let Some(zero_based) = self.color_id.checked_sub(1) else {
+            return "その他";
+        };
+        let idx = usize::try_from(zero_based).unwrap_or(usize::MAX);
+        COLORS.get(idx).copied().unwrap_or("その他")
+    }
+
+    /// Returns the human-readable Japanese condition label for [`Self::condition_id`].
+    #[must_use]
+    pub const fn condition_label(&self) -> &'static str {
+        match self.condition_id {
+            1 => "新品",
+            2 => "整備済み",
+            3 => "アウトレット",
+            _ => "その他",
+        }
+    }
 }
 
 /// Deterministic `SplitMix64` PRNG (portable, zero-`unsafe`, wrapping arithmetic only).

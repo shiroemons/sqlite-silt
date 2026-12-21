@@ -14,6 +14,7 @@
         --muted: #64748b;
         --accent: #2563eb;
         --accent-soft: #eff6ff;
+        --chip-bg: #f1f5f9;
         --hl: #fef08a;
         --hl-text: #713f12;
       }
@@ -26,6 +27,7 @@
           --muted: #94a3b8;
           --accent: #60a5fa;
           --accent-soft: #1e3a5f;
+          --chip-bg: #0f172a;
           --hl: #854d0e;
           --hl-text: #fef9c3;
         }
@@ -38,7 +40,7 @@
         color: var(--text);
         line-height: 1.5;
       }
-      .wrap { max-width: 1040px; margin: 0 auto; padding: 24px 16px 48px; }
+      .wrap { max-width: 1080px; margin: 0 auto; padding: 24px 16px 48px; }
       header {
         display: flex; flex-wrap: wrap; justify-content: space-between;
         align-items: center; gap: 12px; margin-bottom: 18px;
@@ -65,43 +67,77 @@
         font-size: 0.86rem;
       }
       .controls label { display: inline-flex; align-items: center; gap: 6px; }
-      .layout { display: grid; grid-template-columns: 240px 1fr; gap: 16px; }
-      @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } }
-      .facet-group { margin-bottom: 16px; }
-      .facet-title {
-        margin: 0 0 6px; font-size: 0.8rem; text-transform: uppercase;
-        letter-spacing: 0.04em; color: var(--muted);
+      .active-filters {
+        display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+        margin-bottom: 12px;
       }
-      .facet-btn {
-        display: flex; justify-content: space-between; width: 100%;
-        text-align: left; font: inherit; font-size: 0.84rem;
-        padding: 5px 10px; margin-bottom: 5px; border-radius: 7px;
-        border: 1px solid var(--border); background: var(--bg); color: var(--text);
+      .active-filters:empty { display: none; }
+      .filter-chip {
+        display: inline-flex; align-items: center; gap: 6px;
+        font: inherit; font-size: 0.8rem; padding: 4px 10px; border-radius: 999px;
+        border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent);
+        cursor: pointer; font-weight: 600;
+      }
+      .clear-btn {
+        font: inherit; font-size: 0.8rem; padding: 4px 10px; border-radius: 999px;
+        border: 1px solid var(--border); background: transparent; color: var(--muted);
         cursor: pointer;
       }
+      .layout { display: grid; grid-template-columns: 260px 1fr; gap: 16px; align-items: start; }
+      @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } }
+      .facet-group { margin-bottom: 18px; }
+      .facet-group:last-child { margin-bottom: 0; }
+      .facet-title {
+        margin: 0 0 8px; font-size: 0.78rem; font-weight: 700;
+        letter-spacing: 0.03em; color: var(--muted);
+      }
+      .facet-btn {
+        display: flex; justify-content: space-between; align-items: center; gap: 8px;
+        width: 100%; text-align: left; font: inherit; font-size: 0.84rem;
+        padding: 6px 10px; margin-bottom: 5px; border-radius: 8px;
+        border: 1px solid var(--border); background: var(--bg); color: var(--text);
+        cursor: pointer; transition: border-color 0.12s ease;
+      }
+      .facet-btn:hover { border-color: var(--accent); }
       .facet-btn.active {
         background: var(--accent-soft); color: var(--accent);
         border-color: var(--accent); font-weight: 600;
       }
+      .facet-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .facet-count {
+        font-variant-numeric: tabular-nums; font-size: 0.78rem; color: var(--muted);
+        flex-shrink: 0;
+      }
+      .facet-btn.active .facet-count { color: var(--accent); }
       .stats {
         display: flex; justify-content: space-between; align-items: center;
         margin-bottom: 10px; font-size: 0.86rem; color: var(--muted);
       }
       .card {
         background: var(--surface); border: 1px solid var(--border);
-        border-radius: 10px; padding: 12px 15px; margin-bottom: 10px;
+        border-radius: 10px; padding: 14px 16px; margin-bottom: 10px;
       }
       .card-head {
-        display: flex; justify-content: space-between; gap: 10px;
+        display: flex; justify-content: space-between; gap: 12px;
         align-items: baseline; margin-bottom: 6px;
       }
-      .card-title { margin: 0; font-size: 1rem; }
-      .card-score {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 0.78rem; color: var(--muted);
+      .card-title { margin: 0; font-size: 1.02rem; }
+      .card-price {
+        font-variant-numeric: tabular-nums; font-weight: 700;
+        font-size: 1rem; white-space: nowrap; color: var(--text);
       }
-      .field-row { font-size: 0.88rem; margin: 3px 0; }
+      .badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 8px; }
+      .badge {
+        font-size: 0.76rem; padding: 2px 8px; border-radius: 6px;
+        background: var(--chip-bg); border: 1px solid var(--border); color: var(--text);
+      }
+      .card-desc { font-size: 0.88rem; color: var(--muted); margin: 4px 0 0; }
+      .field-row { font-size: 0.86rem; margin: 3px 0; }
       .field-key { color: var(--muted); font-weight: 600; margin-right: 6px; }
+      .card-foot {
+        margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.74rem; color: var(--muted);
+      }
       mark {
         background: var(--hl); color: var(--hl-text);
         padding: 0 3px; border-radius: 3px; font-weight: 600;
@@ -140,6 +176,7 @@
       <div class="layout">
         <aside id="facets-panel" class="panel"></aside>
         <main>
+          <div id="active-filters" class="active-filters"></div>
           <div class="stats">
             <span id="stats-text">Ready</span>
             <span id="latency-pill" class="meta-pill"></span>
@@ -165,10 +202,32 @@
         hl: document.getElementById("hl-toggle"),
         explain: document.getElementById("explain-toggle"),
         facets: document.getElementById("facets-panel"),
+        activeFilters: document.getElementById("active-filters"),
         stats: document.getElementById("stats-text"),
         latency: document.getElementById("latency-pill"),
         results: document.getElementById("results"),
       };
+
+      const FIELD_LABELS = {
+        category: "Category",
+        brand: "Brand",
+        color: "Color",
+        condition: "Condition",
+        price_yen: "Price",
+        sales_30d: "30d Sales",
+        freshness: "Freshness",
+        rating_x10: "Rating",
+      };
+
+      const BADGE_FIELDS = new Set(["brand_name", "category", "color", "condition"]);
+
+      function formatFieldLabel(name) {
+        if (FIELD_LABELS[name]) return FIELD_LABELS[name];
+        return name
+          .split("_")
+          .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : ""))
+          .join(" ");
+      }
 
       function esc(str) {
         return String(str)
@@ -193,10 +252,39 @@
 
         const sortOpts = ['<option value="">Sort: Relevance</option>'];
         for (const f of entry.fast_fields || []) {
-          sortOpts.push(`<option value="${esc(f)}:asc">${esc(f)} ↑ (asc)</option>`);
-          sortOpts.push(`<option value="${esc(f)}:desc">${esc(f)} ↓ (desc)</option>`);
+          const label = formatFieldLabel(f);
+          sortOpts.push(`<option value="${esc(f)}:asc">${esc(label)} ↑ (Low to High)</option>`);
+          sortOpts.push(`<option value="${esc(f)}:desc">${esc(label)} ↓ (High to Low)</option>`);
         }
         el.sort.innerHTML = sortOpts.join("");
+      }
+
+      function renderActiveFilters() {
+        const entries = Object.entries(state.selectedFilters);
+        el.activeFilters.innerHTML = "";
+        if (entries.length === 0) return;
+
+        for (const [field, value] of entries) {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "filter-chip";
+          chip.innerHTML = `<span>${esc(formatFieldLabel(field))}: ${esc(value)}</span><span>×</span>`;
+          chip.addEventListener("click", () => {
+            delete state.selectedFilters[field];
+            runSearch();
+          });
+          el.activeFilters.appendChild(chip);
+        }
+
+        const clear = document.createElement("button");
+        clear.type = "button";
+        clear.className = "clear-btn";
+        clear.textContent = "Clear all";
+        clear.addEventListener("click", () => {
+          state.selectedFilters = {};
+          runSearch();
+        });
+        el.activeFilters.appendChild(clear);
       }
 
       function renderFacets(facets) {
@@ -210,7 +298,7 @@
           const buckets = facets[field] || [];
           const group = document.createElement("div");
           group.className = "facet-group";
-          group.innerHTML = `<div class="facet-title">${esc(field)}</div>`;
+          group.innerHTML = `<div class="facet-title">${esc(formatFieldLabel(field))}</div>`;
           const isStringFacet = Boolean(state.activeMeta?.info?.facet_dictionaries?.[field]);
           const selected = state.selectedFilters[field];
 
@@ -221,12 +309,13 @@
             group.appendChild(none);
           }
           for (const b of buckets) {
+            const display = b.label != null ? b.label : String(b.value);
             const key = isStringFacet && b.label != null ? b.label : b.value;
             const btn = document.createElement("button");
             btn.type = "button";
             const active = selected === key;
             btn.className = `facet-btn${active ? " active" : ""}`;
-            btn.innerHTML = `<span>${esc(b.label ?? b.value)}</span><span>${b.count.toLocaleString()}</span>`;
+            btn.innerHTML = `<span class="facet-label">${esc(display)}</span><span class="facet-count">${b.count.toLocaleString()}</span>`;
             btn.addEventListener("click", () => {
               if (active) delete state.selectedFilters[field];
               else state.selectedFilters[field] = key;
@@ -270,6 +359,7 @@
           return;
         }
 
+        renderActiveFilters();
         renderFacets(data.facets || {});
         el.stats.textContent = `Showing ${(data.hits || []).length} of ${(data.total_hits || 0).toLocaleString()} hits`;
         el.latency.textContent = `${Number(data.processing_time_ms || 0).toFixed(2)} ms`;
@@ -284,23 +374,45 @@
             const fields = hit.fields || {};
             const hl = hit.highlights || {};
             const titleRaw = hl.title ?? fields.title ?? `doc #${hit.external_id}`;
-            const rows = Object.entries(fields)
-              .filter(([k]) => k !== "title")
+            const priceHtml =
+              typeof fields.price_yen === "number"
+                ? `<span class="card-price">¥${fields.price_yen.toLocaleString()}</span>`
+                : "";
+
+            const badges = [];
+            for (const key of ["brand_name", "category", "color", "condition"]) {
+              if (fields[key] != null) {
+                const text = hl[key] != null ? renderHighlightSafe(hl[key]) : esc(fields[key]);
+                badges.push(`<span class="badge">${text}</span>`);
+              }
+            }
+            const badgesHtml = badges.length > 0 ? `<div class="badges">${badges.join("")}</div>` : "";
+
+            const descRaw = hl.description ?? fields.description;
+            const descHtml = descRaw != null ? `<p class="card-desc">${renderHighlightSafe(descRaw)}</p>` : "";
+
+            const extraRows = Object.entries(fields)
+              .filter(([k]) => k !== "title" && k !== "price_yen" && k !== "description" && !BADGE_FIELDS.has(k))
               .map(([k, v]) => {
                 const rendered = hl[k] != null ? renderHighlightSafe(hl[k]) : esc(v);
-                return `<div class="field-row"><span class="field-key">${esc(k)}:</span>${rendered}</div>`;
+                return `<div class="field-row"><span class="field-key">${esc(formatFieldLabel(k))}:</span>${rendered}</div>`;
               })
               .join("");
+
             const explainHtml = hit.explain
               ? `<div class="explain">${esc(JSON.stringify(hit.explain, null, 2))}</div>`
               : "";
+
             return `
               <article class="card">
                 <div class="card-head">
                   <h3 class="card-title">#${idx + 1} ${renderHighlightSafe(titleRaw)}</h3>
-                  <span class="card-score">id=${hit.external_id} · score=${Number(hit.score).toFixed(4)}</span>
+                  ${priceHtml}
                 </div>
-                ${rows}
+                ${badgesHtml}
+                ${descHtml}
+                ${extraRows}
+                <div class="card-foot">id=${hit.external_id} · score=${Number(hit.score).toFixed(4)}</div>
                 ${explainHtml}
               </article>`;
           })

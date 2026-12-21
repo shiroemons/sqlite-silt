@@ -563,7 +563,7 @@ mod tests {
         );
         assert_eq!(health.status, 200);
 
-        let search_body = r#"{"q":"まぐかっぷ","sort":["price_yen:asc"],"attributes_to_retrieve":["title","price_yen"],"highlight":true,"limit":5}"#.as_bytes();
+        let search_body = r#"{"q":"まぐかっぷ","facets":["category","color"],"sort":["price_yen:asc"],"attributes_to_retrieve":["title","price_yen","category"],"highlight":true,"limit":5}"#.as_bytes();
         let search_resp = dispatch_request(
             &HttpRequest {
                 method: "POST".to_owned(),
@@ -583,6 +583,12 @@ mod tests {
         assert_ne!(hits.len(), 0);
         assert!(hits.first().and_then(|h| h.get("fields")).is_some());
         assert!(hits.first().and_then(|h| h.get("highlights")).is_some());
+        let cat_buckets = parsed
+            .get("facets")
+            .and_then(|f| f.get("category"))
+            .and_then(serde_json::Value::as_array)
+            .context("missing category facets")?;
+        assert!(cat_buckets.first().and_then(|b| b.get("label")).is_some());
 
         let get_search = dispatch_request(
             &HttpRequest {

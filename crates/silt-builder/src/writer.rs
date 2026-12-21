@@ -386,14 +386,41 @@ impl BuildSchema {
         }
     }
 
-    /// Returns [`Self::default_ec_catalog`] with `title`, `brand_name`, `description`, and
-    /// `price_yen` stored inside the `.silt` file for standalone retrieval and highlighting.
+    /// Returns [`Self::default_ec_catalog`] configured for standalone search & playground UIs:
+    /// human-readable string facets (`category`, `brand`, `color`, `condition`) and stored
+    /// display fields (`title`, `brand_name`, `category`, `color`, `condition`, `description`,
+    /// `price_yen`) for `attributes_to_retrieve` and highlighting.
     #[must_use]
     pub fn default_ec_catalog_with_stored() -> Self {
         let mut schema = Self::default_ec_catalog();
+        schema.facet_fields = vec![
+            BuildFacetField {
+                id: FieldId(0),
+                name: "category".to_owned(),
+                kind: FacetFieldKind::String,
+            },
+            BuildFacetField {
+                id: FieldId(1),
+                name: "brand".to_owned(),
+                kind: FacetFieldKind::String,
+            },
+            BuildFacetField {
+                id: FieldId(2),
+                name: "color".to_owned(),
+                kind: FacetFieldKind::String,
+            },
+            BuildFacetField {
+                id: FieldId(3),
+                name: "condition".to_owned(),
+                kind: FacetFieldKind::String,
+            },
+        ];
         schema.stored_fields = vec![
             "title".to_owned(),
             "brand_name".to_owned(),
+            "category".to_owned(),
+            "color".to_owned(),
+            "condition".to_owned(),
             "description".to_owned(),
             "price_yen".to_owned(),
         ];
@@ -444,11 +471,20 @@ impl BuildDocument {
         }
     }
 
-    /// Converts a [`SyntheticItem`] into a [`BuildDocument`] with stored display fields
-    /// matching [`BuildSchema::default_ec_catalog_with_stored`].
+    /// Converts a [`SyntheticItem`] into a [`BuildDocument`] with human-readable string facets
+    /// and stored display fields matching [`BuildSchema::default_ec_catalog_with_stored`].
     #[must_use]
     pub fn from_synthetic_with_stored(item: &SyntheticItem) -> Self {
         let mut doc = Self::from_synthetic(item);
+        let category = item.category_label().to_owned();
+        let color = item.color_label().to_owned();
+        let condition = item.condition_label().to_owned();
+        doc.facet_values = vec![
+            FacetInput::Str(category.clone()),
+            FacetInput::Str(item.brand_name.clone()),
+            FacetInput::Str(color.clone()),
+            FacetInput::Str(condition.clone()),
+        ];
         doc.stored_fields.insert(
             "title".to_owned(),
             serde_json::Value::String(item.title.clone()),
@@ -457,6 +493,12 @@ impl BuildDocument {
             "brand_name".to_owned(),
             serde_json::Value::String(item.brand_name.clone()),
         );
+        doc.stored_fields
+            .insert("category".to_owned(), serde_json::Value::String(category));
+        doc.stored_fields
+            .insert("color".to_owned(), serde_json::Value::String(color));
+        doc.stored_fields
+            .insert("condition".to_owned(), serde_json::Value::String(condition));
         doc.stored_fields.insert(
             "description".to_owned(),
             serde_json::Value::String(item.description.clone()),
