@@ -1,5 +1,5 @@
 # Silt schema for Japan Post UTF-8 Postal Code Open Data (CSV)
-# Source: https://www.post.japanpost.jp/zipcode/dl/utf/zip/utf_ken_all.zip
+# Source: https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip
 
 [source]
 id_column = "_row"
