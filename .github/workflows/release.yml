@@ -307,8 +307,6 @@ jobs:
 
       - name: Configure RubyGems credentials via Trusted Publishing (OIDC)
         uses: rubygems/configure-rubygems-credentials@v2.2.0
-        with:
-          owner: '164453'
 
       - name: Build and publish RubyGem
         run: |
