@@ -50,8 +50,8 @@ pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
 pub use query::{
     DEFAULT_RATING_FACET_MAX, DistinctConfig, DiversityConfig, FacetBucket, FacetSortOrder,
     FacetStats, FilterPredicate, MAX_RATING_FACET_STARS, MatchKind, NumericRange, Query, QueryType,
-    RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy, SearchResponse,
-    SortOrder, SortSpec, TermExplain, TypoToleranceMode,
+    RankingInfo, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy,
+    SearchResponse, SortOrder, SortSpec, TermExplain, TypoToleranceMode, generate_query_id,
 };
 pub use reference::{
     ReferenceDocument, ReferenceEngine, ReferenceRule, ReferenceSchema, ReferenceSearchOptions,

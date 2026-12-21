@@ -17,7 +17,9 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use silt_engine::{Index, Query, SearchPolicy, SearchScratch, SiltKey, SortSpec};
 
-use crate::instantsearch::{handle_algolia_facet_values_query, handle_algolia_multi_queries};
+use crate::instantsearch::{
+    handle_algolia_facet_values_query, handle_algolia_multi_queries, handle_algolia_single_query,
+};
 
 const PLAYGROUND_HTML: &str = include_str!("playground.html");
 const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
@@ -748,6 +750,14 @@ fn dispatch_request(
     if req.method == "POST" {
         if let ["1", "indexes", "*", "queries"] = segments.as_slice() {
             return handle_algolia_multi_queries(&req.body, registry, &config.search_policy);
+        }
+        if let ["1", "indexes", index_name, "query"] = segments.as_slice() {
+            return handle_algolia_single_query(
+                index_name,
+                &req.body,
+                registry,
+                &config.search_policy,
+            );
         }
         if let ["1", "indexes", index_name, "facets", facet_name, "query"] = segments.as_slice() {
             return handle_algolia_facet_values_query(

@@ -250,19 +250,28 @@ fn facet_counts_match_independent_linear_scan() {
 fn merchandising_rules_boost_demote_and_exclude() {
     let mut schema = ReferenceSchema::default_ec_catalog();
     schema.rules.push(ReferenceRule {
+        id: None,
         when_query_contains: Some("マグカップ".to_owned()),
+        contexts: Vec::new(),
         external_ids: vec![100_007],
         action: RuleAction::Boost(50.0),
+        user_data: None,
     });
     schema.rules.push(ReferenceRule {
+        id: None,
         when_query_contains: Some("マグカップ".to_owned()),
+        contexts: Vec::new(),
         external_ids: vec![100_001],
         action: RuleAction::Demote(10.0),
+        user_data: None,
     });
     schema.rules.push(ReferenceRule {
+        id: None,
         when_query_contains: Some("マグカップ".to_owned()),
+        contexts: Vec::new(),
         external_ids: vec![100_000],
         action: RuleAction::Exclude,
+        user_data: None,
     });
 
     let docs = SyntheticCatalogIter::with_default_seed(CatalogPreset::Custom(200))

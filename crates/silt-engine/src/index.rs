@@ -31,15 +31,17 @@ use crate::highlight::{
     HighlightNode, HighlightPlan, SnippetNode, parse_snippet_attribute_spec,
 };
 use crate::merchandising::{
-    BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
+    BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options,
+    parse_affinity_entries,
 };
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 use crate::mmap::MappedFile;
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids_masked};
 use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, NumericRange, Query,
-    QueryType, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy,
-    SearchResponse, SortOrder, SortSpec, TypoToleranceMode,
+    QueryType, RankingInfo, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit,
+    SearchPolicy, SearchResponse, SortOrder, SortSpec, TypoToleranceMode, build_ranking_info,
+    generate_query_id,
 };
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, max_typo_distance_with_thresholds,
@@ -167,6 +169,7 @@ struct RankedCandidate {
     external_id: i64,
     score: f64,
     explain: Option<ScoreExplain>,
+    ranking_info: Option<RankingInfo>,
 }
 
 /// Bundled facet buckets, numeric stats, and cumulative rating counts over a matched bitmap.
@@ -740,7 +743,13 @@ impl Index {
 
         let mut stats = WandStats::default();
         let normalized_q = normalize_text(&query.q);
-        let rules = evaluate_rules(&self.metadata.rules, &normalized_q, &query.exclude);
+        let rules = evaluate_rules_with_options(
+            &self.metadata.rules,
+            &normalized_q,
+            &query.exclude,
+            query.enable_rules,
+            &query.rule_contexts,
+        );
         let excluded_bm = self.resolve_excluded_bitmap(&rules)?;
         let affinities = parse_affinity_entries(&query.affinity)?;
         let resolved_affinities = self.resolve_affinity_bitmaps(&affinities)?;
@@ -802,7 +811,8 @@ impl Index {
         // Stage 6b: Apply pinning (deduplicated from organic, `exclude` always overrides `pin`).
         let combined = self.apply_pinning(
             query,
-            ranked_stage.organic,
+            std::mem::take(&mut ranked_stage.organic),
+            &text_plan.active_tokens,
             &text_plan.expanded_groups,
             &rules,
             &resolved_affinities,
@@ -810,6 +820,19 @@ impl Index {
             prepared.as_ref(),
         )?;
 
+        let response =
+            self.finalize_search_response(query, combined, &text_plan, ranked_stage, rules)?;
+        Ok((response, stats))
+    }
+
+    fn finalize_search_response(
+        &self,
+        query: &Query,
+        combined: Vec<SearchHit>,
+        text_plan: &ResolvedTextPlan,
+        ranked_stage: RankedStageResult,
+        rules: EvaluatedRules,
+    ) -> Result<SearchResponse> {
         let mut hits: Vec<SearchHit> = combined
             .into_iter()
             .skip(query.offset)
@@ -828,17 +851,23 @@ impl Index {
             )?;
         }
 
-        Ok((
-            SearchResponse {
-                hits,
-                total_hits: ranked_stage.total_hits,
-                facets: ranked_stage.facets,
-                facets_stats: ranked_stage.facets_stats,
-                rating_facets: ranked_stage.rating_facets,
-                rendering_content: self.metadata.rendering_content.clone(),
-            },
-            stats,
-        ))
+        let query_id = if query.click_analytics {
+            Some(generate_query_id()?)
+        } else {
+            None
+        };
+
+        Ok(SearchResponse {
+            hits,
+            total_hits: ranked_stage.total_hits,
+            facets: ranked_stage.facets,
+            facets_stats: ranked_stage.facets_stats,
+            rating_facets: ranked_stage.rating_facets,
+            rendering_content: self.metadata.rendering_content.clone(),
+            user_data: rules.user_data,
+            applied_rules: rules.applied_rules,
+            query_id,
+        })
     }
 
     #[expect(
@@ -889,6 +918,7 @@ impl Index {
         };
         let organic = self.rerank_organic(
             query,
+            &text_plan.active_tokens,
             retrieval.candidates,
             resolved_affinities,
             resolved_optional,
@@ -962,7 +992,8 @@ impl Index {
                 self.apply_filters_to_bitmap(matched, filters, excluded_bm)?
             };
             let cursors = self.build_group_cursors(&text_plan.expanded_groups, stats)?;
-            let raw = score_bitmap_docs(cursors, &eligible, self, query.explain, stats)?;
+            let want_term_details = query.explain || query.get_ranking_info;
+            let raw = score_bitmap_docs(cursors, &eligible, self, want_term_details, stats)?;
             (eligible, raw)
         };
 
@@ -978,6 +1009,7 @@ impl Index {
 
         let ranked = self.rerank_organic(
             query,
+            &text_plan.active_tokens,
             raw_hits,
             resolved_affinities,
             resolved_optional,
@@ -1524,13 +1556,14 @@ impl Index {
             });
         }
 
+        let want_term_details = query.explain || query.get_ranking_info;
         let candidates = if fast_field_primary_sort && let Some(ref matched) = wand_bitmap {
             self.score_fast_sorted_candidates(
                 matched,
                 expanded_groups,
                 resolved_sorts,
                 top_k,
-                query.explain,
+                want_term_details,
                 stats,
             )?
         } else {
@@ -1543,7 +1576,7 @@ impl Index {
                 top_k,
                 self,
                 &doc_filter,
-                query.explain,
+                want_term_details,
                 stats,
             )?
         };
@@ -1602,11 +1635,12 @@ impl Index {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "re-ranking combines organic candidates, affinities, optional filters, rules, and sort specs"
+        reason = "re-ranking combines organic candidates, active tokens, affinities, optional filters, rules, and sort specs"
     )]
     fn rerank_organic(
         &self,
         query: &Query,
+        active_tokens: &[String],
         organic_raw: Vec<WandHit>,
         resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
         resolved_optional: &[ResolvedOptionalGroup<'_>],
@@ -1619,11 +1653,12 @@ impl Index {
             let external_id = self.read_external_id(hit.doc_id)?;
             let business_boost = self.compute_business_boost(hit.doc_id, &query.boost)?;
             let affinity_boost = compute_affinity_boost(hit.doc_id, resolved_affinities);
-            let optional_filter_boost = compute_optional_filter_boost(
-                hit.doc_id,
-                resolved_optional,
-                query.sum_or_filters_scores,
-            );
+            let (optional_filter_boost, optional_filter_matches) =
+                compute_optional_filter_boost_and_count(
+                    hit.doc_id,
+                    resolved_optional,
+                    query.sum_or_filters_scores,
+                );
             let rule_boost = rules.rule_boosts.get(&external_id).copied().unwrap_or(0.0);
             let rule_penalty = rules
                 .rule_penalties
@@ -1634,6 +1669,16 @@ impl Index {
                 hit.score + business_boost + affinity_boost + optional_filter_boost + rule_boost
                     - rule_penalty;
 
+            let ranking_info = query.get_ranking_info.then(|| {
+                build_ranking_info(
+                    active_tokens,
+                    &hit.terms,
+                    optional_filter_matches,
+                    false,
+                    rule_boost,
+                    total,
+                )
+            });
             let explain = query.explain.then_some(ScoreExplain {
                 text_score: hit.score,
                 business_boost,
@@ -1649,6 +1694,7 @@ impl Index {
                 external_id,
                 score: total,
                 explain,
+                ranking_info,
             });
         }
 
@@ -1678,12 +1724,13 @@ impl Index {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "pinning combines organic hits, expanded terms, rules, affinities, optional filters, and mandatory filters"
+        reason = "pinning combines organic hits, active tokens, expanded terms, rules, affinities, optional filters, and mandatory filters"
     )]
     fn apply_pinning(
         &self,
         query: &Query,
         organic: Vec<RankedCandidate>,
+        active_tokens: &[String],
         expanded_groups: &[ExpandedGroup],
         rules: &EvaluatedRules,
         resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
@@ -1699,6 +1746,7 @@ impl Index {
                     score: c.score,
                     pinned: false,
                     explain: c.explain,
+                    ranking_info: c.ranking_info,
                     fields: None,
                     highlights: None,
                     highlight_result: None,
@@ -1733,12 +1781,17 @@ impl Index {
             }
 
             if let Some(existing) = organic_by_ext.get(&pin_ext_id) {
+                let mut ranking_info = existing.ranking_info.clone();
+                if let Some(ref mut ri) = ranking_info {
+                    ri.promoted = true;
+                }
                 pinned_hits.push(SearchHit {
                     doc_id: existing.doc_id,
                     external_id: existing.external_id,
                     score: existing.score,
                     pinned: true,
                     explain: existing.explain.clone(),
+                    ranking_info,
                     fields: None,
                     highlights: None,
                     highlight_result: None,
@@ -1749,6 +1802,7 @@ impl Index {
                     query,
                     doc_id,
                     pin_ext_id,
+                    active_tokens,
                     expanded_groups,
                     rules,
                     resolved_affinities,
@@ -1768,6 +1822,7 @@ impl Index {
                 score: cand.score,
                 pinned: false,
                 explain: cand.explain,
+                ranking_info: cand.ranking_info,
                 fields: None,
                 highlights: None,
                 highlight_result: None,
@@ -1779,29 +1834,35 @@ impl Index {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "scoring a pinned document outside organic Top-K requires query, expanded terms, rules, affinities, and optional filters"
+        reason = "scoring a pinned document outside organic Top-K requires query, active tokens, expanded terms, rules, affinities, and optional filters"
     )]
     fn score_unranked_pinned_doc(
         &self,
         query: &Query,
         doc_id: DocId,
         pin_ext_id: i64,
+        active_tokens: &[String],
         expanded_groups: &[ExpandedGroup],
         rules: &EvaluatedRules,
         resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
         resolved_optional: &[ResolvedOptionalGroup<'_>],
     ) -> Result<SearchHit> {
+        let want_term_details = query.explain || query.get_ranking_info;
         let (text_score, term_explains) = if expanded_groups.is_empty() {
             (0.0, Vec::new())
         } else {
             let mut dummy_stats = WandStats::default();
             let cursors = self.build_group_cursors(expanded_groups, &mut dummy_stats)?;
-            score_single_doc(cursors, doc_id, self, query.explain)?
+            score_single_doc(cursors, doc_id, self, want_term_details)?
         };
         let business_boost = self.compute_business_boost(doc_id, &query.boost)?;
         let affinity_boost = compute_affinity_boost(doc_id, resolved_affinities);
-        let optional_filter_boost =
-            compute_optional_filter_boost(doc_id, resolved_optional, query.sum_or_filters_scores);
+        let (optional_filter_boost, optional_filter_matches) =
+            compute_optional_filter_boost_and_count(
+                doc_id,
+                resolved_optional,
+                query.sum_or_filters_scores,
+            );
         let rule_boost = rules.rule_boosts.get(&pin_ext_id).copied().unwrap_or(0.0);
         let rule_penalty = rules
             .rule_penalties
@@ -1812,6 +1873,16 @@ impl Index {
             text_score + business_boost + affinity_boost + optional_filter_boost + rule_boost
                 - rule_penalty;
 
+        let ranking_info = query.get_ranking_info.then(|| {
+            build_ranking_info(
+                active_tokens,
+                &term_explains,
+                optional_filter_matches,
+                true,
+                rule_boost,
+                total,
+            )
+        });
         let explain = query.explain.then_some(ScoreExplain {
             text_score,
             business_boost,
@@ -1828,6 +1899,7 @@ impl Index {
             score: total,
             pinned: true,
             explain,
+            ranking_info,
             fields: None,
             highlights: None,
             highlight_result: None,
@@ -3623,20 +3695,26 @@ fn compute_affinity_boost(doc_id: DocId, resolved: &[(Option<&RoaringBitmap>, f6
     sum
 }
 
-fn compute_optional_filter_boost(
+fn compute_optional_filter_boost_and_count(
     doc_id: DocId,
     groups: &[ResolvedOptionalGroup<'_>],
     sum_or_filters_scores: bool,
-) -> f64 {
+) -> (f64, u32) {
     let target = doc_id.as_u32();
     let mut total = 0.0_f64;
+    let mut matched_groups = 0_u32;
     for group in groups {
         if sum_or_filters_scores {
+            let mut group_matched = false;
             for &(bm_opt, score, negate) in group {
                 let matched = bm_opt.is_some_and(|bm| bm.contains(target)) != negate;
                 if matched {
                     total += score;
+                    group_matched = true;
                 }
+            }
+            if group_matched {
+                matched_groups = matched_groups.saturating_add(1);
             }
         } else {
             let mut best: Option<f64> = None;
@@ -3648,10 +3726,11 @@ fn compute_optional_filter_boost(
             }
             if let Some(group_score) = best {
                 total += group_score;
+                matched_groups = matched_groups.saturating_add(1);
             }
         }
     }
-    total
+    (total, matched_groups)
 }
 
 fn parse_and_validate_toc(

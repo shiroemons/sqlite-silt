@@ -4,6 +4,7 @@
 //! Supports:
 //! - `POST /1/indexes/*/queries` (multi-search batches, disjunctive faceting, virtual replica
 //!   sort suffix `<alias>:<field>:asc|desc`, URL-encoded `params` strings and JSON params objects)
+//! - `POST /1/indexes/:indexName/query` (single-index Algolia search endpoint)
 //! - `POST /1/indexes/:indexName/facets/:facetName/query` (`searchForFacetValues`)
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,6 +76,12 @@ struct AlgoliaSearchPayload {
     rating_facets: Option<BTreeMap<String, OrderedCountMap>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rendering_content: Option<RenderingContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_data: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied_rules: Option<Vec<Value>>,
+    #[serde(rename = "queryID", skip_serializing_if = "Option::is_none")]
+    query_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -130,6 +137,47 @@ pub(crate) fn handle_algolia_multi_queries(
     }
 
     HttpResponse::json_serializable(200, "OK", &AlgoliaMultiResponse { results })
+}
+
+/// Handles `POST /1/indexes/:indexName/query` (Algolia single-index search endpoint).
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) fn handle_algolia_single_query(
+    index_name: &str,
+    body: &[u8],
+    registry: &ServeRegistry,
+    policy: &silt_engine::SearchPolicy,
+) -> HttpResponse {
+    let mut body_val: Value = if body.is_empty() {
+        Value::Object(Map::new())
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(err) => {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    &format!("invalid JSON body: {err}"),
+                );
+            }
+        }
+    };
+    let Some(obj) = body_val.as_object_mut() else {
+        return HttpResponse::error(400, "Bad Request", "expected JSON object body");
+    };
+    obj.insert("indexName".to_owned(), Value::String(index_name.to_owned()));
+
+    let mut scratch = SearchScratch::new();
+    match execute_single_algolia_request(&body_val, registry, policy, &mut scratch) {
+        Ok(AlgoliaBatchItem::Search(payload)) => {
+            HttpResponse::json_serializable(200, "OK", &payload)
+        }
+        Ok(AlgoliaBatchItem::Facet(val)) => HttpResponse::json(200, "OK", &val),
+        Err((status, reason, msg)) => HttpResponse::error(status, reason, &msg),
+    }
 }
 
 /// Handles `POST /1/indexes/:indexName/facets/:facetName/query` (`searchForFacetValues`).
@@ -226,6 +274,8 @@ fn execute_algolia_facet_request(
     silt_query.highlight = false;
     silt_query.highlight_pre_tag = None;
     silt_query.highlight_post_tag = None;
+    silt_query.get_ranking_info = false;
+    silt_query.click_analytics = false;
 
     let mut facet_policy = policy.clone();
     facet_policy.allow_empty_query = true;
@@ -581,6 +631,18 @@ fn apply_matching_control_params(
     }
     if let Some(enable_syns) = get_bool_param(params, "enableSynonyms") {
         query.enable_synonyms = enable_syns;
+    }
+    if let Some(enable_rules) = get_bool_param(params, "enableRules") {
+        query.enable_rules = enable_rules;
+    }
+    if let Some(contexts) = parse_string_list_param(params.get("ruleContexts")) {
+        query.rule_contexts = contexts;
+    }
+    if let Some(get_ri) = get_bool_param(params, "getRankingInfo") {
+        query.get_ranking_info = get_ri;
+    }
+    if let Some(click_analytics) = get_bool_param(params, "clickAnalytics") {
+        query.click_analytics = click_analytics;
     }
     Ok(())
 }
@@ -1046,6 +1108,13 @@ fn format_algolia_response(
         explicit_sort_facets,
     );
 
+    let applied_rules = (!resp.applied_rules.is_empty()).then(|| {
+        resp.applied_rules
+            .iter()
+            .map(|id| json!({ "objectID": id }))
+            .collect()
+    });
+
     AlgoliaSearchPayload {
         index: index_name.to_owned(),
         hits,
@@ -1064,6 +1133,9 @@ fn format_algolia_response(
         facets_stats: (!facets_stats.is_empty()).then_some(facets_stats),
         rating_facets: (!rating_facets_map.is_empty()).then_some(rating_facets_map),
         rendering_content,
+        user_data: (!resp.user_data.is_empty()).then(|| resp.user_data.clone()),
+        applied_rules,
+        query_id: resp.query_id.clone(),
     }
 }
 
@@ -1198,6 +1270,11 @@ fn format_algolia_hit(hit: &SearchHit) -> Value {
         && let Ok(snip_val) = serde_json::to_value(snip_map)
     {
         obj.insert("_snippetResult".to_owned(), snip_val);
+    }
+    if let Some(ranking_info) = &hit.ranking_info
+        && let Ok(ri_val) = serde_json::to_value(ranking_info)
+    {
+        obj.insert("_rankingInfo".to_owned(), ri_val);
     }
 
     Value::Object(obj)

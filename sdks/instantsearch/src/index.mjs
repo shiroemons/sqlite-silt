@@ -813,6 +813,21 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
   } else if (params.enableSynonyms === true || params.enableSynonyms === "true") {
     siltQuery.enable_synonyms = true;
   }
+  if (params.enableRules === false || params.enableRules === "false") {
+    siltQuery.enable_rules = false;
+  } else if (params.enableRules === true || params.enableRules === "true") {
+    siltQuery.enable_rules = true;
+  }
+  const ruleContexts = parseStringListParam(params.ruleContexts);
+  if (ruleContexts && ruleContexts.length > 0) {
+    siltQuery.rule_contexts = ruleContexts;
+  }
+  if (params.getRankingInfo === true || params.getRankingInfo === "true") {
+    siltQuery.get_ranking_info = true;
+  }
+  if (params.clickAnalytics === true || params.clickAnalytics === "true") {
+    siltQuery.click_analytics = true;
+  }
 
   if (Array.isArray(context.sort) && context.sort.length > 0) {
     siltQuery.sort = context.sort;
@@ -988,6 +1003,10 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
       out._snippetResult = hit.snippet_result;
     }
 
+    if (hit.ranking_info && typeof hit.ranking_info === "object") {
+      out._rankingInfo = hit.ranking_info;
+    }
+
     return typeof meta.transformHit === "function" ? meta.transformHit(out, hit) : out;
   });
 
@@ -1155,6 +1174,16 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
       facetOrdering.values = valuesOrdering;
     }
     result.renderingContent = { facetOrdering };
+  }
+
+  if (Array.isArray(siltResponse?.user_data) && siltResponse.user_data.length > 0) {
+    result.userData = siltResponse.user_data;
+  }
+  if (Array.isArray(siltResponse?.applied_rules) && siltResponse.applied_rules.length > 0) {
+    result.appliedRules = siltResponse.applied_rules.map((id) => ({ objectID: String(id) }));
+  }
+  if (typeof siltResponse?.query_id === "string" && siltResponse.query_id.length > 0) {
+    result.queryID = siltResponse.query_id;
   }
 
   return result;
@@ -1557,6 +1586,8 @@ function createInProcessSearchClient(driver, options = {}) {
     };
     delete siltQuery.facet_stats;
     delete siltQuery.rating_facets;
+    delete siltQuery.get_ranking_info;
+    delete siltQuery.click_analytics;
     if (facetQuery.trim().length > 0) {
       siltQuery.facet_query = facetQuery;
     }

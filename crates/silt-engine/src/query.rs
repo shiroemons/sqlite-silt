@@ -1000,13 +1000,20 @@ impl SearchPolicy {
                 self.max_exclude_ids
             )));
         }
+        if query.rule_contexts.len() > self.max_filters {
+            return Err(SiltError::InvalidQuery(format!(
+                "rule_contexts count {} exceeds policy max_filters {}",
+                query.rule_contexts.len(),
+                self.max_filters
+            )));
+        }
         Ok(())
     }
 
     fn check_output_capabilities(&self, query: &Query) -> Result<()> {
-        if !self.allow_explain && query.explain {
+        if !self.allow_explain && (query.explain || query.get_ranking_info) {
             return Err(SiltError::InvalidQuery(
-                "explain is disabled by search policy".to_owned(),
+                "explain/ranking info is disabled by search policy".to_owned(),
             ));
         }
         if !self.allow_custom_highlight_tags
@@ -1192,6 +1199,18 @@ pub struct Query {
     /// Whether index synonyms are expanded for this query (defaults to `true`).
     #[serde(default = "default_true")]
     pub enable_synonyms: bool,
+    /// Whether index merchandising rules are evaluated for this query (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enable_rules: bool,
+    /// Optional rule context identifiers (Algolia `ruleContexts` / `queryRuleContext` parity).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_contexts: Vec<String>,
+    /// When `true`, populate per-hit [`RankingInfo`] (`_rankingInfo`) diagnostics.
+    #[serde(default)]
+    pub get_ranking_info: bool,
+    /// When `true`, generate a 32-character hexadecimal `query_id` (`queryID`) on the response.
+    #[serde(default)]
+    pub click_analytics: bool,
 }
 
 impl Default for Query {
@@ -1239,6 +1258,10 @@ impl Default for Query {
             remove_words_if_no_results: None,
             optional_words: Vec::new(),
             enable_synonyms: true,
+            enable_rules: true,
+            rule_contexts: Vec::new(),
+            get_ranking_info: false,
+            click_analytics: false,
         }
     }
 }
@@ -1566,6 +1589,79 @@ impl ScoreExplain {
     }
 }
 
+/// Algolia-compatible per-hit ranking diagnostics returned when `Query::get_ranking_info` is `true`
+/// (`_rankingInfo`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RankingInfo {
+    /// Total Damerau-Levenshtein typo edit distance across matched query tokens.
+    pub nb_typos: u32,
+    /// Zero-based position of the first matched query token in the active query.
+    pub first_matched_word: u32,
+    /// Number of query tokens matched with [`MatchKind::Exact`].
+    pub nb_exact_words: u32,
+    /// Total number of query tokens matched in this document.
+    pub words: u32,
+    /// Number of `optional_filters` groups matched by this document.
+    pub filters: u32,
+    /// `true` when this hit was pinned or positively boosted by a merchandising rule.
+    pub promoted: bool,
+    /// Final combined ranking score computed by Silt.
+    pub score: f64,
+}
+
+/// Computes a structured [`RankingInfo`] from per-term explanations and re-ranking signals.
+#[must_use]
+pub(crate) fn build_ranking_info(
+    active_tokens: &[String],
+    terms: &[TermExplain],
+    optional_filter_matches: u32,
+    pinned: bool,
+    rule_boost: f64,
+    score: f64,
+) -> RankingInfo {
+    let mut nb_typos = 0_u32;
+    let mut nb_exact_words = 0_u32;
+    for t in terms {
+        nb_typos = nb_typos.saturating_add(t.match_kind.typo_distance());
+        if t.match_kind == MatchKind::Exact {
+            nb_exact_words = nb_exact_words.saturating_add(1);
+        }
+    }
+    let first_matched_word = active_tokens
+        .iter()
+        .position(|tok| terms.iter().any(|t| t.query_term == *tok))
+        .and_then(|idx| u32::try_from(idx).ok())
+        .unwrap_or(0);
+    let words = u32::try_from(terms.len()).unwrap_or(u32::MAX);
+    RankingInfo {
+        nb_typos,
+        first_matched_word,
+        nb_exact_words,
+        words,
+        filters: optional_filter_matches,
+        promoted: pinned || rule_boost > 0.0,
+        score,
+    }
+}
+
+/// Generates a 32-character lowercase hexadecimal `queryID` using the platform CSPRNG
+/// (`getrandom`, works on native and WebAssembly with zero `unsafe`).
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if the platform RNG is unavailable.
+pub fn generate_query_id() -> Result<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| SiltError::InvalidFormat(format!("failed to generate query_id: {err}")))?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
 /// Single ranked search hit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -1580,6 +1676,9 @@ pub struct SearchHit {
     /// Optional score breakdown populated when `Query::explain` is `true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explain: Option<ScoreExplain>,
+    /// Optional Algolia-compatible ranking diagnostics populated when `Query::get_ranking_info` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranking_info: Option<RankingInfo>,
     /// Optional stored fields populated when `Query::attributes_to_retrieve` is requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<BTreeMap<String, serde_json::Value>>,
@@ -1642,6 +1741,15 @@ pub struct SearchResponse {
     /// Optional Algolia-compatible `renderingContent` metadata (`facetOrdering` for `dynamicWidgets`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendering_content: Option<RenderingContent>,
+    /// Custom JSON payloads returned by triggered merchandising rules (`userData`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_data: Vec<serde_json::Value>,
+    /// Identifiers of merchandising rules triggered by this query (`appliedRules`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_rules: Vec<String>,
+    /// Optional 32-character hexadecimal analytics identifier populated when `Query::click_analytics` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_id: Option<String>,
 }
 
 #[cfg(test)]

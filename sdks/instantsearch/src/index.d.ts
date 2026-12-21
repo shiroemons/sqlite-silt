@@ -35,6 +35,16 @@ export type AlgoliaSnippetNode =
   | AlgoliaSnippetNode[]
   | { [key: string]: AlgoliaSnippetNode };
 
+export interface AlgoliaRankingInfo {
+  nbTypos: number;
+  firstMatchedWord: number;
+  nbExactWords: number;
+  words: number;
+  filters: number;
+  promoted: boolean;
+  score: number;
+}
+
 export interface AlgoliaHit {
   objectID: string;
   id: number;
@@ -42,6 +52,7 @@ export interface AlgoliaHit {
   _pinned: boolean;
   _highlightResult?: Record<string, AlgoliaHighlightNode>;
   _snippetResult?: Record<string, AlgoliaSnippetNode>;
+  _rankingInfo?: AlgoliaRankingInfo;
   [key: string]: unknown;
 }
 
@@ -77,6 +88,9 @@ export interface AlgoliaSearchResult {
   facets_stats?: Record<string, AlgoliaFacetStats>;
   ratingFacets?: Record<string, Record<string, number>>;
   renderingContent?: AlgoliaRenderingContent;
+  userData?: unknown[];
+  appliedRules?: Array<{ objectID: string }>;
+  queryID?: string;
 }
 
 export interface AlgoliaFacetHit {

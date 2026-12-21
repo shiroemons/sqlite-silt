@@ -121,19 +121,28 @@ fn golden_query_suite_100_percent_matches_reference_engine_on_10k() {
 fn merchandising_rules_boost_affinity_diversity_and_pin_match_reference() {
     let rules = vec![
         MerchandisingRule {
+            id: None,
             when_query_contains: Some("マグカップ".to_owned()),
+            contexts: Vec::new(),
             external_ids: vec![100_007],
             action: RuleAction::Boost(25.0),
+            user_data: None,
         },
         MerchandisingRule {
+            id: None,
             when_query_contains: Some("マグカップ".to_owned()),
+            contexts: Vec::new(),
             external_ids: vec![100_001],
             action: RuleAction::Demote(5.0),
+            user_data: None,
         },
         MerchandisingRule {
+            id: None,
             when_query_contains: None,
+            contexts: Vec::new(),
             external_ids: vec![100_000],
             action: RuleAction::Exclude,
+            user_data: None,
         },
     ];
     let (index, reference) = build_10k_with_rules(rules).unwrap();

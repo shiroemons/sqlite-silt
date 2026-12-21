@@ -35,9 +35,12 @@ impl BoostNorm {
 }
 
 /// Action applied by a [`MerchandisingRule`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleAction {
+    /// No hit-level score modification (used for pure `user_data` banner rules).
+    #[default]
+    None,
     /// Add a positive score boost to matching documents.
     Boost(f64),
     /// Subtract a non-negative score penalty from matching documents.
@@ -49,13 +52,27 @@ pub enum RuleAction {
 /// Declarative merchandising rule persisted in `.silt` metadata or configured in a schema.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MerchandisingRule {
+    /// Optional stable rule identifier (reported in `SearchResponse::applied_rules`; defaults to
+    /// `"rule-<index>"` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Optional query substring trigger (normalized before matching; `None` = always active).
     #[serde(default)]
     pub when_query_contains: Option<String>,
-    /// Target external document IDs affected by this rule.
+    /// Optional Algolia `ruleContexts` trigger: when non-empty, this rule fires only when at
+    /// least one context matches `Query::rule_contexts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contexts: Vec<String>,
+    /// Target external document IDs affected by this rule (may be empty for pure `user_data` rules).
+    #[serde(default)]
     pub external_ids: Vec<i64>,
-    /// Action to apply when triggered.
+    /// Action to apply when triggered (defaults to [`RuleAction::None`]).
+    #[serde(default)]
     pub action: RuleAction,
+    /// Optional custom JSON payload emitted in `SearchResponse::user_data` when triggered
+    /// (powers `InstantSearch` `queryRuleCustomData` banners and promotions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_data: Option<serde_json::Value>,
 }
 
 impl MerchandisingRule {
@@ -84,6 +101,10 @@ pub struct EvaluatedRules {
     pub rule_boosts: HashMap<i64, f64>,
     /// Non-negative rule penalties keyed by external ID.
     pub rule_penalties: HashMap<i64, f64>,
+    /// Ordered identifiers of rules triggered for this query (`appliedRules`).
+    pub applied_rules: Vec<String>,
+    /// Custom JSON payloads collected from triggered rules (`userData`).
+    pub user_data: Vec<serde_json::Value>,
 }
 
 impl EvaluatedRules {
@@ -94,27 +115,67 @@ impl EvaluatedRules {
     }
 }
 
-/// Evaluates configured [`MerchandisingRule`]s against `normalized_q` and merges `query_excludes`.
+/// Evaluates configured [`MerchandisingRule`]s against `normalized_q` with rules enabled and empty
+/// `rule_contexts`, merging `query_excludes`.
 #[must_use]
 pub fn evaluate_rules(
     rules: &[MerchandisingRule],
     normalized_q: &str,
     query_excludes: &[i64],
 ) -> EvaluatedRules {
-    let mut excluded_external_ids: HashSet<i64> = query_excludes.iter().copied().collect();
+    evaluate_rules_with_options(rules, normalized_q, query_excludes, true, &[])
+}
+
+/// Evaluates configured [`MerchandisingRule`]s against `normalized_q`, `enable_rules`, and
+/// `rule_contexts`, collecting score modifiers, exclusions, `applied_rules`, and `user_data`.
+#[must_use]
+pub fn evaluate_rules_with_options(
+    rules: &[MerchandisingRule],
+    normalized_q: &str,
+    query_excludes: &[i64],
+    enable_rules: bool,
+    rule_contexts: &[String],
+) -> EvaluatedRules {
+    let excluded_external_ids: HashSet<i64> = query_excludes.iter().copied().collect();
+    if !enable_rules {
+        return EvaluatedRules {
+            excluded_external_ids,
+            rule_boosts: HashMap::new(),
+            rule_penalties: HashMap::new(),
+            applied_rules: Vec::new(),
+            user_data: Vec::new(),
+        };
+    }
+
+    let mut excluded_external_ids = excluded_external_ids;
     let mut rule_boosts: HashMap<i64, f64> = HashMap::new();
     let mut rule_penalties: HashMap<i64, f64> = HashMap::new();
+    let mut applied_rules = Vec::new();
+    let mut user_data = Vec::new();
 
-    for rule in rules {
-        let active = rule
+    for (idx, rule) in rules.iter().enumerate() {
+        let query_matches = rule
             .when_query_contains
             .as_deref()
             .is_none_or(|needle| normalized_q.contains(&normalize_text(needle)));
-        if !active {
+        let context_matches = rule.contexts.is_empty()
+            || rule
+                .contexts
+                .iter()
+                .any(|ctx| rule_contexts.iter().any(|req_ctx| req_ctx == ctx));
+        if !query_matches || !context_matches {
             continue;
         }
+
+        let rule_id = rule.id.clone().unwrap_or_else(|| format!("rule-{idx}"));
+        applied_rules.push(rule_id);
+        if let Some(ud) = &rule.user_data {
+            user_data.push(ud.clone());
+        }
+
         for &ext_id in &rule.external_ids {
             match rule.action {
+                RuleAction::None => {}
                 RuleAction::Boost(v) => {
                     let entry = rule_boosts.entry(ext_id).or_insert(0.0);
                     *entry += v;
@@ -134,6 +195,8 @@ pub fn evaluate_rules(
         excluded_external_ids,
         rule_boosts,
         rule_penalties,
+        applied_rules,
+        user_data,
     }
 }
 

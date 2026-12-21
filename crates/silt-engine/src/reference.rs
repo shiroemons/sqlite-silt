@@ -12,12 +12,12 @@ use crate::filter::{FilterExpr, FilterValue, OptionalFilterGroup, parse_algolia_
 use crate::format::RenderingContent;
 pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, RuleAction};
 use crate::merchandising::{
-    EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
+    EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options, parse_affinity_entries,
 };
 use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, Query, QueryType,
-    RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchResponse, SortOrder,
-    SortSpec, TermExplain, TypoToleranceMode,
+    RankingInfo, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchResponse,
+    SortOrder, SortSpec, TermExplain, TypoToleranceMode, build_ranking_info, generate_query_id,
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
@@ -201,6 +201,7 @@ struct ScoredCandidate {
     external_id: i64,
     score: f64,
     explain: Option<ScoreExplain>,
+    ranking_info: Option<RankingInfo>,
 }
 
 /// Feature toggles for [`ReferenceEngine::search_with_options`], enabling stage-by-stage
@@ -385,13 +386,19 @@ impl ReferenceEngine {
         let normalized_q = normalize_text(&query.q);
         let query_tokens = tokenize_query(&query.q);
 
-        let rules = evaluate_rules(&self.schema.rules, &normalized_q, &query.exclude);
+        let rules = evaluate_rules_with_options(
+            &self.schema.rules,
+            &normalized_q,
+            &query.exclude,
+            query.enable_rules,
+            &query.rule_contexts,
+        );
         let affinities = parse_affinity_entries(&query.affinity)?;
         let combined_expr = build_combined_filter_expr(query)?;
 
         let distinct_target = query.resolve_distinct(self.schema.attribute_for_distinct.as_deref());
 
-        let (expanded_groups, text_candidates) = self.collect_reference_candidates(
+        let (active_tokens, expanded_groups, text_candidates) = self.collect_reference_candidates(
             query,
             &query_tokens,
             options,
@@ -399,10 +406,7 @@ impl ReferenceEngine {
             combined_expr.as_ref(),
         );
 
-        let mut facet_counts: BTreeMap<String, BTreeMap<i64, u64>> = BTreeMap::new();
-        for facet_name in &query.facets {
-            facet_counts.insert(facet_name.clone(), BTreeMap::new());
-        }
+        let mut facet_counts = init_facet_counts(&query.facets);
         let stats_wants_all = query.facet_stats.iter().any(|f| f == "*");
         let stats_requested: BTreeSet<&str> =
             query.facet_stats.iter().map(String::as_str).collect();
@@ -410,43 +414,43 @@ impl ReferenceEngine {
         let mut rating_acc = init_rating_acc(&query.rating_facets);
 
         if distinct_target.is_none() {
-            for cand in &text_candidates {
-                if let Some(doc) = self.docs.get(cand.doc_idx) {
-                    accumulate_facets(doc, &self.string_facet_label_to_id, &mut facet_counts);
-                    if !query.facet_stats.is_empty() {
-                        accumulate_facets_stats(
-                            doc,
-                            stats_wants_all,
-                            &stats_requested,
-                            &mut stats_acc,
-                        );
-                    }
-                    if !query.rating_facets.is_empty() {
-                        accumulate_rating_facets(doc, &query.rating_facets, &mut rating_acc);
-                    }
-                }
-            }
+            self.accumulate_all_for_candidates(
+                query,
+                &text_candidates,
+                stats_wants_all,
+                &stats_requested,
+                &mut facet_counts,
+                &mut stats_acc,
+                &mut rating_acc,
+            );
         }
 
-        let (total_hits, mut organic) =
-            if let Some((distinct_field, distinct_max)) = distinct_target {
-                let ranked = self.rerank_candidates(query, text_candidates, &affinities, &rules);
-                self.deduplicate_candidates(
-                    query,
-                    ranked,
-                    distinct_field,
-                    distinct_max,
-                    stats_wants_all,
-                    &stats_requested,
-                    &mut facet_counts,
-                    &mut stats_acc,
-                    &mut rating_acc,
-                )
-            } else {
-                self.rank_standard_candidates(query, text_candidates, &affinities, &rules)
-            };
+        let (total_hits, mut organic) = if let Some((distinct_field, distinct_max)) =
+            distinct_target
+        {
+            let ranked =
+                self.rerank_candidates(query, &active_tokens, text_candidates, &affinities, &rules);
+            self.deduplicate_candidates(
+                query,
+                ranked,
+                distinct_field,
+                distinct_max,
+                stats_wants_all,
+                &stats_requested,
+                &mut facet_counts,
+                &mut stats_acc,
+                &mut rating_acc,
+            )
+        } else {
+            self.rank_standard_candidates(
+                query,
+                &active_tokens,
+                text_candidates,
+                &affinities,
+                &rules,
+            )
+        };
 
-        // Stage 6a: Diversity pass on organic hits before pinning.
         if let Some(div) = &query.diversity {
             organic = apply_organic_diversity(organic, div, |cand| {
                 Ok(self
@@ -457,45 +461,101 @@ impl ReferenceEngine {
             })?;
         }
 
-        // Stage 6b: Pinning pass (`exclude` always overrides `pin`).
         let combined = self.apply_pinning(
             query,
             organic,
             &rules,
+            &active_tokens,
             &expanded_groups,
             &affinities,
             combined_expr.as_ref(),
         );
+        self.finalize_reference_response(
+            query,
+            combined,
+            total_hits,
+            facet_counts,
+            stats_acc,
+            rating_acc,
+            rules,
+        )
+    }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "finalizes reference SearchResponse from paginated hits, facet accumulators, and evaluated rules"
+    )]
+    fn finalize_reference_response(
+        &self,
+        query: &Query,
+        combined: Vec<SearchHit>,
+        total_hits: u64,
+        facet_counts: BTreeMap<String, BTreeMap<i64, u64>>,
+        stats_acc: BTreeMap<String, (f64, f64, f64, u64)>,
+        rating_acc: BTreeMap<String, Vec<u64>>,
+        rules: EvaluatedRules,
+    ) -> Result<SearchResponse> {
         let hits: Vec<SearchHit> = combined
             .into_iter()
             .skip(query.offset)
             .take(query.limit)
             .collect();
-
-        let facets = finalize_facets(
-            facet_counts,
-            &self.string_facet_dicts,
-            query.facet_limit,
-            query.facet_query.as_deref(),
-            query.sort_facet_values_by,
-        );
-        let facets_stats = finalize_facets_stats(stats_acc);
-        let rating_facets = finalize_rating_facets(rating_acc);
+        let query_id = if query.click_analytics {
+            Some(generate_query_id()?)
+        } else {
+            None
+        };
 
         Ok(SearchResponse {
             hits,
             total_hits,
-            facets,
-            facets_stats,
-            rating_facets,
+            facets: finalize_facets(
+                facet_counts,
+                &self.string_facet_dicts,
+                query.facet_limit,
+                query.facet_query.as_deref(),
+                query.sort_facet_values_by,
+            ),
+            facets_stats: finalize_facets_stats(stats_acc),
+            rating_facets: finalize_rating_facets(rating_acc),
             rendering_content: self.schema.rendering_content.clone(),
+            user_data: rules.user_data,
+            applied_rules: rules.applied_rules,
+            query_id,
         })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "accumulates facets, facet_stats, and rating_facets in a single scan over matched candidates"
+    )]
+    fn accumulate_all_for_candidates(
+        &self,
+        query: &Query,
+        text_candidates: &[TextCandidate],
+        stats_wants_all: bool,
+        stats_requested: &BTreeSet<&str>,
+        facet_counts: &mut BTreeMap<String, BTreeMap<i64, u64>>,
+        stats_acc: &mut BTreeMap<String, (f64, f64, f64, u64)>,
+        rating_acc: &mut BTreeMap<String, Vec<u64>>,
+    ) {
+        for cand in text_candidates {
+            if let Some(doc) = self.docs.get(cand.doc_idx) {
+                accumulate_facets(doc, &self.string_facet_label_to_id, facet_counts);
+                if !query.facet_stats.is_empty() {
+                    accumulate_facets_stats(doc, stats_wants_all, stats_requested, stats_acc);
+                }
+                if !query.rating_facets.is_empty() {
+                    accumulate_rating_facets(doc, &query.rating_facets, rating_acc);
+                }
+            }
+        }
     }
 
     fn rank_standard_candidates(
         &self,
         query: &Query,
+        active_tokens: &[String],
         mut text_candidates: Vec<TextCandidate>,
         affinities: &[(&str, i64, f64)],
         rules: &EvaluatedRules,
@@ -511,7 +571,8 @@ impl ReferenceEngine {
                 text_candidates.truncate(query.candidate_limit);
             }
         }
-        let mut organic = self.rerank_candidates(query, text_candidates, affinities, rules);
+        let mut organic =
+            self.rerank_candidates(query, active_tokens, text_candidates, affinities, rules);
         if !query.sort.is_empty()
             && query.candidate_limit > 0
             && organic.len() > query.candidate_limit
@@ -572,6 +633,7 @@ impl ReferenceEngine {
     fn rerank_candidates(
         &self,
         query: &Query,
+        active_tokens: &[String],
         text_candidates: Vec<TextCandidate>,
         affinities: &[(&str, i64, f64)],
         rules: &EvaluatedRules,
@@ -583,11 +645,12 @@ impl ReferenceEngine {
             };
             let business_boost = self.compute_business_boost(doc, &query.boost);
             let affinity_boost = compute_affinity_boost(doc, affinities);
-            let optional_filter_boost = compute_optional_filter_boost(
-                doc,
-                &query.optional_filters,
-                query.sum_or_filters_scores,
-            );
+            let (optional_filter_boost, optional_filter_matches) =
+                compute_optional_filter_boost_and_count(
+                    doc,
+                    &query.optional_filters,
+                    query.sum_or_filters_scores,
+                );
             let rule_boost = rules
                 .rule_boosts
                 .get(&doc.external_id)
@@ -605,6 +668,16 @@ impl ReferenceEngine {
                 + rule_boost
                 - rule_penalty;
 
+            let ranking_info = query.get_ranking_info.then(|| {
+                build_ranking_info(
+                    active_tokens,
+                    &cand.term_explains,
+                    optional_filter_matches,
+                    false,
+                    rule_boost,
+                    total,
+                )
+            });
             let explain = query.explain.then_some(ScoreExplain {
                 text_score: cand.text_score,
                 business_boost,
@@ -621,6 +694,7 @@ impl ReferenceEngine {
                 external_id: doc.external_id,
                 score: total,
                 explain,
+                ranking_info,
             });
         }
         if query.sort.is_empty() {
@@ -670,7 +744,7 @@ impl ReferenceEngine {
         options: ReferenceSearchOptions,
         rules: &EvaluatedRules,
         combined_expr: Option<&FilterExpr>,
-    ) -> (Vec<ReferenceTokenGroup>, Vec<TextCandidate>) {
+    ) -> (Vec<String>, Vec<ReferenceTokenGroup>, Vec<TextCandidate>) {
         if query_tokens.is_empty() {
             let mut candidates = Vec::new();
             for (doc_idx, doc) in self.docs.iter().enumerate() {
@@ -686,12 +760,12 @@ impl ReferenceEngine {
                     term_explains: Vec::new(),
                 });
             }
-            return (Vec::new(), candidates);
+            return (Vec::new(), Vec::new(), candidates);
         }
 
         let (allowed_field_mask, disable_typo_field_mask) = self.resolve_field_masks(query);
         if allowed_field_mask == 0 {
-            return (Vec::new(), Vec::new());
+            return (query_tokens.to_vec(), Vec::new(), Vec::new());
         }
 
         let mut optional_set = HashSet::new();
@@ -713,6 +787,7 @@ impl ReferenceEngine {
             TypoToleranceMode::Min => &[Some(0), Some(1), Some(2)],
             TypoToleranceMode::Strict => &[Some(0), Some(2)],
         };
+        let want_term_details = query.explain || query.get_ranking_info;
 
         for (start, end, force_all_optional) in slices {
             let active = query_tokens.get(start..end).unwrap_or(&[]);
@@ -730,7 +805,7 @@ impl ReferenceEngine {
                     &optional_set,
                     force_all_optional,
                 );
-                let need_term_details = query.explain
+                let need_term_details = want_term_details
                     || (query.typo_tolerance == TypoToleranceMode::Strict && cap != Some(0));
                 let mut candidates = self.scan_candidates_for_groups(
                     query,
@@ -743,15 +818,15 @@ impl ReferenceEngine {
                     continue;
                 }
                 if query.typo_tolerance == TypoToleranceMode::Strict && cap != Some(0) {
-                    retain_strict_min_typos(&mut candidates, query.explain);
+                    retain_strict_min_typos(&mut candidates, want_term_details);
                 }
                 if !candidates.is_empty() {
-                    return (groups, candidates);
+                    return (active.to_vec(), groups, candidates);
                 }
             }
         }
 
-        (Vec::new(), Vec::new())
+        (query_tokens.to_vec(), Vec::new(), Vec::new())
     }
 
     fn scan_candidates_for_groups(
@@ -1025,11 +1100,16 @@ impl ReferenceEngine {
         sum
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reference pinning combines organic hits, rules, active tokens, expanded terms, affinities, and filters"
+    )]
     fn apply_pinning(
         &self,
         query: &Query,
         organic: Vec<ScoredCandidate>,
         rules: &EvaluatedRules,
+        active_tokens: &[String],
         expanded_groups: &[ReferenceTokenGroup],
         affinities: &[(&str, i64, f64)],
         combined_expr: Option<&FilterExpr>,
@@ -1042,6 +1122,7 @@ impl ReferenceEngine {
 
         let mut pinned_hits = Vec::new();
         let mut pinned_set = BTreeSet::new();
+        let want_term_details = query.explain || query.get_ranking_info;
 
         for &pin_ext_id in &query.pin {
             if rules.excluded_external_ids.contains(&pin_ext_id) || !pinned_set.insert(pin_ext_id) {
@@ -1058,66 +1139,32 @@ impl ReferenceEngine {
             }
 
             if let Some(existing) = organic_by_ext.get(&pin_ext_id) {
+                let mut ranking_info = existing.ranking_info.clone();
+                if let Some(ref mut ri) = ranking_info {
+                    ri.promoted = true;
+                }
                 pinned_hits.push(SearchHit {
                     doc_id: existing.doc_id,
                     external_id: existing.external_id,
                     score: existing.score,
                     pinned: true,
                     explain: existing.explain.clone(),
+                    ranking_info,
                     fields: None,
                     highlights: None,
                     highlight_result: None,
                     snippet_result: None,
                 });
             } else {
-                let (text_score, term_explains) =
-                    self.score_text_unconstrained(doc, expanded_groups, query.explain);
-                let business_boost = self.compute_business_boost(doc, &query.boost);
-                let affinity_boost = compute_affinity_boost(doc, affinities);
-                let optional_filter_boost = compute_optional_filter_boost(
+                pinned_hits.push(self.score_unranked_pinned_doc(
+                    query,
                     doc,
-                    &query.optional_filters,
-                    query.sum_or_filters_scores,
-                );
-                let rule_boost = rules
-                    .rule_boosts
-                    .get(&doc.external_id)
-                    .copied()
-                    .unwrap_or(0.0);
-                let rule_penalty = rules
-                    .rule_penalties
-                    .get(&doc.external_id)
-                    .copied()
-                    .unwrap_or(0.0);
-                let total = text_score
-                    + business_boost
-                    + affinity_boost
-                    + optional_filter_boost
-                    + rule_boost
-                    - rule_penalty;
-
-                let explain = query.explain.then_some(ScoreExplain {
-                    text_score,
-                    business_boost,
-                    affinity_boost,
-                    optional_filter_boost,
-                    rule_boost,
-                    rule_penalty,
-                    total,
-                    terms: term_explains,
-                });
-
-                pinned_hits.push(SearchHit {
-                    doc_id: doc.doc_id,
-                    external_id: doc.external_id,
-                    score: total,
-                    pinned: true,
-                    explain,
-                    fields: None,
-                    highlights: None,
-                    highlight_result: None,
-                    snippet_result: None,
-                });
+                    rules,
+                    active_tokens,
+                    expanded_groups,
+                    affinities,
+                    want_term_details,
+                ));
             }
         }
 
@@ -1132,6 +1179,7 @@ impl ReferenceEngine {
                 score: cand.score,
                 pinned: false,
                 explain: cand.explain,
+                ranking_info: cand.ranking_info,
                 fields: None,
                 highlights: None,
                 highlight_result: None,
@@ -1139,6 +1187,79 @@ impl ReferenceEngine {
             });
         }
         final_hits
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scoring a pinned document outside organic Top-K requires query, rules, active tokens, expanded groups, and affinities"
+    )]
+    fn score_unranked_pinned_doc(
+        &self,
+        query: &Query,
+        doc: &IndexedDoc,
+        rules: &EvaluatedRules,
+        active_tokens: &[String],
+        expanded_groups: &[ReferenceTokenGroup],
+        affinities: &[(&str, i64, f64)],
+        want_term_details: bool,
+    ) -> SearchHit {
+        let (text_score, term_explains) =
+            self.score_text_unconstrained(doc, expanded_groups, want_term_details);
+        let business_boost = self.compute_business_boost(doc, &query.boost);
+        let affinity_boost = compute_affinity_boost(doc, affinities);
+        let (optional_filter_boost, optional_filter_matches) =
+            compute_optional_filter_boost_and_count(
+                doc,
+                &query.optional_filters,
+                query.sum_or_filters_scores,
+            );
+        let rule_boost = rules
+            .rule_boosts
+            .get(&doc.external_id)
+            .copied()
+            .unwrap_or(0.0);
+        let rule_penalty = rules
+            .rule_penalties
+            .get(&doc.external_id)
+            .copied()
+            .unwrap_or(0.0);
+        let total =
+            text_score + business_boost + affinity_boost + optional_filter_boost + rule_boost
+                - rule_penalty;
+
+        let ranking_info = query.get_ranking_info.then(|| {
+            build_ranking_info(
+                active_tokens,
+                &term_explains,
+                optional_filter_matches,
+                true,
+                rule_boost,
+                total,
+            )
+        });
+        let explain = query.explain.then_some(ScoreExplain {
+            text_score,
+            business_boost,
+            affinity_boost,
+            optional_filter_boost,
+            rule_boost,
+            rule_penalty,
+            total,
+            terms: term_explains,
+        });
+
+        SearchHit {
+            doc_id: doc.doc_id,
+            external_id: doc.external_id,
+            score: total,
+            pinned: true,
+            explain,
+            ranking_info,
+            fields: None,
+            highlights: None,
+            highlight_result: None,
+            snippet_result: None,
+        }
     }
 
     fn score_text_unconstrained(
@@ -1445,6 +1566,14 @@ fn finalize_facets_stats(
     out
 }
 
+fn init_facet_counts(requested: &[String]) -> BTreeMap<String, BTreeMap<i64, u64>> {
+    let mut counts = BTreeMap::new();
+    for facet_name in requested {
+        counts.insert(facet_name.clone(), BTreeMap::new());
+    }
+    counts
+}
+
 fn init_rating_acc(specs: &[RatingFacetSpec]) -> BTreeMap<String, Vec<u64>> {
     let mut acc = BTreeMap::new();
     for spec in specs {
@@ -1562,20 +1691,26 @@ fn finalize_facets(
     out
 }
 
-fn compute_optional_filter_boost(
+fn compute_optional_filter_boost_and_count(
     doc: &IndexedDoc,
     groups: &[OptionalFilterGroup],
     sum_or_filters_scores: bool,
-) -> f64 {
+) -> (f64, u32) {
     let mut total = 0.0_f64;
+    let mut matched_groups = 0_u32;
     for group in groups {
         if sum_or_filters_scores {
+            let mut group_matched = false;
             for clause in &group.filters {
                 let matched =
                     doc_matches_facet_value(doc, &clause.field, &clause.value) != clause.negate;
                 if matched {
                     total += clause.score;
+                    group_matched = true;
                 }
+            }
+            if group_matched {
+                matched_groups = matched_groups.saturating_add(1);
             }
         } else {
             let mut best: Option<f64> = None;
@@ -1588,10 +1723,11 @@ fn compute_optional_filter_boost(
             }
             if let Some(group_score) = best {
                 total += group_score;
+                matched_groups = matched_groups.saturating_add(1);
             }
         }
     }
-    total
+    (total, matched_groups)
 }
 
 fn compute_affinity_boost(doc: &IndexedDoc, affinities: &[(&str, i64, f64)]) -> f64 {
