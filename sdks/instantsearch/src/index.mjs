@@ -473,6 +473,7 @@ function normalizeJapaneseFacetText(input) {
  *
  * @param {{
  *   url: string;
+ *   apiKey?: string;
  *   headers?: Record<string, string>;
  *   fetch?: typeof globalThis.fetch;
  * }} options
@@ -487,7 +488,10 @@ export function createSiltHttpSearchClient(options) {
   if (typeof fetchImpl !== "function") {
     throw new TypeError("No `fetch` implementation available; pass `{ fetch }` explicitly");
   }
-  const extraHeaders = options.headers ?? {};
+  const extraHeaders = {
+    ...(options.apiKey ? { "x-algolia-api-key": options.apiKey } : {}),
+    ...(options.headers ?? {}),
+  };
 
   return {
     async search(requestsOrEnvelope) {

@@ -182,6 +182,38 @@ impl SiltRegistry {
             .map_err(|msg| JsError::new(&msg))
     }
 
+    /// Decrypts and registers an encrypted `.silt` snapshot under `alias` using a 32-byte raw key.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is empty, key/decryption fails, or validation fails.
+    #[wasm_bindgen(js_name = openBytesWithKey)]
+    pub fn open_bytes_with_key(
+        &mut self,
+        alias: &str,
+        bytes: &[u8],
+        key: &[u8],
+    ) -> Result<String, JsError> {
+        self.inner
+            .open_bytes_with_key(alias, bytes.to_vec(), key)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Decrypts and registers an encrypted `.silt` snapshot under `alias` using an Argon2id passphrase.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is empty, decryption fails, or validation fails.
+    #[wasm_bindgen(js_name = openBytesWithPassphrase)]
+    pub fn open_bytes_with_passphrase(
+        &mut self,
+        alias: &str,
+        bytes: &[u8],
+        passphrase: &str,
+    ) -> Result<String, JsError> {
+        self.inner
+            .open_bytes_with_passphrase(alias, bytes.to_vec(), passphrase)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
     /// Validates `bytes` before replacing `alias`, keeping any existing snapshot on error.
     ///
     /// Returns a JSON status envelope matching `silt_reload`.
@@ -192,6 +224,38 @@ impl SiltRegistry {
     pub fn reload_bytes(&mut self, alias: &str, bytes: &[u8]) -> Result<String, JsError> {
         self.inner
             .reload_bytes(alias, bytes.to_vec())
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Decrypts and validates `bytes` using a 32-byte raw key before replacing `alias`.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is empty, key/decryption fails, or validation fails.
+    #[wasm_bindgen(js_name = reloadBytesWithKey)]
+    pub fn reload_bytes_with_key(
+        &mut self,
+        alias: &str,
+        bytes: &[u8],
+        key: &[u8],
+    ) -> Result<String, JsError> {
+        self.inner
+            .reload_bytes_with_key(alias, bytes.to_vec(), key)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Decrypts and validates `bytes` using an Argon2id passphrase before replacing `alias`.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is empty, decryption fails, or validation fails.
+    #[wasm_bindgen(js_name = reloadBytesWithPassphrase)]
+    pub fn reload_bytes_with_passphrase(
+        &mut self,
+        alias: &str,
+        bytes: &[u8],
+        passphrase: &str,
+    ) -> Result<String, JsError> {
+        self.inner
+            .reload_bytes_with_passphrase(alias, bytes.to_vec(), passphrase)
             .map_err(|msg| JsError::new(&msg))
     }
 

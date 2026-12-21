@@ -53,6 +53,9 @@ pub struct OpenResponse {
     pub doc_count: u32,
     /// Number of unique vocabulary terms.
     pub term_count: u32,
+    /// `true` when opened from an encrypted `SILTENC\0` envelope.
+    #[serde(default)]
+    pub encrypted: bool,
     /// Loaded `silt-sqlite` extension version.
     pub extension_version: String,
 }
@@ -213,6 +216,44 @@ impl<'conn> SiltConn<'conn> {
         Ok(serde_json::from_str(&raw)?)
     }
 
+    /// Opens an encrypted (`SILTENC\0`) `.silt` snapshot using a 64-char hex 256-bit key (HKDF-SHA256).
+    ///
+    /// # Errors
+    /// Returns [`SiltAdapterError`] if `index_path` is non-UTF-8 or decryption/open fails.
+    pub fn open_encrypted(
+        &self,
+        alias: &str,
+        index_path: impl AsRef<Path>,
+        key_hex: &str,
+    ) -> Result<OpenResponse> {
+        let path_str = path_to_utf8(index_path.as_ref())?;
+        let raw: String = self.conn.query_row(
+            "SELECT silt_open_encrypted(?1, ?2, ?3)",
+            params![alias, path_str, key_hex],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Opens an encrypted (`SILTENC\0`) `.silt` snapshot using an Argon2id passphrase.
+    ///
+    /// # Errors
+    /// Returns [`SiltAdapterError`] if `index_path` is non-UTF-8 or decryption/open fails.
+    pub fn open_with_passphrase(
+        &self,
+        alias: &str,
+        index_path: impl AsRef<Path>,
+        passphrase: &str,
+    ) -> Result<OpenResponse> {
+        let path_str = path_to_utf8(index_path.as_ref())?;
+        let raw: String = self.conn.query_row(
+            "SELECT silt_open_passphrase(?1, ?2, ?3)",
+            params![alias, path_str, passphrase],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
     /// Validates a new `.silt` snapshot and atomically swaps it under `alias` with zero downtime.
     ///
     /// # Errors
@@ -222,6 +263,44 @@ impl<'conn> SiltConn<'conn> {
         let raw: String = self.conn.query_row(
             "SELECT silt_reload(?1, ?2)",
             params![alias, path_str],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Atomically reloads an encrypted `.silt` snapshot using a 64-char hex 256-bit key.
+    ///
+    /// # Errors
+    /// Returns [`SiltAdapterError`] if `index_path` is non-UTF-8 or decryption/reload fails.
+    pub fn reload_encrypted(
+        &self,
+        alias: &str,
+        index_path: impl AsRef<Path>,
+        key_hex: &str,
+    ) -> Result<OpenResponse> {
+        let path_str = path_to_utf8(index_path.as_ref())?;
+        let raw: String = self.conn.query_row(
+            "SELECT silt_reload_encrypted(?1, ?2, ?3)",
+            params![alias, path_str, key_hex],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Atomically reloads an encrypted `.silt` snapshot using an Argon2id passphrase.
+    ///
+    /// # Errors
+    /// Returns [`SiltAdapterError`] if `index_path` is non-UTF-8 or decryption/reload fails.
+    pub fn reload_with_passphrase(
+        &self,
+        alias: &str,
+        index_path: impl AsRef<Path>,
+        passphrase: &str,
+    ) -> Result<OpenResponse> {
+        let path_str = path_to_utf8(index_path.as_ref())?;
+        let raw: String = self.conn.query_row(
+            "SELECT silt_reload_passphrase(?1, ?2, ?3)",
+            params![alias, path_str, passphrase],
             |r| r.get(0),
         )?;
         Ok(serde_json::from_str(&raw)?)

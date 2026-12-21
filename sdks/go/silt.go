@@ -233,6 +233,7 @@ type OpenResponse struct {
 	Alias            string `json:"alias"`
 	DocCount         uint32 `json:"doc_count"`
 	TermCount        uint32 `json:"term_count"`
+	Encrypted        bool   `json:"encrypted,omitempty"`
 	ExtensionVersion string `json:"extension_version"`
 }
 
@@ -283,6 +284,32 @@ func (c *Client) Open(ctx context.Context, alias, indexPath string) (*OpenRespon
 	return &resp, nil
 }
 
+// OpenEncrypted opens an encrypted (`SILTENC\0`) `.silt` snapshot using a 64-char hex 256-bit key (HKDF-SHA256).
+func (c *Client) OpenEncrypted(ctx context.Context, alias, indexPath, keyHex string) (*OpenResponse, error) {
+	var raw string
+	if err := c.db.QueryRowContext(ctx, "SELECT silt_open_encrypted(?, ?, ?)", alias, indexPath, keyHex).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("silt_open_encrypted(%q): %w", alias, err)
+	}
+	var resp OpenResponse
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		return nil, fmt.Errorf("silt_open_encrypted decode: %w", err)
+	}
+	return &resp, nil
+}
+
+// OpenWithPassphrase opens an encrypted (`SILTENC\0`) `.silt` snapshot using an Argon2id passphrase.
+func (c *Client) OpenWithPassphrase(ctx context.Context, alias, indexPath, passphrase string) (*OpenResponse, error) {
+	var raw string
+	if err := c.db.QueryRowContext(ctx, "SELECT silt_open_passphrase(?, ?, ?)", alias, indexPath, passphrase).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("silt_open_passphrase(%q): %w", alias, err)
+	}
+	var resp OpenResponse
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		return nil, fmt.Errorf("silt_open_passphrase decode: %w", err)
+	}
+	return &resp, nil
+}
+
 // Reload validates a new `.silt` snapshot and atomically swaps it under alias with zero downtime.
 func (c *Client) Reload(ctx context.Context, alias, indexPath string) (*OpenResponse, error) {
 	var raw string
@@ -292,6 +319,32 @@ func (c *Client) Reload(ctx context.Context, alias, indexPath string) (*OpenResp
 	var resp OpenResponse
 	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
 		return nil, fmt.Errorf("silt_reload decode: %w", err)
+	}
+	return &resp, nil
+}
+
+// ReloadEncrypted atomically reloads an encrypted `.silt` snapshot using a 64-char hex 256-bit key.
+func (c *Client) ReloadEncrypted(ctx context.Context, alias, indexPath, keyHex string) (*OpenResponse, error) {
+	var raw string
+	if err := c.db.QueryRowContext(ctx, "SELECT silt_reload_encrypted(?, ?, ?)", alias, indexPath, keyHex).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("silt_reload_encrypted(%q): %w", alias, err)
+	}
+	var resp OpenResponse
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		return nil, fmt.Errorf("silt_reload_encrypted decode: %w", err)
+	}
+	return &resp, nil
+}
+
+// ReloadWithPassphrase atomically reloads an encrypted `.silt` snapshot using an Argon2id passphrase.
+func (c *Client) ReloadWithPassphrase(ctx context.Context, alias, indexPath, passphrase string) (*OpenResponse, error) {
+	var raw string
+	if err := c.db.QueryRowContext(ctx, "SELECT silt_reload_passphrase(?, ?, ?)", alias, indexPath, passphrase).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("silt_reload_passphrase(%q): %w", alias, err)
+	}
+	var resp OpenResponse
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		return nil, fmt.Errorf("silt_reload_passphrase decode: %w", err)
 	}
 	return &resp, nil
 }

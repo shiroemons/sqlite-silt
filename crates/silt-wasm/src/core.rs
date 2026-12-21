@@ -186,21 +186,39 @@ impl WasmRegistry {
     /// Returns an error string if `alias` is empty, `bytes` fails validation, or JSON encoding
     /// fails.
     pub fn open_bytes(&mut self, alias: &str, bytes: Vec<u8>) -> Result<String, String> {
-        validate_alias(alias)?;
-        let index = Index::from_bytes(bytes)
-            .map_err(|err| format!("silt_open failed for `{alias}`: {err}"))?;
-        let doc_count = index.doc_count();
-        let term_count = index.term_count();
-        self.indices.insert(alias.to_owned(), index);
+        self.open_internal(alias, bytes, None, false)
+    }
 
-        let payload = json!({
-            "status": "ok",
-            "alias": alias,
-            "doc_count": doc_count,
-            "term_count": term_count,
-            "extension_version": wasm_version(),
-        });
-        serde_json::to_string(&payload).map_err(|err| format!("JSON encode error: {err}"))
+    /// Decrypts and registers an encrypted (`SILTENC\0`) or plaintext `.silt` buffer under `alias`
+    /// using a 32-byte raw key (HKDF-SHA256 + `XChaCha20-Poly1305`).
+    ///
+    /// # Errors
+    /// Returns an error string if `alias` is empty, key/decryption fails, or JSON encoding fails.
+    pub fn open_bytes_with_key(
+        &mut self,
+        alias: &str,
+        bytes: Vec<u8>,
+        raw_key: &[u8],
+    ) -> Result<String, String> {
+        let key = SiltKey::from_raw_slice(raw_key)
+            .map_err(|err| format!("silt_open invalid key for `{alias}`: {err}"))?;
+        self.open_internal(alias, bytes, Some(&key), false)
+    }
+
+    /// Decrypts and registers an encrypted (`SILTENC\0`) or plaintext `.silt` buffer under `alias`
+    /// using an Argon2id passphrase.
+    ///
+    /// # Errors
+    /// Returns an error string if `alias` is empty, decryption fails, or JSON encoding fails.
+    pub fn open_bytes_with_passphrase(
+        &mut self,
+        alias: &str,
+        bytes: Vec<u8>,
+        passphrase: &str,
+    ) -> Result<String, String> {
+        let key = SiltKey::from_passphrase(passphrase)
+            .map_err(|err| format!("silt_open invalid passphrase for `{alias}`: {err}"))?;
+        self.open_internal(alias, bytes, Some(&key), false)
     }
 
     /// Validates `bytes` BEFORE replacing `alias`, preserving any existing snapshot on error.
@@ -211,21 +229,79 @@ impl WasmRegistry {
     /// Returns an error string if `alias` is empty, `bytes` fails validation, or JSON encoding
     /// fails.
     pub fn reload_bytes(&mut self, alias: &str, bytes: Vec<u8>) -> Result<String, String> {
-        validate_alias(alias)?;
-        let next_index = Index::from_bytes(bytes)
-            .map_err(|err| format!("silt_reload failed for `{alias}`: {err}"))?;
-        let doc_count = next_index.doc_count();
-        let term_count = next_index.term_count();
-        let replaced = self.indices.insert(alias.to_owned(), next_index).is_some();
+        self.open_internal(alias, bytes, None, true)
+    }
 
-        let payload = json!({
-            "status": "reloaded",
-            "alias": alias,
-            "replaced": replaced,
-            "doc_count": doc_count,
-            "term_count": term_count,
-            "extension_version": wasm_version(),
-        });
+    /// Decrypts and validates `bytes` using a 32-byte raw key BEFORE replacing `alias`.
+    ///
+    /// # Errors
+    /// Returns an error string if `alias` is empty, key/decryption fails, or JSON encoding fails.
+    pub fn reload_bytes_with_key(
+        &mut self,
+        alias: &str,
+        bytes: Vec<u8>,
+        raw_key: &[u8],
+    ) -> Result<String, String> {
+        let key = SiltKey::from_raw_slice(raw_key)
+            .map_err(|err| format!("silt_reload invalid key for `{alias}`: {err}"))?;
+        self.open_internal(alias, bytes, Some(&key), true)
+    }
+
+    /// Decrypts and validates `bytes` using an Argon2id passphrase BEFORE replacing `alias`.
+    ///
+    /// # Errors
+    /// Returns an error string if `alias` is empty, decryption fails, or JSON encoding fails.
+    pub fn reload_bytes_with_passphrase(
+        &mut self,
+        alias: &str,
+        bytes: Vec<u8>,
+        passphrase: &str,
+    ) -> Result<String, String> {
+        let key = SiltKey::from_passphrase(passphrase)
+            .map_err(|err| format!("silt_reload invalid passphrase for `{alias}`: {err}"))?;
+        self.open_internal(alias, bytes, Some(&key), true)
+    }
+
+    fn open_internal(
+        &mut self,
+        alias: &str,
+        bytes: Vec<u8>,
+        key: Option<&SiltKey>,
+        is_reload: bool,
+    ) -> Result<String, String> {
+        validate_alias(alias)?;
+        let op = if is_reload { "silt_reload" } else { "silt_open" };
+        let index = if let Some(k) = key {
+            Index::from_bytes_with_key(bytes, k)
+        } else {
+            Index::from_bytes(bytes)
+        }
+        .map_err(|err| format!("{op} failed for `{alias}`: {err}"))?;
+        let doc_count = index.doc_count();
+        let term_count = index.term_count();
+        let encrypted = index.is_encrypted();
+        let replaced = self.indices.insert(alias.to_owned(), index).is_some();
+
+        let payload = if is_reload {
+            json!({
+                "status": "reloaded",
+                "alias": alias,
+                "replaced": replaced,
+                "doc_count": doc_count,
+                "term_count": term_count,
+                "encrypted": encrypted,
+                "extension_version": wasm_version(),
+            })
+        } else {
+            json!({
+                "status": "ok",
+                "alias": alias,
+                "doc_count": doc_count,
+                "term_count": term_count,
+                "encrypted": encrypted,
+                "extension_version": wasm_version(),
+            })
+        };
         serde_json::to_string(&payload).map_err(|err| format!("JSON encode error: {err}"))
     }
 

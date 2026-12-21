@@ -42,6 +42,8 @@ function createTestFixtures() {
   const dbPath = path.join(tmpDir, "app.sqlite");
   const indexV1Path = path.join(tmpDir, "catalog_v1.silt");
   const indexV2Path = path.join(tmpDir, "catalog_v2.silt");
+  const indexEncPath = path.join(tmpDir, "catalog_enc.silt");
+  const indexPassPath = path.join(tmpDir, "catalog_pass.silt");
   const schemaPath = path.join(repoRoot, "docker", "examples", "schema.toml");
 
   // Note: allowExtension is intentionally false — pure JS/Wasm bridge with zero native .so/.dylib!
@@ -92,10 +94,39 @@ function createTestFixtures() {
   ]);
   const bytesV2 = fs.readFileSync(indexV2Path);
 
+  execFileSync(siltBin, [
+    "build",
+    "--config",
+    schemaPath,
+    "--source",
+    dbPath,
+    "--out",
+    indexEncPath,
+  ]);
+  const bytesEnc = fs.readFileSync(indexEncPath);
+  const keyHex = fs.readFileSync(`${indexEncPath}.key`, "utf8").trim();
+  const keyBytes = Uint8Array.from(Buffer.from(keyHex, "hex"));
+
+  execFileSync(siltBin, [
+    "build",
+    "--config",
+    schemaPath,
+    "--source",
+    dbPath,
+    "--passphrase",
+    "wasm-passphrase-2026",
+    "--out",
+    indexPassPath,
+  ]);
+  const bytesPass = fs.readFileSync(indexPassPath);
+
   return {
     db,
     bytesV1,
     bytesV2,
+    bytesEnc,
+    keyBytes,
+    bytesPass,
     cleanup() {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -273,6 +304,27 @@ test("silt-wasm E2E: SiltSingleIndex, SiltWasm registry, and SQLite hybrid JOIN 
 
       // 6) Verify buildHitsJoinSql identifier validation.
       assert.throws(() => buildHitsJoinSql("SELECT 1", { cteName: "bad; DROP TABLE items" }));
+
+      // 7) Verify encrypted .silt decryption in Wasm (HKDF-SHA256 32-byte key + Argon2id passphrase)
+      assert.throws(() => silt.openBytes("wasm_enc", fixtures.bytesEnc));
+      const encOpen = silt.openBytesWithKey("wasm_enc", fixtures.bytesEnc, fixtures.keyBytes);
+      assert.equal(encOpen.status, "ok");
+      assert.equal(encOpen.encrypted, true);
+      assert.equal(silt.search("wasm_enc", { q: "まぐかっぷ" }).total_hits, 3);
+
+      const passReload = silt.reloadBytesWithPassphrase(
+        "wasm_enc",
+        fixtures.bytesPass,
+        "wasm-passphrase-2026",
+      );
+      assert.equal(passReload.status, "reloaded");
+      assert.equal(passReload.encrypted, true);
+      assert.equal(silt.close("wasm_enc"), true);
+
+      const singleEnc = SiltSingleIndex.fromBytesWithKey(fixtures.bytesEnc, fixtures.keyBytes);
+      assert.equal(singleEnc.isEncrypted, true);
+      assert.equal(singleEnc.search({ q: "まぐかっぷ" }).total_hits, 3);
+      singleEnc.free();
 
       assert.equal(silt.close("wasm_catalog"), true);
       assert.equal(silt.close("wasm_catalog"), false);

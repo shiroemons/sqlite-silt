@@ -113,6 +113,7 @@ export interface OpenResponse {
   alias: string;
   doc_count: number;
   term_count: number;
+  encrypted?: boolean;
   extension_version: string;
 }
 
@@ -169,8 +170,24 @@ export class SiltWasm {
   constructor(rawRegistry?: unknown);
 
   openBytes(alias: string, bytes: ByteInput): OpenResponse;
+  openBytesWithKey(alias: string, bytes: ByteInput, key: ByteInput): OpenResponse;
+  openBytesWithPassphrase(alias: string, bytes: ByteInput, passphrase: string): OpenResponse;
   openUrl(alias: string, url: string | URL, fetchInit?: RequestInit): Promise<OpenResponse>;
+  openUrlWithKey(
+    alias: string,
+    url: string | URL,
+    key: ByteInput,
+    fetchInit?: RequestInit,
+  ): Promise<OpenResponse>;
+  openUrlWithPassphrase(
+    alias: string,
+    url: string | URL,
+    passphrase: string,
+    fetchInit?: RequestInit,
+  ): Promise<OpenResponse>;
   reloadBytes(alias: string, bytes: ByteInput): ReloadResponse;
+  reloadBytesWithKey(alias: string, bytes: ByteInput, key: ByteInput): ReloadResponse;
+  reloadBytesWithPassphrase(alias: string, bytes: ByteInput, passphrase: string): ReloadResponse;
   reloadUrl(alias: string, url: string | URL, fetchInit?: RequestInit): Promise<ReloadResponse>;
   infoRaw(alias: string): string;
   info(alias: string): InfoResponse;
@@ -189,8 +206,11 @@ export class SiltWasm {
 /** Lightweight single-index client backed by `silt-wasm`. */
 export class SiltSingleIndex {
   static fromBytes(bytes: ByteInput): SiltSingleIndex;
+  static fromBytesWithKey(bytes: ByteInput, key: ByteInput): SiltSingleIndex;
+  static fromBytesWithPassphrase(bytes: ByteInput, passphrase: string): SiltSingleIndex;
   static fromUrl(url: string | URL, fetchInit?: RequestInit): Promise<SiltSingleIndex>;
 
+  readonly isEncrypted: boolean;
   readonly docCount: number;
   readonly termCount: number;
 

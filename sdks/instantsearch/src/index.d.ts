@@ -70,6 +70,8 @@ export interface InstantSearchClient {
 export interface SiltHttpSearchClientOptions {
   /** Base URL of the `silt serve` HTTP server (e.g., `"http://127.0.0.1:7700"`). */
   url: string;
+  /** Optional API key sent via `x-algolia-api-key` when `silt serve --api-key` is enabled. */
+  apiKey?: string;
   /** Optional custom HTTP headers sent with every request. */
   headers?: Record<string, string>;
   /** Optional custom `fetch` implementation. */

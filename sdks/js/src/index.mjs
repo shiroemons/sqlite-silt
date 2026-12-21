@@ -107,6 +107,34 @@ export class SiltClient {
   }
 
   /**
+   * Opens an encrypted (`SILTENC\0`) `.silt` snapshot using a 64-char hex 256-bit key (HKDF-SHA256).
+   * @param {string} alias
+   * @param {string} indexPath
+   * @param {string} keyHex
+   * @returns {import("./index.d.ts").OpenResponse}
+   */
+  openEncrypted(alias, indexPath, keyHex) {
+    const row = this.db
+      .prepare("SELECT silt_open_encrypted(?, ?, ?) AS res")
+      .get(alias, indexPath, keyHex);
+    return JSON.parse(String(readScalar(row, "silt_open_encrypted")));
+  }
+
+  /**
+   * Opens an encrypted (`SILTENC\0`) `.silt` snapshot using an Argon2id passphrase.
+   * @param {string} alias
+   * @param {string} indexPath
+   * @param {string} passphrase
+   * @returns {import("./index.d.ts").OpenResponse}
+   */
+  openWithPassphrase(alias, indexPath, passphrase) {
+    const row = this.db
+      .prepare("SELECT silt_open_passphrase(?, ?, ?) AS res")
+      .get(alias, indexPath, passphrase);
+    return JSON.parse(String(readScalar(row, "silt_open_passphrase")));
+  }
+
+  /**
    * @param {string} alias
    * @param {string} indexPath
    * @returns {import("./index.d.ts").OpenResponse}
@@ -114,6 +142,34 @@ export class SiltClient {
   reload(alias, indexPath) {
     const row = this.db.prepare("SELECT silt_reload(?, ?) AS res").get(alias, indexPath);
     return JSON.parse(String(readScalar(row, "silt_reload")));
+  }
+
+  /**
+   * Atomically reloads an encrypted `.silt` snapshot using a 64-char hex 256-bit key (HKDF-SHA256).
+   * @param {string} alias
+   * @param {string} indexPath
+   * @param {string} keyHex
+   * @returns {import("./index.d.ts").OpenResponse}
+   */
+  reloadEncrypted(alias, indexPath, keyHex) {
+    const row = this.db
+      .prepare("SELECT silt_reload_encrypted(?, ?, ?) AS res")
+      .get(alias, indexPath, keyHex);
+    return JSON.parse(String(readScalar(row, "silt_reload_encrypted")));
+  }
+
+  /**
+   * Atomically reloads an encrypted `.silt` snapshot using an Argon2id passphrase.
+   * @param {string} alias
+   * @param {string} indexPath
+   * @param {string} passphrase
+   * @returns {import("./index.d.ts").OpenResponse}
+   */
+  reloadWithPassphrase(alias, indexPath, passphrase) {
+    const row = this.db
+      .prepare("SELECT silt_reload_passphrase(?, ?, ?) AS res")
+      .get(alias, indexPath, passphrase);
+    return JSON.parse(String(readScalar(row, "silt_reload_passphrase")));
   }
 
   /**

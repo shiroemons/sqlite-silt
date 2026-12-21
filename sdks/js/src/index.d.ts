@@ -94,6 +94,7 @@ export interface OpenResponse {
   alias: string;
   doc_count: number;
   term_count: number;
+  encrypted?: boolean;
   extension_version: string;
 }
 
@@ -145,11 +146,23 @@ export class SiltClient {
 
   constructor(db: SqliteDatabaseLike);
 
-  /** Opens an immutable `.silt` snapshot under `alias` via O(1) `mmap`. */
+  /** Opens an immutable `.silt` snapshot under `alias` via O(1) `mmap` (or `SILT_KEY` / `SILT_PASSPHRASE`). */
   open(alias: string, indexPath: string): OpenResponse;
+
+  /** Opens an encrypted (`SILTENC\0`) `.silt` snapshot using a 64-char hex 256-bit key (HKDF-SHA256). */
+  openEncrypted(alias: string, indexPath: string, keyHex: string): OpenResponse;
+
+  /** Opens an encrypted (`SILTENC\0`) `.silt` snapshot using an Argon2id passphrase. */
+  openWithPassphrase(alias: string, indexPath: string, passphrase: string): OpenResponse;
 
   /** Validates a new `.silt` snapshot and atomically swaps it under `alias` with zero downtime. */
   reload(alias: string, indexPath: string): OpenResponse;
+
+  /** Atomically reloads an encrypted `.silt` snapshot using a 64-char hex 256-bit key (HKDF-SHA256). */
+  reloadEncrypted(alias: string, indexPath: string, keyHex: string): OpenResponse;
+
+  /** Atomically reloads an encrypted `.silt` snapshot using an Argon2id passphrase. */
+  reloadWithPassphrase(alias: string, indexPath: string, passphrase: string): OpenResponse;
 
   /** Returns header metadata and section inventory for an open `alias`. */
   info(alias: string): InfoResponse;

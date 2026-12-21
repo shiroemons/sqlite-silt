@@ -156,6 +156,28 @@ export class SiltWasm {
   }
 
   /**
+   * Decrypts and registers an encrypted (`SILTENC\0`) `.silt` snapshot using a 32-byte key (HKDF-SHA256).
+   * @param {string} alias
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} key
+   * @returns {import("./index.d.ts").OpenResponse}
+   */
+  openBytesWithKey(alias, bytes, key) {
+    return JSON.parse(this._raw.openBytesWithKey(alias, toUint8Array(bytes), toUint8Array(key)));
+  }
+
+  /**
+   * Decrypts and registers an encrypted (`SILTENC\0`) `.silt` snapshot using an Argon2id passphrase.
+   * @param {string} alias
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
+   * @param {string} passphrase
+   * @returns {import("./index.d.ts").OpenResponse}
+   */
+  openBytesWithPassphrase(alias, bytes, passphrase) {
+    return JSON.parse(this._raw.openBytesWithPassphrase(alias, toUint8Array(bytes), passphrase));
+  }
+
+  /**
    * Fetches a `.silt` snapshot from `url` via `fetch()` and registers it under `alias`.
    * @param {string} alias
    * @param {string | URL} url
@@ -172,6 +194,38 @@ export class SiltWasm {
   }
 
   /**
+   * Fetches an encrypted `.silt` snapshot from `url` and opens it with a 32-byte key.
+   * @param {string} alias
+   * @param {string | URL} url
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} key
+   * @param {RequestInit} [fetchInit]
+   * @returns {Promise<import("./index.d.ts").OpenResponse>}
+   */
+  async openUrlWithKey(alias, url, key, fetchInit) {
+    const res = await fetch(url, fetchInit);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch .silt snapshot from ${String(url)}: HTTP ${res.status}`);
+    }
+    return this.openBytesWithKey(alias, await res.arrayBuffer(), key);
+  }
+
+  /**
+   * Fetches an encrypted `.silt` snapshot from `url` and opens it with an Argon2id passphrase.
+   * @param {string} alias
+   * @param {string | URL} url
+   * @param {string} passphrase
+   * @param {RequestInit} [fetchInit]
+   * @returns {Promise<import("./index.d.ts").OpenResponse>}
+   */
+  async openUrlWithPassphrase(alias, url, passphrase, fetchInit) {
+    const res = await fetch(url, fetchInit);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch .silt snapshot from ${String(url)}: HTTP ${res.status}`);
+    }
+    return this.openBytesWithPassphrase(alias, await res.arrayBuffer(), passphrase);
+  }
+
+  /**
    * Validates new `.silt` bytes before atomically replacing `alias`.
    * If validation fails, any previously loaded snapshot under `alias` remains active.
    * @param {string} alias
@@ -180,6 +234,28 @@ export class SiltWasm {
    */
   reloadBytes(alias, bytes) {
     return JSON.parse(this._raw.reloadBytes(alias, toUint8Array(bytes)));
+  }
+
+  /**
+   * Decrypts and validates new `.silt` bytes using a 32-byte key before replacing `alias`.
+   * @param {string} alias
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} key
+   * @returns {import("./index.d.ts").ReloadResponse}
+   */
+  reloadBytesWithKey(alias, bytes, key) {
+    return JSON.parse(this._raw.reloadBytesWithKey(alias, toUint8Array(bytes), toUint8Array(key)));
+  }
+
+  /**
+   * Decrypts and validates new `.silt` bytes using an Argon2id passphrase before replacing `alias`.
+   * @param {string} alias
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
+   * @param {string} passphrase
+   * @returns {import("./index.d.ts").ReloadResponse}
+   */
+  reloadBytesWithPassphrase(alias, bytes, passphrase) {
+    return JSON.parse(this._raw.reloadBytesWithPassphrase(alias, toUint8Array(bytes), passphrase));
   }
 
   /**
@@ -333,6 +409,37 @@ export class SiltSingleIndex {
   static fromBytes(bytes) {
     const bindings = requireBindings();
     return new SiltSingleIndex(bindings.SiltIndex.fromBytes(toUint8Array(bytes)));
+  }
+
+  /**
+   * Decrypts and opens an encrypted (`SILTENC\0`) `.silt` snapshot using a 32-byte key.
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} key
+   * @returns {SiltSingleIndex}
+   */
+  static fromBytesWithKey(bytes, key) {
+    const bindings = requireBindings();
+    return new SiltSingleIndex(
+      bindings.SiltIndex.fromBytesWithKey(toUint8Array(bytes), toUint8Array(key)),
+    );
+  }
+
+  /**
+   * Decrypts and opens an encrypted (`SILTENC\0`) `.silt` snapshot using an Argon2id passphrase.
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
+   * @param {string} passphrase
+   * @returns {SiltSingleIndex}
+   */
+  static fromBytesWithPassphrase(bytes, passphrase) {
+    const bindings = requireBindings();
+    return new SiltSingleIndex(
+      bindings.SiltIndex.fromBytesWithPassphrase(toUint8Array(bytes), passphrase),
+    );
+  }
+
+  /** @returns {boolean} */
+  get isEncrypted() {
+    return Boolean(this._raw.isEncrypted);
   }
 
   /**

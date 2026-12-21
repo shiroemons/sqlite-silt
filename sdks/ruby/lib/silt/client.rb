@@ -20,10 +20,46 @@ module Silt
       parse_json(raw, "silt_open")
     end
 
+    # Opens an encrypted (`SILTENC\0`) `.silt` snapshot using a 64-char hex 256-bit key (HKDF-SHA256).
+    def open_encrypted(alias_name, index_path, key_hex)
+      raw = @db.get_first_value(
+        "SELECT silt_open_encrypted(?, ?, ?)",
+        [alias_name.to_s, index_path.to_s, key_hex.to_s]
+      )
+      parse_json(raw, "silt_open_encrypted")
+    end
+
+    # Opens an encrypted (`SILTENC\0`) `.silt` snapshot using an Argon2id passphrase.
+    def open_with_passphrase(alias_name, index_path, passphrase)
+      raw = @db.get_first_value(
+        "SELECT silt_open_passphrase(?, ?, ?)",
+        [alias_name.to_s, index_path.to_s, passphrase.to_s]
+      )
+      parse_json(raw, "silt_open_passphrase")
+    end
+
     # Validates a new `.silt` snapshot and atomically swaps it under `alias_name` with zero downtime.
     def reload(alias_name, index_path)
       raw = @db.get_first_value("SELECT silt_reload(?, ?)", [alias_name.to_s, index_path.to_s])
       parse_json(raw, "silt_reload")
+    end
+
+    # Atomically reloads an encrypted `.silt` snapshot using a 64-char hex 256-bit key.
+    def reload_encrypted(alias_name, index_path, key_hex)
+      raw = @db.get_first_value(
+        "SELECT silt_reload_encrypted(?, ?, ?)",
+        [alias_name.to_s, index_path.to_s, key_hex.to_s]
+      )
+      parse_json(raw, "silt_reload_encrypted")
+    end
+
+    # Atomically reloads an encrypted `.silt` snapshot using an Argon2id passphrase.
+    def reload_with_passphrase(alias_name, index_path, passphrase)
+      raw = @db.get_first_value(
+        "SELECT silt_reload_passphrase(?, ?, ?)",
+        [alias_name.to_s, index_path.to_s, passphrase.to_s]
+      )
+      parse_json(raw, "silt_reload_passphrase")
     end
 
     # Returns header metadata and section inventory for `alias_name`.

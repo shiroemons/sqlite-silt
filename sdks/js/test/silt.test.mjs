@@ -124,6 +124,41 @@ test("node:sqlite E2E: loadSilt, open, search, live-stock JOIN, reload, close", 
     const hitsV2 = silt.hits("node_catalog", { q: "まぐかっぷ", limit: 10 });
     assert.equal(hitsV2.length, 3);
 
+    // Default encrypted .silt (XChaCha20-Poly1305 + HKDF-SHA256) via openEncrypted + reloadWithPassphrase
+    const indexEnc = path.join(tmpDir, "catalog_enc.silt");
+    execFileSync(siltBin, [
+      "build",
+      "--config",
+      schemaPath,
+      "--source",
+      dbPath,
+      "--out",
+      indexEnc,
+    ]);
+    const keyHex = fs.readFileSync(`${indexEnc}.key`, "utf8").trim();
+    const encOpen = silt.openEncrypted("node_enc", indexEnc, keyHex);
+    assert.equal(encOpen.status, "ok");
+    assert.equal(encOpen.encrypted, true);
+    assert.equal(encOpen.doc_count, 4);
+    assert.equal(silt.search("node_enc", { q: "まぐかっぷ" }).total_hits, 3);
+
+    const indexPass = path.join(tmpDir, "catalog_pass.silt");
+    execFileSync(siltBin, [
+      "build",
+      "--config",
+      schemaPath,
+      "--source",
+      dbPath,
+      "--passphrase",
+      "node-sdk-passphrase-2026",
+      "--out",
+      indexPass,
+    ]);
+    const passReload = silt.reloadWithPassphrase("node_enc", indexPass, "node-sdk-passphrase-2026");
+    assert.equal(passReload.status, "reloaded");
+    assert.equal(passReload.encrypted, true);
+    assert.equal(silt.close("node_enc"), true);
+
     assert.equal(silt.close("node_catalog"), true);
     assert.equal(silt.close("node_catalog"), false);
     db.close();
