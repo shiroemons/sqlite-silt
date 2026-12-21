@@ -114,7 +114,7 @@ Rather than writing raw `.load` and JSON SQL strings by hand, use the thin adapt
 
 #### Node.js / TypeScript ([`sdks/node`](sdks/node/README.md))
 
-Zero runtime dependencies — works with Node.js 22.5+/24+ built-in `node:sqlite` or `better-sqlite3`:
+Zero runtime dependencies — works with Node.js 22, 24, and 26 built-in `node:sqlite` or `better-sqlite3`:
 
 ```ts
 import { DatabaseSync } from "node:sqlite";

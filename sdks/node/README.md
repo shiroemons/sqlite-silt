@@ -1,7 +1,7 @@
 # Silt Node.js / TypeScript SDK (`@shiroemons/silt`)
 
 Zero-dependency thin SQLite adapter for [Silt](../../README.md). Works with both:
-- **Node.js 22.5+ / 24+ built-in `node:sqlite`** (`DatabaseSync` with `{ allowExtension: true }`)
+- **Node.js 22, 24, and 26 built-in `node:sqlite`** (`DatabaseSync` with `{ allowExtension: true }`)
 - **`better-sqlite3`**
 
 ## Usage (`node:sqlite`)
