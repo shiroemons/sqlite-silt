@@ -13,7 +13,7 @@ gem install silt-search
 Or in your `Gemfile`:
 
 ```ruby
-gem "silt-search", "~> 0.3"
+gem "silt-search", "~> 0.4"
 ```
 
 ## Quick Start (No SQL Required)
