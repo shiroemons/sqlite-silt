@@ -443,6 +443,20 @@ impl Index {
         self.header.term_count
     }
 
+    /// Returns user-defined numeric Fast Field names sorted alphabetically (excluding internal
+    /// `__external_id` and `__dl_*` columns).
+    #[must_use]
+    pub fn fast_field_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .fast_columns
+            .keys()
+            .filter(|name| !name.starts_with("__"))
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
     /// Looks up a normalized UTF-8 term in the FST vocabulary and loads its [`TermTableEntry`].
     ///
     /// # Errors

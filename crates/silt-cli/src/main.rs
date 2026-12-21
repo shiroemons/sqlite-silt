@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+
+mod serve;
 use serde_json::json;
 use silt_builder::{
     BuildDocument, BuildSchema, SchemaConfig, SchemaTemplate, build_from_jsonl, build_from_sqlite,
@@ -90,6 +92,20 @@ enum Command {
         #[arg(long)]
         store: bool,
     },
+    /// Start a lightweight HTTP search server & embedded playground UI (Meilisearch/Algolia-style).
+    Serve {
+        /// Path to `.silt` snapshot to serve.
+        index: PathBuf,
+        /// Index alias exposed under `/indexes/<alias>/search`.
+        #[arg(long, default_value = "default")]
+        alias: String,
+        /// Bind host address.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Bind TCP port.
+        #[arg(long, default_value_t = 7700)]
+        port: u16,
+    },
     /// Run latency, build-time, file-size, and RSS benchmarks.
     Bench {
         /// Synthetic dataset preset (e.g., `10k`, `1m`, `5m`).
@@ -139,6 +155,12 @@ fn main() -> Result<()> {
             out: dest,
             store,
         } => cmd_sample(&preset, sqlite.as_deref(), &dest, store, &mut out)?,
+        Command::Serve {
+            index,
+            alias,
+            host,
+            port,
+        } => serve::run_server(&index, &alias, &host, port, &mut out)?,
         Command::Bench {
             preset,
             index,

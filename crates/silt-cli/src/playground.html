@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Silt Search Playground</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #64748b;
+        --accent: #2563eb;
+        --accent-soft: #eff6ff;
+        --hl: #fef08a;
+        --hl-text: #713f12;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f172a;
+          --surface: #1e293b;
+          --border: #334155;
+          --text: #f1f5f9;
+          --muted: #94a3b8;
+          --accent: #60a5fa;
+          --accent-soft: #1e3a5f;
+          --hl: #854d0e;
+          --hl-text: #fef9c3;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+      }
+      .wrap { max-width: 1040px; margin: 0 auto; padding: 24px 16px 48px; }
+      header {
+        display: flex; flex-wrap: wrap; justify-content: space-between;
+        align-items: center; gap: 12px; margin-bottom: 18px;
+      }
+      h1 { margin: 0; font-size: 1.4rem; }
+      .meta-pill {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.8rem; padding: 4px 10px; border-radius: 999px;
+        background: var(--accent-soft); color: var(--accent); font-weight: 600;
+      }
+      .panel {
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 12px; padding: 14px 16px; margin-bottom: 16px;
+      }
+      .search-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+      input[type="search"], select {
+        font: inherit; color: var(--text); background: var(--bg);
+        border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px;
+      }
+      input[type="search"] { flex: 1; min-width: 220px; font-size: 1rem; }
+      .controls {
+        display: flex; flex-wrap: wrap; gap: 14px; align-items: center;
+        margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);
+        font-size: 0.86rem;
+      }
+      .controls label { display: inline-flex; align-items: center; gap: 6px; }
+      .layout { display: grid; grid-template-columns: 240px 1fr; gap: 16px; }
+      @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } }
+      .facet-group { margin-bottom: 16px; }
+      .facet-title {
+        margin: 0 0 6px; font-size: 0.8rem; text-transform: uppercase;
+        letter-spacing: 0.04em; color: var(--muted);
+      }
+      .facet-btn {
+        display: flex; justify-content: space-between; width: 100%;
+        text-align: left; font: inherit; font-size: 0.84rem;
+        padding: 5px 10px; margin-bottom: 5px; border-radius: 7px;
+        border: 1px solid var(--border); background: var(--bg); color: var(--text);
+        cursor: pointer;
+      }
+      .facet-btn.active {
+        background: var(--accent-soft); color: var(--accent);
+        border-color: var(--accent); font-weight: 600;
+      }
+      .stats {
+        display: flex; justify-content: space-between; align-items: center;
+        margin-bottom: 10px; font-size: 0.86rem; color: var(--muted);
+      }
+      .card {
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 10px; padding: 12px 15px; margin-bottom: 10px;
+      }
+      .card-head {
+        display: flex; justify-content: space-between; gap: 10px;
+        align-items: baseline; margin-bottom: 6px;
+      }
+      .card-title { margin: 0; font-size: 1rem; }
+      .card-score {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.78rem; color: var(--muted);
+      }
+      .field-row { font-size: 0.88rem; margin: 3px 0; }
+      .field-key { color: var(--muted); font-weight: 600; margin-right: 6px; }
+      mark {
+        background: var(--hl); color: var(--hl-text);
+        padding: 0 3px; border-radius: 3px; font-weight: 600;
+      }
+      .explain {
+        margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+        background: var(--bg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.76rem; overflow-x: auto; white-space: pre;
+      }
+      .empty { text-align: center; padding: 32px; color: var(--muted); }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <div>
+          <h1>Silt Search Playground</h1>
+        </div>
+        <div id="index-meta" class="meta-pill">Loading index...</div>
+      </header>
+
+      <section class="panel">
+        <div class="search-bar">
+          <select id="alias-select" aria-label="Index alias"></select>
+          <input id="q" type="search" placeholder="Search... (typo tolerant, Japanese &amp; English)" autocomplete="off" />
+          <select id="sort-select" aria-label="Sort order">
+            <option value="">Sort: Relevance</option>
+          </select>
+        </div>
+        <div class="controls">
+          <label><input id="hl-toggle" type="checkbox" checked /> Highlight matches</label>
+          <label><input id="explain-toggle" type="checkbox" /> Score explain</label>
+        </div>
+      </section>
+
+      <div class="layout">
+        <aside id="facets-panel" class="panel"></aside>
+        <main>
+          <div class="stats">
+            <span id="stats-text">Ready</span>
+            <span id="latency-pill" class="meta-pill"></span>
+          </div>
+          <div id="results"></div>
+        </main>
+      </div>
+    </div>
+
+    <script>
+      const state = {
+        indexes: [],
+        activeAlias: "",
+        activeMeta: null,
+        selectedFilters: {},
+      };
+
+      const el = {
+        meta: document.getElementById("index-meta"),
+        alias: document.getElementById("alias-select"),
+        q: document.getElementById("q"),
+        sort: document.getElementById("sort-select"),
+        hl: document.getElementById("hl-toggle"),
+        explain: document.getElementById("explain-toggle"),
+        facets: document.getElementById("facets-panel"),
+        stats: document.getElementById("stats-text"),
+        latency: document.getElementById("latency-pill"),
+        results: document.getElementById("results"),
+      };
+
+      function esc(str) {
+        return String(str)
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;");
+      }
+
+      function renderHighlightSafe(str) {
+        return esc(str)
+          .replaceAll("&lt;mark&gt;", "<mark>")
+          .replaceAll("&lt;/mark&gt;", "</mark>");
+      }
+
+      function populateControlsForAlias(entry) {
+        state.activeAlias = entry.alias;
+        state.activeMeta = entry;
+        state.selectedFilters = {};
+
+        el.meta.textContent = `${entry.alias} | ${entry.doc_count.toLocaleString()} docs | ${entry.term_count.toLocaleString()} terms`;
+
+        const sortOpts = ['<option value="">Sort: Relevance</option>'];
+        for (const f of entry.fast_fields || []) {
+          sortOpts.push(`<option value="${esc(f)}:asc">${esc(f)} ↑ (asc)</option>`);
+          sortOpts.push(`<option value="${esc(f)}:desc">${esc(f)} ↓ (desc)</option>`);
+        }
+        el.sort.innerHTML = sortOpts.join("");
+      }
+
+      function renderFacets(facets) {
+        const facetFields = (state.activeMeta?.info?.facet_fields || []).map((f) => f.name);
+        if (facetFields.length === 0) {
+          el.facets.innerHTML = '<div class="empty">No facet fields</div>';
+          return;
+        }
+        el.facets.innerHTML = "";
+        for (const field of facetFields) {
+          const buckets = facets[field] || [];
+          const group = document.createElement("div");
+          group.className = "facet-group";
+          group.innerHTML = `<div class="facet-title">${esc(field)}</div>`;
+          const isStringFacet = Boolean(state.activeMeta?.info?.facet_dictionaries?.[field]);
+          const selected = state.selectedFilters[field];
+
+          if (buckets.length === 0) {
+            const none = document.createElement("div");
+            none.className = "field-key";
+            none.textContent = "(no matches)";
+            group.appendChild(none);
+          }
+          for (const b of buckets) {
+            const key = isStringFacet && b.label != null ? b.label : b.value;
+            const btn = document.createElement("button");
+            btn.type = "button";
+            const active = selected === key;
+            btn.className = `facet-btn${active ? " active" : ""}`;
+            btn.innerHTML = `<span>${esc(b.label ?? b.value)}</span><span>${b.count.toLocaleString()}</span>`;
+            btn.addEventListener("click", () => {
+              if (active) delete state.selectedFilters[field];
+              else state.selectedFilters[field] = key;
+              runSearch();
+            });
+            group.appendChild(btn);
+          }
+          el.facets.appendChild(group);
+        }
+      }
+
+      async function runSearch() {
+        if (!state.activeAlias) return;
+        const facetNames = (state.activeMeta?.info?.facet_fields || []).map((f) => f.name);
+        const filter = {};
+        for (const [k, v] of Object.entries(state.selectedFilters)) {
+          filter[k] = [v];
+        }
+        const body = {
+          q: el.q.value.trim(),
+          filter,
+          facets: facetNames,
+          facet_limit: 10,
+          limit: 20,
+          attributes_to_retrieve: ["*"],
+          highlight: el.hl.checked,
+          highlight_pre_tag: "<mark>",
+          highlight_post_tag: "</mark>",
+          explain: el.explain.checked,
+        };
+        if (el.sort.value) body.sort = [el.sort.value];
+
+        const resp = await fetch(`/indexes/${encodeURIComponent(state.activeAlias)}/search`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          el.results.innerHTML = `<div class="panel empty">${esc(data.error || "Search error")}</div>`;
+          return;
+        }
+
+        renderFacets(data.facets || {});
+        el.stats.textContent = `Showing ${(data.hits || []).length} of ${(data.total_hits || 0).toLocaleString()} hits`;
+        el.latency.textContent = `${Number(data.processing_time_ms || 0).toFixed(2)} ms`;
+
+        if (!data.hits || data.hits.length === 0) {
+          el.results.innerHTML = '<div class="panel empty">No matching documents</div>';
+          return;
+        }
+
+        el.results.innerHTML = data.hits
+          .map((hit, idx) => {
+            const fields = hit.fields || {};
+            const hl = hit.highlights || {};
+            const titleRaw = hl.title ?? fields.title ?? `doc #${hit.external_id}`;
+            const rows = Object.entries(fields)
+              .filter(([k]) => k !== "title")
+              .map(([k, v]) => {
+                const rendered = hl[k] != null ? renderHighlightSafe(hl[k]) : esc(v);
+                return `<div class="field-row"><span class="field-key">${esc(k)}:</span>${rendered}</div>`;
+              })
+              .join("");
+            const explainHtml = hit.explain
+              ? `<div class="explain">${esc(JSON.stringify(hit.explain, null, 2))}</div>`
+              : "";
+            return `
+              <article class="card">
+                <div class="card-head">
+                  <h3 class="card-title">#${idx + 1} ${renderHighlightSafe(titleRaw)}</h3>
+                  <span class="card-score">id=${hit.external_id} · score=${Number(hit.score).toFixed(4)}</span>
+                </div>
+                ${rows}
+                ${explainHtml}
+              </article>`;
+          })
+          .join("");
+      }
+
+      async function boot() {
+        const resp = await fetch("/indexes");
+        const data = await resp.json();
+        state.indexes = data.indexes || [];
+        el.alias.innerHTML = state.indexes
+          .map((it) => `<option value="${esc(it.alias)}">${esc(it.alias)}</option>`)
+          .join("");
+        if (state.indexes.length > 0) {
+          populateControlsForAlias(state.indexes[0]);
+          await runSearch();
+        }
+      }
+
+      el.alias.addEventListener("change", () => {
+        const entry = state.indexes.find((it) => it.alias === el.alias.value);
+        if (entry) {
+          populateControlsForAlias(entry);
+          runSearch();
+        }
+      });
+      el.q.addEventListener("input", runSearch);
+      el.sort.addEventListener("change", runSearch);
+      el.hl.addEventListener("change", runSearch);
+      el.explain.addEventListener("change", runSearch);
+
+      boot();
+    </script>
+  </body>
+</html>
