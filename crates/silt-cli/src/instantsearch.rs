@@ -20,7 +20,7 @@ use crate::serve::{HttpResponse, ServeRegistry, percent_decode};
 
 const DEFAULT_HITS_PER_PAGE: usize = 20;
 const DEFAULT_MAX_VALUES_PER_FACET: usize = 20;
-const MAX_ALGOLIA_BATCH_REQUESTS: usize = 16;
+const MAX_ALGOLIA_BATCH_REQUESTS: usize = 32;
 
 /// Handles `POST /1/indexes/*/queries` (Algolia `InstantSearch` multi-search batch).
 #[must_use]
@@ -222,6 +222,13 @@ fn execute_single_algolia_request(
         build_silt_query(&params, &info, replica_sort).map_err(|msg| (400, "Bad Request", msg))?;
     silt_query.offset = page.saturating_mul(hits_per_page);
     silt_query.limit = hits_per_page;
+    silt_query.facet_limit = silt_query.facet_limit.min(policy.max_facet_limit);
+    if hits_per_page == 0 {
+        silt_query.attributes_to_retrieve = None;
+        silt_query.highlight = false;
+        silt_query.highlight_pre_tag = None;
+        silt_query.highlight_post_tag = None;
+    }
     if !policy.allow_custom_highlight_tags {
         silt_query.highlight_pre_tag = None;
         silt_query.highlight_post_tag = None;
@@ -317,7 +324,10 @@ fn parse_urlencoded_algolia_params(qs: &str) -> Map<String, Value> {
         if key.is_empty() {
             continue;
         }
-        let parsed = if val.starts_with('[') || val.starts_with('{') {
+        let parsed = if val.starts_with('[')
+            || val.starts_with('{')
+            || (val.len() >= 2 && val.starts_with('"') && val.ends_with('"'))
+        {
             serde_json::from_str::<Value>(&val).unwrap_or(Value::String(val))
         } else if val == "true" {
             Value::Bool(true)
@@ -370,14 +380,20 @@ fn build_silt_query(
     }
 
     if !info.stored_fields.is_empty() {
-        query.attributes_to_retrieve =
-            match parse_string_list_param(params.get("attributesToRetrieve")) {
-                Some(list) if !list.is_empty() => Some(list),
-                _ => Some(vec!["*".to_owned()]),
-            };
-        query.highlight = !query.q.trim().is_empty();
-        query.highlight_pre_tag = get_str_param(params, "highlightPreTag");
-        query.highlight_post_tag = get_str_param(params, "highlightPostTag");
+        let explicit_empty_attrs = matches!(
+            params.get("attributesToRetrieve"),
+            Some(Value::Array(arr)) if arr.is_empty()
+        );
+        if !explicit_empty_attrs {
+            query.attributes_to_retrieve =
+                match parse_string_list_param(params.get("attributesToRetrieve")) {
+                    Some(list) if !list.is_empty() => Some(list),
+                    _ => Some(vec!["*".to_owned()]),
+                };
+            query.highlight = !query.q.trim().is_empty();
+            query.highlight_pre_tag = get_str_param(params, "highlightPreTag");
+            query.highlight_post_tag = get_str_param(params, "highlightPostTag");
+        }
     }
 
     query.validate().map_err(|e| e.to_string())?;
@@ -440,7 +456,7 @@ fn apply_facet_filters(
             continue;
         };
         let field = field.trim();
-        let val = unquote_filter_value(raw_val.trim());
+        let val = unescape_algolia_facet_value(&unquote_filter_value(raw_val.trim()));
         if field.is_empty() || val.is_empty() {
             continue;
         }
@@ -585,6 +601,12 @@ fn unquote_filter_value(s: &str) -> String {
         return s.get(1..s.len().saturating_sub(1)).unwrap_or(s).to_owned();
     }
     s.to_owned()
+}
+
+/// Unescapes `algoliasearch-helper`'s leading hyphen escape (`\-foo` -> `-foo`).
+fn unescape_algolia_facet_value(s: &str) -> String {
+    s.strip_prefix("\\-")
+        .map_or_else(|| s.to_owned(), |rest| format!("-{rest}"))
 }
 
 #[expect(
@@ -751,7 +773,7 @@ fn get_usize_param(params: &Map<String, Value>, key: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::highlight_facet_label;
+    use super::{highlight_facet_label, unescape_algolia_facet_value};
 
     #[test]
     fn highlights_facet_labels_with_kana_and_width_folding() {
@@ -767,5 +789,11 @@ mod tests {
             highlight_facet_label("福岡市城南区", "福岡市", "<em>", "</em>"),
             "<em>福岡市</em>城南区"
         );
+    }
+
+    #[test]
+    fn unescapes_algolia_leading_hyphen_facet_values() {
+        assert_eq!(unescape_algolia_facet_value("\\-Special"), "-Special");
+        assert_eq!(unescape_algolia_facet_value("Normal"), "Normal");
     }
 }

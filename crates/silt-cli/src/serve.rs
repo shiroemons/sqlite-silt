@@ -1175,6 +1175,132 @@ mod tests {
     }
 
     #[test]
+    fn dispatches_hierarchical_menu_multi_query_batch_and_clamps_max_values_per_facet() -> Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!("silt_cli_hier_is_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let csv_path = dir.join("places.csv");
+        let silt_path = dir.join("places.silt");
+
+        std::fs::write(
+            &csv_path,
+            concat!(
+                "id,name,region,prefecture,category\n",
+                "1,東京駅,関東,東京都,施設\n",
+                "2,高尾山,関東,東京都,山\n",
+                "3,横浜市,関東,神奈川県,都市\n",
+                "4,清水寺,近畿,京都府,施設\n",
+                "5,特売品,-Special,東京都,施設\n",
+            ),
+        )?;
+
+        let schema_cfg = silt_builder::SchemaConfig::from_toml_str(
+            r#"
+[source]
+id_column = "id"
+[tokenizer]
+preset = "ja_en_default"
+[[fields.text]]
+name = "name"
+weight = 3.0
+store = true
+[[fields.hierarchical]]
+name = "area"
+columns = ["region", "prefecture", "category"]
+separator = " > "
+"#,
+        )?;
+        let _ = silt_builder::build_from_csv(&schema_cfg, &csv_path, &silt_path)?;
+        let reg = ServeRegistry::open_initial("places", &silt_path, None)?;
+        let cfg = ServeConfig::default();
+
+        // Simulate algoliasearch-helper batch when drilled down to "関東 > 東京都"
+        // with showParentLevel: true and maxValuesPerFacet: 1000 (> default max_facet_limit 100)
+        let batch_body = serde_json::to_vec(&json!({
+            "requests": [
+                {
+                    "indexName": "places",
+                    "params": "facets=%5B%22area.lvl0%22%2C%22area.lvl1%22%2C%22area.lvl2%22%5D&facetFilters=%5B%5B%22area.lvl1%3A%E9%96%A2%E6%9D%B1%20%3E%20%E6%9D%B1%E4%BA%AC%E9%83%BD%22%5D%5D&hitsPerPage=10&maxValuesPerFacet=1000&query="
+                },
+                {
+                    "indexName": "places",
+                    "params": "analytics=false&attributesToRetrieve=%5B%5D&facets=%5B%22area.lvl0%22%2C%22area.lvl1%22%5D&facetFilters=%5B%5B%22area.lvl0%3A%E9%96%A2%E6%9D%B1%22%5D%5D&hitsPerPage=0&maxValuesPerFacet=1000&query="
+                },
+                {
+                    "indexName": "places",
+                    "params": "analytics=false&attributesToRetrieve=%5B%5D&facets=%5B%22area.lvl0%22%5D&hitsPerPage=0&maxValuesPerFacet=1000&query="
+                },
+                {
+                    "indexName": "places",
+                    "params": {
+                        "query": "",
+                        "facets": ["area.lvl0"],
+                        "facetFilters": [["area.lvl0:\\-Special"]],
+                        "hitsPerPage": 5
+                    }
+                }
+            ]
+        }))?;
+
+        let resp = dispatch_request(
+            &test_req("POST", "/1/indexes/*/queries", "", batch_body),
+            &reg,
+            &cfg,
+        );
+        assert_eq!(resp.status, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&resp.body)?;
+        let results = parsed
+            .get("results")
+            .and_then(serde_json::Value::as_array)
+            .context("missing results array")?;
+        assert_eq!(results.len(), 4);
+
+        let main = results.first().context("missing main result")?;
+        assert_eq!(
+            main.get("nbHits").and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            main.pointer("/facets/area.lvl2/関東 > 東京都 > 施設")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        let lvl1_sib = results.get(1).context("missing lvl1 sibling")?;
+        assert_eq!(
+            lvl1_sib
+                .get("hits")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(
+            lvl1_sib
+                .pointer("/facets/area.lvl1/関東 > 神奈川県")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        let root_sib = results.get(2).context("missing root sibling")?;
+        assert_eq!(
+            root_sib
+                .pointer("/facets/area.lvl0/近畿")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        let special = results.get(3).context("missing escaped hyphen query")?;
+        assert_eq!(
+            special.get("nbHits").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn enforces_api_keys_reload_confinement_and_anti_scraping_policy() -> Result<()> {
         let base = std::env::temp_dir().join(format!("silt_serve_sec_{}", std::process::id()));
         let allowed_dir = base.join("allowed");

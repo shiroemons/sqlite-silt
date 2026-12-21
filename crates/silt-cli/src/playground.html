@@ -184,6 +184,15 @@
         flex-shrink: 0;
       }
       .facet-btn.active .facet-count { color: var(--accent); }
+      .hier-children {
+        margin: 2px 0 6px 12px;
+        padding-left: 8px;
+        border-left: 2px solid var(--border);
+      }
+      .hier-btn-ancestor {
+        border-color: var(--accent);
+        font-weight: 600;
+      }
       .stats {
         display: flex; justify-content: space-between; align-items: center;
         margin-bottom: 10px; font-size: 0.86rem; color: var(--muted);
@@ -271,6 +280,7 @@
         activeAlias: "",
         activeMeta: null,
         selectedFilters: {},
+        selectedHierarchical: {},
         rangeBounds: {},
         rangeFilters: {},
         requestSeq: 0,
@@ -561,6 +571,7 @@
         state.activeAlias = entry.alias;
         state.activeMeta = entry;
         state.selectedFilters = {};
+        state.selectedHierarchical = {};
         state.rangeBounds = entry.fast_field_ranges || {};
         state.rangeFilters = {};
 
@@ -576,11 +587,41 @@
         renderRangePanels();
       }
 
+      function getHierarchicalDefs() {
+        const info = state.activeMeta?.info;
+        if (Array.isArray(info?.hierarchical_facets) && info.hierarchical_facets.length > 0) {
+          return info.hierarchical_facets;
+        }
+        const fields = (info?.facet_fields || []).map((f) => f.name);
+        const groups = new Map();
+        for (const name of fields) {
+          const m = /^(.+)\.lvl(\d+)$/.exec(name);
+          if (!m) continue;
+          const prefix = m[1];
+          const lvl = Number.parseInt(m[2], 10);
+          if (!groups.has(prefix)) groups.set(prefix, new Map());
+          groups.get(prefix).set(lvl, name);
+        }
+        const defs = [];
+        for (const [name, levelMap] of groups.entries()) {
+          const attributes = [];
+          for (let i = 0; i < 16; i += 1) {
+            if (!levelMap.has(i)) break;
+            attributes.push(levelMap.get(i));
+          }
+          if (attributes.length >= 2) {
+            defs.push({ name, attributes, separator: " > " });
+          }
+        }
+        return defs;
+      }
+
       function renderActiveFilters() {
         const facetEntries = Object.entries(state.selectedFilters);
+        const hierEntries = Object.entries(state.selectedHierarchical);
         const rangeEntries = Object.entries(state.rangeFilters);
         el.activeFilters.innerHTML = "";
-        if (facetEntries.length === 0 && rangeEntries.length === 0) return;
+        if (facetEntries.length === 0 && hierEntries.length === 0 && rangeEntries.length === 0) return;
 
         for (const [field, range] of rangeEntries) {
           const chip = document.createElement("button");
@@ -590,6 +631,18 @@
           chip.addEventListener("click", () => {
             delete state.rangeFilters[field];
             renderRangePanels();
+            runSearch();
+          });
+          el.activeFilters.appendChild(chip);
+        }
+
+        for (const [name, sel] of hierEntries) {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "filter-chip";
+          chip.innerHTML = `<span>${esc(formatFieldLabel(name))}: ${esc(sel.path)}</span><span>×</span>`;
+          chip.addEventListener("click", () => {
+            delete state.selectedHierarchical[name];
             runSearch();
           });
           el.activeFilters.appendChild(chip);
@@ -614,6 +667,7 @@
         clear.textContent = "Clear all";
         clear.addEventListener("click", () => {
           state.selectedFilters = {};
+          state.selectedHierarchical = {};
           state.rangeFilters = {};
           renderRangePanels();
           runSearch();
@@ -621,14 +675,91 @@
         el.activeFilters.appendChild(clear);
       }
 
-      function renderFacets(facets) {
-        const facetFields = (state.activeMeta?.info?.facet_fields || []).map((f) => f.name);
-        if (facetFields.length === 0) {
+      function renderHierarchicalLevel(container, def, levelBuckets, level, parentPrefix) {
+        const sep = def.separator || " > ";
+        const rawBuckets = levelBuckets[level] || [];
+        const buckets = parentPrefix
+          ? rawBuckets.filter((b) => String(b.label ?? "").startsWith(parentPrefix + sep))
+          : rawBuckets;
+
+        const sel = state.selectedHierarchical[def.name] || null;
+        const selectedParts = sel ? sel.path.split(sep) : [];
+
+        for (const b of buckets) {
+          const fullPath = b.label != null ? String(b.label) : String(b.value);
+          const segments = fullPath.split(sep);
+          const leafLabel = segments[segments.length - 1] || fullPath;
+          const isExactSelected = Boolean(sel && sel.path === fullPath);
+          const isAncestor = Boolean(
+            sel &&
+              !isExactSelected &&
+              selectedParts.length > level &&
+              selectedParts.slice(0, level + 1).join(sep) === fullPath,
+          );
+
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `facet-btn${isExactSelected ? " active" : isAncestor ? " hier-btn-ancestor" : ""}`;
+          btn.innerHTML = `<span class="facet-label"><span class="facet-label-text">${esc(leafLabel)}</span></span><span class="facet-count">${b.count.toLocaleString()}</span>`;
+          btn.addEventListener("click", () => {
+            if (isExactSelected) {
+              if (level === 0) {
+                delete state.selectedHierarchical[def.name];
+              } else {
+                const parentPath = segments.slice(0, level).join(sep);
+                state.selectedHierarchical[def.name] = { level: level - 1, path: parentPath };
+              }
+            } else {
+              state.selectedHierarchical[def.name] = { level, path: fullPath };
+            }
+            runSearch();
+          });
+          container.appendChild(btn);
+
+          if ((isExactSelected || isAncestor) && level + 1 < def.attributes.length) {
+            const childWrap = document.createElement("div");
+            childWrap.className = "hier-children";
+            renderHierarchicalLevel(childWrap, def, levelBuckets, level + 1, fullPath);
+            if (childWrap.childElementCount > 0) {
+              container.appendChild(childWrap);
+            }
+          }
+        }
+      }
+
+      function renderFacets(facets, hierFacetsByGroup) {
+        const hierDefs = getHierarchicalDefs();
+        const hierAttrSet = new Set();
+        for (const def of hierDefs) {
+          for (const attr of def.attributes) hierAttrSet.add(attr);
+        }
+
+        const flatFacetFields = (state.activeMeta?.info?.facet_fields || [])
+          .map((f) => f.name)
+          .filter((name) => !hierAttrSet.has(name));
+
+        if (hierDefs.length === 0 && flatFacetFields.length === 0) {
           el.facets.innerHTML = '<div class="empty">No facet fields</div>';
           return;
         }
         el.facets.innerHTML = "";
-        for (const field of facetFields) {
+
+        for (const def of hierDefs) {
+          const group = document.createElement("div");
+          group.className = "facet-group";
+          group.innerHTML = `<div class="facet-title">${esc(formatFieldLabel(def.name))}</div>`;
+          const levelBuckets = hierFacetsByGroup[def.name] || def.attributes.map((a) => facets[a] || []);
+          renderHierarchicalLevel(group, def, levelBuckets, 0, null);
+          if (group.childElementCount === 1) {
+            const none = document.createElement("div");
+            none.className = "field-key";
+            none.textContent = "(no matches)";
+            group.appendChild(none);
+          }
+          el.facets.appendChild(group);
+        }
+
+        for (const field of flatFacetFields) {
           const buckets = facets[field] || [];
           const group = document.createElement("div");
           group.className = "facet-group";
@@ -662,10 +793,7 @@
         }
       }
 
-      async function runSearch() {
-        if (!state.activeAlias) return;
-        const seq = ++state.requestSeq;
-        const facetNames = (state.activeMeta?.info?.facet_fields || []).map((f) => f.name);
+      function buildBaseFilter(excludeHierName) {
         const filter = {};
         for (const [k, v] of Object.entries(state.selectedFilters)) {
           filter[k] = [v];
@@ -673,11 +801,28 @@
         for (const [k, r] of Object.entries(state.rangeFilters)) {
           filter[k] = { gte: r.min, lte: r.max };
         }
+        for (const def of getHierarchicalDefs()) {
+          if (def.name === excludeHierName) continue;
+          const sel = state.selectedHierarchical[def.name];
+          if (sel && def.attributes[sel.level]) {
+            filter[def.attributes[sel.level]] = [sel.path];
+          }
+        }
+        return filter;
+      }
+
+      async function runSearch() {
+        if (!state.activeAlias) return;
+        const seq = ++state.requestSeq;
+        const facetNames = (state.activeMeta?.info?.facet_fields || []).map((f) => f.name);
+        const hierDefs = getHierarchicalDefs();
+        const filter = buildBaseFilter(null);
+        const searchUrl = `/indexes/${encodeURIComponent(state.activeAlias)}/search`;
         const body = {
           q: el.q.value.trim(),
           filter,
           facets: facetNames,
-          facet_limit: 10,
+          facet_limit: 20,
           limit: 20,
           attributes_to_retrieve: ["*"],
           highlight: el.hl.checked,
@@ -687,11 +832,45 @@
         };
         if (el.sort.value) body.sort = [el.sort.value];
 
-        const resp = await fetch(`/indexes/${encodeURIComponent(state.activeAlias)}/search`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        });
+        // Issue sibling/ancestor facet-only queries for refined hierarchical trees (Algolia-style)
+        const siblingPromises = [];
+        for (const def of hierDefs) {
+          const sel = state.selectedHierarchical[def.name];
+          if (!sel) continue;
+          const sep = def.separator || " > ";
+          const segments = sel.path.split(sep);
+          for (let lvl = 0; lvl <= sel.level; lvl += 1) {
+            const sibFilter = buildBaseFilter(def.name);
+            if (lvl > 0 && def.attributes[lvl - 1]) {
+              sibFilter[def.attributes[lvl - 1]] = [segments.slice(0, lvl).join(sep)];
+            }
+            const sibBody = {
+              q: el.q.value.trim(),
+              filter: sibFilter,
+              facets: [def.attributes[lvl]],
+              facet_limit: 20,
+              limit: 0,
+            };
+            siblingPromises.push(
+              fetch(searchUrl, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(sibBody),
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((d) => ({ name: def.name, level: lvl, attr: def.attributes[lvl], data: d })),
+            );
+          }
+        }
+
+        const [resp, ...sibResults] = await Promise.all([
+          fetch(searchUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+          ...siblingPromises,
+        ]);
         const data = await resp.json();
         if (seq !== state.requestSeq) return;
         if (!resp.ok) {
@@ -699,8 +878,18 @@
           return;
         }
 
+        const hierFacetsByGroup = {};
+        for (const def of hierDefs) {
+          hierFacetsByGroup[def.name] = def.attributes.map((a) => (data.facets || {})[a] || []);
+        }
+        for (const sib of sibResults) {
+          if (sib?.data?.facets?.[sib.attr] && hierFacetsByGroup[sib.name]) {
+            hierFacetsByGroup[sib.name][sib.level] = sib.data.facets[sib.attr];
+          }
+        }
+
         renderActiveFilters();
-        renderFacets(data.facets || {});
+        renderFacets(data.facets || {}, hierFacetsByGroup);
         el.stats.textContent = `Showing ${(data.hits || []).length} of ${(data.total_hits || 0).toLocaleString()} hits`;
         el.latency.textContent = `${Number(data.processing_time_ms || 0).toFixed(2)} ms`;
 
