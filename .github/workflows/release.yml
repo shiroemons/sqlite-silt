@@ -22,6 +22,7 @@ env:
 jobs:
   build-binaries:
     name: Build Release Artifacts (${{ matrix.target_label }})
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_packages != true
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -107,6 +108,7 @@ jobs:
 
   publish-ghcr:
     name: Publish Multi-Arch FROM scratch GHCR Image
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_packages != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -295,6 +297,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
 
@@ -302,16 +305,12 @@ jobs:
         with:
           ruby-version: '3.4'
 
+      - name: Configure RubyGems credentials via Trusted Publishing (OIDC)
+        uses: rubygems/configure-rubygems-credentials@v1
+
       - name: Build and publish RubyGem
-        env:
-          GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${GEM_HOST_API_KEY:-}" ]; then
-            echo "RUBYGEMS_API_KEY secret is not set. Run 'just publish-setup' to configure it via 1Password CLI." >&2
-            exit 1
-          fi
-
           version="$(ruby -r./sdks/ruby/lib/silt/version -e 'puts Silt::VERSION')"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             tag_version="${GITHUB_REF#refs/tags/v}"

@@ -30,13 +30,25 @@ op_item_exists() {
   op item get "$title" --vault "$OP_VAULT" --account "$OP_ACCOUNT" --format=json >/dev/null 2>&1
 }
 
+op_read_credential() {
+  local title="$1"
+  op item get "$title" --vault "$OP_VAULT" --account "$OP_ACCOUNT" --fields label=credential --reveal 2>/dev/null | tr -d '\r\n'
+}
+
+op_credential_present() {
+  local title="$1"
+  local val
+  val="$(op_read_credential "$title" || true)"
+  [ -n "$val" ]
+}
+
 op_create_or_update_token() {
   local title="$1"
   local url="$2"
   local label="$3"
 
-  if op_item_exists "$title"; then
-    echo "  [exists] 1Password item '${title}' in vault '${OP_VAULT}' (skipping prompt)"
+  if op_credential_present "$title"; then
+    echo "  [exists] 1Password item '${title}' already has a credential (skipping prompt)"
     return 0
   fi
 
@@ -53,9 +65,28 @@ op_create_or_update_token() {
     return 0
   fi
 
-  # Pass token via environment variable into python stdin -> `op item create -`
-  # so the secret never appears in argv (`ps`) or shell history.
-  SECRET_TOKEN="$token" ITEM_TITLE="$title" ITEM_URL="$url" python3 -c '
+  if op_item_exists "$title"; then
+    # Update existing placeholder item without exposing the token in argv.
+    op item get "$title" --vault "$OP_VAULT" --account "$OP_ACCOUNT" --format=json \
+      | SECRET_TOKEN="$token" python3 -c '
+import json, os, sys
+item = json.load(sys.stdin)
+updated = False
+for field in item.get("fields", []):
+    if field.get("id") == "credential" or field.get("label") == "credential":
+        field["value"] = os.environ["SECRET_TOKEN"]
+        updated = True
+        break
+if not updated:
+    item.setdefault("fields", []).append(
+        {"id": "credential", "type": "CONCEALED", "label": "credential", "value": os.environ["SECRET_TOKEN"]}
+    )
+json.dump(item, sys.stdout)
+' | op item edit "$title" --vault "$OP_VAULT" --account "$OP_ACCOUNT" - >/dev/null
+  else
+    # Pass token via environment variable into python stdin -> `op item create -`
+    # so the secret never appears in argv (`ps`) or shell history.
+    SECRET_TOKEN="$token" ITEM_TITLE="$title" ITEM_URL="$url" python3 -c '
 import json, os, sys
 template = {
     "title": os.environ["ITEM_TITLE"],
@@ -67,6 +98,7 @@ template = {
 }
 json.dump(template, sys.stdout)
 ' | op item create --vault "$OP_VAULT" --account "$OP_ACCOUNT" - >/dev/null
+  fi
 
   unset token
   echo "  [saved] 1Password item '${title}' in vault '${OP_VAULT}'"
@@ -81,9 +113,14 @@ sync_one_secret() {
     return 1
   fi
 
-  op read --account "$OP_ACCOUNT" "op://${OP_VAULT}/${title}/credential" --no-newline \
+  if ! op_credential_present "$title"; then
+    echo "  [empty]   1Password item '${title}' has an empty credential -> ${secret_name} not synced"
+    return 1
+  fi
+
+  op_read_credential "$title" \
     | gh secret set "$secret_name" --repo "$GH_REPO"
-  echo "  [synced] ${secret_name} <- 1Password '${OP_VAULT}/${title}'"
+  echo "  [synced]  ${secret_name} <- 1Password '${OP_VAULT}/${title}'"
   return 0
 }
 
@@ -99,8 +136,10 @@ cmd_status() {
   do
     local title="${entry%%|*}"
     local secret_name="${entry##*|}"
-    if op_item_exists "$title"; then
-      echo "  [ok]      ${title} (-> ${secret_name})"
+    if op_credential_present "$title"; then
+      echo "  [ready]   ${title} (-> ${secret_name})"
+    elif op_item_exists "$title"; then
+      echo "  [empty]   ${title} (placeholder created; paste token into 'credential')"
     else
       echo "  [missing] ${title} (-> ${secret_name})"
     fi
