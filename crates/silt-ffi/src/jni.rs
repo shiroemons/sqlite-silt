@@ -15,6 +15,8 @@ use std::ffi::{CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
+use silt_engine::SiltKey;
+
 use crate::core::{FfiError, FfiIndex, FfiRegistry, FfiResult, StatusCode, ffi_version};
 
 /// JNI primitive integer (`jint` = signed 32-bit).
@@ -313,6 +315,141 @@ pub unsafe extern "C" fn Java_io_siltsearch_SiltNative_nativeOpenBytes(
         let bytes = unsafe { jni_read_bytes(env, data, "index")? };
         let idx = FfiIndex::from_bytes(bytes, verify != 0)?;
         Ok(handle_to_jlong(Box::new(idx)))
+    })
+}
+
+/// JNI: `io.siltsearch.SiltNative.nativeOpenFileWithKey(pathUtf8, keyBytes, verify): Long`
+///
+/// # Safety
+/// Must be called by the JVM/ART with valid JNI references.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_io_siltsearch_SiltNative_nativeOpenFileWithKey(
+    env: *mut JniEnv,
+    _cls: JClass,
+    path_utf8: JByteArray,
+    key_bytes: JByteArray,
+    verify: JBoolean,
+) -> JLong {
+    jni_boundary(env, 0, || {
+        // SAFETY: Validated inside `jni_read_utf8` and `jni_read_bytes`.
+        let path = unsafe { jni_read_utf8(env, path_utf8, "path")? };
+        // SAFETY: Validated inside `jni_read_bytes`.
+        let raw_key = unsafe { jni_read_bytes(env, key_bytes, "key")? };
+        let key = SiltKey::from_raw_slice(&raw_key)
+            .map_err(|err| FfiError::new(StatusCode::Open, err.to_string()))?;
+        #[cfg(feature = "mmap")]
+        {
+            let idx = FfiIndex::open_path_with_key(&path, &key, verify != 0)?;
+            Ok(handle_to_jlong(Box::new(idx)))
+        }
+        #[cfg(not(feature = "mmap"))]
+        {
+            let _ = (path, key, verify);
+            Err(FfiError::new(
+                StatusCode::Open,
+                "mmap feature is disabled; use nativeOpenBytesWithKey",
+            ))
+        }
+    })
+}
+
+/// JNI: `io.siltsearch.SiltNative.nativeOpenFileWithPassphrase(pathUtf8, passphraseUtf8, verify): Long`
+///
+/// # Safety
+/// Must be called by the JVM/ART with valid JNI references.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_io_siltsearch_SiltNative_nativeOpenFileWithPassphrase(
+    env: *mut JniEnv,
+    _cls: JClass,
+    path_utf8: JByteArray,
+    passphrase_utf8: JByteArray,
+    verify: JBoolean,
+) -> JLong {
+    jni_boundary(env, 0, || {
+        // SAFETY: Validated inside `jni_read_utf8`.
+        let path = unsafe { jni_read_utf8(env, path_utf8, "path")? };
+        // SAFETY: Validated inside `jni_read_utf8`.
+        let pass = unsafe { jni_read_utf8(env, passphrase_utf8, "passphrase")? };
+        let key = SiltKey::from_passphrase(pass)
+            .map_err(|err| FfiError::new(StatusCode::Open, err.to_string()))?;
+        #[cfg(feature = "mmap")]
+        {
+            let idx = FfiIndex::open_path_with_key(&path, &key, verify != 0)?;
+            Ok(handle_to_jlong(Box::new(idx)))
+        }
+        #[cfg(not(feature = "mmap"))]
+        {
+            let _ = (path, key, verify);
+            Err(FfiError::new(
+                StatusCode::Open,
+                "mmap feature is disabled; use nativeOpenBytesWithPassphrase",
+            ))
+        }
+    })
+}
+
+/// JNI: `io.siltsearch.SiltNative.nativeOpenBytesWithKey(bytes, keyBytes, verify): Long`
+///
+/// # Safety
+/// Must be called by the JVM/ART with valid JNI references.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_io_siltsearch_SiltNative_nativeOpenBytesWithKey(
+    env: *mut JniEnv,
+    _cls: JClass,
+    data: JByteArray,
+    key_bytes: JByteArray,
+    verify: JBoolean,
+) -> JLong {
+    jni_boundary(env, 0, || {
+        // SAFETY: Validated inside `jni_read_bytes`.
+        let bytes = unsafe { jni_read_bytes(env, data, "index")? };
+        // SAFETY: Validated inside `jni_read_bytes`.
+        let raw_key = unsafe { jni_read_bytes(env, key_bytes, "key")? };
+        let key = SiltKey::from_raw_slice(&raw_key)
+            .map_err(|err| FfiError::new(StatusCode::Open, err.to_string()))?;
+        let idx = FfiIndex::from_bytes_with_key(bytes, &key, verify != 0)?;
+        Ok(handle_to_jlong(Box::new(idx)))
+    })
+}
+
+/// JNI: `io.siltsearch.SiltNative.nativeOpenBytesWithPassphrase(bytes, passphraseUtf8, verify): Long`
+///
+/// # Safety
+/// Must be called by the JVM/ART with valid JNI references.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_io_siltsearch_SiltNative_nativeOpenBytesWithPassphrase(
+    env: *mut JniEnv,
+    _cls: JClass,
+    data: JByteArray,
+    passphrase_utf8: JByteArray,
+    verify: JBoolean,
+) -> JLong {
+    jni_boundary(env, 0, || {
+        // SAFETY: Validated inside `jni_read_bytes`.
+        let bytes = unsafe { jni_read_bytes(env, data, "index")? };
+        // SAFETY: Validated inside `jni_read_utf8`.
+        let pass = unsafe { jni_read_utf8(env, passphrase_utf8, "passphrase")? };
+        let key = SiltKey::from_passphrase(pass)
+            .map_err(|err| FfiError::new(StatusCode::Open, err.to_string()))?;
+        let idx = FfiIndex::from_bytes_with_key(bytes, &key, verify != 0)?;
+        Ok(handle_to_jlong(Box::new(idx)))
+    })
+}
+
+/// JNI: `io.siltsearch.SiltNative.nativeIsEncrypted(handle: Long): Boolean`
+///
+/// # Safety
+/// `handle` must be a live `FfiIndex` handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_io_siltsearch_SiltNative_nativeIsEncrypted(
+    env: *mut JniEnv,
+    _cls: JClass,
+    handle: JLong,
+) -> JBoolean {
+    jni_boundary(env, 0, || {
+        // SAFETY: Validated inside `jlong_to_ref`.
+        let idx: &FfiIndex = unsafe { jlong_to_ref(handle, "index")? };
+        Ok(JBoolean::from(idx.is_encrypted()))
     })
 }
 

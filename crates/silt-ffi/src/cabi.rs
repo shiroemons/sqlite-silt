@@ -12,6 +12,8 @@ use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
+use silt_engine::SiltKey;
+
 use crate::core::{FfiError, FfiIndex, FfiRegistry, FfiResult, StatusCode};
 
 /// Opaque C-ABI handle to a thread-safe [`FfiIndex`].
@@ -287,6 +289,184 @@ pub unsafe extern "C" fn silt_index_from_bytes(
             unsafe { write_err(out_err, &err) }
         }
     }
+}
+
+unsafe fn read_raw_key(key: *const u8, key_len: usize) -> FfiResult<SiltKey> {
+    // SAFETY: Caller guarantees `key[..key_len]` is valid for reads.
+    let bytes = unsafe { read_byte_buffer(key, key_len)? };
+    SiltKey::from_raw_slice(&bytes).map_err(|err| FfiError::new(StatusCode::Open, err.to_string()))
+}
+
+unsafe fn read_passphrase(passphrase: *const c_char) -> FfiResult<SiltKey> {
+    // SAFETY: Caller guarantees `passphrase` is null or a valid NUL-terminated UTF-8 string.
+    let pass_str = unsafe { read_required_cstr(passphrase, "passphrase")? };
+    SiltKey::from_passphrase(pass_str)
+        .map_err(|err| FfiError::new(StatusCode::Open, err.to_string()))
+}
+
+unsafe fn finish_open_handle<F>(
+    out_handle: *mut *mut SiltIndexHandle,
+    out_err: *mut *mut c_char,
+    f: F,
+) -> i32
+where
+    F: FnOnce() -> FfiResult<FfiIndex>,
+{
+    // SAFETY: Output pointers are checked for null inside `init_out_ptr`.
+    unsafe {
+        init_out_ptr(out_handle);
+        init_out_ptr(out_err);
+    }
+    let result = ffi_panic_boundary(|| {
+        if out_handle.is_null() {
+            return Err(FfiError::new(
+                StatusCode::NullPtr,
+                "out_handle pointer must not be null",
+            ));
+        }
+        f()
+    });
+    match result {
+        Ok(inner) => {
+            let boxed = Box::new(SiltIndexHandle { inner });
+            // SAFETY: `out_handle` was verified non-null above.
+            unsafe {
+                *out_handle = Box::into_raw(boxed);
+            }
+            StatusCode::Ok.as_i32()
+        }
+        Err(err) => {
+            // SAFETY: `out_err` is checked for null inside `write_err`.
+            unsafe { write_err(out_err, &err) }
+        }
+    }
+}
+
+/// Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file using a 32-byte raw key.
+///
+/// # Safety
+/// `path`, `key[..key_len]`, `out_handle`, and optional `out_err` must obey `include/silt.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silt_index_open_with_key(
+    path: *const c_char,
+    key: *const u8,
+    key_len: usize,
+    verify: bool,
+    out_handle: *mut *mut SiltIndexHandle,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Pointer invariants checked inside helpers.
+    unsafe {
+        finish_open_handle(out_handle, out_err, || {
+            let path_str = read_required_cstr(path, "path")?;
+            let silt_key = read_raw_key(key, key_len)?;
+            #[cfg(feature = "mmap")]
+            {
+                FfiIndex::open_path_with_key(path_str, &silt_key, verify)
+            }
+            #[cfg(not(feature = "mmap"))]
+            {
+                let _ = (path_str, silt_key, verify);
+                Err(FfiError::new(
+                    StatusCode::Open,
+                    "mmap feature is disabled; use silt_index_from_bytes_with_key",
+                ))
+            }
+        })
+    }
+}
+
+/// Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file using an Argon2id passphrase.
+///
+/// # Safety
+/// `path`, `passphrase`, `out_handle`, and optional `out_err` must obey `include/silt.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silt_index_open_with_passphrase(
+    path: *const c_char,
+    passphrase: *const c_char,
+    verify: bool,
+    out_handle: *mut *mut SiltIndexHandle,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Pointer invariants checked inside helpers.
+    unsafe {
+        finish_open_handle(out_handle, out_err, || {
+            let path_str = read_required_cstr(path, "path")?;
+            let silt_key = read_passphrase(passphrase)?;
+            #[cfg(feature = "mmap")]
+            {
+                FfiIndex::open_path_with_key(path_str, &silt_key, verify)
+            }
+            #[cfg(not(feature = "mmap"))]
+            {
+                let _ = (path_str, silt_key, verify);
+                Err(FfiError::new(
+                    StatusCode::Open,
+                    "mmap feature is disabled; use silt_index_from_bytes_with_passphrase",
+                ))
+            }
+        })
+    }
+}
+
+/// Opens an encrypted or plaintext `.silt` buffer from memory using a 32-byte raw key.
+///
+/// # Safety
+/// `data[..len]`, `key[..key_len]`, `out_handle`, and optional `out_err` must obey `include/silt.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silt_index_from_bytes_with_key(
+    data: *const u8,
+    len: usize,
+    key: *const u8,
+    key_len: usize,
+    verify: bool,
+    out_handle: *mut *mut SiltIndexHandle,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Pointer invariants checked inside helpers.
+    unsafe {
+        finish_open_handle(out_handle, out_err, || {
+            let bytes = read_byte_buffer(data, len)?;
+            let silt_key = read_raw_key(key, key_len)?;
+            FfiIndex::from_bytes_with_key(bytes, &silt_key, verify)
+        })
+    }
+}
+
+/// Opens an encrypted or plaintext `.silt` buffer from memory using an Argon2id passphrase.
+///
+/// # Safety
+/// `data[..len]`, `passphrase`, `out_handle`, and optional `out_err` must obey `include/silt.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silt_index_from_bytes_with_passphrase(
+    data: *const u8,
+    len: usize,
+    passphrase: *const c_char,
+    verify: bool,
+    out_handle: *mut *mut SiltIndexHandle,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Pointer invariants checked inside helpers.
+    unsafe {
+        finish_open_handle(out_handle, out_err, || {
+            let bytes = read_byte_buffer(data, len)?;
+            let silt_key = read_passphrase(passphrase)?;
+            FfiIndex::from_bytes_with_key(bytes, &silt_key, verify)
+        })
+    }
+}
+
+/// Returns `true` if `handle` was opened by decrypting a `SILTENC\0` encrypted envelope.
+///
+/// # Safety
+/// `handle` must be null or a valid [`SiltIndexHandle`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silt_index_is_encrypted(handle: *const SiltIndexHandle) -> bool {
+    ffi_panic_boundary(|| {
+        // SAFETY: Caller guarantees `handle` is null or valid.
+        Ok(unsafe { handle.as_ref() }.is_some_and(|h| h.inner.is_encrypted()))
+    })
+    .unwrap_or(false)
 }
 
 /// Closes and frees a [`SiltIndexHandle`]. Passing null is a safe no-op.
@@ -582,6 +762,144 @@ pub unsafe extern "C" fn silt_registry_reload_bytes(
             let alias_str = read_required_cstr(alias, "alias")?;
             let bytes = read_byte_buffer(data, len)?;
             reg.reload_bytes(alias_str, bytes, verify)
+        })
+    }
+}
+
+/// Opens an encrypted `.silt` file under `alias` using a 32-byte raw key.
+///
+/// # Safety
+/// Pointer parameters must obey `include/silt.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silt_registry_open_with_key(
+    handle: *const SiltRegistryHandle,
+    alias: *const c_char,
+    path: *const c_char,
+    key: *const u8,
+    key_len: usize,
+    verify: bool,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Pointer invariants checked by helpers.
+    unsafe {
+        finish_json_call(out_json, out_err, || {
+            let reg = borrow_registry(handle)?;
+            let alias_str = read_required_cstr(alias, "alias")?;
+            let path_str = read_required_cstr(path, "path")?;
+            let silt_key = read_raw_key(key, key_len)?;
+            #[cfg(feature = "mmap")]
+            {
+                reg.open_path_with_key(alias_str, path_str, &silt_key, verify)
+            }
+            #[cfg(not(feature = "mmap"))]
+            {
+                let _ = (reg, alias_str, path_str, silt_key, verify);
+                Err(FfiError::new(StatusCode::Open, "mmap feature is disabled"))
+            }
+        })
+    }
+}
+
+/// Opens an encrypted `.silt` file under `alias` using an Argon2id passphrase.
+///
+/// # Safety
+/// Pointer parameters must obey `include/silt.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silt_registry_open_with_passphrase(
+    handle: *const SiltRegistryHandle,
+    alias: *const c_char,
+    path: *const c_char,
+    passphrase: *const c_char,
+    verify: bool,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Pointer invariants checked by helpers.
+    unsafe {
+        finish_json_call(out_json, out_err, || {
+            let reg = borrow_registry(handle)?;
+            let alias_str = read_required_cstr(alias, "alias")?;
+            let path_str = read_required_cstr(path, "path")?;
+            let silt_key = read_passphrase(passphrase)?;
+            #[cfg(feature = "mmap")]
+            {
+                reg.open_path_with_key(alias_str, path_str, &silt_key, verify)
+            }
+            #[cfg(not(feature = "mmap"))]
+            {
+                let _ = (reg, alias_str, path_str, silt_key, verify);
+                Err(FfiError::new(StatusCode::Open, "mmap feature is disabled"))
+            }
+        })
+    }
+}
+
+/// Atomically reloads an encrypted `.silt` file under `alias` using a 32-byte raw key.
+///
+/// # Safety
+/// Pointer parameters must obey `include/silt.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silt_registry_reload_with_key(
+    handle: *const SiltRegistryHandle,
+    alias: *const c_char,
+    path: *const c_char,
+    key: *const u8,
+    key_len: usize,
+    verify: bool,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Pointer invariants checked by helpers.
+    unsafe {
+        finish_json_call(out_json, out_err, || {
+            let reg = borrow_registry(handle)?;
+            let alias_str = read_required_cstr(alias, "alias")?;
+            let path_str = read_required_cstr(path, "path")?;
+            let silt_key = read_raw_key(key, key_len)?;
+            #[cfg(feature = "mmap")]
+            {
+                reg.reload_path_with_key(alias_str, path_str, &silt_key, verify)
+            }
+            #[cfg(not(feature = "mmap"))]
+            {
+                let _ = (reg, alias_str, path_str, silt_key, verify);
+                Err(FfiError::new(StatusCode::Open, "mmap feature is disabled"))
+            }
+        })
+    }
+}
+
+/// Atomically reloads an encrypted `.silt` file under `alias` using an Argon2id passphrase.
+///
+/// # Safety
+/// Pointer parameters must obey `include/silt.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silt_registry_reload_with_passphrase(
+    handle: *const SiltRegistryHandle,
+    alias: *const c_char,
+    path: *const c_char,
+    passphrase: *const c_char,
+    verify: bool,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Pointer invariants checked by helpers.
+    unsafe {
+        finish_json_call(out_json, out_err, || {
+            let reg = borrow_registry(handle)?;
+            let alias_str = read_required_cstr(alias, "alias")?;
+            let path_str = read_required_cstr(path, "path")?;
+            let silt_key = read_passphrase(passphrase)?;
+            #[cfg(feature = "mmap")]
+            {
+                reg.reload_path_with_key(alias_str, path_str, &silt_key, verify)
+            }
+            #[cfg(not(feature = "mmap"))]
+            {
+                let _ = (reg, alias_str, path_str, silt_key, verify);
+                Err(FfiError::new(StatusCode::Open, "mmap feature is disabled"))
+            }
         })
     }
 }

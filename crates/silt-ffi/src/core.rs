@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use serde_json::json;
-use silt_engine::{Index, Query, SearchPolicy, SearchResponse, SearchScratch};
+use silt_engine::{Index, Query, SearchPolicy, SearchResponse, SearchScratch, SiltKey};
 
 thread_local! {
     static THREAD_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
@@ -138,6 +138,71 @@ impl FfiIndex {
         Ok(Self {
             index: Arc::new(index),
         })
+    }
+
+    /// Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file using `key` (32-byte raw key
+    /// via HKDF-SHA256, or passphrase via Argon2id).
+    ///
+    /// Encrypted files are decrypted into a `zeroize::Zeroizing` in-memory buffer so plaintext
+    /// never touches disk and is wiped from RAM when closed.
+    ///
+    /// # Errors
+    /// Returns [`FfiError`] with [`StatusCode::Open`] or [`StatusCode::Verify`].
+    #[cfg(feature = "mmap")]
+    pub fn open_path_with_key(path: &str, key: &SiltKey, verify: bool) -> FfiResult<Self> {
+        if path.trim().is_empty() {
+            return Err(FfiError::new(
+                StatusCode::Open,
+                "index file path must not be empty",
+            ));
+        }
+        let index = Index::open_with_key(path, key).map_err(|err| {
+            FfiError::new(
+                StatusCode::Open,
+                format!("failed to open encrypted index: {err}"),
+            )
+        })?;
+        if verify {
+            index.verify_payload().map_err(|err| {
+                FfiError::new(
+                    StatusCode::Verify,
+                    format!("checksum verification failed: {err}"),
+                )
+            })?;
+        }
+        Ok(Self {
+            index: Arc::new(index),
+        })
+    }
+
+    /// Parses and decrypts an encrypted (`SILTENC\0`) or plaintext `.silt` buffer using `key`.
+    ///
+    /// # Errors
+    /// Returns [`FfiError`] with [`StatusCode::Open`] or [`StatusCode::Verify`].
+    pub fn from_bytes_with_key(bytes: Vec<u8>, key: &SiltKey, verify: bool) -> FfiResult<Self> {
+        let index = Index::from_bytes_with_key(bytes, key).map_err(|err| {
+            FfiError::new(
+                StatusCode::Open,
+                format!("failed to open encrypted index bytes: {err}"),
+            )
+        })?;
+        if verify {
+            index.verify_payload().map_err(|err| {
+                FfiError::new(
+                    StatusCode::Verify,
+                    format!("checksum verification failed: {err}"),
+                )
+            })?;
+        }
+        Ok(Self {
+            index: Arc::new(index),
+        })
+    }
+
+    /// Returns `true` if this index was decrypted from an encrypted `SILTENC\0` envelope.
+    #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        self.index.is_encrypted()
     }
 
     /// Number of indexed documents.
@@ -275,6 +340,68 @@ impl FfiRegistry {
     /// Returns [`FfiError`] if validation fails (preserving any active snapshot under `alias`).
     pub fn reload_bytes(&self, alias: &str, bytes: Vec<u8>, verify: bool) -> FfiResult<String> {
         let idx = FfiIndex::from_bytes(bytes, verify)?;
+        self.insert_index(alias, idx.index, true)
+    }
+
+    /// Opens an encrypted or plaintext `.silt` file using `key` and registers it under `alias`.
+    ///
+    /// # Errors
+    /// Returns [`FfiError`] if `alias` is empty, decryption/validation fails, or locking fails.
+    #[cfg(feature = "mmap")]
+    pub fn open_path_with_key(
+        &self,
+        alias: &str,
+        path: &str,
+        key: &SiltKey,
+        verify: bool,
+    ) -> FfiResult<String> {
+        let idx = FfiIndex::open_path_with_key(path, key, verify)?;
+        self.insert_index(alias, idx.index, false)
+    }
+
+    /// Opens an encrypted or plaintext in-memory `.silt` buffer using `key` under `alias`.
+    ///
+    /// # Errors
+    /// Returns [`FfiError`] if `alias` is empty, decryption/validation fails, or locking fails.
+    pub fn open_bytes_with_key(
+        &self,
+        alias: &str,
+        bytes: Vec<u8>,
+        key: &SiltKey,
+        verify: bool,
+    ) -> FfiResult<String> {
+        let idx = FfiIndex::from_bytes_with_key(bytes, key, verify)?;
+        self.insert_index(alias, idx.index, false)
+    }
+
+    /// Validates and decrypts a new `.silt` file using `key` BEFORE atomically swapping `alias`.
+    ///
+    /// # Errors
+    /// Returns [`FfiError`] if decryption or validation fails (preserving the active snapshot).
+    #[cfg(feature = "mmap")]
+    pub fn reload_path_with_key(
+        &self,
+        alias: &str,
+        path: &str,
+        key: &SiltKey,
+        verify: bool,
+    ) -> FfiResult<String> {
+        let idx = FfiIndex::open_path_with_key(path, key, verify)?;
+        self.insert_index(alias, idx.index, true)
+    }
+
+    /// Validates and decrypts new in-memory `.silt` bytes using `key` BEFORE swapping `alias`.
+    ///
+    /// # Errors
+    /// Returns [`FfiError`] if decryption or validation fails (preserving the active snapshot).
+    pub fn reload_bytes_with_key(
+        &self,
+        alias: &str,
+        bytes: Vec<u8>,
+        key: &SiltKey,
+        verify: bool,
+    ) -> FfiResult<String> {
+        let idx = FfiIndex::from_bytes_with_key(bytes, key, verify)?;
         self.insert_index(alias, idx.index, true)
     }
 
@@ -536,6 +663,35 @@ type = "i64"
         assert!(reload_res.contains("\"replaced\":true"));
         assert!(reg.close("catalog")?);
         assert!(!reg.close("catalog")?);
+        Ok(())
+    }
+
+    #[test]
+    fn ffi_index_opens_encrypted_raw_key_and_passphrase_snapshots() -> FfiResult<()> {
+        let plain = sample_silt_bytes()?;
+
+        // Mode A: 32-byte raw key (HKDF-SHA256)
+        let raw_key = SiltKey::generate_random()
+            .map_err(|e| FfiError::new(StatusCode::Internal, e.to_string()))?;
+        let enc_raw = silt_engine::encrypt_silt_bytes(&plain, &raw_key)
+            .map_err(|e| FfiError::new(StatusCode::Internal, e.to_string()))?;
+        assert!(FfiIndex::from_bytes(enc_raw.clone(), true).is_err());
+        let idx_raw = FfiIndex::from_bytes_with_key(enc_raw, &raw_key, true)?;
+        assert!(idx_raw.is_encrypted());
+        assert!(
+            idx_raw
+                .search_json(r#"{"q":"まぐかっぷ"}"#)?
+                .contains("101")
+        );
+
+        // Mode B: Argon2id passphrase
+        let pass = SiltKey::from_passphrase("mobile-offline-secret-2026")
+            .map_err(|e| FfiError::new(StatusCode::Internal, e.to_string()))?;
+        let enc_pass = silt_engine::encrypt_silt_bytes(&plain, &pass)
+            .map_err(|e| FfiError::new(StatusCode::Internal, e.to_string()))?;
+        let idx_pass = FfiIndex::from_bytes_with_key(enc_pass, &pass, true)?;
+        assert!(idx_pass.is_encrypted());
+        assert!(idx_pass.search_json(r#"{"q":"mabcook"}"#)?.contains("102"));
         Ok(())
     }
 }

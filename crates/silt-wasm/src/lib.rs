@@ -39,6 +39,41 @@ impl SiltIndex {
         Ok(Self { inner })
     }
 
+    /// Parses and decrypts an encrypted (`SILTENC\0`) or plaintext `.silt` snapshot using a
+    /// 32-byte raw key (`Uint8Array`).
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if key length, decryption, or structural validation fails.
+    #[wasm_bindgen(js_name = fromBytesWithKey)]
+    pub fn from_bytes_with_key(bytes: &[u8], key: &[u8]) -> Result<Self, JsError> {
+        let inner = WasmIndex::from_bytes_with_key(bytes.to_vec(), key)
+            .map_err(|msg| JsError::new(&msg))?;
+        Ok(Self { inner })
+    }
+
+    /// Parses and decrypts an encrypted (`SILTENC\0`) or plaintext `.silt` snapshot using an
+    /// Argon2id passphrase.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if the passphrase is invalid, decryption fails, or validation fails.
+    #[wasm_bindgen(js_name = fromBytesWithPassphrase)]
+    pub fn from_bytes_with_passphrase(bytes: &[u8], passphrase: &str) -> Result<Self, JsError> {
+        let inner = WasmIndex::from_bytes_with_passphrase(bytes.to_vec(), passphrase)
+            .map_err(|msg| JsError::new(&msg))?;
+        Ok(Self { inner })
+    }
+
+    /// Whether this index was opened from an encrypted `SILTENC\0` envelope.
+    #[wasm_bindgen(getter, js_name = isEncrypted)]
+    #[must_use]
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "#[wasm_bindgen] does not support const fn exports"
+    )]
+    pub fn is_encrypted(&self) -> bool {
+        self.inner.is_encrypted()
+    }
+
     /// Number of indexed documents.
     #[wasm_bindgen(getter, js_name = docCount)]
     #[must_use]

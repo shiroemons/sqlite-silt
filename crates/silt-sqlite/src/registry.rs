@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use serde_json::json;
-use silt_engine::{Index, Query, SearchResponse};
+use silt_engine::{Index, Query, SearchResponse, SiltKey};
 
 use crate::extension_version;
 
@@ -90,34 +90,24 @@ impl IndexRegistry {
 
     /// Opens and validates a `.silt` snapshot at `path`, storing it under `alias`.
     ///
+    /// Automatically uses `SILT_KEY` (64-char hex) or `SILT_PASSPHRASE` from the environment when
+    /// opening an encrypted `SILTENC\0` file.
+    ///
     /// # Errors
     /// Returns an error string if `alias` is empty, `path` violates the allowed directory policy,
     /// the file cannot be opened/validated, or JSON serialization fails.
     pub fn open(&self, alias: &str, path: &str) -> Result<String, String> {
-        validate_alias(alias)?;
-        let resolved = self.resolve_allowed_path(path)?;
-        let index = Arc::new(
-            Index::open(&resolved)
-                .map_err(|err| format!("silt_open failed for `{alias}`: {err}"))?,
-        );
-        let doc_count = index.doc_count();
-        let term_count = index.term_count();
+        let env_key = resolve_env_key()?;
+        self.open_internal(alias, path, env_key.as_ref(), false)
+    }
 
-        let mut guard = self
-            .indices
-            .write()
-            .map_err(|_| "silt registry write lock poisoned".to_owned())?;
-        guard.insert(alias.to_owned(), index);
-        drop(guard);
-
-        let payload = json!({
-            "status": "ok",
-            "alias": alias,
-            "doc_count": doc_count,
-            "term_count": term_count,
-            "extension_version": extension_version(),
-        });
-        serde_json::to_string(&payload).map_err(|err| format!("JSON encode error: {err}"))
+    /// Opens an encrypted (or plaintext) `.silt` snapshot at `path` using `key`.
+    ///
+    /// # Errors
+    /// Returns an error string if `alias` is empty, `path` violates the allowed directory policy,
+    /// decryption/validation fails, or JSON serialization fails.
+    pub fn open_with_key(&self, alias: &str, path: &str, key: &SiltKey) -> Result<String, String> {
+        self.open_internal(alias, path, Some(key), false)
     }
 
     /// Opens and validates a new `.silt` snapshot BEFORE acquiring the write lock, then swaps
@@ -127,33 +117,75 @@ impl IndexRegistry {
     /// Returns an error string if `alias` is empty, `path` violates the allowed directory policy,
     /// or the new file fails validation (leaving any previously loaded snapshot untouched).
     pub fn reload(&self, alias: &str, path: &str) -> Result<String, String> {
+        let env_key = resolve_env_key()?;
+        self.open_internal(alias, path, env_key.as_ref(), true)
+    }
+
+    /// Validates and decrypts a new `.silt` snapshot using `key` BEFORE atomically swapping `alias`.
+    ///
+    /// # Errors
+    /// Returns an error string if decryption or validation fails (preserving the active snapshot).
+    pub fn reload_with_key(
+        &self,
+        alias: &str,
+        path: &str,
+        key: &SiltKey,
+    ) -> Result<String, String> {
+        self.open_internal(alias, path, Some(key), true)
+    }
+
+    fn open_internal(
+        &self,
+        alias: &str,
+        path: &str,
+        key: Option<&SiltKey>,
+        is_reload: bool,
+    ) -> Result<String, String> {
         validate_alias(alias)?;
         let resolved = self.resolve_allowed_path(path)?;
-        // Validate completely outside the lock so readers are never blocked and failures
-        // never disturb the active snapshot.
-        let next_index = Arc::new(
-            Index::open(&resolved)
-                .map_err(|err| format!("silt_reload failed for `{alias}`: {err}"))?,
+        let op_name = if is_reload {
+            "silt_reload"
+        } else {
+            "silt_open"
+        };
+        let opened = key.map_or_else(
+            || Index::open(&resolved),
+            |k| Index::open_with_key(&resolved, k),
         );
-        let doc_count = next_index.doc_count();
-        let term_count = next_index.term_count();
+        let index =
+            Arc::new(opened.map_err(|err| format!("{op_name} failed for `{alias}`: {err}"))?);
+        let doc_count = index.doc_count();
+        let term_count = index.term_count();
+        let encrypted = index.is_encrypted();
 
         let replaced = {
             let mut guard = self
                 .indices
                 .write()
                 .map_err(|_| "silt registry write lock poisoned".to_owned())?;
-            guard.insert(alias.to_owned(), next_index).is_some()
+            guard.insert(alias.to_owned(), index).is_some()
         };
 
-        let payload = json!({
-            "status": "reloaded",
-            "alias": alias,
-            "replaced": replaced,
-            "doc_count": doc_count,
-            "term_count": term_count,
-            "extension_version": extension_version(),
-        });
+        let payload = if is_reload {
+            json!({
+                "status": "reloaded",
+                "alias": alias,
+                "replaced": replaced,
+                "doc_count": doc_count,
+                "term_count": term_count,
+                "encrypted": encrypted,
+                "extension_version": extension_version(),
+            })
+        } else {
+            json!({
+                "status": "ok",
+                "alias": alias,
+                "doc_count": doc_count,
+                "term_count": term_count,
+                "encrypted": encrypted,
+                "extension_version": extension_version(),
+            })
+        };
         serde_json::to_string(&payload).map_err(|err| format!("JSON encode error: {err}"))
     }
 
@@ -243,6 +275,24 @@ fn validate_alias(alias: &str) -> Result<(), String> {
         return Err("silt index alias must not be empty".to_owned());
     }
     Ok(())
+}
+
+fn resolve_env_key() -> Result<Option<SiltKey>, String> {
+    if let Ok(hex) = std::env::var("SILT_KEY")
+        && !hex.trim().is_empty()
+    {
+        return SiltKey::from_hex(&hex)
+            .map(Some)
+            .map_err(|err| format!("invalid SILT_KEY: {err}"));
+    }
+    if let Ok(pass) = std::env::var("SILT_PASSPHRASE")
+        && !pass.is_empty()
+    {
+        return SiltKey::from_passphrase(pass)
+            .map(Some)
+            .map_err(|err| format!("invalid SILT_PASSPHRASE: {err}"));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

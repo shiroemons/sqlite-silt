@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 use serde_json::json;
-use silt_engine::{Index, Query, SearchResponse, SearchScratch};
+use silt_engine::{Index, Query, SearchResponse, SearchScratch, SiltKey};
 
 /// Ranked hit row matching `silt-sqlite`'s `silt_hits(alias, query_json)` schema.
 ///
@@ -54,6 +54,44 @@ impl WasmIndex {
             index,
             scratch: SearchScratch::new(),
         })
+    }
+
+    /// Parses and decrypts an encrypted (`SILTENC\0`) or plaintext `.silt` snapshot using a
+    /// 32-byte raw key (HKDF-SHA256 + `XChaCha20-Poly1305`).
+    ///
+    /// # Errors
+    /// Returns an error string if the key length is invalid, decryption fails, or validation fails.
+    pub fn from_bytes_with_key(bytes: Vec<u8>, raw_key: &[u8]) -> Result<Self, String> {
+        let key = SiltKey::from_raw_slice(raw_key)
+            .map_err(|err| format!("silt invalid encryption key: {err}"))?;
+        let index = Index::from_bytes_with_key(bytes, &key)
+            .map_err(|err| format!("silt failed to open encrypted bytes: {err}"))?;
+        Ok(Self {
+            index,
+            scratch: SearchScratch::new(),
+        })
+    }
+
+    /// Parses and decrypts an encrypted (`SILTENC\0`) or plaintext `.silt` snapshot using an
+    /// Argon2id passphrase.
+    ///
+    /// # Errors
+    /// Returns an error string if the passphrase is empty, decryption fails, or validation fails.
+    pub fn from_bytes_with_passphrase(bytes: Vec<u8>, passphrase: &str) -> Result<Self, String> {
+        let key = SiltKey::from_passphrase(passphrase)
+            .map_err(|err| format!("silt invalid passphrase: {err}"))?;
+        let index = Index::from_bytes_with_key(bytes, &key)
+            .map_err(|err| format!("silt failed to open encrypted bytes: {err}"))?;
+        Ok(Self {
+            index,
+            scratch: SearchScratch::new(),
+        })
+    }
+
+    /// Returns `true` if this index was decrypted from an encrypted `SILTENC\0` envelope.
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        self.index.is_encrypted()
     }
 
     /// Number of indexed documents.

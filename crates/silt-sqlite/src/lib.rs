@@ -91,7 +91,21 @@ unsafe fn register_scalar_functions(
     // SAFETY: `db` is valid and all callbacks are static `extern "C"` functions wrapped in `ffi_panic_boundary`.
     unsafe {
         sqlite.create_scalar_function(db, c"silt_open", 2, flags, sql_silt_open)?;
+        sqlite.create_scalar_function(
+            db,
+            c"silt_open_encrypted",
+            3,
+            flags,
+            sql_silt_open_encrypted,
+        )?;
         sqlite.create_scalar_function(db, c"silt_reload", 2, flags, sql_silt_reload)?;
+        sqlite.create_scalar_function(
+            db,
+            c"silt_reload_encrypted",
+            3,
+            flags,
+            sql_silt_reload_encrypted,
+        )?;
         sqlite.create_scalar_function(db, c"silt_info", 1, flags, sql_silt_info)?;
         sqlite.create_scalar_function(db, c"silt_close", 1, flags, sql_silt_close)?;
         sqlite.create_scalar_function(db, c"silt_search", 2, flags, sql_silt_search)?;
@@ -135,6 +149,44 @@ unsafe extern "C" fn sql_silt_open(
             let alias = sqlite.arg_string(args, arg_count, 0, "silt_open alias")?;
             let path = sqlite.arg_string(args, arg_count, 1, "silt_open path")?;
             global_registry().open(&alias, &path)
+        });
+    }
+}
+
+#[expect(unsafe_code, reason = "SQLite scalar function callback ABI")]
+unsafe extern "C" fn sql_silt_open_encrypted(
+    ctx: *mut ffi::Sqlite3Context,
+    arg_count: c_int,
+    args: *mut *mut ffi::Sqlite3Value,
+) {
+    // SAFETY: SQLite provides valid `ctx`, `arg_count`, and `args` for the duration of this callback.
+    unsafe {
+        dispatch_text_scalar(ctx, |sqlite| {
+            let alias = sqlite.arg_string(args, arg_count, 0, "silt_open_encrypted alias")?;
+            let path = sqlite.arg_string(args, arg_count, 1, "silt_open_encrypted path")?;
+            let key_hex = sqlite.arg_string(args, arg_count, 2, "silt_open_encrypted key_hex")?;
+            let key = silt_engine::SiltKey::from_hex(&key_hex)
+                .map_err(|err| format!("silt_open_encrypted invalid key: {err}"))?;
+            global_registry().open_with_key(&alias, &path, &key)
+        });
+    }
+}
+
+#[expect(unsafe_code, reason = "SQLite scalar function callback ABI")]
+unsafe extern "C" fn sql_silt_reload_encrypted(
+    ctx: *mut ffi::Sqlite3Context,
+    arg_count: c_int,
+    args: *mut *mut ffi::Sqlite3Value,
+) {
+    // SAFETY: SQLite provides valid `ctx`, `arg_count`, and `args` for the duration of this callback.
+    unsafe {
+        dispatch_text_scalar(ctx, |sqlite| {
+            let alias = sqlite.arg_string(args, arg_count, 0, "silt_reload_encrypted alias")?;
+            let path = sqlite.arg_string(args, arg_count, 1, "silt_reload_encrypted path")?;
+            let key_hex = sqlite.arg_string(args, arg_count, 2, "silt_reload_encrypted key_hex")?;
+            let key = silt_engine::SiltKey::from_hex(&key_hex)
+                .map_err(|err| format!("silt_reload_encrypted invalid key: {err}"))?;
+            global_registry().reload_with_key(&alias, &path, &key)
         });
     }
 }
