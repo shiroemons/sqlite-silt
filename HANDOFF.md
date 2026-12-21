@@ -44,17 +44,24 @@ This repository has completed **all v1 milestones (M0–M4)** and shipped **`v0.
     - Full-bucket `searchForFacetValues` (`Query::facet_query` filtering before `facet_limit`) and Algolia v5 unified batch `type: "facet"` requests across HTTP / Wasm / Local
     - Policy-capped `nbPages` (`SearchPolicy::max_total_window`), direct `offset` + `length` paging, `-field` exclusions in `attributes_to_retrieve`, `attributes_to_highlight` (with dot paths), and structured `_highlightResult` (`string`, `string[]`, nested objects, accurate `matchedWords`, `matchLevel`, `fullyHighlighted`, HTML escaping)
     - Verified via `ReferenceEngine` differential tests (`crates/silt-builder/tests/differential_phase1.rs`) and tri-mode HTTP / Wasm / Local E2E parity tests (`sdks/instantsearch/test/instantsearch.test.mjs`)
+  - **InstantSearch Parity — Phase 2 (Core Missing Widgets & Query Controls)**:
+    - `snippet` widget (`_snippetResult`) with `attributesToSnippet` (`field:N`, `string[]`, nested paths), HTML-escaped `snippetEllipsisText`, Japanese + ASCII match-centered token windows, and `SearchPolicy::allowed_attributes` enforcement (`crates/silt-engine/src/highlight.rs`)
+    - Attribute-based `distinct` deduplication (`true` / `1` / `N` / `{ field, max_per_group }` + `attribute_for_distinct` schema default / query override) keeping `total_hits`, `facets`, `facets_stats`, and `rating_facets` 100% consistent over deduplicated docs
+    - Per-query BM25F field masks (`restrict_searchable_attributes`, `disable_typo_tolerance_on_attributes`), typo controls (`typo_tolerance`: `true`/`false`/`"min"`/`"strict"`, `min_word_size_for_1_typo`, `min_word_size_for_2_typos`), prefix policy (`query_type`: `prefixLast`/`prefixAll`/`prefixNone`), multi-token `AND` matching with `remove_words_if_no_results` (`none`/`lastWords`/`firstWords`/`allOptional`), `optional_words`, and `enable_synonyms`
+    - Facet ordering (`sort_facet_values_by`: `"count"` / `"alpha"` with insertion-order-preserving HTTP JSON serialization), cumulative `>= N` `rating_facets` (+ synthesized per-star buckets for InstantSearch `ratingMenu`), and `rendering_content.facetOrdering` for `dynamicWidgets`
+    - Rules & diagnostics: `rule_contexts` / `enable_rules`, `MerchandisingRule::{id, contexts, user_data}` + `RuleAction::None`, response `user_data` (`userData`) & `applied_rules` (`appliedRules`), `get_ranking_info` (`_rankingInfo`), CSPRNG `click_analytics` (`query_id` / `queryID`), and single-index `POST /1/indexes/:indexName/query` in `silt serve`
+    - All `.silt` v1 metadata additions are 100% backward-compatible; verified via `ReferenceEngine` differential tests (`crates/silt-builder/tests/differential_phase2.rs`) and tri-mode HTTP / Wasm / Local parity tests (`sdks/instantsearch/test/instantsearch.test.mjs`)
 
 ## Next Planned Work (`docs/roadmap.md`)
 
 Full search-side parity roadmap for **Algolia InstantSearch.js** (read-only search capabilities only; no real-time write APIs) is tracked in [`docs/roadmap.md`](docs/roadmap.md):
 - **Phase 1 (Completed)**: Filter, Facet & Protocol Correctness — all 7 items implemented and verified across `silt-engine`, `silt serve`, and `@shiroemons/silt-instantsearch` (HTTP / Wasm / Local)
-- **Phase 2 (Medium Priority — Core Missing Widgets & Query Controls)**:
-  - `snippet` (`_snippetResult`, `attributesToSnippet`, `snippetEllipsisText`) over short-to-medium fields
-  - `distinct` deduplication, `restrictSearchableAttributes`, per-query `typoTolerance` / `queryType` / `AND` + `removeWordsIfNoResults` / `optionalWords` / `enableSynonyms`
-  - `sortFacetValuesBy` (`alpha`/`count`), `ratingMenu` numeric aggregation, `dynamicWidgets` (`renderingContent`), `queryRuleCustomData` (`ruleContexts`, `userData`, `appliedRules`), `getRankingInfo`, and `clickAnalytics` (`queryID`)
-- **Phase 3 (Future — Engine & `.silt` Format Extensions)**:
-  - `geoSearch` (`_geoloc`, `aroundLatLng`, `aroundRadius`, `insideBoundingBox`, `insidePolygon`, distance sort), `advancedSyntax` (`"phrase"` / `-term`), `relevantSort`, `removeStopWords` / `ignorePlurals`
+- **Phase 2 (Completed)**: Core Missing Widgets & Query Controls — all 6 groups (`snippet`, `distinct`, `restrictSearchableAttributes`, typo/prefix/`AND`/`removeWords`/`optionalWords`/`enableSynonyms`, `sortFacetValuesBy`/`ratingMenu`/`dynamicWidgets`, `ruleContexts`/`userData`/`appliedRules`/`_rankingInfo`/`queryID`/`POST /1/indexes/:indexName/query`) implemented and verified across HTTP / Wasm / Local
+- **Phase 3 (Next — Engine & `.silt` Format Extensions)**:
+  - `geoSearch` (`_geoloc`, `aroundLatLng`, `aroundRadius`, `aroundPrecision`, `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`, distance sort, `_rankingInfo.geoDistance`)
+  - `advancedSyntax` (`-term` query exclusions and optional positional postings for exact `"phrase search"`)
+  - `relevantSort` (`relevancyStrictness` / `appliedRelevancyStrictness` on virtual replica sorted queries)
+  - Language-aware query processing (`removeStopWords` and `ignorePlurals`)
 
 ## Verify Toolchain, Guardrails & Containers
 
@@ -80,28 +87,26 @@ just bench-5m     # 5M stretch benchmark
 - **Fuzzing Harness (`fuzz/` & `crates/silt-builder/tests/fuzz_regression.rs`)**:
   - `cargo-fuzz` targets `silt_binary_open` and `query_json_decode` (`just fuzz-binary`, `just fuzz-query`) plus stable-Rust deterministic mutation & `proptest` regression suite running under `just check`.
 
-## Suggested Next Prompt for Antigravity (InstantSearch Parity — Phase 2)
+## Suggested Next Prompt for Antigravity (InstantSearch Parity — Phase 3)
 
 > `AGENTS.md` と `docs/` 配下の仕様書・ロードマップ（`roadmap.md`, `query-spec.md`, `architecture.md`, `format-spec.md`）を読んでから作業を開始してください。
 >
-> まず現在のワークスペースで `just check` と `just test-sdks` が通ることを確認し、続けて **`docs/roadmap.md` の Phase 2（Core Missing Widgets & Query Controls）** を `.silt` v1 バイナリフォーマット互換を維持しつつ `silt-engine`・`crates/silt-cli/src/instantsearch.rs`・`sdks/instantsearch/src/index.mjs`（HTTP / Wasm / Local 三環境）で一貫実装してください：
-> - **`snippet` ウィジェット（`_snippetResult`）**:
->   - `attributesToSnippet`（例: `["description:20"]`）と `snippetEllipsisText` を短〜中規模 stored フィールドに適用し、HTML エスケープ安全な `_snippetResult` を返すこと
-> - **`distinct`（属性ベースの重複排除・バリアント集約）**:
->   - `silt-engine` に `distinct: true | 1 | N`（トップウィンドウ `diversity` とは別機能）を追加し、`nbHits`・ファセット集計との整合性を保つこと
-> - **クエリ単位の検索対象フィールド制限・タイポ・マッチング制御**:
->   - `restrictSearchableAttributes` による BM25F マッチ対象フィールドのクエリ単位制限
->   - `typoTolerance`（`true`/`false`/`"min"`/`"strict"`）、`minWordSizefor1Typo`、`minWordSizefor2Typos`、`disableTypoToleranceOnAttributes`
->   - `queryType`（`"prefixLast"`/`"prefixAll"`/`"prefixNone"`）、複数トークン `AND` マッチ＋`removeWordsIfNoResults`（`"none"`/`"lastWords"`/`"firstWords"`/`"allOptional"`）、`optionalWords`、`enableSynonyms`
-> - **ファセット並び替え・`ratingMenu`・`dynamicWidgets`**:
->   - `sortFacetValuesBy`（`"count"` | `"alpha"`）、`ratingMenu` 用の累積 `>= N` 集計、`dynamicWidgets` 向けの `renderingContent.facetOrdering`
-> - **ルール応答と診断・互換エンドポイント**:
->   - `ruleContexts` / `enableRules` とレスポンスの `userData` / `appliedRules`（`queryRuleCustomData` / `queryRuleContext` 対応）
->   - `getRankingInfo`（`_rankingInfo`）、`clickAnalytics`（`queryID` 生成）、および `silt serve` の単一インデックス `POST /1/indexes/:indexName/query` 対応
+> まず現在のワークスペースで `just check` と `just test-sdks` が通ることを確認し、続けて **`docs/roadmap.md` の Phase 3（Engine & `.silt` Format Extensions）** を既存の `.silt` v1 ファイルとの後方互換性（新セクションはオプショナル、Little-Endian・8 バイトアラインメント・CRC32C 保護維持）を保ちつつ、`silt-engine`・`silt-builder`・`crates/silt-cli/src/instantsearch.rs`・`sdks/instantsearch/src/index.mjs`（HTTP / Wasm / Local 三環境）で一貫実装してください：
+> - **`geoSearch` ウィジェットと空間フィルタ・距離ソート**:
+>   - `_geoloc`（`lat` / `lng`）を Fast Field（またはコンパクトな空間列）として格納し、既存インデックスとの互換性を保つこと
+>   - `aroundLatLng`、`aroundRadius`（数値 / `"all"`）、`aroundPrecision`、`minimumAroundRadius`、`insideBoundingBox`、`insidePolygon`、距離ソート、および `_rankingInfo.geoDistance` / `_rankingInfo.matchedGeoLocation` を実装すること
+> - **`advancedSyntax`（フレーズ検索・除外語 `-term`）**:
+>   - `silt-engine` で `-term` 除外クエリをサポートすること
+>   - オプショナルな位置情報（positional postings）セクションまたは既存フォーマット拡張により `"exact phrase"` 検索を実現し、位置情報を持たない既存 `.silt` インデックスでも安全にフォールバック・動作すること
+> - **`relevantSort`（`relevancyStrictness`）**:
+>   - 仮想レプリカのソート付きクエリで `relevancyStrictness`（0–100）による関連度しきい値フィルタとレスポンスの `appliedRelevancyStrictness` を実装すること
+> - **言語依存クエリ処理（`removeStopWords` / `ignorePlurals`）**:
+>   - クエリ／ロケール単位で設定可能なストップワード除去と英語・日本語向けの単複形・表記揺れ正規化（`removeStopWords`, `ignorePlurals`）を実装すること
 > - **検証とドキュメント同期**:
->   - `ReferenceEngine` との Differential Test で hits / scores（`1e-5` 許容）/ facets / `facets_stats` が 100% 一致すること
+>   - `ReferenceEngine` との Differential Test で hits / scores（`1e-5` 許容）/ facets / `facets_stats` / `_rankingInfo` が 100% 一致すること
+>   - 既存の `.silt` v1 インデックスがそのまま開けて検索できる後方互換テストを含めること
 >   - HTTP (`silt serve`)・Wasm (`createSiltWasmSearchClient`)・Local (`createSiltLocalSearchClient`) の三環境テストを追加すること
->   - 完了した項目を `docs/roadmap.md`（チェックボックス）・`docs/query-spec.md`・`HANDOFF.md`（次の Phase 3 プロンプト更新含む）へ反映すること
+>   - 完了した項目を `docs/roadmap.md`（チェックボックス）・`docs/format-spec.md`・`docs/query-spec.md`・`HANDOFF.md` へ反映すること
 >
 > すべての変更で `AGENTS.md` の Rust ガードレール（`unwrap`/`expect`/`panic`/unchecked indexing 禁止、`unsafe` 隔離、Newtype 徹底）を厳守し、完了時に `just check` と `just test-sdks` が警告ゼロで通ることを検証してください。
 >

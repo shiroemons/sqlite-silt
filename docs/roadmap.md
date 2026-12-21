@@ -12,13 +12,14 @@ This document tracks planned search capabilities for **Silt** (`silt-engine`, `s
 
 | Category | Supported Widgets / Parameters | Notes |
 | :--- | :--- | :--- |
-| **Full-text search** | `searchBox` (`query`) | NFKC, full/half-width & katakana-to-hiragana folding, staged typo tolerance, trailing prefix, synonyms |
-| **Results & paging** | `hits`, `infiniteHits`, `pagination`, `hitsPerPage`, `stats` | `page`, `hitsPerPage`, policy-capped `nbPages` (`paginationLimitedTo`), direct `offset` + `length`, `nbHits`, `processingTimeMS`, `attributesToRetrieve` (including `-field` exclusions) |
-| **Highlighting** | `highlight` (`_highlightResult`) | `attributesToHighlight`, top-level strings, `string[]`, nested objects, per-field `matchedWords` / `matchLevel` (`full`/`partial`/`none`) / `fullyHighlighted`, HTML escaping safety, `highlightPreTag`, `highlightPostTag` |
-| **Facets & trees** | `refinementList` (`or` & `and` + `searchable`), `menu`, `menuSelect`, `toggleRefinement`, `hierarchicalMenu`, `breadcrumb`, `currentRefinements`, `clearRefinements` | Roaring Bitmap integer/string/array facets, `[[fields.hierarchical]]` (`*.lvl0`, `*.lvl1`, ...), negated `-field:value`, `tagFilters`, `filters` boolean AST, `optionalFilters` / `sumOrFiltersScores`, full-bucket `searchForFacetValues` + v5 `type: "facet"` batch |
+| **Full-text search** | `searchBox` (`query`) | NFKC, full/half-width & katakana-to-hiragana folding, per-query `restrictSearchableAttributes`, `typoTolerance` (`true`/`false`/`"min"`/`"strict"`), `minWordSizefor1Typo`/`2Typos`, `disableTypoToleranceOnAttributes`, `queryType` (`prefixLast`/`prefixAll`/`prefixNone`), multi-term `AND` + `removeWordsIfNoResults` + `optionalWords`, `enableSynonyms` |
+| **Results & paging** | `hits`, `infiniteHits`, `pagination`, `hitsPerPage`, `stats` | `page`, `hitsPerPage`, policy-capped `nbPages` (`paginationLimitedTo`), direct `offset` + `length`, `nbHits`, `processingTimeMS`, `attributesToRetrieve` (including `-field` exclusions), `distinct` (`true`\|`1`\|`N` + `attributeForDistinct`) |
+| **Highlighting & snippets** | `highlight` (`_highlightResult`), `snippet` (`_snippetResult`) | `attributesToHighlight`, `attributesToSnippet` (`field:N`) + `snippetEllipsisText`, top-level strings, `string[]`, nested objects, per-field `matchedWords` / `matchLevel` (`full`/`partial`/`none`) / `fullyHighlighted`, HTML escaping safety, `highlightPreTag`, `highlightPostTag` |
+| **Facets & trees** | `refinementList` (`or` & `and` + `searchable`), `menu`, `menuSelect`, `toggleRefinement`, `hierarchicalMenu`, `breadcrumb`, `currentRefinements`, `clearRefinements`, `ratingMenu`, `dynamicWidgets` | Roaring Bitmap integer/string/array facets, `[[fields.hierarchical]]` (`*.lvl0`, `*.lvl1`, ...), negated `-field:value`, `tagFilters`, `filters` boolean AST, `optionalFilters` / `sumOrFiltersScores`, `sortFacetValuesBy` (`count`/`alpha`), `ratingFacets` cumulative `>= N`, `renderingContent.facetOrdering`, full-bucket `searchForFacetValues` + v5 `type: "facet"` batch |
 | **Numeric ranges** | `rangeInput`, `rangeSlider`, `numericMenu` | `numericFilters` (`>=`, `<=`, `>`, `<`, `=`, `!=`, `min to max`, nested `OR`) and query-scoped dynamic `facets_stats` (`min`/`max`/`avg`/`sum`) |
+| **Rules & diagnostics** | `queryRuleCustomData`, `queryRuleContext` | `ruleContexts`, `enableRules`, `userData`, `appliedRules`, `getRankingInfo` (`_rankingInfo`), `clickAnalytics` (`queryID`) |
 | **Sorting** | `sortBy` | Virtual replica syntax `<alias>:<field>:asc\|desc` mapped to `Query.sort` |
-| **Multi-index** | `index` widget | `POST /1/indexes/*/queries` batch endpoint (up to 32 requests) |
+| **Multi- & single-index** | `index` widget, direct HTTP | `POST /1/indexes/*/queries` batch endpoint (up to 32 requests) and `POST /1/indexes/:indexName/query` |
 
 ---
 
@@ -49,29 +50,29 @@ Eliminate behavioral gaps in widgets that already run against Silt today:
 
 ---
 
-### Phase 2: Core Missing Widgets & Query Controls (Medium Priority)
+### Phase 2: Core Missing Widgets & Query Controls (Medium Priority) — Completed
 
 Add widely used InstantSearch widgets and `configure` search parameters without breaking the `.silt` v1 binary format:
 
-- [ ] **`snippet` widget (`_snippetResult`)**
+- [x] **`snippet` widget (`_snippetResult`)**
   - Implement `attributesToSnippet` (e.g. `["description:20"]`) and `snippetEllipsisText` over short-to-medium stored fields, emitting `_snippetResult`.
-- [ ] **`distinct` (deduplication / variant grouping)**
+- [x] **`distinct` (deduplication / variant grouping)**
   - Add attribute-based deduplication (`distinct: true | 1 | N`) in `silt-engine` with accurate `nbHits` / facet interaction, distinct from top-window `diversity`.
-- [ ] **Per-query searchable field restriction (`restrictSearchableAttributes`)**
+- [x] **Per-query searchable field restriction (`restrictSearchableAttributes`)**
   - Allow restricting BM25F matching and scoring to a subset of indexed `[[fields.text]]` per query.
-- [ ] **Per-query matching & typo controls (`configure`)**
+- [x] **Per-query matching & typo controls (`configure`)**
   - `typoTolerance` (`true` / `false` / `"min"` / `"strict"`), `minWordSizefor1Typo`, `minWordSizefor2Typos`, `disableTypoToleranceOnAttributes`.
   - `queryType` (`"prefixLast"` / `"prefixAll"` / `"prefixNone"`).
   - Multi-term `AND` matching mode with `removeWordsIfNoResults` (`"none"` / `"lastWords"` / `"firstWords"` / `"allOptional"`) and `optionalWords`.
   - `enableSynonyms` toggle per query.
-- [ ] **Facet ordering, `ratingMenu`, and `dynamicWidgets`**
+- [x] **Facet ordering, `ratingMenu`, and `dynamicWidgets`**
   - Support `sortFacetValuesBy` (`"count"` | `"alpha"`).
   - Support numeric facet aggregation for `ratingMenu` (cumulative `>= N` star counts from Fast Fields or integer facets).
   - Emit `renderingContent.facetOrdering` for `dynamicWidgets`.
-- [ ] **Rules response integration & diagnostics**
+- [x] **Rules response integration & diagnostics**
   - Support `ruleContexts` and `enableRules` on requests, and return `userData` (for `queryRuleCustomData` / `queryRuleContext` banners) and `appliedRules` on responses.
   - Support `getRankingInfo` (`_rankingInfo`) and `clickAnalytics` (`queryID` generation).
-  - Optionally support single-index `POST /1/indexes/:indexName/query` in `silt serve` for legacy/direct Algolia HTTP callers.
+  - Support single-index `POST /1/indexes/:indexName/query` in `silt serve` for legacy/direct Algolia HTTP callers.
 
 ---
 

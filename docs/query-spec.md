@@ -51,10 +51,14 @@ LIMIT 20;
   "facet_stats": ["price_yen"],
   "facet_limit": 20,
   "facet_query": null,
+  "sort_facet_values_by": "count",
+  "rating_facets": [{ "field": "rating", "max": 5 }],
   "sort": ["price_yen:asc", "_score:desc"],
   "boost": { "sales_30d": 0.3, "freshness": 0.1 },
   "affinity": { "brand_id:42": 1.25 },
   "diversity": { "field": "brand_id", "max_per_window": 2, "window": 10 },
+  "distinct": 1,
+  "attribute_for_distinct": "product_group",
   "pin": [90124],
   "exclude": [55102],
   "limit": 20,
@@ -65,7 +69,23 @@ LIMIT 20;
   "attributes_to_highlight": ["title", "tags", "author.bio"],
   "highlight": true,
   "highlight_pre_tag": "<mark>",
-  "highlight_post_tag": "</mark>"
+  "highlight_post_tag": "</mark>",
+  "attributes_to_snippet": ["description:20", "author.bio:12"],
+  "snippet_ellipsis_text": "…",
+  "restrict_searchable_attributes": ["title", "description"],
+  "typo_tolerance": true,
+  "min_word_size_for_1_typo": 4,
+  "min_word_size_for_2_typos": 8,
+  "disable_typo_tolerance_on_attributes": ["sku"],
+  "query_type": "prefixLast",
+  "match_all_terms": false,
+  "remove_words_if_no_results": "lastWords",
+  "optional_words": ["陶器"],
+  "enable_synonyms": true,
+  "enable_rules": true,
+  "rule_contexts": ["homepage"],
+  "get_ranking_info": false,
+  "click_analytics": false
 }
 ```
 
@@ -77,16 +97,40 @@ LIMIT 20;
 - **Soft-boost filters (`optional_filters` & `sum_or_filters_scores`)**: Each outer group adds its score to `final_score` (and `explain.optional_filter_boost`); within an `OR` group, matching clauses contribute either the maximum score (`sum_or_filters_scores: false`, default) or the sum of all matching scores (`sum_or_filters_scores: true`). Negated clauses (`negate: true`) boost documents that do not match.
 - **Query-scoped `facet_stats`**: Pass numeric Fast Field names (or `["*"]`) to compute exact `min`, `max`, `avg`, and `sum` over the matched and filtered document set in `response.facets_stats`.
 - **Full-bucket `facet_query`**: Filters all facet buckets by normalized substring match (NFKC + lowercase + Katakana-to-Hiragana) **before** truncating to `facet_limit`.
+- **Facet value ordering (`sort_facet_values_by`)**: `"count"` (default, count descending with deterministic value tie-break) or `"alpha"` (lexicographical label/value ascending) applied **before** `facet_limit` truncation.
+- **Cumulative rating aggregation (`rating_facets`)**: Computes cumulative `>= 1`, `>= 2`, …, `>= max` (default `5`, cap `20`) counts over numeric Fast Fields or integer facets in `response.rating_facets` for InstantSearch `ratingMenu` (the InstantSearch adapters also synthesize non-cumulative per-star buckets in `facets[field]` for Fast Fields).
+- **`rendering_content` (`facetOrdering`)**: Optional `[rendering_content.facetOrdering]` metadata persisted in `.silt` v1 `Metadata` JSON (exposed in `IndexInfo` and `SearchResponse`) for InstantSearch `dynamicWidgets`.
+
+### Deduplication (`distinct`), Matching & Typo Controls
+- **`distinct` & `attribute_for_distinct`**: Attribute-based deduplication / variant grouping (`distinct: true | false | 1 | N` or `{ "field": "...", "max_per_group": N }`), separate from top-window `diversity`. Uses `attribute_for_distinct` (query override or top-level `schema.toml` default) over a Roaring facet or Fast Field, keeping up to `N` highest-ranked hits per group and computing `total_hits`, `facets`, `facets_stats`, and `rating_facets` strictly over the deduplicated document set.
+- **`restrict_searchable_attributes`**: Restricts BM25F matching and scoring to a subset of indexed `[[fields.text]]` per query (pass `["*"]` or omit for all text fields).
+- **Typo controls**:
+  - `typo_tolerance`: `true` (default), `false` (exact/prefix/synonym only), `"min"` (keep lowest typo-distance tier that yields hits), or `"strict"` (keep only hits with the minimum total typo distance).
+  - `min_word_size_for_1_typo` (default `4`) and `min_word_size_for_2_typos` (default `8`).
+  - `disable_typo_tolerance_on_attributes`: Indexed text fields where `Typo1`/`Typo2` matches are suppressed (e.g. SKU / code columns).
+- **Prefix, multi-token `AND`, fallback & synonyms**:
+  - `query_type`: `"prefixLast"` (default), `"prefixAll"`, or `"prefixNone"`.
+  - `match_all_terms`: When `true` (enabled by default in the InstantSearch adapters; `false` by default on direct Silt `Query` for v1 compatibility), all non-optional query tokens must match (`AND`).
+  - `remove_words_if_no_results`: Fallback strategy when an `AND` query matches zero documents (`"none"`, `"lastWords"`, `"firstWords"`, `"allOptional"`).
+  - `optional_words`: Query tokens treated as optional even when `match_all_terms: true`.
+  - `enable_synonyms`: Set to `false` to disable index synonym expansion for a query (default `true`).
+
+### Rules Response, Ranking Diagnostics & Click Analytics
+- **`enable_rules` & `rule_contexts`**: Index rules (`[[rules]]` in `schema.toml`) support optional `id`, `contexts`, `action` (`boost` / `demote` / `exclude` / `none`), and arbitrary JSON `user_data`. Rules declaring `contexts` fire only when at least one context matches `query.rule_contexts`. Setting `enable_rules: false` skips all index rules (still respecting `query.exclude`).
+- **Response `user_data` & `applied_rules`**: Matching rules return their `user_data` payloads in `response.user_data` (Algolia `userData` for `queryRuleCustomData`) and rule identifiers in `response.applied_rules` (Algolia `appliedRules: [{ objectID }]`).
+- **`get_ranking_info` (`_rankingInfo`)**: When `true` (requires `SearchPolicy::allow_explain`), populates `hit.ranking_info` (`nbTypos`, `firstMatchedWord`, `nbExactWords`, `words`, `filters`, `promoted`, `score`).
+- **`click_analytics` (`query_id` / `queryID`)**: When `true`, generates a unique 32-character lowercase hexadecimal CSPRNG `query_id` on `SearchResponse`.
 
 ### Explicit Sorting (`sort`)
 - Accepts an ordered list of compact `"<field>:asc"` / `"<field>:desc"` strings or `{ "field": "price_yen", "order": "asc" }` objects.
 - Supported sort targets: any numeric Fast Field (e.g. `price_yen`, `sales_30d`) or `"_score"` (relevance + merchandising score).
 - When `sort` is specified, matched documents are ordered by the declared clauses with deterministic `DocId` tie-breaking, while still applying `exclude`, `diversity`, and `pin`.
 
-### Stored Attributes & Match Highlighting
+### Stored Attributes, Match Highlighting & Snippets
 - `attributes_to_retrieve`: Optional list of stored field names (`["*"]` for all stored fields; prefix entries with `"-field"` to exclude specific attributes, e.g. `["*", "-secret"]`) returned in `hit.fields` when the `.silt` index was built with `store = true` or `fields.stored`.
 - `attributes_to_highlight`: Optional list of stored field names or dot paths (e.g. `["title", "tags", "author.bio"]`, `["*"]`, `[]`, or `"-field"` exclusions) controlling which fields are highlighted.
 - `highlight`: When `true`, highlights matched query terms (exact, prefix, typo, synonym, and Japanese kana/width-folded matches) in `hit.highlights` (flat top-level strings) and `hit.highlight_result` (structured Algolia-compatible `_highlightResult` tree supporting strings, `string[]`, and nested objects with per-field `matchedWords`, `matchLevel` (`"full"` / `"partial"` / `"none"`), `fullyHighlighted`, and HTML escaping safety), wrapped with `highlight_pre_tag` (default `"<em>"`) and `highlight_post_tag` (default `"</em>"`).
+- `attributes_to_snippet` & `snippet_ellipsis_text`: Extracts match-centered token windows (e.g. `["description:20", "author.bio:12"]`, default 10 words when `:N` is omitted) from short-to-medium stored fields into `hit.snippet_result` (Algolia `_snippetResult`) with HTML-escaped text and ellipsis (default `"…"`) and `SearchPolicy::allowed_attributes` enforcement.
 
 ### Embedded HTTP API (`silt serve`)
 Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-dependency HTTP/1.1 API and embedded browser playground (`GET /`):
@@ -96,7 +140,8 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
 - `POST /indexes/:alias/search` — Accepts the Query JSON body above and returns `SearchResponse` + `processing_time_ms`
 - `GET /indexes/:alias/search?q=...&limit=...&sort=...` — Convenience query-string search endpoint
 - `POST /indexes/:alias/reload` — Zero-downtime hot reload (`{ "path": "/data/catalog_v2.silt" }`); **disabled by default** — requires `--allow-reload` (and optionally `--reload-dir <DIR>` and `--admin-key`)
-- `POST /1/indexes/*/queries` — Algolia InstantSearch multi-search batch endpoint (max 32 requests per batch; supports URL-encoded `params` strings, JSON params objects, Algolia v5 `type: "facet"` batch requests, `hierarchicalMenu` & `breadcrumb` multi-level queries, disjunctive & conjunctive `facetFilters` with `-field:value` negation and `\-` unescaping, `tagFilters`, `filters` boolean syntax, `optionalFilters` / `sumOrFiltersScores`, `numericFilters` with `!=` and nested `OR`, `maxValuesPerFacet` clamped to policy `max_facet_limit`, query-scoped dynamic `facets_stats`, policy-capped `nbPages` + direct `offset`/`length`, `attributesToHighlight`, `-field` exclusions in `attributesToRetrieve`, nested/`string[]` `_highlightResult`, and virtual replica sort `<alias>:<field>:asc|desc`)
+- `POST /1/indexes/*/queries` — Algolia InstantSearch multi-search batch endpoint (max 32 requests per batch; supports URL-encoded `params` strings, JSON params objects, Algolia v5 `type: "facet"` batch requests, `hierarchicalMenu` & `breadcrumb`, `facetFilters` / `tagFilters` / `filters` / `numericFilters` / `optionalFilters` / `sumOrFiltersScores`, `distinct` & `attributeForDistinct`, `restrictSearchableAttributes`, `typoTolerance` / `minWordSizefor1Typo` / `minWordSizefor2Typos` / `disableTypoToleranceOnAttributes`, `queryType` / `removeWordsIfNoResults` / `optionalWords` / `enableSynonyms`, `sortFacetValuesBy`, `ratingFacets`, `renderingContent.facetOrdering`, `ruleContexts` / `enableRules` / `userData` / `appliedRules`, `getRankingInfo` (`_rankingInfo`), `clickAnalytics` (`queryID`), `attributesToHighlight` / `attributesToSnippet` (`_highlightResult` / `_snippetResult`), `-field` exclusions, query-scoped `facets_stats`, policy-capped `nbPages` + `offset`/`length`, and virtual replica sort `<alias>:<field>:asc|desc`)
+- `POST /1/indexes/:indexName/query` — Algolia single-index search endpoint accepting the same parameters and returning a single result payload directly
 - `POST /1/indexes/:indexName/facets/:facetName/query` — Algolia InstantSearch `searchForFacetValues` endpoint scanning all facet buckets before truncating to `maxFacetHits` (for `refinementList({ searchable: true })`)
 - Security & anti-scraping flags: `--key-file`, `--key-hex` (`SILT_KEY`), `--passphrase` (`SILT_PASSPHRASE`), `--strict-public`, `--api-key` (`SILT_API_KEY`), `--admin-key` (`SILT_ADMIN_KEY`), `--max-limit`, `--max-offset`, `--allowed-attributes`, `--disable-explain`, `--disable-empty-query`, `--disable-playground`, `--disable-introspection`, `--cors-origin` (see [`docs/security.md`](security.md))
 
