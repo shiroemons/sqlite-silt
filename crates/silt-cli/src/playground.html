@@ -15,8 +15,10 @@
         --accent: #2563eb;
         --accent-soft: #eff6ff;
         --chip-bg: #f1f5f9;
+        --track: #cbd5e1;
         --hl: #fef08a;
         --hl-text: #713f12;
+        --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.5L6 8L9.5 4.5' stroke='%2364748b' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
       }
       @media (prefers-color-scheme: dark) {
         :root {
@@ -28,8 +30,10 @@
           --accent: #60a5fa;
           --accent-soft: #1e3a5f;
           --chip-bg: #0f172a;
+          --track: #475569;
           --hl: #854d0e;
           --hl-text: #fef9c3;
+          --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.5L6 8L9.5 4.5' stroke='%2394a3b8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
         }
       }
       * { box-sizing: border-box; }
@@ -56,9 +60,19 @@
         border-radius: 12px; padding: 14px 16px; margin-bottom: 16px;
       }
       .search-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-      input[type="search"], select {
+      input[type="search"], input[type="number"], select {
         font: inherit; color: var(--text); background: var(--bg);
         border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px;
+      }
+      select {
+        appearance: none;
+        -webkit-appearance: none;
+        padding: 9px 34px 9px 12px;
+        background-image: var(--select-chevron);
+        background-repeat: no-repeat;
+        background-position: right 11px center;
+        background-size: 12px 12px;
+        cursor: pointer;
       }
       input[type="search"] { flex: 1; min-width: 220px; font-size: 1rem; }
       .controls {
@@ -83,13 +97,63 @@
         border: 1px solid var(--border); background: transparent; color: var(--muted);
         cursor: pointer;
       }
-      .layout { display: grid; grid-template-columns: 260px 1fr; gap: 16px; align-items: start; }
+      .layout { display: grid; grid-template-columns: 270px 1fr; gap: 16px; align-items: start; }
       @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } }
+      .sidebar-stack { display: flex; flex-direction: column; gap: 16px; }
       .facet-group { margin-bottom: 18px; }
       .facet-group:last-child { margin-bottom: 0; }
       .facet-title {
         margin: 0 0 8px; font-size: 0.78rem; font-weight: 700;
         letter-spacing: 0.03em; color: var(--muted);
+        display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      }
+      .range-readout {
+        font-variant-numeric: tabular-nums; font-size: 0.78rem;
+        color: var(--text); font-weight: 600;
+      }
+      .range-slider {
+        position: relative; height: 28px; display: flex; align-items: center;
+        margin: 4px 0 8px;
+      }
+      .range-track {
+        position: absolute; left: 0; right: 0; height: 5px;
+        border-radius: 999px; background: var(--track);
+      }
+      .range-fill {
+        position: absolute; height: 5px; border-radius: 999px;
+        background: var(--accent);
+      }
+      .range-slider input[type="range"] {
+        position: absolute; left: 0; right: 0; width: 100%; margin: 0;
+        appearance: none; -webkit-appearance: none; background: transparent;
+        pointer-events: none; height: 28px;
+      }
+      .range-slider input[type="range"]::-webkit-slider-thumb {
+        appearance: none; -webkit-appearance: none;
+        width: 16px; height: 16px; border-radius: 50%;
+        background: var(--surface); border: 2px solid var(--accent);
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
+        cursor: pointer; pointer-events: auto;
+      }
+      .range-slider input[type="range"]::-moz-range-thumb {
+        width: 16px; height: 16px; border-radius: 50%;
+        background: var(--surface); border: 2px solid var(--accent);
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
+        cursor: pointer; pointer-events: auto;
+      }
+      .range-inputs {
+        display: grid; grid-template-columns: 1fr auto 1fr;
+        gap: 6px; align-items: center;
+      }
+      .range-inputs input[type="number"] {
+        width: 100%; min-width: 0; padding: 5px 8px; font-size: 0.8rem;
+        font-variant-numeric: tabular-nums;
+      }
+      .range-sep { color: var(--muted); font-size: 0.8rem; }
+      .more-ranges { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+      .more-ranges summary {
+        cursor: pointer; font-size: 0.8rem; color: var(--muted);
+        font-weight: 600; user-select: none; margin-bottom: 8px;
       }
       .facet-btn {
         display: flex; justify-content: space-between; align-items: center; gap: 8px;
@@ -103,7 +167,18 @@
         background: var(--accent-soft); color: var(--accent);
         border-color: var(--accent); font-weight: 600;
       }
-      .facet-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .facet-label {
+        display: inline-flex; align-items: center; gap: 7px; min-width: 0;
+      }
+      .facet-label-text {
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .color-dot {
+        width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+        border: 1px solid rgba(15, 23, 42, 0.28);
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+        display: inline-block;
+      }
       .facet-count {
         font-variant-numeric: tabular-nums; font-size: 0.78rem; color: var(--muted);
         flex-shrink: 0;
@@ -128,6 +203,7 @@
       }
       .badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 8px; }
       .badge {
+        display: inline-flex; align-items: center; gap: 5px;
         font-size: 0.76rem; padding: 2px 8px; border-radius: 6px;
         background: var(--chip-bg); border: 1px solid var(--border); color: var(--text);
       }
@@ -174,7 +250,10 @@
       </section>
 
       <div class="layout">
-        <aside id="facets-panel" class="panel"></aside>
+        <aside class="sidebar-stack">
+          <div id="ranges-panel" class="panel" hidden></div>
+          <div id="facets-panel" class="panel"></div>
+        </aside>
         <main>
           <div id="active-filters" class="active-filters"></div>
           <div class="stats">
@@ -192,6 +271,9 @@
         activeAlias: "",
         activeMeta: null,
         selectedFilters: {},
+        rangeBounds: {},
+        rangeFilters: {},
+        requestSeq: 0,
       };
 
       const el = {
@@ -201,6 +283,7 @@
         sort: document.getElementById("sort-select"),
         hl: document.getElementById("hl-toggle"),
         explain: document.getElementById("explain-toggle"),
+        ranges: document.getElementById("ranges-panel"),
         facets: document.getElementById("facets-panel"),
         activeFilters: document.getElementById("active-filters"),
         stats: document.getElementById("stats-text"),
@@ -219,6 +302,46 @@
         rating_x10: "Rating",
       };
 
+      const COLOR_SWATCHES = {
+        "ブラック": "#18181b",
+        black: "#18181b",
+        "ホワイト": "#ffffff",
+        white: "#ffffff",
+        "ネイビー": "#1e3a5f",
+        navy: "#1e3a5f",
+        "シルバー": "#cbd5e1",
+        silver: "#cbd5e1",
+        "ベージュ": "#e5d3b3",
+        beige: "#e5d3b3",
+        "オリーブ": "#556b2f",
+        olive: "#556b2f",
+        "ブラウン": "#78350f",
+        brown: "#78350f",
+        "レッド": "#dc2626",
+        red: "#dc2626",
+        "ブルー": "#2563eb",
+        blue: "#2563eb",
+        "グリーン": "#16a34a",
+        green: "#16a34a",
+        "イエロー": "#eab308",
+        yellow: "#eab308",
+        "グレー": "#6b7280",
+        gray: "#6b7280",
+        grey: "#6b7280",
+        "ピンク": "#ec4899",
+        pink: "#ec4899",
+        "パープル": "#7c3aed",
+        purple: "#7c3aed",
+        "オレンジ": "#f97316",
+        orange: "#f97316",
+        "ゴールド": "#d97706",
+        gold: "#d97706",
+        "アイボリー": "#faf6ed",
+        ivory: "#faf6ed",
+        "カーキ": "#8c8256",
+        khaki: "#8c8256",
+      };
+
       const BADGE_FIELDS = new Set(["brand_name", "category", "color", "condition"]);
 
       function formatFieldLabel(name) {
@@ -227,6 +350,47 @@
           .split("_")
           .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : ""))
           .join(" ");
+      }
+
+      function isPriceField(name) {
+        return name === "price_yen" || /(^|_)price($|_)|yen$|amount$|cost$/i.test(name);
+      }
+
+      function formatNumericValue(field, val) {
+        const num = Number(val);
+        if (!Number.isFinite(num)) return String(val);
+        if (field === "price_yen" || /yen$/i.test(field)) {
+          return `¥${Math.round(num).toLocaleString()}`;
+        }
+        if (field === "rating_x10") {
+          return (num / 10).toFixed(1);
+        }
+        if (Math.abs(num) < 10 && !Number.isInteger(num)) {
+          return num.toFixed(2);
+        }
+        return Number.isInteger(num) ? num.toLocaleString() : num.toFixed(1);
+      }
+
+      function stepForRange(field, min, max) {
+        const span = max - min;
+        if (field === "price_yen" || /yen$/i.test(field)) {
+          return span >= 50000 ? 500 : 100;
+        }
+        if (span <= 2) return 0.05;
+        if (span <= 50) return 1;
+        if (span <= 1000) return 10;
+        return 100;
+      }
+
+      function resolveColorSwatch(field, rawValue) {
+        if (!/color|colour|色/i.test(field)) return null;
+        const clean = String(rawValue).replace(/<\/?mark>/g, "").trim();
+        return COLOR_SWATCHES[clean] || COLOR_SWATCHES[clean.toLowerCase()] || null;
+      }
+
+      function swatchHtml(hex) {
+        if (!hex) return "";
+        return `<span class="color-dot" style="background:${hex}" aria-hidden="true"></span>`;
       }
 
       function esc(str) {
@@ -243,10 +407,162 @@
           .replaceAll("&lt;/mark&gt;", "</mark>");
       }
 
+      function createRangeWidget(field, bound) {
+        const step = stepForRange(field, bound.min, bound.max);
+        const current = state.rangeFilters[field] || { min: bound.min, max: bound.max };
+
+        const group = document.createElement("div");
+        group.className = "facet-group";
+
+        const header = document.createElement("div");
+        header.className = "facet-title";
+        const titleEl = document.createElement("span");
+        titleEl.textContent = formatFieldLabel(field);
+        const readout = document.createElement("span");
+        readout.className = "range-readout";
+        header.append(titleEl, readout);
+
+        const sliderWrap = document.createElement("div");
+        sliderWrap.className = "range-slider";
+        const track = document.createElement("div");
+        track.className = "range-track";
+        const fill = document.createElement("div");
+        fill.className = "range-fill";
+
+        const minRange = document.createElement("input");
+        minRange.type = "range";
+        minRange.min = String(bound.min);
+        minRange.max = String(bound.max);
+        minRange.step = String(step);
+        minRange.value = String(current.min);
+        minRange.setAttribute("aria-label", `${formatFieldLabel(field)} minimum`);
+
+        const maxRange = document.createElement("input");
+        maxRange.type = "range";
+        maxRange.min = String(bound.min);
+        maxRange.max = String(bound.max);
+        maxRange.step = String(step);
+        maxRange.value = String(current.max);
+        maxRange.setAttribute("aria-label", `${formatFieldLabel(field)} maximum`);
+
+        sliderWrap.append(track, fill, minRange, maxRange);
+
+        const inputs = document.createElement("div");
+        inputs.className = "range-inputs";
+        const minInput = document.createElement("input");
+        minInput.type = "number";
+        minInput.min = String(bound.min);
+        minInput.max = String(bound.max);
+        minInput.step = String(step);
+        minInput.value = String(current.min);
+        minInput.setAttribute("aria-label", `${formatFieldLabel(field)} min value`);
+
+        const sep = document.createElement("span");
+        sep.className = "range-sep";
+        sep.textContent = "–";
+
+        const maxInput = document.createElement("input");
+        maxInput.type = "number";
+        maxInput.min = String(bound.min);
+        maxInput.max = String(bound.max);
+        maxInput.step = String(step);
+        maxInput.value = String(current.max);
+        maxInput.setAttribute("aria-label", `${formatFieldLabel(field)} max value`);
+
+        inputs.append(minInput, sep, maxInput);
+        group.append(header, sliderWrap, inputs);
+
+        function syncVisuals(lo, hi) {
+          const span = bound.max - bound.min || 1;
+          const leftPct = Math.max(0, Math.min(100, ((lo - bound.min) / span) * 100));
+          const rightPct = Math.max(0, Math.min(100, ((hi - bound.min) / span) * 100));
+          fill.style.left = `${leftPct}%`;
+          fill.style.width = `${Math.max(0, rightPct - leftPct)}%`;
+          readout.textContent = `${formatNumericValue(field, lo)} – ${formatNumericValue(field, hi)}`;
+          minRange.style.zIndex = leftPct > 85 ? "3" : "2";
+          maxRange.style.zIndex = leftPct > 85 ? "2" : "3";
+          minRange.value = String(lo);
+          maxRange.value = String(hi);
+          minInput.value = String(lo);
+          maxInput.value = String(hi);
+        }
+
+        function commitRange(rawLo, rawHi) {
+          let lo = Number.isFinite(rawLo) ? Math.max(bound.min, Math.min(bound.max, rawLo)) : bound.min;
+          let hi = Number.isFinite(rawHi) ? Math.max(bound.min, Math.min(bound.max, rawHi)) : bound.max;
+          if (lo > hi) {
+            const tmp = lo;
+            lo = hi;
+            hi = tmp;
+          }
+          const isFullRange = Math.abs(lo - bound.min) < 1e-9 && Math.abs(hi - bound.max) < 1e-9;
+          if (isFullRange) delete state.rangeFilters[field];
+          else state.rangeFilters[field] = { min: lo, max: hi };
+          syncVisuals(lo, hi);
+          runSearch();
+        }
+
+        minRange.addEventListener("input", () => {
+          const lo = Math.min(Number(minRange.value), Number(maxRange.value));
+          commitRange(lo, Number(maxRange.value));
+        });
+        maxRange.addEventListener("input", () => {
+          const hi = Math.max(Number(maxRange.value), Number(minRange.value));
+          commitRange(Number(minRange.value), hi);
+        });
+        minInput.addEventListener("change", () => {
+          commitRange(Number(minInput.value), Number(maxInput.value));
+        });
+        maxInput.addEventListener("change", () => {
+          commitRange(Number(minInput.value), Number(maxInput.value));
+        });
+
+        syncVisuals(current.min, current.max);
+        return group;
+      }
+
+      function renderRangePanels() {
+        const entries = Object.entries(state.rangeBounds).filter(
+          ([, b]) => Number.isFinite(b.min) && Number.isFinite(b.max) && b.max > b.min,
+        );
+        if (entries.length === 0) {
+          el.ranges.hidden = true;
+          el.ranges.innerHTML = "";
+          return;
+        }
+        el.ranges.hidden = false;
+        el.ranges.innerHTML = "";
+
+        const primary = entries.filter(([name]) => isPriceField(name));
+        const secondary = entries.filter(([name]) => !isPriceField(name));
+        const shownPrimary = primary.length > 0 ? primary : entries.slice(0, 1);
+        const shownSecondary = primary.length > 0 ? secondary : entries.slice(1);
+
+        for (const [field, bound] of shownPrimary) {
+          el.ranges.appendChild(createRangeWidget(field, bound));
+        }
+        if (shownSecondary.length > 0) {
+          const details = document.createElement("details");
+          details.className = "more-ranges";
+          if (shownSecondary.some(([name]) => Boolean(state.rangeFilters[name]))) {
+            details.open = true;
+          }
+          const summary = document.createElement("summary");
+          summary.textContent = "More numeric filters";
+          details.appendChild(summary);
+          for (const [field, bound] of shownSecondary) {
+            details.appendChild(createRangeWidget(field, bound));
+          }
+          el.ranges.appendChild(details);
+        }
+      }
+
       function populateControlsForAlias(entry) {
         state.activeAlias = entry.alias;
         state.activeMeta = entry;
         state.selectedFilters = {};
+        state.rangeBounds = entry.fast_field_ranges || {};
+        state.rangeFilters = {};
 
         el.meta.textContent = `${entry.alias} | ${entry.doc_count.toLocaleString()} docs | ${entry.term_count.toLocaleString()} terms`;
 
@@ -257,18 +573,34 @@
           sortOpts.push(`<option value="${esc(f)}:desc">${esc(label)} ↓ (High to Low)</option>`);
         }
         el.sort.innerHTML = sortOpts.join("");
+        renderRangePanels();
       }
 
       function renderActiveFilters() {
-        const entries = Object.entries(state.selectedFilters);
+        const facetEntries = Object.entries(state.selectedFilters);
+        const rangeEntries = Object.entries(state.rangeFilters);
         el.activeFilters.innerHTML = "";
-        if (entries.length === 0) return;
+        if (facetEntries.length === 0 && rangeEntries.length === 0) return;
 
-        for (const [field, value] of entries) {
+        for (const [field, range] of rangeEntries) {
           const chip = document.createElement("button");
           chip.type = "button";
           chip.className = "filter-chip";
-          chip.innerHTML = `<span>${esc(formatFieldLabel(field))}: ${esc(value)}</span><span>×</span>`;
+          chip.innerHTML = `<span>${esc(formatFieldLabel(field))}: ${esc(formatNumericValue(field, range.min))} – ${esc(formatNumericValue(field, range.max))}</span><span>×</span>`;
+          chip.addEventListener("click", () => {
+            delete state.rangeFilters[field];
+            renderRangePanels();
+            runSearch();
+          });
+          el.activeFilters.appendChild(chip);
+        }
+
+        for (const [field, value] of facetEntries) {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "filter-chip";
+          const dot = swatchHtml(resolveColorSwatch(field, value));
+          chip.innerHTML = `${dot}<span>${esc(formatFieldLabel(field))}: ${esc(value)}</span><span>×</span>`;
           chip.addEventListener("click", () => {
             delete state.selectedFilters[field];
             runSearch();
@@ -282,6 +614,8 @@
         clear.textContent = "Clear all";
         clear.addEventListener("click", () => {
           state.selectedFilters = {};
+          state.rangeFilters = {};
+          renderRangePanels();
           runSearch();
         });
         el.activeFilters.appendChild(clear);
@@ -314,8 +648,9 @@
             const btn = document.createElement("button");
             btn.type = "button";
             const active = selected === key;
+            const dot = swatchHtml(resolveColorSwatch(field, display));
             btn.className = `facet-btn${active ? " active" : ""}`;
-            btn.innerHTML = `<span class="facet-label">${esc(display)}</span><span class="facet-count">${b.count.toLocaleString()}</span>`;
+            btn.innerHTML = `<span class="facet-label">${dot}<span class="facet-label-text">${esc(display)}</span></span><span class="facet-count">${b.count.toLocaleString()}</span>`;
             btn.addEventListener("click", () => {
               if (active) delete state.selectedFilters[field];
               else state.selectedFilters[field] = key;
@@ -329,10 +664,14 @@
 
       async function runSearch() {
         if (!state.activeAlias) return;
+        const seq = ++state.requestSeq;
         const facetNames = (state.activeMeta?.info?.facet_fields || []).map((f) => f.name);
         const filter = {};
         for (const [k, v] of Object.entries(state.selectedFilters)) {
           filter[k] = [v];
+        }
+        for (const [k, r] of Object.entries(state.rangeFilters)) {
+          filter[k] = { gte: r.min, lte: r.max };
         }
         const body = {
           q: el.q.value.trim(),
@@ -354,6 +693,7 @@
           body: JSON.stringify(body),
         });
         const data = await resp.json();
+        if (seq !== state.requestSeq) return;
         if (!resp.ok) {
           el.results.innerHTML = `<div class="panel empty">${esc(data.error || "Search error")}</div>`;
           return;
@@ -383,7 +723,8 @@
             for (const key of ["brand_name", "category", "color", "condition"]) {
               if (fields[key] != null) {
                 const text = hl[key] != null ? renderHighlightSafe(hl[key]) : esc(fields[key]);
-                badges.push(`<span class="badge">${text}</span>`);
+                const dot = swatchHtml(resolveColorSwatch(key, fields[key]));
+                badges.push(`<span class="badge">${dot}${text}</span>`);
               }
             }
             const badgesHtml = badges.length > 0 ? `<div class="badges">${badges.join("")}</div>` : "";

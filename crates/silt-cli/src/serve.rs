@@ -98,11 +98,18 @@ impl ServeRegistry {
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = Vec::with_capacity(pairs.len());
         for (alias, idx) in pairs {
+            let fast_field_ranges: serde_json::Map<String, serde_json::Value> = idx
+                .fast_field_bounds()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(field, (min, max))| (field, json!({ "min": min, "max": max })))
+                .collect();
             out.push(json!({
                 "alias": alias,
                 "doc_count": idx.doc_count(),
                 "term_count": idx.term_count(),
                 "fast_fields": idx.fast_field_names(),
+                "fast_field_ranges": fast_field_ranges,
                 "info": idx.info(),
             }));
         }
@@ -529,6 +536,15 @@ mod tests {
     use silt_builder::export_synthetic_dataset_with_options;
     use silt_engine::CatalogPreset;
 
+    fn test_req(method: &str, path: &str, query_string: &str, body: Vec<u8>) -> HttpRequest {
+        HttpRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query_string: query_string.to_owned(),
+            body,
+        }
+    }
+
     #[test]
     fn dispatches_playground_health_search_sort_highlight_and_reload() -> Result<()> {
         let silt_path = std::env::temp_dir().join("silt_serve_unit_test.silt");
@@ -540,37 +556,29 @@ mod tests {
         )?;
         let reg = ServeRegistry::open_initial("default", &silt_path)?;
 
-        let home = dispatch_request(
-            &HttpRequest {
-                method: "GET".to_owned(),
-                path: "/".to_owned(),
-                query_string: String::new(),
-                body: Vec::new(),
-            },
-            &reg,
-        );
+        let home = dispatch_request(&test_req("GET", "/", "", Vec::new()), &reg);
         assert_eq!(home.status, 200);
         assert!(String::from_utf8_lossy(&home.body).contains("Silt Search Playground"));
 
-        let health = dispatch_request(
-            &HttpRequest {
-                method: "GET".to_owned(),
-                path: "/health".to_owned(),
-                query_string: String::new(),
-                body: Vec::new(),
-            },
-            &reg,
-        );
+        let health = dispatch_request(&test_req("GET", "/health", "", Vec::new()), &reg);
         assert_eq!(health.status, 200);
+
+        let indexes = dispatch_request(&test_req("GET", "/indexes", "", Vec::new()), &reg);
+        assert_eq!(indexes.status, 200);
+        let indexes_json: serde_json::Value = serde_json::from_slice(&indexes.body)?;
+        let price_range = indexes_json
+            .get("indexes")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|idx| idx.get("fast_field_ranges"))
+            .and_then(|ranges| ranges.get("price_yen"))
+            .context("missing price_yen fast_field_ranges")?;
+        assert!(price_range.get("min").is_some());
+        assert!(price_range.get("max").is_some());
 
         let search_body = r#"{"q":"まぐかっぷ","facets":["category","color"],"sort":["price_yen:asc"],"attributes_to_retrieve":["title","price_yen","category"],"highlight":true,"limit":5}"#.as_bytes();
         let search_resp = dispatch_request(
-            &HttpRequest {
-                method: "POST".to_owned(),
-                path: "/indexes/default/search".to_owned(),
-                query_string: String::new(),
-                body: search_body.to_vec(),
-            },
+            &test_req("POST", "/indexes/default/search", "", search_body.to_vec()),
             &reg,
         );
         assert_eq!(search_resp.status, 200);
@@ -591,35 +599,25 @@ mod tests {
         assert!(cat_buckets.first().and_then(|b| b.get("label")).is_some());
 
         let get_search = dispatch_request(
-            &HttpRequest {
-                method: "GET".to_owned(),
-                path: "/indexes/default/search".to_owned(),
-                query_string: "q=mabcook&limit=3&highlight=true&attributes=*".to_owned(),
-                body: Vec::new(),
-            },
+            &test_req(
+                "GET",
+                "/indexes/default/search",
+                "q=mabcook&limit=3&highlight=true&attributes=*",
+                Vec::new(),
+            ),
             &reg,
         );
         assert_eq!(get_search.status, 200);
 
         let reload_body = serde_json::to_vec(&json!({ "path": silt_path.display().to_string() }))?;
         let reload_resp = dispatch_request(
-            &HttpRequest {
-                method: "POST".to_owned(),
-                path: "/indexes/default/reload".to_owned(),
-                query_string: String::new(),
-                body: reload_body,
-            },
+            &test_req("POST", "/indexes/default/reload", "", reload_body),
             &reg,
         );
         assert_eq!(reload_resp.status, 200);
 
         let not_found = dispatch_request(
-            &HttpRequest {
-                method: "GET".to_owned(),
-                path: "/indexes/missing/info".to_owned(),
-                query_string: String::new(),
-                body: Vec::new(),
-            },
+            &test_req("GET", "/indexes/missing/info", "", Vec::new()),
             &reg,
         );
         assert_eq!(not_found.status, 404);

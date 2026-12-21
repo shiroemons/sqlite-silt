@@ -457,6 +457,58 @@ impl Index {
         names
     }
 
+    /// Computes finite `(min, max)` bounds for every user-defined numeric Fast Field.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] if any Fast Field byte range is out of bounds.
+    pub fn fast_field_bounds(&self) -> Result<BTreeMap<String, (f64, f64)>> {
+        let mut bounds = BTreeMap::new();
+        if self.header.doc_count == 0 {
+            return Ok(bounds);
+        }
+        let bytes = self.backing.as_bytes();
+        for (name, &col) in &self.fast_columns {
+            if name.starts_with("__") {
+                continue;
+            }
+            let slice = col.range.slice(bytes)?;
+            let mut min_v = f64::INFINITY;
+            let mut max_v = f64::NEG_INFINITY;
+            let mut record = |v: f64| {
+                if v.is_finite() {
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
+                }
+            };
+            match col.kind {
+                FastFieldKind::I64 => {
+                    for &arr in slice.as_chunks::<8>().0 {
+                        record(i64_to_f64(i64::from_le_bytes(arr)));
+                    }
+                }
+                FastFieldKind::U32 => {
+                    for &arr in slice.as_chunks::<4>().0 {
+                        record(f64::from(u32::from_le_bytes(arr)));
+                    }
+                }
+                FastFieldKind::F32 => {
+                    for &arr in slice.as_chunks::<4>().0 {
+                        record(f64::from(f32::from_le_bytes(arr)));
+                    }
+                }
+                FastFieldKind::F64 => {
+                    for &arr in slice.as_chunks::<8>().0 {
+                        record(f64::from_bits(u64::from_le_bytes(arr)));
+                    }
+                }
+            }
+            if min_v.is_finite() && max_v.is_finite() {
+                bounds.insert(name.clone(), (min_v, max_v));
+            }
+        }
+        Ok(bounds)
+    }
+
     /// Looks up a normalized UTF-8 term in the FST vocabulary and loads its [`TermTableEntry`].
     ///
     /// # Errors
