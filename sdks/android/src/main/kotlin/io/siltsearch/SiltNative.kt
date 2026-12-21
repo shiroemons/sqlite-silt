@@ -22,6 +22,37 @@ internal object SiltNative {
     external fun nativeOpenBytes(bytes: ByteArray, verify: Boolean): Long
 
     @JvmStatic
+    external fun nativeOpenFileWithKey(
+        pathUtf8: ByteArray,
+        keyBytes: ByteArray,
+        verify: Boolean,
+    ): Long
+
+    @JvmStatic
+    external fun nativeOpenFileWithPassphrase(
+        pathUtf8: ByteArray,
+        passphraseUtf8: ByteArray,
+        verify: Boolean,
+    ): Long
+
+    @JvmStatic
+    external fun nativeOpenBytesWithKey(
+        bytes: ByteArray,
+        keyBytes: ByteArray,
+        verify: Boolean,
+    ): Long
+
+    @JvmStatic
+    external fun nativeOpenBytesWithPassphrase(
+        bytes: ByteArray,
+        passphraseUtf8: ByteArray,
+        verify: Boolean,
+    ): Long
+
+    @JvmStatic
+    external fun nativeIsEncrypted(handle: Long): Boolean
+
+    @JvmStatic
     external fun nativeClose(handle: Long)
 
     @JvmStatic

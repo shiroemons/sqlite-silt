@@ -70,6 +70,58 @@ int32_t silt_index_from_bytes(
 );
 
 /**
+ * Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file using a 32-byte raw key
+ * (HKDF-SHA256 + XChaCha20-Poly1305 STREAM). Plaintext is decrypted only into zeroized RAM.
+ */
+int32_t silt_index_open_with_key(
+    const char *path,
+    const uint8_t *key,
+    size_t key_len,
+    bool verify,
+    SiltIndexHandle **out_handle,
+    char **out_err
+);
+
+/**
+ * Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file using an Argon2id passphrase.
+ */
+int32_t silt_index_open_with_passphrase(
+    const char *path,
+    const char *passphrase,
+    bool verify,
+    SiltIndexHandle **out_handle,
+    char **out_err
+);
+
+/**
+ * Opens an encrypted or plaintext `.silt` buffer from memory using a 32-byte raw key.
+ */
+int32_t silt_index_from_bytes_with_key(
+    const uint8_t *data,
+    size_t len,
+    const uint8_t *key,
+    size_t key_len,
+    bool verify,
+    SiltIndexHandle **out_handle,
+    char **out_err
+);
+
+/**
+ * Opens an encrypted or plaintext `.silt` buffer from memory using an Argon2id passphrase.
+ */
+int32_t silt_index_from_bytes_with_passphrase(
+    const uint8_t *data,
+    size_t len,
+    const char *passphrase,
+    bool verify,
+    SiltIndexHandle **out_handle,
+    char **out_err
+);
+
+/** Returns true if `handle` was opened by decrypting a `SILTENC\0` encrypted envelope. */
+bool silt_index_is_encrypted(const SiltIndexHandle *handle);
+
+/**
  * Closes and frees a `SiltIndexHandle`. Passing NULL is a safe no-op.
  * Call only after all concurrent searches on `handle` have completed.
  */
@@ -171,6 +223,52 @@ int32_t silt_registry_reload_bytes(
     const char *alias,
     const uint8_t *data,
     size_t len,
+    bool verify,
+    char **out_json,
+    char **out_err
+);
+
+/** Opens an encrypted `.silt` file under `alias` using a 32-byte raw key. */
+int32_t silt_registry_open_with_key(
+    const SiltRegistryHandle *handle,
+    const char *alias,
+    const char *path,
+    const uint8_t *key,
+    size_t key_len,
+    bool verify,
+    char **out_json,
+    char **out_err
+);
+
+/** Opens an encrypted `.silt` file under `alias` using an Argon2id passphrase. */
+int32_t silt_registry_open_with_passphrase(
+    const SiltRegistryHandle *handle,
+    const char *alias,
+    const char *path,
+    const char *passphrase,
+    bool verify,
+    char **out_json,
+    char **out_err
+);
+
+/** Atomically reloads an encrypted `.silt` file under `alias` using a 32-byte raw key. */
+int32_t silt_registry_reload_with_key(
+    const SiltRegistryHandle *handle,
+    const char *alias,
+    const char *path,
+    const uint8_t *key,
+    size_t key_len,
+    bool verify,
+    char **out_json,
+    char **out_err
+);
+
+/** Atomically reloads an encrypted `.silt` file under `alias` using an Argon2id passphrase. */
+int32_t silt_registry_reload_with_passphrase(
+    const SiltRegistryHandle *handle,
+    const char *alias,
+    const char *path,
+    const char *passphrase,
     bool verify,
     char **out_json,
     char **out_err

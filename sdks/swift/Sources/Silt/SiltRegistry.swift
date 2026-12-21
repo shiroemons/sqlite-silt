@@ -106,6 +106,110 @@ public final class SiltRegistry: @unchecked Sendable {
         }
     }
 
+    /// Opens an encrypted `.silt` file under `alias` using a 32-byte key (HKDF-SHA256).
+    @discardableResult
+    public func open(alias: String, path: String, key: Data, verify: Bool = false) throws -> String {
+        try withHandle { h in
+            var rawOut: UnsafeMutablePointer<CChar>?
+            var rawErr: UnsafeMutablePointer<CChar>?
+            let status = alias.withCString { cAlias in
+                path.withCString { cPath in
+                    key.withUnsafeBytes { keyBuf -> Int32 in
+                        let keyPtr = keyBuf.bindMemory(to: UInt8.self).baseAddress
+                        return silt_registry_open_with_key(
+                            h, cAlias, cPath, keyPtr, key.count, verify, &rawOut, &rawErr
+                        )
+                    }
+                }
+            }
+            guard status == Int32(SILT_OK.rawValue), let out = consumeOwnedCString(rawOut) else {
+                let msg = consumeOwnedCString(rawErr) ?? "failed to open encrypted alias"
+                throw SiltError.from(code: status, message: msg)
+            }
+            return out
+        }
+    }
+
+    /// Opens an encrypted `.silt` file under `alias` using an Argon2id passphrase.
+    @discardableResult
+    public func open(
+        alias: String,
+        path: String,
+        passphrase: String,
+        verify: Bool = false
+    ) throws -> String {
+        try withHandle { h in
+            var rawOut: UnsafeMutablePointer<CChar>?
+            var rawErr: UnsafeMutablePointer<CChar>?
+            let status = alias.withCString { cAlias in
+                path.withCString { cPath in
+                    passphrase.withCString { cPass in
+                        silt_registry_open_with_passphrase(
+                            h, cAlias, cPath, cPass, verify, &rawOut, &rawErr
+                        )
+                    }
+                }
+            }
+            guard status == Int32(SILT_OK.rawValue), let out = consumeOwnedCString(rawOut) else {
+                let msg = consumeOwnedCString(rawErr) ?? "failed to open encrypted alias"
+                throw SiltError.from(code: status, message: msg)
+            }
+            return out
+        }
+    }
+
+    /// Atomically reloads an encrypted `.silt` file under `alias` using a 32-byte key.
+    @discardableResult
+    public func reload(alias: String, path: String, key: Data, verify: Bool = false) throws -> String {
+        try withHandle { h in
+            var rawOut: UnsafeMutablePointer<CChar>?
+            var rawErr: UnsafeMutablePointer<CChar>?
+            let status = alias.withCString { cAlias in
+                path.withCString { cPath in
+                    key.withUnsafeBytes { keyBuf -> Int32 in
+                        let keyPtr = keyBuf.bindMemory(to: UInt8.self).baseAddress
+                        return silt_registry_reload_with_key(
+                            h, cAlias, cPath, keyPtr, key.count, verify, &rawOut, &rawErr
+                        )
+                    }
+                }
+            }
+            guard status == Int32(SILT_OK.rawValue), let out = consumeOwnedCString(rawOut) else {
+                let msg = consumeOwnedCString(rawErr) ?? "failed to reload encrypted alias"
+                throw SiltError.from(code: status, message: msg)
+            }
+            return out
+        }
+    }
+
+    /// Atomically reloads an encrypted `.silt` file under `alias` using an Argon2id passphrase.
+    @discardableResult
+    public func reload(
+        alias: String,
+        path: String,
+        passphrase: String,
+        verify: Bool = false
+    ) throws -> String {
+        try withHandle { h in
+            var rawOut: UnsafeMutablePointer<CChar>?
+            var rawErr: UnsafeMutablePointer<CChar>?
+            let status = alias.withCString { cAlias in
+                path.withCString { cPath in
+                    passphrase.withCString { cPass in
+                        silt_registry_reload_with_passphrase(
+                            h, cAlias, cPath, cPass, verify, &rawOut, &rawErr
+                        )
+                    }
+                }
+            }
+            guard status == Int32(SILT_OK.rawValue), let out = consumeOwnedCString(rawOut) else {
+                let msg = consumeOwnedCString(rawErr) ?? "failed to reload encrypted alias"
+                throw SiltError.from(code: status, message: msg)
+            }
+            return out
+        }
+    }
+
     /// Executes a raw query JSON string against `alias`.
     public func searchJSON(
         alias: String,

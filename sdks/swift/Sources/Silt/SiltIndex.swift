@@ -52,6 +52,100 @@ public final class SiltIndex: @unchecked Sendable {
         self.handle = validHandle
     }
 
+    /// Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file using a 32-byte symmetric key
+    /// (HKDF-SHA256 + XChaCha20-Poly1305). Plaintext is decrypted only into zeroized RAM.
+    public convenience init(fileURL: URL, key: Data, verify: Bool = false) throws {
+        try self.init(path: fileURL.path, key: key, verify: verify)
+    }
+
+    /// Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file at `path` using a 32-byte key.
+    public init(path: String, key: Data, verify: Bool = false) throws {
+        var rawHandle: OpaquePointer?
+        var rawErr: UnsafeMutablePointer<CChar>?
+        let status = path.withCString { cPath in
+            key.withUnsafeBytes { keyBuf -> Int32 in
+                let keyPtr = keyBuf.bindMemory(to: UInt8.self).baseAddress
+                return silt_index_open_with_key(cPath, keyPtr, key.count, verify, &rawHandle, &rawErr)
+            }
+        }
+        guard status == Int32(SILT_OK.rawValue), let validHandle = rawHandle else {
+            let msg = consumeOwnedCString(rawErr) ?? "failed to open encrypted index"
+            throw SiltError.from(code: status, message: msg)
+        }
+        self.handle = validHandle
+    }
+
+    /// Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file using an Argon2id passphrase.
+    public convenience init(fileURL: URL, passphrase: String, verify: Bool = false) throws {
+        try self.init(path: fileURL.path, passphrase: passphrase, verify: verify)
+    }
+
+    /// Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file at `path` using an Argon2id passphrase.
+    public init(path: String, passphrase: String, verify: Bool = false) throws {
+        var rawHandle: OpaquePointer?
+        var rawErr: UnsafeMutablePointer<CChar>?
+        let status = path.withCString { cPath in
+            passphrase.withCString { cPass in
+                silt_index_open_with_passphrase(cPath, cPass, verify, &rawHandle, &rawErr)
+            }
+        }
+        guard status == Int32(SILT_OK.rawValue), let validHandle = rawHandle else {
+            let msg = consumeOwnedCString(rawErr) ?? "failed to open encrypted index"
+            throw SiltError.from(code: status, message: msg)
+        }
+        self.handle = validHandle
+    }
+
+    /// Opens an encrypted or plaintext `.silt` snapshot from in-memory `Data` using a 32-byte key.
+    public init(data: Data, key: Data, verify: Bool = false) throws {
+        var rawHandle: OpaquePointer?
+        var rawErr: UnsafeMutablePointer<CChar>?
+        let status = data.withUnsafeBytes { rawBuf -> Int32 in
+            let base = rawBuf.bindMemory(to: UInt8.self).baseAddress
+            return key.withUnsafeBytes { keyBuf -> Int32 in
+                let keyPtr = keyBuf.bindMemory(to: UInt8.self).baseAddress
+                return silt_index_from_bytes_with_key(
+                    base,
+                    data.count,
+                    keyPtr,
+                    key.count,
+                    verify,
+                    &rawHandle,
+                    &rawErr
+                )
+            }
+        }
+        guard status == Int32(SILT_OK.rawValue), let validHandle = rawHandle else {
+            let msg = consumeOwnedCString(rawErr) ?? "failed to open encrypted index bytes"
+            throw SiltError.from(code: status, message: msg)
+        }
+        self.handle = validHandle
+    }
+
+    /// Opens an encrypted or plaintext `.silt` snapshot from in-memory `Data` using an Argon2id passphrase.
+    public init(data: Data, passphrase: String, verify: Bool = false) throws {
+        var rawHandle: OpaquePointer?
+        var rawErr: UnsafeMutablePointer<CChar>?
+        let status = data.withUnsafeBytes { rawBuf -> Int32 in
+            let base = rawBuf.bindMemory(to: UInt8.self).baseAddress
+            return passphrase.withCString { cPass in
+                silt_index_from_bytes_with_passphrase(
+                    base,
+                    data.count,
+                    cPass,
+                    verify,
+                    &rawHandle,
+                    &rawErr
+                )
+            }
+        }
+        guard status == Int32(SILT_OK.rawValue), let validHandle = rawHandle else {
+            let msg = consumeOwnedCString(rawErr) ?? "failed to open encrypted index bytes"
+            throw SiltError.from(code: status, message: msg)
+        }
+        self.handle = validHandle
+    }
+
     deinit {
         close()
     }
@@ -65,6 +159,14 @@ public final class SiltIndex: @unchecked Sendable {
         if let h {
             silt_index_close(h)
         }
+    }
+
+    /// `true` if this index was decrypted from an encrypted `SILTENC\0` envelope.
+    public var isEncrypted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle else { return false }
+        return silt_index_is_encrypted(h)
     }
 
     /// Total number of indexed documents.

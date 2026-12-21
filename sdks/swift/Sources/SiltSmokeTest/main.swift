@@ -118,6 +118,81 @@ struct SiltSmokeTest {
         assertTrue(reloaded.contains("\"replaced\":true"), "expected replaced=true on reload")
         assertTrue(try reg.close(alias: "catalog"), "expected close=true")
 
-        print("Swift SDK smoke test PASSED (version=\(SiltIndex.version), docs=50, concurrent=8)")
+        // 7. Encrypted .silt (Mode A: 32-byte Keychain-style raw key + HKDF-SHA256)
+        let encRawURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("silt_swift_enc_raw_\(ProcessInfo.processInfo.processIdentifier).silt")
+        let encRawKeyURL = URL(fileURLWithPath: encRawURL.path + ".key")
+        defer {
+            try? FileManager.default.removeItem(at: encRawURL)
+            try? FileManager.default.removeItem(at: encRawKeyURL)
+        }
+        let procEncRaw = Process()
+        procEncRaw.executableURL = URL(fileURLWithPath: cliPath)
+        procEncRaw.arguments = ["sample", "--preset", "30", "--store", "--encrypt", "--out", encRawURL.path]
+        try procEncRaw.run()
+        procEncRaw.waitUntilExit()
+        assertTrue(procEncRaw.terminationStatus == 0, "silt sample --encrypt failed")
+
+        let keyHex = try String(contentsOf: encRawKeyURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var rawKeyBytes = Data()
+        var hexIdx = keyHex.startIndex
+        while hexIdx < keyHex.endIndex {
+            let nextIdx = keyHex.index(hexIdx, offsetBy: 2)
+            if let byte = UInt8(keyHex[hexIdx..<nextIdx], radix: 16) {
+                rawKeyBytes.append(byte)
+            }
+            hexIdx = nextIdx
+        }
+        assertTrue(rawKeyBytes.count == 32, "expected 32-byte key from .key file")
+
+        var unkeyedRejected = false
+        do {
+            _ = try SiltIndex(fileURL: encRawURL, verify: true)
+        } catch SiltError.openFailed {
+            unkeyedRejected = true
+        }
+        assertTrue(unkeyedRejected, "opening encrypted .silt without key must fail")
+
+        let encRawIndex = try SiltIndex(fileURL: encRawURL, key: rawKeyBytes, verify: true)
+        assertTrue(encRawIndex.isEncrypted, "expected isEncrypted == true")
+        let encRawResp = try encRawIndex.search(SiltQuery(q: "まぐかっぷ", limit: 5))
+        assertTrue(encRawResp.totalHits > 0, "expected hits from HKDF-encrypted .silt")
+        encRawIndex.close()
+
+        // 8. Encrypted .silt (Mode B: offline Argon2id passphrase)
+        let encPassURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("silt_swift_enc_pass_\(ProcessInfo.processInfo.processIdentifier).silt")
+        defer { try? FileManager.default.removeItem(at: encPassURL) }
+        let procEncPass = Process()
+        procEncPass.executableURL = URL(fileURLWithPath: cliPath)
+        procEncPass.arguments = [
+            "sample", "--preset", "30", "--store",
+            "--passphrase", "swift-offline-passphrase-2026",
+            "--out", encPassURL.path,
+        ]
+        try procEncPass.run()
+        procEncPass.waitUntilExit()
+        assertTrue(procEncPass.terminationStatus == 0, "silt sample --passphrase failed")
+
+        let encPassIndex = try SiltIndex(
+            fileURL: encPassURL,
+            passphrase: "swift-offline-passphrase-2026",
+            verify: true
+        )
+        assertTrue(encPassIndex.isEncrypted, "expected isEncrypted == true for Argon2id")
+        let encPassResp = try encPassIndex.search(SiltQuery(q: "mabcook", limit: 5))
+        assertTrue(encPassResp.totalHits > 0, "expected hits from Argon2id-encrypted .silt")
+        encPassIndex.close()
+
+        var wrongPassRejected = false
+        do {
+            _ = try SiltIndex(fileURL: encPassURL, passphrase: "wrong-passphrase", verify: true)
+        } catch SiltError.openFailed {
+            wrongPassRejected = true
+        }
+        assertTrue(wrongPassRejected, "wrong passphrase must fail authentication")
+
+        print("Swift SDK smoke test PASSED (version=\(SiltIndex.version), docs=50, concurrent=8, encrypted=HKDF+Argon2id)")
     }
 }

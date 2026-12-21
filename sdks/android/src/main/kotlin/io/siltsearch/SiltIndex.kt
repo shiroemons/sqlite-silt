@@ -48,7 +48,60 @@ class SiltIndex private constructor(private var handle: Long) : Closeable {
             val h = SiltNative.nativeOpenBytes(bytes, verify)
             return SiltIndex(h)
         }
+
+        /**
+         * Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file using a 32-byte raw key
+         * (HKDF-SHA256 + XChaCha20-Poly1305 STREAM). Plaintext is decrypted only into zeroized RAM.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun openFile(file: File, key: ByteArray, verify: Boolean = false): SiltIndex {
+            val h = SiltNative.nativeOpenFileWithKey(
+                file.absolutePath.encodeToByteArray(),
+                key,
+                verify,
+            )
+            return SiltIndex(h)
+        }
+
+        /**
+         * Opens an encrypted (`SILTENC\0`) or plaintext `.silt` file using an Argon2id passphrase.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun openFile(file: File, passphrase: String, verify: Boolean = false): SiltIndex {
+            val h = SiltNative.nativeOpenFileWithPassphrase(
+                file.absolutePath.encodeToByteArray(),
+                passphrase.encodeToByteArray(),
+                verify,
+            )
+            return SiltIndex(h)
+        }
+
+        /** Opens an encrypted or plaintext `.silt` buffer from memory using a 32-byte raw key. */
+        @JvmStatic
+        @JvmOverloads
+        fun openBytes(bytes: ByteArray, key: ByteArray, verify: Boolean = false): SiltIndex {
+            val h = SiltNative.nativeOpenBytesWithKey(bytes, key, verify)
+            return SiltIndex(h)
+        }
+
+        /** Opens an encrypted or plaintext `.silt` buffer from memory using an Argon2id passphrase. */
+        @JvmStatic
+        @JvmOverloads
+        fun openBytes(bytes: ByteArray, passphrase: String, verify: Boolean = false): SiltIndex {
+            val h = SiltNative.nativeOpenBytesWithPassphrase(
+                bytes,
+                passphrase.encodeToByteArray(),
+                verify,
+            )
+            return SiltIndex(h)
+        }
     }
+
+    /** `true` if this index was decrypted from a `SILTENC\0` encrypted envelope. */
+    val isEncrypted: Boolean
+        get() = withOpenHandle { SiltNative.nativeIsEncrypted(it) }
 
     /** Total number of indexed documents. */
     val docCount: Long
