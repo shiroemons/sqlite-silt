@@ -867,7 +867,12 @@ impl Index {
                 matched = self.eval_filter_expr_scoped(expr, Some(&matched))?;
             }
             let hits_count = matched.len();
-            let facets = self.compute_facets(&matched, &query.facets, query.facet_limit)?;
+            let facets = self.compute_facets(
+                &matched,
+                &query.facets,
+                query.facet_limit,
+                query.facet_query.as_deref(),
+            )?;
             let facets_stats = self.compute_facets_stats(&matched, &query.facet_stats)?;
             (hits_count, facets, facets_stats, Some(matched))
         } else {
@@ -991,7 +996,12 @@ impl Index {
         }
 
         let total_hits = eligible.len();
-        let facets = self.compute_facets(&eligible, &query.facets, query.facet_limit)?;
+        let facets = self.compute_facets(
+            &eligible,
+            &query.facets,
+            query.facet_limit,
+            query.facet_query.as_deref(),
+        )?;
         let facets_stats = self.compute_facets_stats(&eligible, &query.facet_stats)?;
         let top_k = compute_retrieval_top_k(query, total_hits, needs_rerank);
 
@@ -1838,27 +1848,40 @@ impl Index {
         matched: &RoaringBitmap,
         requested: &[String],
         facet_limit: usize,
+        facet_query: Option<&str>,
     ) -> Result<BTreeMap<String, Vec<FacetBucket>>> {
         let mut out = BTreeMap::new();
         if requested.is_empty() {
             return Ok(out);
         }
         let facets_sec = self.facets_section_slice()?;
+        let norm_fq = facet_query
+            .map(|q| normalize_text(q.trim()))
+            .filter(|q| !q.is_empty());
 
         for field_name in requested {
             let mut buckets = Vec::new();
             let dict = self.metadata.facet_dictionaries.get(field_name);
             if let Some(&field_id) = self.facet_name_to_id.get(field_name) {
                 for entry in self.facet_store.entries_for_field(field_id) {
+                    let label = dict.and_then(|labels| {
+                        usize::try_from(entry.value_key)
+                            .ok()
+                            .and_then(|idx| labels.get(idx))
+                            .cloned()
+                    });
+                    if let Some(ref needle) = norm_fq {
+                        let matched_label = label.as_deref().map_or_else(
+                            || normalize_text(&entry.value_key.to_string()).contains(needle),
+                            |lbl| normalize_text(lbl).contains(needle),
+                        );
+                        if !matched_label {
+                            continue;
+                        }
+                    }
                     let bm = entry.bitmap(facets_sec)?;
                     let count = matched.intersection_len(bm);
                     if count > 0 {
-                        let label = dict.and_then(|labels| {
-                            usize::try_from(entry.value_key)
-                                .ok()
-                                .and_then(|idx| labels.get(idx))
-                                .cloned()
-                        });
                         buckets.push(FacetBucket {
                             value: entry.value_key,
                             label,

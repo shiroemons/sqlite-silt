@@ -1116,7 +1116,9 @@ export function createSiltHttpSearchClient(options) {
         list.map(async (req) => {
           const indexName = encodeURIComponent(String(req.indexName ?? ""));
           const params = parseAlgoliaParams(req);
-          const facetName = encodeURIComponent(String(params.facetName ?? req.facetName ?? ""));
+          const facetName = encodeURIComponent(
+            String(params.facet ?? params.facetName ?? req.facet ?? req.facetName ?? ""),
+          );
           const res = await fetchImpl(
             `${baseUrl}/1/indexes/${indexName}/facets/${facetName}/query`,
             {
@@ -1158,12 +1160,83 @@ export function createSiltHttpSearchClient(options) {
 function createInProcessSearchClient(driver, options = {}) {
   const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
+  /**
+   * Executes a single `searchForFacetValues` or Algolia v5 `type: "facet"` batch request.
+   * @param {Record<string, any>} req
+   * @param {Set<string>} knownAliases
+   */
+  function executeFacetValuesRequest(req, knownAliases) {
+    const rawIndexName = String(req.indexName ?? options.defaultAlias ?? "default");
+    const { alias: parsedAlias } = parseIndexNameAndSort(rawIndexName, knownAliases);
+    const alias = knownAliases.has(parsedAlias)
+      ? parsedAlias
+      : (options.defaultAlias ?? parsedAlias);
+
+    const params = parseAlgoliaParams(req);
+    const facetName = String(params.facet ?? params.facetName ?? req.facet ?? req.facetName ?? "");
+    const facetQuery = String(params.facetQuery ?? "");
+    const parsedMax = Number.parseInt(String(params.maxFacetHits ?? 10), 10);
+    const maxFacetHits = Number.isNaN(parsedMax) ? 10 : Math.max(0, parsedMax);
+    const preTag = params.highlightPreTag != null ? String(params.highlightPreTag) : "<em>";
+    const postTag = params.highlightPostTag != null ? String(params.highlightPostTag) : "</em>";
+
+    const rawInfo = driver.info(alias);
+    const indexInfo = rawInfo?.info && typeof rawInfo.info === "object" ? rawInfo.info : rawInfo;
+    const translated = translateAlgoliaRequestToSiltQuery(req, { indexInfo });
+    /** @type {Record<string, any>} */
+    const siltQuery = {
+      ...translated.siltQuery,
+      limit: 0,
+      offset: 0,
+      facets: [facetName],
+      facet_limit: maxFacetHits,
+      attributes_to_retrieve: undefined,
+      highlight: false,
+    };
+    delete siltQuery.facet_stats;
+    if (facetQuery.trim().length > 0) {
+      siltQuery.facet_query = facetQuery;
+    }
+
+    const t0 = now();
+    const siltResp = driver.search(alias, siltQuery);
+    const elapsedMs = now() - t0;
+
+    const normQ = normalizeJapaneseFacetText(facetQuery.trim());
+    const buckets = Array.isArray(siltResp?.facets?.[facetName])
+      ? siltResp.facets[facetName]
+      : [];
+    const facetHits = [];
+    for (const bucket of buckets) {
+      if (facetHits.length >= maxFacetHits) break;
+      const label = bucket.label != null ? String(bucket.label) : String(bucket.value);
+      if (normQ && !normalizeJapaneseFacetText(label).includes(normQ)) {
+        continue;
+      }
+      facetHits.push({
+        value: label,
+        highlighted: highlightFacetValue(label, facetQuery, preTag, postTag),
+        count: Number(bucket.count),
+      });
+    }
+
+    return {
+      facetHits,
+      exhaustiveFacetsCount: true,
+      processingTimeMS: Math.max(0, Math.round(elapsedMs)),
+    };
+  }
+
   return {
     async search(requestsOrEnvelope) {
       const requests = normalizeRequestsArray(requestsOrEnvelope);
       const knownAliases = new Set(driver.aliases());
 
       const results = requests.map((req) => {
+        if (String(req?.type ?? "").toLowerCase() === "facet") {
+          return executeFacetValuesRequest(req, knownAliases);
+        }
+
         const rawIndexName = String(req.indexName ?? options.defaultAlias ?? "default");
         const { alias: parsedAlias, sort } = parseIndexNameAndSort(rawIndexName, knownAliases);
         const alias = knownAliases.has(parsedAlias)
@@ -1207,62 +1280,7 @@ function createInProcessSearchClient(driver, options = {}) {
     async searchForFacetValues(requests) {
       const list = normalizeRequestsArray(requests);
       const knownAliases = new Set(driver.aliases());
-
-      return list.map((req) => {
-        const rawIndexName = String(req.indexName ?? options.defaultAlias ?? "default");
-        const { alias: parsedAlias } = parseIndexNameAndSort(rawIndexName, knownAliases);
-        const alias = knownAliases.has(parsedAlias)
-          ? parsedAlias
-          : (options.defaultAlias ?? parsedAlias);
-
-        const params = parseAlgoliaParams(req);
-        const facetName = String(params.facetName ?? req.facetName ?? "");
-        const facetQuery = String(params.facetQuery ?? "");
-        const maxFacetHits = Math.max(1, Number.parseInt(String(params.maxFacetHits ?? 10), 10) || 10);
-        const preTag = params.highlightPreTag != null ? String(params.highlightPreTag) : "<em>";
-        const postTag = params.highlightPostTag != null ? String(params.highlightPostTag) : "</em>";
-
-        const rawInfo = driver.info(alias);
-        const indexInfo = rawInfo?.info && typeof rawInfo.info === "object" ? rawInfo.info : rawInfo;
-        const translated = translateAlgoliaRequestToSiltQuery(req, { indexInfo });
-        const siltQuery = {
-          ...translated.siltQuery,
-          limit: 0,
-          offset: 0,
-          facets: [facetName],
-          facet_limit: 1000,
-          attributes_to_retrieve: undefined,
-          highlight: false,
-        };
-
-        const t0 = now();
-        const siltResp = driver.search(alias, siltQuery);
-        const elapsedMs = now() - t0;
-
-        const normQ = normalizeJapaneseFacetText(facetQuery.trim());
-        const buckets = Array.isArray(siltResp?.facets?.[facetName])
-          ? siltResp.facets[facetName]
-          : [];
-        const facetHits = [];
-        for (const bucket of buckets) {
-          const label = bucket.label != null ? String(bucket.label) : String(bucket.value);
-          if (normQ && !normalizeJapaneseFacetText(label).includes(normQ)) {
-            continue;
-          }
-          facetHits.push({
-            value: label,
-            highlighted: highlightFacetValue(label, facetQuery, preTag, postTag),
-            count: Number(bucket.count),
-          });
-          if (facetHits.length >= maxFacetHits) break;
-        }
-
-        return {
-          facetHits,
-          exhaustiveFacetsCount: true,
-          processingTimeMS: Math.max(0, Math.round(elapsedMs)),
-        };
-      });
+      return list.map((req) => executeFacetValuesRequest(req, knownAliases));
     },
   };
 }

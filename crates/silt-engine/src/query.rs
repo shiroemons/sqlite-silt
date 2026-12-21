@@ -577,6 +577,15 @@ impl SearchPolicy {
                 self.max_facets
             )));
         }
+        if let Some(fq) = &query.facet_query
+            && fq.len() > self.max_query_bytes
+        {
+            return Err(SiltError::InvalidQuery(format!(
+                "facet_query length {} exceeds policy max_query_bytes {}",
+                fq.len(),
+                self.max_query_bytes
+            )));
+        }
         Ok(())
     }
 
@@ -726,6 +735,10 @@ pub struct Query {
     /// Maximum number of buckets returned per facet field.
     #[serde(default = "default_facet_limit")]
     pub facet_limit: usize,
+    /// Optional substring query applied to facet bucket labels/values BEFORE truncating to
+    /// `facet_limit` (NFKC + lowercase + Katakana-to-Hiragana folded, used by `searchForFacetValues`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facet_query: Option<String>,
     /// Optional explicit sort order (e.g., `["price_yen:asc", "_score:desc"]`).
     ///
     /// When empty, hits are ordered by relevance + merchandising score descending.
@@ -787,6 +800,7 @@ impl Default for Query {
             facets: Vec::new(),
             facet_stats: Vec::new(),
             facet_limit: DEFAULT_FACET_LIMIT,
+            facet_query: None,
             sort: Vec::new(),
             boost: BTreeMap::new(),
             affinity: BTreeMap::new(),

@@ -10,7 +10,6 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use serde_json::{Map, Value, json};
-use silt_engine::text::normalize_text;
 use silt_engine::{
     FilterExpr, FilterValue, IndexInfo, OptionalFilter, OptionalFilterGroup, Query, SearchHit,
     SearchResponse, SearchScratch, SortSpec, highlight_text, parse_facet_filter_atom,
@@ -101,38 +100,65 @@ pub(crate) fn handle_algolia_facet_values_query(
         }
     };
 
-    let (alias, _sort) = resolve_index_name_and_sort(index_name, registry);
-    let idx = match registry.get(&alias) {
-        Ok(i) => i,
-        Err(msg) => return HttpResponse::error(404, "Not Found", &msg),
-    };
-
     let params = extract_merged_params(&body_val);
-    let facet_query = get_str_param(&params, "facetQuery").unwrap_or_default();
-    let max_facet_hits = get_usize_param(&params, "maxFacetHits")
+    let mut scratch = SearchScratch::new();
+    match execute_algolia_facet_request(
+        index_name,
+        facet_name,
+        &params,
+        registry,
+        policy,
+        &mut scratch,
+    ) {
+        Ok(result) => HttpResponse::json(200, "OK", &result),
+        Err((status, reason, msg)) => HttpResponse::error(status, reason, &msg),
+    }
+}
+
+fn execute_algolia_facet_request(
+    index_name: &str,
+    facet_name: &str,
+    params: &Map<String, Value>,
+    registry: &ServeRegistry,
+    policy: &silt_engine::SearchPolicy,
+    scratch: &mut SearchScratch,
+) -> Result<Value, (u16, &'static str, String)> {
+    if facet_name.trim().is_empty() {
+        return Err((
+            400,
+            "Bad Request",
+            "facet search request missing `facet` / `facetName`".to_owned(),
+        ));
+    }
+    let (alias, _sort) = resolve_index_name_and_sort(index_name, registry);
+    let idx = registry
+        .get(&alias)
+        .map_err(|msg| (404, "Not Found", msg))?;
+
+    let facet_query = get_str_param(params, "facetQuery").unwrap_or_default();
+    let max_facet_hits = get_usize_param(params, "maxFacetHits")
         .unwrap_or(10)
         .min(policy.max_facet_limit);
     let pre_tag = if policy.allow_custom_highlight_tags {
-        get_str_param(&params, "highlightPreTag").unwrap_or_else(|| "<em>".to_owned())
+        get_str_param(params, "highlightPreTag").unwrap_or_else(|| "<em>".to_owned())
     } else {
         "<em>".to_owned()
     };
     let post_tag = if policy.allow_custom_highlight_tags {
-        get_str_param(&params, "highlightPostTag").unwrap_or_else(|| "</em>".to_owned())
+        get_str_param(params, "highlightPostTag").unwrap_or_else(|| "</em>".to_owned())
     } else {
         "</em>".to_owned()
     };
 
     let info = idx.info();
-    let mut silt_query = match build_silt_query(&params, &info, None) {
-        Ok(q) => q,
-        Err(msg) => return HttpResponse::error(400, "Bad Request", &msg),
-    };
+    let mut silt_query =
+        build_silt_query(params, &info, None).map_err(|msg| (400, "Bad Request", msg))?;
     silt_query.limit = 0;
     silt_query.offset = 0;
     silt_query.facets = vec![facet_name.to_owned()];
     silt_query.facet_stats.clear();
-    silt_query.facet_limit = policy.max_facet_limit;
+    silt_query.facet_limit = max_facet_hits;
+    silt_query.facet_query = (!facet_query.trim().is_empty()).then(|| facet_query.clone());
     silt_query.attributes_to_retrieve = None;
     silt_query.highlight = false;
     silt_query.highlight_pre_tag = None;
@@ -142,13 +168,10 @@ pub(crate) fn handle_algolia_facet_values_query(
     facet_policy.allow_empty_query = true;
 
     let start = Instant::now();
-    let mut scratch = SearchScratch::new();
-    let resp = match idx.search_with_policy_and_scratch(&silt_query, &facet_policy, &mut scratch) {
-        Ok(r) => r,
-        Err(err) => return HttpResponse::error(400, "Bad Request", &err.to_string()),
-    };
+    let resp = idx
+        .search_with_policy_and_scratch(&silt_query, &facet_policy, scratch)
+        .map_err(|err| (400, "Bad Request", err.to_string()))?;
 
-    let norm_fq = normalize_text(facet_query.trim());
     let mut facet_hits = Vec::new();
     if let Some(buckets) = resp.facets.get(facet_name) {
         for bucket in buckets {
@@ -156,9 +179,6 @@ pub(crate) fn handle_algolia_facet_values_query(
                 .label
                 .clone()
                 .unwrap_or_else(|| bucket.value.to_string());
-            if !norm_fq.is_empty() && !normalize_text(&value_str).contains(&norm_fq) {
-                continue;
-            }
             let highlighted = highlight_facet_label(&value_str, &facet_query, &pre_tag, &post_tag);
             facet_hits.push(json!({
                 "value": value_str,
@@ -172,15 +192,11 @@ pub(crate) fn handle_algolia_facet_values_query(
     }
 
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    HttpResponse::json(
-        200,
-        "OK",
-        &json!({
-            "facetHits": facet_hits,
-            "exhaustiveFacetsCount": true,
-            "processingTimeMS": elapsed_ms,
-        }),
-    )
+    Ok(json!({
+        "facetHits": facet_hits,
+        "exhaustiveFacetsCount": true,
+        "processingTimeMS": elapsed_ms,
+    }))
 }
 
 fn execute_single_algolia_request(
@@ -194,12 +210,29 @@ fn execute_single_algolia_request(
         .and_then(Value::as_str)
         .ok_or_else(|| (400, "Bad Request", "request missing `indexName`".to_owned()))?;
 
+    let params = extract_merged_params(req_val);
+    if req_val
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("facet"))
+    {
+        let facet_name = get_str_param(&params, "facet")
+            .or_else(|| get_str_param(&params, "facetName"))
+            .unwrap_or_default();
+        return execute_algolia_facet_request(
+            raw_index_name,
+            &facet_name,
+            &params,
+            registry,
+            policy,
+            scratch,
+        );
+    }
+
     let (alias, replica_sort) = resolve_index_name_and_sort(raw_index_name, registry);
     let idx = registry
         .get(&alias)
         .map_err(|msg| (404, "Not Found", msg))?;
-
-    let params = extract_merged_params(req_val);
     let raw_params_str = req_val
         .get("params")
         .and_then(Value::as_str)

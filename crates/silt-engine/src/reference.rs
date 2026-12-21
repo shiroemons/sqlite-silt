@@ -367,17 +367,7 @@ impl ReferenceEngine {
 
         let normalized_q = normalize_text(&query.q);
         let query_tokens = tokenize_query(&query.q);
-        let expanded_groups: Vec<(String, Vec<ExpandedTerm>)> = query_tokens
-            .iter()
-            .enumerate()
-            .map(|(idx, token)| {
-                let is_trailing = idx.saturating_add(1) == query_tokens.len();
-                (
-                    token.clone(),
-                    self.expand_query_token(token, is_trailing, options),
-                )
-            })
-            .collect();
+        let expanded_groups = self.expand_query_groups(&query_tokens, options);
 
         let rules = evaluate_rules(&self.schema.rules, &normalized_q, &query.exclude);
         let affinities = parse_affinity_entries(&query.affinity)?;
@@ -467,7 +457,12 @@ impl ReferenceEngine {
             .take(query.limit)
             .collect();
 
-        let facets = finalize_facets(facet_counts, &self.string_facet_dicts, query.facet_limit);
+        let facets = finalize_facets(
+            facet_counts,
+            &self.string_facet_dicts,
+            query.facet_limit,
+            query.facet_query.as_deref(),
+        );
         let facets_stats = finalize_facets_stats(stats_acc);
 
         Ok(SearchResponse {
@@ -541,6 +536,24 @@ impl ReferenceEngine {
             });
         }
         organic
+    }
+
+    fn expand_query_groups(
+        &self,
+        query_tokens: &[String],
+        options: ReferenceSearchOptions,
+    ) -> Vec<(String, Vec<ExpandedTerm>)> {
+        query_tokens
+            .iter()
+            .enumerate()
+            .map(|(idx, token)| {
+                let is_trailing = idx.saturating_add(1) == query_tokens.len();
+                (
+                    token.clone(),
+                    self.expand_query_token(token, is_trailing, options),
+                )
+            })
+            .collect()
     }
 
     fn expand_query_token(
@@ -997,24 +1010,37 @@ fn finalize_facets(
     counts: BTreeMap<String, BTreeMap<i64, u64>>,
     string_dicts: &BTreeMap<String, Vec<String>>,
     facet_limit: usize,
+    facet_query: Option<&str>,
 ) -> BTreeMap<String, Vec<FacetBucket>> {
+    let norm_fq = facet_query
+        .map(|q| normalize_text(q.trim()))
+        .filter(|q| !q.is_empty());
     let mut out = BTreeMap::new();
     for (field, map) in counts {
         let dict = string_dicts.get(&field);
         let mut buckets: Vec<FacetBucket> = map
             .into_iter()
-            .map(|(value, count)| {
+            .filter_map(|(value, count)| {
                 let label = dict.and_then(|labels| {
                     usize::try_from(value)
                         .ok()
                         .and_then(|idx| labels.get(idx))
                         .cloned()
                 });
-                FacetBucket {
+                if let Some(ref needle) = norm_fq {
+                    let matched_label = label.as_deref().map_or_else(
+                        || normalize_text(&value.to_string()).contains(needle),
+                        |lbl| normalize_text(lbl).contains(needle),
+                    );
+                    if !matched_label {
+                        return None;
+                    }
+                }
+                Some(FacetBucket {
                     value,
                     label,
                     count,
-                }
+                })
             })
             .collect();
         buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
