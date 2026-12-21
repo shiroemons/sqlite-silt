@@ -1080,3 +1080,505 @@ stored = ["brand", "status", "tags", "author", "secret", "price_yen"]
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Phase 2 tri-mode parity: HTTP (silt serve), Wasm (SiltWasm), and Local (SiltClient) + single-index endpoint", async () => {
+  const siltBin = findSiltCli();
+  assert.ok(siltBin, "expected compiled silt CLI in target/{release,debug}/silt");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "silt-is-phase2-tri-"));
+  const jsonlPath = path.join(tmpDir, "catalog.jsonl");
+  const schemaPath = path.join(tmpDir, "schema.toml");
+  const indexPath = path.join(tmpDir, "catalog.silt");
+
+  const docs = [
+    {
+      id: 101,
+      title: "Ceramic Coffee Mug Blue",
+      sku: "SKU1001",
+      description:
+        "Handcrafted <ceramic> & stoneware vessel designed for morning coffee lovers across Japan with durable glaze finish",
+      product_group: "grp-mug",
+      brand: "AlphaLab",
+      rating_int: 5,
+      price: 2200,
+      rating: 4.8,
+      tags: ["coffee", "ceramic", "gift"],
+      author: { bio: "Master potter specializing in coffee mugs and <artisan> tableware" },
+    },
+    {
+      id: 102,
+      title: "Ceramic Coffee Mug Red",
+      sku: "SKU1002",
+      description: "Classic ceramic mug in crimson red for everyday espresso and drip coffee rituals",
+      product_group: "grp-mug",
+      brand: "AlphaLab",
+      rating_int: 4,
+      price: 1800,
+      rating: 4.2,
+      tags: ["coffee", "red"],
+      author: { bio: "Studio designer" },
+    },
+    {
+      id: 103,
+      title: "Ceramic Coffee Mug Green",
+      sku: "SKU1003",
+      description: "Minimalist ceramic coffee cup with matte green glaze and ergonomic handle",
+      product_group: "grp-mug",
+      brand: "BetaWorks",
+      rating_int: 3,
+      price: 1600,
+      rating: 3.6,
+      tags: ["coffee", "green"],
+      author: { bio: "Industrial craft" },
+    },
+    {
+      id: 201,
+      title: "Artisan Coffee Grinder Pro",
+      sku: "SKU2001",
+      description: "Precision burr grinder built for specialty coffee beans and uniform extraction",
+      product_group: "grp-grinder",
+      brand: "ZenCraft",
+      rating_int: 5,
+      price: 9800,
+      rating: 5.0,
+      tags: ["coffee", "grinder"],
+      author: { bio: "Barista engineer" },
+    },
+    {
+      id: 202,
+      title: "Travel Mug Insulated Steel",
+      sku: "SKU2002",
+      description: "Double wall vacuum insulated travel mug keeping beverages warm for eight hours",
+      product_group: "grp-travel",
+      brand: "DeltaGear",
+      rating_int: 4,
+      price: 3400,
+      rating: 4.0,
+      tags: ["travel", "mug"],
+      author: { bio: "Outdoor gear lab" },
+    },
+    {
+      id: 301,
+      title: "Ultralight Laptop 14",
+      sku: "SKU3001",
+      description: "Portable developer laptop computer with silent cooling and bright display",
+      product_group: "grp-laptop",
+      brand: "CobaltTech",
+      rating_int: 5,
+      price: 145000,
+      rating: 4.9,
+      tags: ["computer", "laptop"],
+      author: { bio: "Hardware architect" },
+    },
+    {
+      id: 302,
+      title: "手作り 陶器 カップ 美濃焼",
+      sku: "SKU3002",
+      description: "岐阜県 の 工房 で 職人が 丁寧に 焼き上げた 温かみのある 陶器 カップ と 珈琲 の 時間 を 楽しむ 器",
+      product_group: "grp-jp-cup",
+      brand: "ZenCraft",
+      rating_int: 4,
+      price: 3200,
+      rating: 4.4,
+      tags: ["陶器", "カップ"],
+      author: { bio: "美濃焼 窯元" },
+    },
+    {
+      id: 303,
+      title: "Cozy Espresso Machine",
+      sku: "SKX1001",
+      description: "Compact home espresso brewer with steam wand and copper boiler",
+      product_group: "grp-espresso",
+      brand: "BetaWorks",
+      rating_int: 3,
+      price: 42000,
+      rating: 3.1,
+      tags: ["espresso"],
+      author: { bio: "Coffee roaster" },
+    },
+  ];
+  fs.writeFileSync(jsonlPath, `${docs.map((d) => JSON.stringify(d)).join("\n")}\n`, "utf8");
+  fs.writeFileSync(
+    schemaPath,
+    `
+attribute_for_distinct = "product_group"
+
+[source]
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 3.0
+store = true
+
+[[fields.text]]
+name = "sku"
+weight = 2.0
+store = true
+
+[[fields.text]]
+name = "description"
+weight = 1.0
+store = true
+
+[[fields.facet]]
+name = "product_group"
+type = "string"
+
+[[fields.facet]]
+name = "brand"
+type = "string"
+
+[[fields.facet]]
+name = "rating_int"
+type = "i64"
+
+[[fields.fast]]
+name = "price"
+type = "i64"
+
+[[fields.fast]]
+name = "rating"
+type = "f32"
+
+[fields]
+stored = ["product_group", "brand", "tags", "author"]
+
+[synonyms]
+"notebook" = ["laptop"]
+
+[rendering_content.facetOrdering.facets]
+order = ["brand", "rating_int", "product_group"]
+
+[rendering_content.facetOrdering.values.brand]
+order = ["ZenCraft", "AlphaLab"]
+sortRemainingBy = "alpha"
+
+[[rules]]
+id = "rule-promo-banner"
+when_query_contains = "coffee"
+contexts = ["homepage"]
+action = "none"
+user_data = { banner = "Autumn Coffee Sale" }
+
+[[rules]]
+id = "rule-boost-mug"
+when_query_contains = "mug"
+external_ids = [202]
+action = { boost = 25.0 }
+user_data = { badge = "Editor Pick" }
+`,
+    "utf8",
+  );
+
+  execFileSync(siltBin, [
+    "build",
+    "--no-encrypt",
+    "--config",
+    schemaPath,
+    "--source",
+    jsonlPath,
+    "--out",
+    indexPath,
+  ]);
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(
+    siltBin,
+    ["serve", indexPath, "--alias", "shop", "--host", "127.0.0.1", "--port", String(port)],
+    { stdio: "ignore" },
+  );
+
+  const db = new DatabaseSync(":memory:", { allowExtension: true });
+  /** @type {any} */
+  let wasmRegistry = null;
+
+  try {
+    await waitForHealth(baseUrl);
+
+    const httpClient = createSiltHttpSearchClient({ url: baseUrl });
+    const siltClient = loadSilt(db, { libraryPath: findNewestSiltLib() });
+    siltClient.open("shop", indexPath);
+    const localClient = createSiltLocalSearchClient(siltClient, {
+      defaultAlias: "shop",
+      aliases: ["shop"],
+    });
+
+    const wasmFilePath = path.resolve(repoRoot, "sdks", "wasm", "pkg", "silt_wasm_bg.wasm");
+    assert.ok(
+      fs.existsSync(wasmFilePath),
+      "expected built wasm binary at sdks/wasm/pkg/silt_wasm_bg.wasm for tri-mode verification",
+    );
+    const wasmMod = await import("../../wasm/src/index.mjs");
+    await wasmMod.initSiltWasm(fs.readFileSync(wasmFilePath));
+    wasmRegistry = new wasmMod.SiltWasm();
+    wasmRegistry.openBytes("shop", fs.readFileSync(indexPath));
+    const wasmClient = createSiltWasmSearchClient(wasmRegistry, { defaultAlias: "shop" });
+
+    const clients = [
+      { name: "http", client: httpClient },
+      { name: "local", client: localClient },
+      { name: "wasm", client: wasmClient },
+    ];
+
+    /** @type {Record<string, any>} */
+    const snapshots = {};
+
+    for (const { name, client } of clients) {
+      const batch = await client.search([
+        // 0: snippet (`_snippetResult`) + HTML escape safety + custom ellipsis
+        {
+          indexName: "shop",
+          params: {
+            query: "coffee ceramic",
+            attributesToSnippet: ["description:8", "author.bio:5"],
+            snippetEllipsisText: "... <more>",
+            hitsPerPage: 5,
+          },
+        },
+        // 1: distinct: true (schema default `product_group`) + facets + facets_stats + ratingFacets
+        {
+          indexName: "shop",
+          params: {
+            query: "coffee",
+            distinct: true,
+            facets: ["brand", "product_group", "price"],
+            ratingFacets: ["rating"],
+            hitsPerPage: 10,
+          },
+        },
+        // 2: distinct: 2
+        {
+          indexName: "shop",
+          params: {
+            query: "coffee",
+            distinct: 2,
+            facets: ["product_group"],
+            hitsPerPage: 10,
+          },
+        },
+        // 3: restrictSearchableAttributes (title only -> miss `stoneware` in description)
+        {
+          indexName: "shop",
+          params: {
+            query: "stoneware",
+            restrictSearchableAttributes: ["title"],
+            hitsPerPage: 5,
+          },
+        },
+        // 4: typoTolerance: false + queryType: prefixNone
+        {
+          indexName: "shop",
+          params: {
+            query: "coffe",
+            typoTolerance: false,
+            queryType: "prefixNone",
+            hitsPerPage: 5,
+          },
+        },
+        // 5: disableTypoToleranceOnAttributes: ["sku"]
+        {
+          indexName: "shop",
+          params: {
+            query: "sku1009",
+            disableTypoToleranceOnAttributes: ["sku"],
+            queryType: "prefixNone",
+            hitsPerPage: 5,
+          },
+        },
+        // 6: multi-word AND + removeWordsIfNoResults: "lastWords"
+        {
+          indexName: "shop",
+          params: {
+            query: "coffee nonexistentword",
+            removeWordsIfNoResults: "lastWords",
+            typoTolerance: false,
+            queryType: "prefixNone",
+            hitsPerPage: 10,
+          },
+        },
+        // 7: optionalWords + enableSynonyms: false vs true
+        {
+          indexName: "shop",
+          params: {
+            query: "notebook",
+            enableSynonyms: true,
+            typoTolerance: false,
+            queryType: "prefixNone",
+            hitsPerPage: 5,
+          },
+        },
+        // 8: enableSynonyms: false
+        {
+          indexName: "shop",
+          params: {
+            query: "notebook",
+            enableSynonyms: false,
+            typoTolerance: false,
+            queryType: "prefixNone",
+            hitsPerPage: 5,
+          },
+        },
+        // 9: sortFacetValuesBy: "alpha" + ratingFacets + renderingContent
+        {
+          indexName: "shop",
+          params: {
+            query: "",
+            facets: ["brand"],
+            maxValuesPerFacet: 3,
+            sortFacetValuesBy: "alpha",
+            ratingFacets: ["rating"],
+            hitsPerPage: 1,
+          },
+        },
+        // 10: rules (`ruleContexts`, `userData`, `appliedRules`), `getRankingInfo`, `clickAnalytics`
+        {
+          indexName: "shop",
+          params: {
+            query: "coffee mug",
+            ruleContexts: ["homepage"],
+            enableRules: true,
+            getRankingInfo: true,
+            clickAnalytics: true,
+            hitsPerPage: 5,
+          },
+        },
+        // 11: enableRules: false
+        {
+          indexName: "shop",
+          params: {
+            query: "coffee mug",
+            ruleContexts: ["homepage"],
+            enableRules: false,
+            hitsPerPage: 5,
+          },
+        },
+      ]);
+
+      assert.equal(batch.results.length, 12, `${name}: expected 12 results`);
+
+      // 0: snippet
+      const snipHit = batch.results[0].hits.find((h) => h.objectID === "101");
+      assert.ok(snipHit, `${name}: expected hit 101`);
+      assert.equal(snipHit._snippetResult.description.matchLevel, "full");
+      assert.ok(snipHit._snippetResult.description.value.includes("&lt;<em>ceramic</em>&gt;"));
+      assert.ok(snipHit._snippetResult.description.value.includes("&lt;more&gt;"));
+      assert.ok(!snipHit._snippetResult.description.value.includes("<ceramic>"));
+      assert.equal(snipHit._snippetResult.author.bio.matchLevel, "partial");
+
+      // 1 & 2: distinct
+      assert.equal(batch.results[1].nbHits, 2, `${name}: distinct=1 collapses 3 mugs + grinder = 2`);
+      assert.equal(batch.results[2].nbHits, 3, `${name}: distinct=2 keeps 2 mugs + grinder = 3`);
+      assert.deepEqual(
+        batch.results[1].ratingFacets.rating,
+        { 1: 2, 2: 2, 3: 2, 4: 1, 5: 1 },
+        `${name}: ratingFacets consistent with distinct=1`,
+      );
+      assert.deepEqual(
+        batch.results[1].facets.rating,
+        { 5: 1, 3: 1 },
+        `${name}: non-cumulative per-star facets.rating synthesized for ratingMenu`,
+      );
+
+      // 3..8: query controls
+      assert.equal(batch.results[3].nbHits, 0, `${name}: restrictSearchableAttributes`);
+      assert.equal(batch.results[4].nbHits, 0, `${name}: typoTolerance=false`);
+      assert.equal(batch.results[5].nbHits, 0, `${name}: disableTypoToleranceOnAttributes`);
+      assert.equal(batch.results[6].nbHits, 4, `${name}: removeWordsIfNoResults=lastWords`);
+      assert.equal(batch.results[7].nbHits, 1, `${name}: enableSynonyms=true`);
+      assert.equal(batch.results[8].nbHits, 0, `${name}: enableSynonyms=false`);
+
+      // 9: sortFacetValuesBy=alpha key order + renderingContent
+      assert.deepEqual(
+        Object.keys(batch.results[9].facets.brand),
+        ["AlphaLab", "BetaWorks", "CobaltTech"],
+        `${name}: alpha facet key order must be preserved`,
+      );
+      assert.deepEqual(
+        batch.results[9].renderingContent?.facetOrdering?.facets?.order,
+        ["brand", "rating_int", "product_group"],
+        `${name}: renderingContent.facetOrdering.facets.order`,
+      );
+      assert.equal(
+        batch.results[9].renderingContent?.facetOrdering?.values?.brand?.sortRemainingBy,
+        "alpha",
+      );
+
+      // 10 & 11: rules + rankingInfo + clickAnalytics
+      const rulesRes = batch.results[10];
+      assert.deepEqual(rulesRes.userData, [
+        { banner: "Autumn Coffee Sale" },
+        { badge: "Editor Pick" },
+      ]);
+      assert.deepEqual(rulesRes.appliedRules, [
+        { objectID: "rule-promo-banner" },
+        { objectID: "rule-boost-mug" },
+      ]);
+      assert.match(rulesRes.queryID, /^[0-9a-f]{32}$/, `${name}: queryID must be 32 lowercase hex`);
+      assert.ok(rulesRes.hits[0]._rankingInfo, `${name}: expected _rankingInfo`);
+      assert.equal(typeof rulesRes.hits[0]._rankingInfo.nbTypos, "number");
+      assert.equal(typeof rulesRes.hits[0]._rankingInfo.words, "number");
+
+      assert.equal(batch.results[11].userData, undefined, `${name}: enableRules=false omits userData`);
+      assert.equal(
+        batch.results[11].appliedRules,
+        undefined,
+        `${name}: enableRules=false omits appliedRules`,
+      );
+
+      snapshots[name] = {
+        snippet: snipHit._snippetResult,
+        distinct1: {
+          nbHits: batch.results[1].nbHits,
+          ids: batch.results[1].hits.map((h) => h.objectID),
+          facets: batch.results[1].facets,
+          facetsStats: batch.results[1].facets_stats,
+          ratingFacets: batch.results[1].ratingFacets,
+        },
+        distinct2NbHits: batch.results[2].nbHits,
+        rwLastIds: batch.results[6].hits.map((h) => h.objectID),
+        alphaFacetKeys: Object.keys(batch.results[9].facets.brand),
+        renderingContent: batch.results[9].renderingContent,
+        userData: rulesRes.userData,
+        appliedRules: rulesRes.appliedRules,
+        rankingInfo0: {
+          ...rulesRes.hits[0]._rankingInfo,
+          score: Number(rulesRes.hits[0]._rankingInfo.score.toFixed(5)),
+        },
+      };
+    }
+
+    assert.deepEqual(snapshots.local, snapshots.http, "Phase 2: Local and HTTP must match 100%");
+    assert.deepEqual(snapshots.wasm, snapshots.http, "Phase 2: Wasm and HTTP must match 100%");
+
+    // Verify single-index HTTP endpoint `POST /1/indexes/:indexName/query`
+    const singleRes = await fetch(`${baseUrl}/1/indexes/shop/query`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: "coffee mug",
+        ruleContexts: ["homepage"],
+        getRankingInfo: true,
+        clickAnalytics: true,
+        hitsPerPage: 3,
+      }),
+    });
+    assert.equal(singleRes.status, 200, "POST /1/indexes/shop/query must return 200");
+    const singleJson = await singleRes.json();
+    assert.equal(singleJson.index, "shop");
+    assert.ok(Array.isArray(singleJson.hits) && singleJson.hits.length > 0);
+    assert.deepEqual(singleJson.userData, snapshots.http.userData);
+    assert.deepEqual(singleJson.appliedRules, snapshots.http.appliedRules);
+    assert.match(singleJson.queryID, /^[0-9a-f]{32}$/);
+    assert.ok(singleJson.hits[0]._rankingInfo);
+  } finally {
+    if (wasmRegistry) wasmRegistry.free();
+    db.close();
+    child.kill("SIGTERM");
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
