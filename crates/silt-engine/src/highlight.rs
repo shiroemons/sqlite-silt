@@ -23,6 +23,25 @@ pub const DEFAULT_HIGHLIGHT_PRE_TAG: &str = "<em>";
 /// Default closing highlight tag when `Query::highlight_post_tag` is omitted.
 pub const DEFAULT_HIGHLIGHT_POST_TAG: &str = "</em>";
 
+/// Default maximum word/token count per snippet when `:N` is omitted in `attributes_to_snippet`.
+pub const DEFAULT_SNIPPET_WORDS: usize = 10;
+
+/// Default ellipsis text inserted around truncated snippets when `Query::snippet_ellipsis_text` is omitted.
+pub const DEFAULT_SNIPPET_ELLIPSIS_TEXT: &str = "\u{2026}";
+
+/// Parses an Algolia `attributesToSnippet` entry such as `"description:20"` or `"title"` into
+/// `(attribute_pattern, max_words)`.
+#[must_use]
+pub fn parse_snippet_attribute_spec(raw: &str) -> (&str, usize) {
+    if let Some((attr, count_str)) = raw.rsplit_once(':')
+        && !attr.is_empty()
+        && let Ok(count) = count_str.trim().parse::<usize>()
+    {
+        return (attr, count);
+    }
+    (raw, DEFAULT_SNIPPET_WORDS)
+}
+
 /// Algolia-compatible per-field match coverage level inside [`HighlightField`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +79,30 @@ pub enum HighlightNode {
     /// Highlighted array elements (e.g., `tags: ["rust", "sqlite"]`).
     Array(Vec<Self>),
     /// Highlighted nested object (e.g., `author: { name: "..." }`).
+    Object(BTreeMap<String, Self>),
+}
+
+/// Structured snippet result for a single string value (Algolia `_snippetResult` leaf).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetField {
+    /// HTML-escaped truncated snippet with matched spans wrapped in `pre_tag` / `post_tag` and
+    /// HTML-escaped ellipsis markers at truncated boundaries.
+    pub value: String,
+    /// Match coverage level (`"none"`, `"partial"`, or `"full"`).
+    pub match_level: HighlightMatchLevel,
+}
+
+/// Recursive snippet tree mirroring stored strings, string arrays (`string[]`), and nested JSON
+/// objects for Algolia `_snippetResult` parity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SnippetNode {
+    /// Snippeted scalar string value.
+    Field(SnippetField),
+    /// Snippeted array elements.
+    Array(Vec<Self>),
+    /// Snippeted nested object.
     Object(BTreeMap<String, Self>),
 }
 
@@ -273,12 +316,166 @@ impl HighlightPlan {
         }
     }
 
+    /// Extracts an HTML-escaped, match-centered snippet of at most `max_words` tokens from
+    /// `original` (Algolia `_snippetResult` parity).
+    #[must_use]
+    pub(crate) fn snippet_field(
+        &self,
+        original: &str,
+        max_words: usize,
+        pre_tag: &str,
+        post_tag: &str,
+        ellipsis: &str,
+    ) -> SnippetField {
+        if original.is_empty() {
+            return SnippetField {
+                value: String::new(),
+                match_level: HighlightMatchLevel::None,
+            };
+        }
+
+        let runs = tokenize_with_spans(original);
+        let (merged, matched_words, _) = if self.is_empty() {
+            (Vec::new(), Vec::new(), false)
+        } else {
+            self.analyze_spans_with_runs(&runs)
+        };
+        let match_level = if matched_words.is_empty() {
+            HighlightMatchLevel::None
+        } else if self.total_query_tokens > 0 && matched_words.len() >= self.total_query_tokens {
+            HighlightMatchLevel::Full
+        } else {
+            HighlightMatchLevel::Partial
+        };
+
+        if max_words == 0 {
+            return SnippetField {
+                value: if runs.is_empty() {
+                    String::new()
+                } else {
+                    escape_html(ellipsis)
+                },
+                match_level,
+            };
+        }
+
+        if runs.len() <= max_words {
+            let value = render_merged_spans(original, &merged, pre_tag, post_tag, true);
+            return SnippetField { value, match_level };
+        }
+
+        let run_bounds: Vec<(usize, usize)> = runs
+            .iter()
+            .map(|r| {
+                let start = r.char_spans.first().map_or(0, |&(s, _)| s);
+                let end = r.char_spans.last().map_or(start, |&(_, e)| e);
+                (start, end)
+            })
+            .collect();
+
+        let (win_start, win_end) = select_snippet_window(&run_bounds, &merged, max_words);
+
+        let slice_start = if win_start == 0 {
+            0
+        } else {
+            run_bounds.get(win_start).map_or(0, |&(s, _)| s)
+        };
+        let slice_end = if win_end >= run_bounds.len() {
+            original.len()
+        } else {
+            run_bounds
+                .get(win_end.saturating_sub(1))
+                .map_or(original.len(), |&(_, e)| e)
+        };
+
+        let slice_text = original.get(slice_start..slice_end).unwrap_or("");
+        let clipped: Vec<(usize, usize)> = merged
+            .iter()
+            .filter_map(|&(s, e)| {
+                let cs = s.max(slice_start);
+                let ce = e.min(slice_end);
+                (cs < ce).then_some((
+                    cs.saturating_sub(slice_start),
+                    ce.saturating_sub(slice_start),
+                ))
+            })
+            .collect();
+
+        let body = render_merged_spans(slice_text, &clipped, pre_tag, post_tag, true);
+        let esc_ellipsis = escape_html(ellipsis);
+        let need_leading = win_start > 0 && !esc_ellipsis.is_empty();
+        let need_trailing = win_end < run_bounds.len() && !esc_ellipsis.is_empty();
+
+        let mut value = String::with_capacity(
+            body.len()
+                .saturating_add(esc_ellipsis.len().saturating_mul(2)),
+        );
+        if need_leading {
+            value.push_str(&esc_ellipsis);
+        }
+        value.push_str(&body);
+        if need_trailing {
+            value.push_str(&esc_ellipsis);
+        }
+
+        SnippetField { value, match_level }
+    }
+
+    /// Recursively extracts snippets for a stored JSON value (`string`, `string[]`, or nested object).
+    #[must_use]
+    pub(crate) fn snippet_json_value(
+        &self,
+        value: &serde_json::Value,
+        max_words: usize,
+        pre_tag: &str,
+        post_tag: &str,
+        ellipsis: &str,
+    ) -> Option<SnippetNode> {
+        match value {
+            serde_json::Value::String(s) => Some(SnippetNode::Field(
+                self.snippet_field(s, max_words, pre_tag, post_tag, ellipsis),
+            )),
+            serde_json::Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Some(node) =
+                        self.snippet_json_value(item, max_words, pre_tag, post_tag, ellipsis)
+                    {
+                        out.push(node);
+                    }
+                }
+                (!out.is_empty()).then_some(SnippetNode::Array(out))
+            }
+            serde_json::Value::Object(map) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in map {
+                    if let Some(node) =
+                        self.snippet_json_value(v, max_words, pre_tag, post_tag, ellipsis)
+                    {
+                        out.insert(k.clone(), node);
+                    }
+                }
+                (!out.is_empty()).then_some(SnippetNode::Object(out))
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                None
+            }
+        }
+    }
+
     fn analyze_spans(&self, original: &str) -> (Vec<(usize, usize)>, Vec<String>, bool) {
         let runs = tokenize_with_spans(original);
+        self.analyze_spans_with_runs(&runs)
+    }
+
+    fn analyze_spans_with_runs(
+        &self,
+        runs: &[crate::text::TokenRun],
+    ) -> (Vec<(usize, usize)>, Vec<String>, bool) {
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut matched_groups = vec![false; self.groups.len()];
 
-        for run in &runs {
+        for run in runs {
             for (g_idx, group) in self.groups.iter().enumerate() {
                 // 1. Whole-run exact / typo / synonym match.
                 if group.exact_terms.contains(run.text.as_str())
@@ -383,6 +580,69 @@ impl HighlightPlan {
 
         (merged, matched_words, fully_highlighted)
     }
+}
+
+/// Selects a `max_words`-token window over `run_bounds` that maximizes matched-token coverage and
+/// places the first match in the window near one-third of the window width for balanced context.
+fn select_snippet_window(
+    run_bounds: &[(usize, usize)],
+    merged_spans: &[(usize, usize)],
+    max_words: usize,
+) -> (usize, usize) {
+    let total = run_bounds.len();
+    if total <= max_words || max_words == 0 {
+        return (0, total.min(max_words));
+    }
+    if merged_spans.is_empty() {
+        return (0, max_words);
+    }
+
+    let mut run_matched = Vec::with_capacity(total);
+    let mut prefix_sum = Vec::with_capacity(total.saturating_add(1));
+    prefix_sum.push(0_usize);
+    let mut acc = 0_usize;
+    for &(rs, re) in run_bounds {
+        let matched = merged_spans.iter().any(|&(ms, me)| ms < re && me > rs);
+        run_matched.push(matched);
+        if matched {
+            acc = acc.saturating_add(1);
+        }
+        prefix_sum.push(acc);
+    }
+
+    if acc == 0 {
+        return (0, max_words);
+    }
+
+    let target_offset = max_words / 3;
+    let max_start = total.saturating_sub(max_words);
+    let mut best_start = 0_usize;
+    let mut best_count = 0_usize;
+    let mut best_dist = usize::MAX;
+
+    for start in 0..=max_start {
+        let end = start.saturating_add(max_words);
+        let count = prefix_sum
+            .get(end)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(prefix_sum.get(start).copied().unwrap_or(0));
+        if count == 0 {
+            continue;
+        }
+        let first_rel = run_matched
+            .get(start..end)
+            .and_then(|slice| slice.iter().position(|&m| m))
+            .unwrap_or(0);
+        let dist = first_rel.abs_diff(target_offset);
+        if count > best_count || (count == best_count && dist < best_dist) {
+            best_count = count;
+            best_dist = dist;
+            best_start = start;
+        }
+    }
+
+    (best_start, best_start.saturating_add(max_words))
 }
 
 /// Highlights occurrences of `matched_terms` inside `original`, wrapping merged spans with
@@ -700,5 +960,56 @@ mod tests {
         assert_eq!(none.match_level, HighlightMatchLevel::None);
         assert_eq!(none.matched_words, Vec::<String>::new());
         assert_eq!(none.fully_highlighted, None);
+    }
+
+    #[test]
+    fn snippet_field_centers_matches_handles_japanese_and_escapes_html() {
+        let mut plan = HighlightPlan::with_total_query_tokens(1);
+        plan.add_group("macbook", ["macbook".to_owned()], None);
+
+        let long_en = "One two three four five six <b>MacBook & Pro</b> seven eight nine ten";
+        let snip = plan.snippet_field(long_en, 5, "<em>", "</em>", "...");
+        assert_eq!(snip.match_level, HighlightMatchLevel::Full);
+        assert!(snip.value.starts_with("..."));
+        assert!(snip.value.ends_with("..."));
+        assert!(snip.value.contains("<em>MacBook</em>"));
+        assert!(!snip.value.contains("<b>"));
+        assert!(snip.value.contains("&amp;"));
+
+        let short_en = "Apple <MacBook>";
+        let full_snip = plan.snippet_field(short_en, 10, "<em>", "</em>", "...");
+        assert_eq!(full_snip.value, "Apple &lt;<em>MacBook</em>&gt;");
+        assert_eq!(full_snip.match_level, HighlightMatchLevel::Full);
+
+        // XSS-safe ellipsis text escaping
+        let xss_snip = plan.snippet_field(long_en, 3, "<em>", "</em>", "<script>");
+        assert!(xss_snip.value.starts_with("&lt;script&gt;"));
+        assert!(!xss_snip.value.contains("<script>"));
+
+        // Japanese snippet with kana folding
+        let mut ja_plan = HighlightPlan::with_total_query_tokens(1);
+        ja_plan.add_group("まぐかっぷ", ["まぐかっぷ".to_owned()], None);
+        let ja_text = "毎日 コーヒータイム 彩る 高品質 陶器 マグカップ 保温性 優れています";
+        let ja_snip = ja_plan.snippet_field(ja_text, 4, "<mark>", "</mark>", "…");
+        assert_eq!(ja_snip.match_level, HighlightMatchLevel::Full);
+        assert!(ja_snip.value.contains("<mark>マグカップ</mark>"));
+        assert!(ja_snip.value.contains('…'));
+    }
+
+    #[test]
+    fn parses_snippet_attribute_specs() {
+        assert_eq!(
+            parse_snippet_attribute_spec("description:20"),
+            ("description", 20)
+        );
+        assert_eq!(
+            parse_snippet_attribute_spec("title"),
+            ("title", DEFAULT_SNIPPET_WORDS)
+        );
+        assert_eq!(
+            parse_snippet_attribute_spec("author.bio:15"),
+            ("author.bio", 15)
+        );
+        assert_eq!(parse_snippet_attribute_spec("*:12"), ("*", 12));
     }
 }

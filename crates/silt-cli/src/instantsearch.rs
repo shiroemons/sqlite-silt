@@ -161,6 +161,8 @@ fn execute_algolia_facet_request(
     silt_query.facet_limit = max_facet_hits;
     silt_query.facet_query = (!facet_query.trim().is_empty()).then(|| facet_query.clone());
     silt_query.attributes_to_retrieve = None;
+    silt_query.attributes_to_snippet = None;
+    silt_query.snippet_ellipsis_text = None;
     silt_query.highlight = false;
     silt_query.highlight_pre_tag = None;
     silt_query.highlight_post_tag = None;
@@ -275,6 +277,8 @@ fn execute_single_algolia_request(
     if query_limit == 0 {
         silt_query.attributes_to_retrieve = None;
         silt_query.attributes_to_highlight = None;
+        silt_query.attributes_to_snippet = None;
+        silt_query.snippet_ellipsis_text = None;
         silt_query.highlight = false;
         silt_query.highlight_pre_tag = None;
         silt_query.highlight_post_tag = None;
@@ -467,6 +471,7 @@ fn build_silt_query(
             Some(Value::Array(arr)) if arr.is_empty()
         );
         let parsed_hl_attrs = parse_string_list_param(params.get("attributesToHighlight"));
+        let parsed_snippet_attrs = parse_string_list_param(params.get("attributesToSnippet"));
 
         if !explicit_empty_attrs {
             query.attributes_to_retrieve =
@@ -481,6 +486,14 @@ fn build_silt_query(
         if should_highlight {
             query.highlight = true;
             query.attributes_to_highlight = parsed_hl_attrs;
+        }
+        if let Some(snippet_attrs) = parsed_snippet_attrs
+            && !snippet_attrs.is_empty()
+        {
+            query.attributes_to_snippet = Some(snippet_attrs);
+            query.snippet_ellipsis_text = get_str_param(params, "snippetEllipsisText");
+        }
+        if query.highlight || query.attributes_to_snippet.is_some() {
             query.highlight_pre_tag = get_str_param(params, "highlightPreTag");
             query.highlight_post_tag = get_str_param(params, "highlightPostTag");
         }
@@ -883,6 +896,12 @@ fn format_algolia_hit(hit: &SearchHit) -> Value {
         && let Ok(hl_val) = serde_json::to_value(hl_map)
     {
         obj.insert("_highlightResult".to_owned(), hl_val);
+    }
+    if let Some(snip_map) = &hit.snippet_result
+        && !snip_map.is_empty()
+        && let Ok(snip_val) = serde_json::to_value(snip_map)
+    {
+        obj.insert("_snippetResult".to_owned(), snip_val);
     }
 
     Value::Object(obj)

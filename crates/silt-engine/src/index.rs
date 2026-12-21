@@ -27,7 +27,8 @@ use crate::format::{
     read_f32_le, read_i64_le, read_u32_le, read_u64_le,
 };
 use crate::highlight::{
-    DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, HighlightNode, HighlightPlan,
+    DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
+    HighlightNode, HighlightPlan, SnippetNode, parse_snippet_attribute_spec,
 };
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
@@ -666,6 +667,10 @@ impl Index {
                     highlight_result
                         .retain(|field, _| allowlist.iter().any(|allowed| allowed == field));
                 }
+                if let Some(snippet_result) = &mut hit.snippet_result {
+                    snippet_result
+                        .retain(|field, _| allowlist.iter().any(|allowed| allowed == field));
+                }
             }
         }
         Ok(resp)
@@ -708,42 +713,31 @@ impl Index {
             || query.diversity.is_some()
             || !resolved_sorts.is_empty();
 
-        let retrieval = if let Some(ref filters) = prepared {
-            if query_tokens.is_empty() {
-                self.retrieve_browse_candidates(
-                    query,
-                    filters,
-                    &excluded_bm,
-                    &resolved_sorts,
-                    needs_rerank,
-                )?
-            } else if expanded_groups.is_empty() {
-                RetrievalResult {
-                    total_hits: 0,
-                    facets: self.empty_facet_map(&query.facets),
-                    facets_stats: BTreeMap::new(),
-                    candidates: Vec::new(),
-                }
-            } else {
-                self.retrieve_text_candidates(
-                    query,
-                    &expanded_groups,
-                    total_expanded_terms,
-                    filters,
-                    &excluded_bm,
-                    &resolved_sorts,
-                    needs_rerank,
-                    scratch,
-                    &mut stats,
-                )?
-            }
-        } else {
-            RetrievalResult {
+        let retrieval = match prepared.as_ref() {
+            Some(filters) if query_tokens.is_empty() => self.retrieve_browse_candidates(
+                query,
+                filters,
+                &excluded_bm,
+                &resolved_sorts,
+                needs_rerank,
+            )?,
+            Some(filters) if !expanded_groups.is_empty() => self.retrieve_text_candidates(
+                query,
+                &expanded_groups,
+                total_expanded_terms,
+                filters,
+                &excluded_bm,
+                &resolved_sorts,
+                needs_rerank,
+                scratch,
+                &mut stats,
+            )?,
+            _ => RetrievalResult {
                 total_hits: 0,
                 facets: self.empty_facet_map(&query.facets),
                 facets_stats: BTreeMap::new(),
                 candidates: Vec::new(),
-            }
+            },
         };
 
         // Stage 5: Re-rank Top-K organic candidates with Fast Field boosts, affinity, optionalFilters, rules, and sort.
@@ -781,7 +775,10 @@ impl Index {
             .take(query.limit)
             .collect();
 
-        if query.attributes_to_retrieve.is_some() || query.highlight {
+        if query.attributes_to_retrieve.is_some()
+            || query.highlight
+            || query.attributes_to_snippet.is_some()
+        {
             self.populate_stored_and_highlights(query, &query_tokens, &expanded_groups, &mut hits)?;
         }
 
@@ -1141,6 +1138,7 @@ impl Index {
                     fields: None,
                     highlights: None,
                     highlight_result: None,
+                    snippet_result: None,
                 })
                 .collect());
         }
@@ -1180,6 +1178,7 @@ impl Index {
                     fields: None,
                     highlights: None,
                     highlight_result: None,
+                    snippet_result: None,
                 });
             } else {
                 pinned_hits.push(self.score_unranked_pinned_doc(
@@ -1208,6 +1207,7 @@ impl Index {
                 fields: None,
                 highlights: None,
                 highlight_result: None,
+                snippet_result: None,
             });
         }
         Ok(final_hits)
@@ -1267,6 +1267,7 @@ impl Index {
             fields: None,
             highlights: None,
             highlight_result: None,
+            snippet_result: None,
         })
     }
 
@@ -2073,8 +2074,18 @@ impl Index {
             .highlight_post_tag
             .as_deref()
             .unwrap_or(DEFAULT_HIGHLIGHT_POST_TAG);
+        let ellipsis = query
+            .snippet_ellipsis_text
+            .as_deref()
+            .unwrap_or(DEFAULT_SNIPPET_ELLIPSIS_TEXT);
 
-        let highlight_plan = if query.highlight {
+        let snippet_spec = query
+            .attributes_to_snippet
+            .as_deref()
+            .map(SnippetSelector::parse)
+            .filter(|spec| !spec.is_empty_explicit());
+
+        let highlight_plan = if query.highlight || snippet_spec.is_some() {
             build_highlight_plan(query_tokens, expanded_groups)
         } else {
             HighlightPlan::new()
@@ -2095,42 +2106,25 @@ impl Index {
                 continue;
             };
             if query.highlight {
-                let mut highlighted = BTreeMap::new();
-                let mut highlight_result = BTreeMap::new();
-                for (field, val) in &doc_map {
-                    if let Some(ref spec) = highlight_spec {
-                        if spec.is_empty_explicit() {
-                            continue;
-                        }
-                        if let Some(sub_paths) = spec.nested_paths_for(field) {
-                            if let Some(node) = highlight_nested_paths(
-                                &highlight_plan,
-                                val,
-                                &sub_paths,
-                                pre_tag,
-                                post_tag,
-                            ) {
-                                highlight_result.insert(field.clone(), node);
-                            }
-                            continue;
-                        }
-                        if !spec.includes_top_level(field) {
-                            continue;
-                        }
-                    }
-                    if let Some(raw_str) = val.as_str() {
-                        highlighted.insert(
-                            field.clone(),
-                            highlight_plan.highlight(raw_str, pre_tag, post_tag),
-                        );
-                    }
-                    if let Some(node) = highlight_plan.highlight_json_value(val, pre_tag, post_tag)
-                    {
-                        highlight_result.insert(field.clone(), node);
-                    }
-                }
+                let (highlighted, highlight_result) = build_hit_highlights(
+                    &doc_map,
+                    &highlight_plan,
+                    highlight_spec.as_ref(),
+                    pre_tag,
+                    post_tag,
+                );
                 hit.highlights = Some(highlighted);
                 hit.highlight_result = Some(highlight_result);
+            }
+            if let Some(ref spec) = snippet_spec {
+                hit.snippet_result = Some(build_hit_snippets(
+                    &doc_map,
+                    &highlight_plan,
+                    spec,
+                    pre_tag,
+                    post_tag,
+                    ellipsis,
+                ));
             }
             if let Some(ref spec) = retrieve_spec {
                 let selected = if spec.is_empty_explicit() {
@@ -2474,6 +2468,73 @@ impl AttributeSelector {
     }
 }
 
+fn build_hit_highlights(
+    doc_map: &BTreeMap<String, serde_json::Value>,
+    highlight_plan: &HighlightPlan,
+    highlight_spec: Option<&AttributeSelector>,
+    pre_tag: &str,
+    post_tag: &str,
+) -> (BTreeMap<String, String>, BTreeMap<String, HighlightNode>) {
+    let mut highlighted = BTreeMap::new();
+    let mut highlight_result = BTreeMap::new();
+    for (field, val) in doc_map {
+        if let Some(spec) = highlight_spec {
+            if spec.is_empty_explicit() {
+                continue;
+            }
+            if let Some(sub_paths) = spec.nested_paths_for(field) {
+                if let Some(node) =
+                    highlight_nested_paths(highlight_plan, val, &sub_paths, pre_tag, post_tag)
+                {
+                    highlight_result.insert(field.clone(), node);
+                }
+                continue;
+            }
+            if !spec.includes_top_level(field) {
+                continue;
+            }
+        }
+        if let Some(raw_str) = val.as_str() {
+            highlighted.insert(
+                field.clone(),
+                highlight_plan.highlight(raw_str, pre_tag, post_tag),
+            );
+        }
+        if let Some(node) = highlight_plan.highlight_json_value(val, pre_tag, post_tag) {
+            highlight_result.insert(field.clone(), node);
+        }
+    }
+    (highlighted, highlight_result)
+}
+
+fn build_hit_snippets(
+    doc_map: &BTreeMap<String, serde_json::Value>,
+    highlight_plan: &HighlightPlan,
+    spec: &SnippetSelector,
+    pre_tag: &str,
+    post_tag: &str,
+    ellipsis: &str,
+) -> BTreeMap<String, SnippetNode> {
+    let mut snippet_result = BTreeMap::new();
+    for (field, val) in doc_map {
+        if let Some(sub_paths) = spec.nested_paths_for(field) {
+            if let Some(node) =
+                snippet_nested_paths(highlight_plan, val, &sub_paths, pre_tag, post_tag, ellipsis)
+            {
+                snippet_result.insert(field.clone(), node);
+            }
+            continue;
+        }
+        if let Some(max_words) = spec.words_for_top_level(field)
+            && let Some(node) =
+                highlight_plan.snippet_json_value(val, max_words, pre_tag, post_tag, ellipsis)
+        {
+            snippet_result.insert(field.clone(), node);
+        }
+    }
+    snippet_result
+}
+
 fn highlight_nested_paths(
     plan: &HighlightPlan,
     value: &serde_json::Value,
@@ -2508,6 +2569,132 @@ fn merge_highlight_node(
     node: HighlightNode,
 ) {
     if let (Some(HighlightNode::Object(existing)), HighlightNode::Object(incoming)) =
+        (target.get_mut(key), &node)
+    {
+        for (k, v) in incoming {
+            existing.insert(k.clone(), v.clone());
+        }
+        return;
+    }
+    target.insert(key.to_owned(), node);
+}
+
+#[derive(Debug, Clone)]
+struct SnippetSelector {
+    explicit_empty: bool,
+    wildcard_words: Option<usize>,
+    includes: BTreeMap<String, usize>,
+    excludes: BTreeSet<String>,
+    nested_includes: BTreeMap<String, Vec<(String, usize)>>,
+}
+
+impl SnippetSelector {
+    fn parse(raw: &[String]) -> Self {
+        if raw.is_empty() {
+            return Self {
+                explicit_empty: true,
+                wildcard_words: None,
+                includes: BTreeMap::new(),
+                excludes: BTreeSet::new(),
+                nested_includes: BTreeMap::new(),
+            };
+        }
+        let mut wildcard_words = None;
+        let mut includes = BTreeMap::new();
+        let mut excludes = BTreeSet::new();
+        let mut nested_includes: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+
+        for item in raw {
+            let (attr_part, words) = parse_snippet_attribute_spec(item);
+            if attr_part == "*" {
+                wildcard_words = Some(words);
+            } else if let Some(excluded) = attr_part.strip_prefix('-') {
+                if !excluded.is_empty() {
+                    excludes.insert(excluded.to_owned());
+                }
+            } else if let Some((root, rest)) = attr_part.split_once('.') {
+                if !root.is_empty() && !rest.is_empty() {
+                    nested_includes
+                        .entry(root.to_owned())
+                        .or_default()
+                        .push((rest.to_owned(), words));
+                }
+            } else if !attr_part.is_empty() {
+                includes.insert(attr_part.to_owned(), words);
+            }
+        }
+
+        Self {
+            explicit_empty: false,
+            wildcard_words,
+            includes,
+            excludes,
+            nested_includes,
+        }
+    }
+
+    const fn is_empty_explicit(&self) -> bool {
+        self.explicit_empty
+    }
+
+    fn words_for_top_level(&self, field: &str) -> Option<usize> {
+        if self.excludes.contains(field) {
+            return None;
+        }
+        self.includes.get(field).copied().or(self.wildcard_words)
+    }
+
+    fn nested_paths_for(&self, field: &str) -> Option<Vec<(&str, usize)>> {
+        if self.words_for_top_level(field).is_some() || self.excludes.contains(field) {
+            return None;
+        }
+        self.nested_includes.get(field).map(|paths| {
+            paths
+                .iter()
+                .map(|(path, words)| (path.as_str(), *words))
+                .collect()
+        })
+    }
+}
+
+fn snippet_nested_paths(
+    plan: &HighlightPlan,
+    value: &serde_json::Value,
+    sub_paths: &[(&str, usize)],
+    pre_tag: &str,
+    post_tag: &str,
+    ellipsis: &str,
+) -> Option<SnippetNode> {
+    let serde_json::Value::Object(map) = value else {
+        return None;
+    };
+    let mut out = BTreeMap::new();
+    for &(path, words) in sub_paths {
+        if let Some((head, tail)) = path.split_once('.') {
+            if let Some(child_val) = map.get(head)
+                && let Some(node) = snippet_nested_paths(
+                    plan,
+                    child_val,
+                    &[(tail, words)],
+                    pre_tag,
+                    post_tag,
+                    ellipsis,
+                )
+            {
+                merge_snippet_node(&mut out, head, node);
+            }
+        } else if let Some(child_val) = map.get(path)
+            && let Some(node) =
+                plan.snippet_json_value(child_val, words, pre_tag, post_tag, ellipsis)
+        {
+            out.insert(path.to_owned(), node);
+        }
+    }
+    (!out.is_empty()).then_some(SnippetNode::Object(out))
+}
+
+fn merge_snippet_node(target: &mut BTreeMap<String, SnippetNode>, key: &str, node: SnippetNode) {
+    if let (Some(SnippetNode::Object(existing)), SnippetNode::Object(incoming)) =
         (target.get_mut(key), &node)
     {
         for (k, v) in incoming {

@@ -40,8 +40,9 @@ pub use format::{
     TocEntry,
 };
 pub use highlight::{
-    DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, HighlightField, HighlightMatchLevel,
-    HighlightNode, escape_html, highlight_text, highlight_text_escaped,
+    DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
+    DEFAULT_SNIPPET_WORDS, HighlightField, HighlightMatchLevel, HighlightNode, SnippetField,
+    SnippetNode, escape_html, highlight_text, highlight_text_escaped, parse_snippet_attribute_spec,
 };
 pub use index::{Index, IndexInfo, SearchScratch};
 pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};

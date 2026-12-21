@@ -731,6 +731,7 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     Array.isArray(params.attributesToHighlight) && params.attributesToHighlight.length === 0;
   const parsedRetrieveAttrs = parseStringListParam(params.attributesToRetrieve);
   const parsedHlAttrs = parseStringListParam(params.attributesToHighlight);
+  const parsedSnippetAttrs = parseStringListParam(params.attributesToSnippet);
 
   if (hasStored && queryLimit > 0) {
     if (!explicitEmptyAttrs) {
@@ -747,6 +748,14 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
       if (parsedHlAttrs && parsedHlAttrs.length > 0) {
         siltQuery.attributes_to_highlight = parsedHlAttrs;
       }
+    }
+    if (parsedSnippetAttrs && parsedSnippetAttrs.length > 0) {
+      siltQuery.attributes_to_snippet = parsedSnippetAttrs;
+      if (params.snippetEllipsisText != null) {
+        siltQuery.snippet_ellipsis_text = String(params.snippetEllipsisText);
+      }
+    }
+    if (siltQuery.highlight || siltQuery.attributes_to_snippet) {
       siltQuery.highlight_pre_tag = preTag;
       siltQuery.highlight_post_tag = postTag;
     }
@@ -873,6 +882,14 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
       if (Object.keys(highlightResult).length > 0) {
         out._highlightResult = highlightResult;
       }
+    }
+
+    if (
+      hit.snippet_result &&
+      typeof hit.snippet_result === "object" &&
+      Object.keys(hit.snippet_result).length > 0
+    ) {
+      out._snippetResult = hit.snippet_result;
     }
 
     return typeof meta.transformHit === "function" ? meta.transformHit(out, hit) : out;
@@ -1357,6 +1374,8 @@ function createInProcessSearchClient(driver, options = {}) {
       facets: [facetName],
       facet_limit: maxFacetHits,
       attributes_to_retrieve: undefined,
+      attributes_to_snippet: undefined,
+      snippet_ellipsis_text: undefined,
       highlight: false,
     };
     delete siltQuery.facet_stats;

@@ -764,6 +764,7 @@ impl ReferenceEngine {
                     fields: None,
                     highlights: None,
                     highlight_result: None,
+                    snippet_result: None,
                 });
             } else {
                 let (text_score, term_explains) = self
@@ -813,6 +814,7 @@ impl ReferenceEngine {
                     fields: None,
                     highlights: None,
                     highlight_result: None,
+                    snippet_result: None,
                 });
             }
         }
@@ -831,6 +833,7 @@ impl ReferenceEngine {
                 fields: None,
                 highlights: None,
                 highlight_result: None,
+                snippet_result: None,
             });
         }
         final_hits

@@ -25,12 +25,23 @@ export type AlgoliaHighlightNode =
   | AlgoliaHighlightNode[]
   | { [key: string]: AlgoliaHighlightNode };
 
+export interface AlgoliaSnippetField {
+  value: string;
+  matchLevel: "none" | "partial" | "full";
+}
+
+export type AlgoliaSnippetNode =
+  | AlgoliaSnippetField
+  | AlgoliaSnippetNode[]
+  | { [key: string]: AlgoliaSnippetNode };
+
 export interface AlgoliaHit {
   objectID: string;
   id: number;
   _score: number;
   _pinned: boolean;
   _highlightResult?: Record<string, AlgoliaHighlightNode>;
+  _snippetResult?: Record<string, AlgoliaSnippetNode>;
   [key: string]: unknown;
 }
 

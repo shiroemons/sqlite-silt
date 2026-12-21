@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
 use crate::filter::{FilterExpr, OptionalFilterGroup, parse_algolia_filters};
-use crate::highlight::HighlightNode;
+use crate::highlight::{HighlightNode, SnippetNode, parse_snippet_attribute_spec};
 use crate::text::tokenize_query;
 use crate::types::DocId;
 
@@ -495,6 +495,11 @@ impl SearchPolicy {
                     allowlist,
                 )?);
             }
+            if let Some(requested_snip) = &query.attributes_to_snippet {
+                constrained.attributes_to_snippet = Some(
+                    constrain_snippet_attributes_with_allowlist(requested_snip, allowlist)?,
+                );
+            }
         }
         Ok(constrained)
     }
@@ -686,6 +691,13 @@ impl SearchPolicy {
                 "highlight_post_tag exceeds {MAX_HIGHLIGHT_TAG_BYTES} bytes"
             )));
         }
+        if let Some(ellipsis) = &query.snippet_ellipsis_text
+            && ellipsis.len() > MAX_HIGHLIGHT_TAG_BYTES
+        {
+            return Err(SiltError::InvalidQuery(format!(
+                "snippet_ellipsis_text exceeds {MAX_HIGHLIGHT_TAG_BYTES} bytes"
+            )));
+        }
         Ok(())
     }
 }
@@ -786,6 +798,13 @@ pub struct Query {
     /// Closing tag inserted after highlighted terms (defaults to `"</em>"`).
     #[serde(default)]
     pub highlight_post_tag: Option<String>,
+    /// Optional stored field specs for snippet extraction (e.g. `["description:20", "author.bio:12"]`,
+    /// `["*:15"]`, or `"-field"` exclusions; defaults to 10 words when `:N` is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes_to_snippet: Option<Vec<String>>,
+    /// Ellipsis text inserted around truncated snippet boundaries (defaults to `"…"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_ellipsis_text: Option<String>,
 }
 
 impl Default for Query {
@@ -817,6 +836,8 @@ impl Default for Query {
             highlight: false,
             highlight_pre_tag: None,
             highlight_post_tag: None,
+            attributes_to_snippet: None,
+            snippet_ellipsis_text: None,
         }
     }
 }
@@ -936,6 +957,61 @@ fn constrain_attributes_with_allowlist(
         .collect())
 }
 
+/// Constrains an `attributes_to_snippet` list (`["description:20"]`, `["*:15", "-secret"]`)
+/// against a [`SearchPolicy::allowed_attributes`] allowlist, preserving `:N` word limits.
+fn constrain_snippet_attributes_with_allowlist(
+    requested: &[String],
+    allowlist: &[String],
+) -> Result<Vec<String>> {
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut positives: Vec<String> = Vec::new();
+    let mut exclusions: Vec<&str> = Vec::new();
+    let mut wildcard_words: Option<usize> = None;
+
+    for raw in requested {
+        let (attr_part, words) = parse_snippet_attribute_spec(raw);
+        if attr_part == "*" {
+            wildcard_words = Some(words);
+        } else if let Some(excluded) = attr_part.strip_prefix('-') {
+            if !excluded.is_empty() {
+                exclusions.push(excluded);
+            }
+        } else {
+            let root = attr_part.split('.').next().unwrap_or(attr_part);
+            if !allowlist
+                .iter()
+                .any(|allowed| allowed == root || allowed == attr_part)
+            {
+                return Err(SiltError::InvalidQuery(format!(
+                    "snippet attribute `{raw}` is not permitted by search policy"
+                )));
+            }
+            positives.push(raw.clone());
+        }
+    }
+
+    let base: Vec<String> = wildcard_words.map_or_else(
+        || {
+            if positives.is_empty() && !exclusions.is_empty() {
+                allowlist.to_vec()
+            } else {
+                positives
+            }
+        },
+        |words| allowlist.iter().map(|a| format!("{a}:{words}")).collect(),
+    );
+
+    Ok(base
+        .into_iter()
+        .filter(|entry| {
+            let (attr_part, _) = parse_snippet_attribute_spec(entry);
+            !exclusions.contains(&attr_part)
+        })
+        .collect())
+}
+
 /// Parses an affinity map key formatted as `"<field>:<integer_value>"`.
 ///
 /// # Errors
@@ -1045,6 +1121,10 @@ pub struct SearchHit {
     /// `Query::highlight` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight_result: Option<BTreeMap<String, HighlightNode>>,
+    /// Optional structured Algolia-compatible snippet tree (`string`, `string[]`, nested objects,
+    /// `value`, `matchLevel`) populated when `Query::attributes_to_snippet` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_result: Option<BTreeMap<String, SnippetNode>>,
 }
 
 /// Single facet value count bucket.
