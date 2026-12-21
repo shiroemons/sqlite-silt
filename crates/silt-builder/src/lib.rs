@@ -6,13 +6,17 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
-use silt_engine::{BoostNorm, FastFieldKind, MerchandisingRule};
+use silt_engine::{
+    BoostNorm, CatalogPreset, FastFieldKind, MerchandisingRule, SyntheticCatalogIter,
+};
 use thiserror::Error;
 
+pub mod init;
 pub mod writer;
 
+pub use init::{InferredSchema, SchemaTemplate, infer_schema_from_jsonl, infer_schema_from_sqlite};
 pub use writer::{
     BuildDocument, BuildFacetField, BuildFastField, BuildSchema, BuildStats, BuildTextField,
     FastFieldValue, build_iter_to_bytes, build_iter_to_file, build_to_bytes, build_to_file,
@@ -336,6 +340,98 @@ pub fn build_from_jsonl(
     }
 
     build_to_file(&schema, &docs, out_path)
+}
+
+/// Exports a deterministic Japanese + ASCII synthetic e-commerce dataset of size `preset`.
+///
+/// Writes the `.silt` snapshot to `silt_out_path` and optionally populates a live SQLite
+/// database (`items` table with realistic live `stock` values) at `sqlite_out_path`.
+///
+/// # Errors
+/// Returns [`BuildError`] if SQLite creation/insertion or `.silt` compilation fails.
+pub fn export_synthetic_dataset(
+    preset: CatalogPreset,
+    sqlite_out_path: Option<&Path>,
+    silt_out_path: impl AsRef<Path>,
+) -> Result<BuildStats> {
+    if let Some(db_path) = sqlite_out_path {
+        write_synthetic_sqlite(preset, db_path)?;
+    }
+    let docs_iter = SyntheticCatalogIter::with_default_seed(preset)
+        .map(|item| BuildDocument::from_synthetic(&item));
+    build_iter_to_file(&BuildSchema::default_ec_catalog(), docs_iter, silt_out_path)
+}
+
+fn write_synthetic_sqlite(preset: CatalogPreset, db_path: &Path) -> Result<()> {
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if db_path.exists() {
+        std::fs::remove_file(db_path)?;
+    }
+
+    let mut conn = Connection::open(db_path)?;
+    conn.execute_batch(
+        "PRAGMA synchronous = OFF;
+         PRAGMA journal_mode = MEMORY;
+         PRAGMA temp_store = MEMORY;
+         CREATE TABLE items (
+             id INTEGER PRIMARY KEY,
+             title TEXT NOT NULL,
+             brand_name TEXT NOT NULL,
+             description TEXT NOT NULL,
+             category_id INTEGER NOT NULL,
+             brand_id INTEGER NOT NULL,
+             color_id INTEGER NOT NULL,
+             condition_id INTEGER NOT NULL,
+             price_yen INTEGER NOT NULL,
+             sales_30d REAL NOT NULL,
+             freshness REAL NOT NULL,
+             rating_x10 INTEGER NOT NULL,
+             stock INTEGER NOT NULL,
+             is_deleted INTEGER NOT NULL DEFAULT 0
+         );",
+    )?;
+
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO items (
+                id, title, brand_name, description,
+                category_id, brand_id, color_id, condition_id,
+                price_yen, sales_30d, freshness, rating_x10,
+                stock, is_deleted
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0)",
+        )?;
+        for item in SyntheticCatalogIter::with_default_seed(preset) {
+            let raw_id = item.doc_id.as_u32();
+            // Deterministically mark ~14% of items out-of-stock for live-JOIN demos.
+            let stock = if raw_id % 7 == 0 {
+                0_i64
+            } else {
+                i64::from((raw_id % 50).saturating_add(1))
+            };
+            stmt.execute(params![
+                item.external_id,
+                item.title,
+                item.brand_name,
+                item.description,
+                i64::from(item.category_id),
+                i64::from(item.brand_id),
+                i64::from(item.color_id),
+                i64::from(item.condition_id),
+                item.price_yen,
+                f64::from(item.sales_30d),
+                f64::from(item.freshness),
+                i64::from(item.rating_x10),
+                stock,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]

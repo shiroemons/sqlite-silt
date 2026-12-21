@@ -4,17 +4,18 @@ Every example below uses the same 12-item Japanese + English e-commerce catalog 
 
 ## Quick Matrix
 
-| Example | Runtime / Mode | Command |
-| :--- | :--- | :--- |
-| **CLI (`build` / `inspect` / `query`)** | Standalone Rust CLI | `just example-cli` |
-| **Rust (Pure `silt-engine`)** | Direct `mmap` (zero SQLite) | `just example-rust-engine` |
-| **Rust (`silt-rusqlite`)** | Native SQLite `silt_hits()` JOIN | `just example-rust-sqlite` |
-| **Node.js (`sdks/js`)** | Native `libsilt` + `node:sqlite` (zero `npm install`) | `just example-node` |
-| **Bun (`sdks/js`)** | Native `libsilt` + `bun:sqlite` (zero `npm install`) | `just example-bun` |
-| **Go (`sdks/go`)** | Native `libsilt` + `mattn/go-sqlite3` | `just example-go` |
-| **Ruby (`sdks/ruby`)** | Native `libsilt` + `sqlite3` gem | `just example-ruby` |
-| **Wasm (Node.js + SQLite)** | `silt-wasm` + `node:sqlite` (`allowExtension: false`) | `just example-wasm-node` |
-| **Wasm (Browser + SQLite Wasm)** | Interactive UI (`sql.js` + `silt-wasm`) | `just example-wasm-browser` |
+| Example | Dataset Size | Runtime / Mode | Command |
+| :--- | :--- | :--- | :--- |
+| **Scale Comparison (SQLite LIKE vs Native vs Wasm)** | **100,000 docs** (configurable: `50k` / `500k` / `1m`) | Side-by-side latency & speedup table | `just example-scale` (or `just example-scale 500k`) |
+| **Wasm (Browser + SQLite Wasm)** | **10,000 docs** (configurable: `50k` / `100k`) | Interactive UI (`sql.js` + `silt-wasm` + LIKE bench) | `just example-wasm-browser` (or `just example-wasm-browser 50k`) |
+| **Wasm (Node.js + SQLite)** | **50,000 docs** (configurable: `100k`) | `silt-wasm` + `node:sqlite` (`allowExtension: false`) | `just example-wasm-node` (or `just example-wasm-node 100k`) |
+| **CLI (`init` / `build` / `inspect` / `query`)** | 12 docs (`catalog.jsonl`) | Standalone Rust CLI | `just example-cli` |
+| **Rust (Pure `silt-engine`)** | 12 docs | Direct `mmap` (zero SQLite) | `just example-rust-engine` |
+| **Rust (`silt-rusqlite`)** | 12 docs | Native SQLite `silt_hits()` JOIN | `just example-rust-sqlite` |
+| **Node.js (`sdks/js`)** | 12 docs | Native `libsilt` + `node:sqlite` (zero `npm install`) | `just example-node` |
+| **Bun (`sdks/js`)** | 12 docs | Native `libsilt` + `bun:sqlite` (zero `npm install`) | `just example-bun` |
+| **Go (`sdks/go`)** | 12 docs | Native `libsilt` + `mattn/go-sqlite3` | `just example-go` |
+| **Ruby (`sdks/ruby`)** | 12 docs | Native `libsilt` + `sqlite3` gem | `just example-ruby` |
 
 ## Directory Layout
 

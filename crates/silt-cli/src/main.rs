@@ -12,8 +12,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use silt_builder::{
-    BuildDocument, BuildSchema, SchemaConfig, build_from_jsonl, build_from_sqlite,
-    build_iter_to_file,
+    BuildDocument, BuildSchema, SchemaConfig, SchemaTemplate, build_from_jsonl, build_from_sqlite,
+    build_iter_to_file, export_synthetic_dataset, infer_schema_from_jsonl,
+    infer_schema_from_sqlite,
 };
 use silt_engine::{
     CatalogPreset, FilterPredicate, Index, NumericRange, Query, SearchScratch,
@@ -29,6 +30,24 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Generate an annotated starter `schema.toml` from an existing SQLite DB, JSONL file, or template.
+    Init {
+        /// Optional existing SQLite database or `.jsonl` file to inspect and infer columns from.
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// SQLite table name to inspect when `--source` is a SQLite database with multiple tables.
+        #[arg(long)]
+        table: Option<String>,
+        /// Starter template when `--source` is omitted (`ec`, `blog`, or `docs`).
+        #[arg(long, default_value = "ec")]
+        template: String,
+        /// Destination `schema.toml` path (omit or pass `-` to print to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Overwrite `--out` if it already exists.
+        #[arg(long)]
+        force: bool,
+    },
     /// Compile a SQLite database (or JSONL) into an immutable `.silt` snapshot.
     Build {
         /// Path to `schema.toml`.
@@ -56,6 +75,18 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
+    /// Generate a deterministic synthetic Japanese + ASCII catalog (`.silt` + optional SQLite DB).
+    Sample {
+        /// Dataset size preset (`10k`, `50k`, `100k`, `1m`, or any positive integer).
+        #[arg(long, default_value = "10k")]
+        preset: String,
+        /// Optional output SQLite database path containing the live `items` table.
+        #[arg(long)]
+        sqlite: Option<PathBuf>,
+        /// Destination `.silt` index output path.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Run latency, build-time, file-size, and RSS benchmarks.
     Bench {
         /// Synthetic dataset preset (e.g., `10k`, `1m`, `5m`).
@@ -78,6 +109,20 @@ fn main() -> Result<()> {
     let mut out = io::stdout().lock();
 
     match cli.command {
+        Command::Init {
+            source,
+            table,
+            template,
+            out: dest,
+            force,
+        } => cmd_init(
+            source.as_deref(),
+            table.as_deref(),
+            &template,
+            dest.as_deref(),
+            force,
+            &mut out,
+        )?,
         Command::Build {
             config,
             source,
@@ -85,6 +130,11 @@ fn main() -> Result<()> {
         } => cmd_build(&config, &source, &dest, &mut out)?,
         Command::Query { index, query_json } => cmd_query(&index, &query_json, &mut out)?,
         Command::Inspect { index, verify } => cmd_inspect(&index, verify, &mut out)?,
+        Command::Sample {
+            preset,
+            sqlite,
+            out: dest,
+        } => cmd_sample(&preset, sqlite.as_deref(), &dest, &mut out)?,
         Command::Bench {
             preset,
             index,
@@ -97,6 +147,63 @@ fn main() -> Result<()> {
             iterations.max(1),
             &mut out,
         )?,
+    }
+
+    Ok(())
+}
+
+fn cmd_init(
+    source: Option<&Path>,
+    table: Option<&str>,
+    template_raw: &str,
+    dest: Option<&Path>,
+    force: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let toml_content = if let Some(src) = source {
+        let is_jsonl = src
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+        let inferred = if is_jsonl {
+            infer_schema_from_jsonl(src)?
+        } else {
+            infer_schema_from_sqlite(src, table)?
+        };
+        inferred.render_toml()
+    } else {
+        let template = SchemaTemplate::parse(template_raw)?;
+        template.render_toml().to_owned()
+    };
+
+    match dest {
+        Some(path) if path != Path::new("-") => {
+            if path.exists() && !force {
+                anyhow::bail!(
+                    "{} already exists (pass `--force` to overwrite)",
+                    path.display()
+                );
+            }
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, &toml_content)?;
+            let next_source =
+                source.map_or_else(|| "app.sqlite".to_owned(), |p| p.display().to_string());
+            writeln!(out, "Wrote starter schema to {}", path.display())?;
+            writeln!(out, "Next step:")?;
+            writeln!(
+                out,
+                "  silt build --config {} --source {} --out catalog.silt",
+                path.display(),
+                next_source
+            )?;
+        }
+        _ => {
+            write!(out, "{toml_content}")?;
+        }
     }
 
     Ok(())
@@ -146,6 +253,35 @@ fn cmd_inspect(index_path: &Path, verify: bool, out: &mut impl Write) -> Result<
     let report = json!({
         "verified": verify,
         "info": info,
+    });
+    writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+    Ok(())
+}
+
+fn cmd_sample(
+    preset_raw: &str,
+    sqlite_path: Option<&Path>,
+    dest: &Path,
+    out: &mut impl Write,
+) -> Result<()> {
+    let start = Instant::now();
+    let preset = CatalogPreset::parse(preset_raw)?;
+    let stats = export_synthetic_dataset(preset, sqlite_path, dest)?;
+    let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let sqlite_bytes = sqlite_path
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len());
+
+    let report = json!({
+        "status": "ok",
+        "preset": preset_raw,
+        "doc_count": stats.doc_count,
+        "term_count": stats.term_count,
+        "silt_out": dest.display().to_string(),
+        "silt_bytes": stats.file_bytes,
+        "sqlite_out": sqlite_path.map(|p| p.display().to_string()),
+        "sqlite_bytes": sqlite_bytes,
+        "elapsed_ms": elapsed_ms,
     });
     writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
     Ok(())

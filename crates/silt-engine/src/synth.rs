@@ -38,10 +38,12 @@ impl CatalogPreset {
         }
     }
 
-    /// Parses a CLI preset string (`"10k"`, `"1m"`, `"5m"`, or an unsigned integer).
+    /// Parses a CLI preset string (`"10k"`, `"50k"`, `"100k"`, `"1m"`, `"5m"`, `<N>k`, `<N>m`,
+    /// or an unsigned integer).
     ///
     /// # Errors
-    /// Returns [`SiltError::InvalidQuery`] if the preset string is unrecognized or zero.
+    /// Returns [`SiltError::InvalidQuery`] if the preset string is unrecognized, overflows `u32`,
+    /// or is zero.
     pub fn parse(raw: &str) -> Result<Self> {
         let lower = raw.trim().to_ascii_lowercase();
         match lower.as_str() {
@@ -49,10 +51,18 @@ impl CatalogPreset {
             "1m" => Ok(Self::Medium1m),
             "5m" => Ok(Self::Large5m),
             other => {
-                let count = other.parse::<u32>().map_err(|err| {
+                let (digits, mult) = match (other.strip_suffix('k'), other.strip_suffix('m')) {
+                    (Some(prefix), _) => (prefix, 1_000_u32),
+                    (None, Some(prefix)) => (prefix, 1_000_000_u32),
+                    (None, None) => (other, 1_u32),
+                };
+                let base = digits.parse::<u32>().map_err(|err| {
                     SiltError::InvalidQuery(format!(
-                        "invalid catalog preset `{raw}` (expected `10k`, `1m`, `5m`, or positive u32): {err}"
+                        "invalid catalog preset `{raw}` (expected e.g. `10k`, `50k`, `100k`, `1m`, `5m`, or positive u32): {err}"
                     ))
+                })?;
+                let count = base.checked_mul(mult).ok_or_else(|| {
+                    SiltError::InvalidQuery(format!("catalog preset `{raw}` overflows u32"))
                 })?;
                 if count == 0 {
                     return Err(SiltError::InvalidQuery(

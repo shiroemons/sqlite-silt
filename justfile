@@ -76,13 +76,18 @@ example-ruby:
 	cargo build -p silt-sqlite -p silt-cli
 	ruby examples/ruby/demo.rb
 
-example-wasm-node: build-wasm
-	cargo build -p silt-cli
-	node examples/wasm/node-sqlite-demo.mjs
+example-wasm-node preset="50k": build-wasm
+	cargo build --release -p silt-cli
+	node examples/wasm/node-sqlite-demo.mjs {{preset}}
 
-example-wasm-browser: build-wasm
-	cargo build -p silt-cli
-	node examples/wasm/browser/server.mjs
+example-wasm-browser preset="10k": build-wasm
+	cargo build --release -p silt-cli
+	node examples/wasm/browser/server.mjs {{preset}}
+
+example-scale preset="100k": build-wasm
+	cargo build --release -p silt-cli
+	cargo build -p silt-sqlite --profile release-ext
+	node examples/scale-benchmark.mjs {{preset}}
 
 # Run 1M benchmark preset
 bench-1m:

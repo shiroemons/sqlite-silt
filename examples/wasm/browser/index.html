@@ -49,7 +49,7 @@
         line-height: 1.5;
       }
       .wrap {
-        max-width: 960px;
+        max-width: 1000px;
         margin: 0 auto;
         padding: 24px 16px 48px;
       }
@@ -167,17 +167,17 @@
       }
       .layout {
         display: grid;
-        grid-template-columns: 220px 1fr;
+        grid-template-columns: 240px 1fr;
         gap: 16px;
       }
-      @media (max-width: 720px) {
+      @media (max-width: 740px) {
         .layout {
           grid-template-columns: 1fr;
         }
       }
       .facet-title {
         margin: 0 0 8px;
-        font-size: 0.85rem;
+        font-size: 0.82rem;
         text-transform: uppercase;
         letter-spacing: 0.04em;
         color: var(--muted);
@@ -186,6 +186,7 @@
         display: flex;
         flex-direction: column;
         gap: 6px;
+        margin-bottom: 16px;
       }
       .facet-btn {
         display: flex;
@@ -196,11 +197,22 @@
       }
       .stats {
         display: flex;
+        flex-wrap: wrap;
         justify-content: space-between;
         align-items: center;
+        gap: 8px;
         margin-bottom: 12px;
         font-size: 0.88rem;
         color: var(--muted);
+      }
+      .latency-pill {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.82rem;
+        padding: 3px 10px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 600;
       }
       .card {
         background: var(--surface);
@@ -217,16 +229,16 @@
       }
       .card-title {
         margin: 0;
-        font-size: 1.02rem;
+        font-size: 1rem;
       }
       .card-meta {
         margin-top: 4px;
-        font-size: 0.84rem;
+        font-size: 0.83rem;
         color: var(--muted);
       }
       .card-desc {
         margin: 8px 0 0;
-        font-size: 0.9rem;
+        font-size: 0.88rem;
       }
       .card-actions {
         margin-top: 10px;
@@ -241,6 +253,7 @@
         font-weight: 600;
         padding: 2px 8px;
         border-radius: 6px;
+        white-space: nowrap;
       }
       .stock-in {
         color: var(--ok);
@@ -273,12 +286,12 @@
         <div>
           <h1>Silt WebAssembly + SQLite Wasm Demo</h1>
           <p class="subtitle">
-            ブラウザ上で <code>.silt</code> を直接検索し、SQLite Wasm のライブ在庫テーブルとハイブリッド JOIN
+            数万件の日本語・英語カタログをブラウザ Wasm で検索し、SQLite のライブ在庫テーブルとハイブリッド JOIN
           </p>
         </div>
         <div class="badges">
           <span id="wasm-badge" class="badge">Wasm 読込中...</span>
-          <span id="sqlite-badge" class="badge">SQLite Wasm 接続中...</span>
+          <span id="sqlite-badge" class="badge">SQLite 接続中...</span>
         </div>
       </header>
 
@@ -287,8 +300,8 @@
           <input
             id="q"
             type="search"
-            placeholder="キーワードを入力（例: まぐかっぷ / mabcook / WH-1000XM5 / 陶器）"
-            value="まぐかっぷ"
+            placeholder="キーワードを入力（例: まぐかっぷ 陶器 / mabcook / WH-1000XM5 / 財布 / 鍋）"
+            value="まぐかっぷ 陶器"
             autocomplete="off"
           />
           <button id="clear-btn" type="button">クリア</button>
@@ -296,12 +309,12 @@
 
         <div class="chips">
           <span class="chips-label">試してみる:</span>
-          <button type="button" data-sample="まぐかっぷ">まぐかっぷ (かな正規化)</button>
+          <button type="button" data-sample="まぐかっぷ 陶器">まぐかっぷ 陶器 (かな正規化)</button>
           <button type="button" data-sample="mabcook">mabcook (タイポ許容)</button>
           <button type="button" data-sample="WH-1000XM5">WH-1000XM5 (型番)</button>
-          <button type="button" data-sample="陶器">陶器 (2文字漢字)</button>
-          <button type="button" data-sample="コーヒー">コーヒー</button>
-          <button type="button" data-sample="">全件 (ファセット探索)</button>
+          <button type="button" data-sample="財布">財布 (2文字漢字)</button>
+          <button type="button" data-sample="鍋">鍋 (1文字漢字)</button>
+          <button type="button" data-sample="チタン">チタン</button>
         </div>
 
         <div class="controls">
@@ -311,13 +324,14 @@
           </label>
           <label>
             最大価格:
-            <input id="max-price" type="number" placeholder="上限なし" step="500" min="0" style="width: 120px" />
+            <input id="max-price" type="number" placeholder="上限なし" step="1000" min="0" style="width: 120px" />
             円
           </label>
           <label>
             <input id="show-explain" type="checkbox" />
-            スコア内訳 (<code>explain</code>) を表示
+            スコア内訳 (<code>explain</code>)
           </label>
+          <button id="bench-like-btn" type="button">SQLite LIKE フルスキャンと速度比較</button>
         </div>
       </section>
 
@@ -325,12 +339,14 @@
         <aside class="panel">
           <h2 class="facet-title">カテゴリ (Roaring Facets)</h2>
           <div id="category-facets" class="facet-list"></div>
+          <h2 class="facet-title">ブランド Top 8</h2>
+          <div id="brand-facets" class="facet-list"></div>
         </aside>
 
         <main>
           <div class="stats">
             <span id="stats-text">初期化中...</span>
-            <span id="latency-text"></span>
+            <span id="latency-text" class="latency-pill"></span>
           </div>
           <div id="results"></div>
         </main>
@@ -347,12 +363,13 @@
 
       const state = {
         silt: null,
+        meta: null,
         sqlDb: null,
         sqlAdapter: null,
-        categories: {},
-        brands: {},
-        itemsById: new Map(),
         selectedCategory: null,
+        selectedBrand: null,
+        searchSeq: 0,
+        lastSiltMs: 0,
       };
 
       const el = {
@@ -363,17 +380,21 @@
         inStockOnly: document.getElementById("in-stock-only"),
         maxPrice: document.getElementById("max-price"),
         showExplain: document.getElementById("show-explain"),
+        benchLikeBtn: document.getElementById("bench-like-btn"),
         categoryFacets: document.getElementById("category-facets"),
+        brandFacets: document.getElementById("brand-facets"),
         statsText: document.getElementById("stats-text"),
         latencyText: document.getElementById("latency-text"),
         results: document.getElementById("results"),
       };
 
-      async function tryLoadSqlJs() {
+      async function tryLoadSqlJs(sqliteBytesLimit = 25 * 1024 * 1024) {
+        if ((state.meta?.sqlite_bytes ?? 0) > sqliteBytesLimit) {
+          throw new Error("DB exceeds in-browser sql.js demo threshold; using SQLite API hydration");
+        }
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
+        const timer = setTimeout(() => controller.abort(), 6000);
         try {
-          // Dynamically load sql.js in the browser (no npm install required).
           const mod = await import("https://esm.sh/sql.js@1.13.0");
           const initSqlJs = mod.default;
           const SQL = await initSqlJs({
@@ -396,15 +417,18 @@
           .replaceAll('"', "&quot;");
       }
 
-      function toggleStock(itemId) {
-        const item = state.itemsById.get(itemId);
-        if (!item) return;
-        const nextStock = item.stock > 0 ? 0 : 10;
-        item.stock = nextStock;
+      async function toggleStock(itemId, currentStock) {
+        const nextStock = currentStock > 0 ? 0 : 15;
         if (state.sqlDb) {
           state.sqlDb.run("UPDATE items SET stock = ? WHERE id = ?", [nextStock, itemId]);
+        } else {
+          await fetch("/api/stock", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: itemId, stock: nextStock }),
+          });
         }
-        runSearch();
+        await runSearch();
       }
 
       function buildQuery() {
@@ -412,6 +436,9 @@
         const filter = {};
         if (state.selectedCategory !== null) {
           filter.category_id = [state.selectedCategory];
+        }
+        if (state.selectedBrand !== null) {
+          filter.brand_id = [state.selectedBrand];
         }
         const maxPriceVal = el.maxPrice.value.trim();
         if (maxPriceVal !== "" && Number.isFinite(Number(maxPriceVal))) {
@@ -421,58 +448,55 @@
           q,
           ...(Object.keys(filter).length > 0 ? { filter } : {}),
           facets: ["category_id", "brand_id"],
+          facet_limit: 8,
           boost: { sales_30d: 0.05 },
-          limit: 50,
+          limit: 60,
           explain: el.showExplain.checked,
         };
       }
 
-      function renderFacets(facets) {
-        const buckets = facets.category_id ?? [];
+      function renderFacetGroup(container, buckets, labels, selected, onSelect) {
         const buttons = [];
-
         const allBtn = document.createElement("button");
         allBtn.type = "button";
-        allBtn.className = `facet-btn${state.selectedCategory === null ? " active" : ""}`;
-        allBtn.innerHTML = `<span>すべて</span><span>${buckets.reduce((s, b) => s + b.count, 0)}</span>`;
-        allBtn.addEventListener("click", () => {
-          state.selectedCategory = null;
-          runSearch();
-        });
+        allBtn.className = `facet-btn${selected === null ? " active" : ""}`;
+        allBtn.innerHTML = `<span>すべて</span><span>${buckets.reduce((s, b) => s + b.count, 0).toLocaleString("ja-JP")}</span>`;
+        allBtn.addEventListener("click", () => onSelect(null));
         buttons.push(allBtn);
 
         for (const bucket of buckets) {
           const btn = document.createElement("button");
           btn.type = "button";
-          const active = state.selectedCategory === bucket.value;
+          const active = selected === bucket.value;
           btn.className = `facet-btn${active ? " active" : ""}`;
-          const label = state.categories[bucket.value] ?? `Category ${bucket.value}`;
-          btn.innerHTML = `<span>${escapeHtml(label)}</span><span>${bucket.count}</span>`;
-          btn.addEventListener("click", () => {
-            state.selectedCategory = active ? null : bucket.value;
-            runSearch();
-          });
+          const label = labels[bucket.value] ?? `#${bucket.value}`;
+          btn.innerHTML = `<span>${escapeHtml(label)}</span><span>${bucket.count.toLocaleString("ja-JP")}</span>`;
+          btn.addEventListener("click", () => onSelect(active ? null : bucket.value));
           buttons.push(btn);
         }
-
-        el.categoryFacets.replaceChildren(...buttons);
+        container.replaceChildren(...buttons);
       }
 
-      function runSearch() {
+      async function runSearch() {
         if (!state.silt) return;
+        const seq = ++state.searchSeq;
         const query = buildQuery();
         const inStockOnly = el.inStockOnly.checked;
 
         const t0 = performance.now();
         const searchRes = state.silt.search("catalog", query);
-        const explainByDocId = new Map(
-          searchRes.hits.map((h) => [h.external_id, h.explain]),
-        );
+        const siltMs = performance.now() - t0;
+        state.lastSiltMs = siltMs;
 
-        let rows;
+        const explainByDocId = new Map(searchRes.hits.map((h) => [h.external_id, h.explain]));
+
+        let rows = [];
+        let joinMs = 0;
         if (state.sqlAdapter) {
-          // Real SQLite Wasm (sql.js) hybrid JOIN via `silt_hits_json(?, ?)` + `json_each(...)`!
-          const whereClause = inStockOnly ? "WHERE i.stock > 0 AND i.is_deleted = 0" : "WHERE i.is_deleted = 0";
+          const tJoin = performance.now();
+          const whereClause = inStockOnly
+            ? "WHERE i.stock > 0 AND i.is_deleted = 0"
+            : "WHERE i.is_deleted = 0";
           rows = state.sqlAdapter.queryJoin(
             "catalog",
             query,
@@ -480,27 +504,59 @@
              FROM silt_hits AS h
              JOIN items AS i ON i.id = h.doc_id
              ${whereClause}
-             ORDER BY h.rank ASC`,
+             ORDER BY h.rank ASC
+             LIMIT 20`,
           );
-        } else {
-          // Offline fallback using items.json
+          joinMs = performance.now() - tJoin;
+        } else if (searchRes.hits.length > 0) {
+          const ids = searchRes.hits.map((h) => h.external_id).join(",");
+          const resp = await fetch(`/api/items?ids=${ids}`);
+          if (seq !== state.searchSeq) return;
+          const data = await resp.json();
+          const byId = new Map(data.items.map((it) => [it.id, it]));
           rows = searchRes.hits
             .map((h, i) => {
-              const item = state.itemsById.get(h.external_id);
+              const item = byId.get(h.external_id);
               if (!item) return null;
               if (inStockOnly && item.stock <= 0) return null;
               return { rank: i + 1, ...item, score: h.score };
             })
-            .filter(Boolean);
+            .filter(Boolean)
+            .slice(0, 20);
         }
-        const elapsedMs = performance.now() - t0;
 
-        renderFacets(searchRes.facets ?? {});
-        el.statsText.textContent = `表示: ${rows.length} 件（インデックス一致: ${searchRes.total_hits} 件）`;
-        el.latencyText.textContent = `${elapsedMs.toFixed(2)} ms`;
+        if (seq !== state.searchSeq) return;
+
+        renderFacetGroup(
+          el.categoryFacets,
+          searchRes.facets?.category_id ?? [],
+          state.meta?.categories ?? {},
+          state.selectedCategory,
+          (val) => {
+            state.selectedCategory = val;
+            runSearch();
+          },
+        );
+        renderFacetGroup(
+          el.brandFacets,
+          searchRes.facets?.brand_id ?? [],
+          state.meta?.brands ?? {},
+          state.selectedBrand,
+          (val) => {
+            state.selectedBrand = val;
+            runSearch();
+          },
+        );
+
+        el.statsText.textContent =
+          `上位 ${rows.length} 件表示 / インデックス一致 ${searchRes.total_hits.toLocaleString("ja-JP")} 件` +
+          `（全 ${Number(state.meta?.doc_count ?? 0).toLocaleString("ja-JP")} 件中）`;
+        el.latencyText.textContent = state.sqlAdapter
+          ? `silt-wasm: ${siltMs.toFixed(2)} ms | SQLite Wasm JOIN: ${joinMs.toFixed(2)} ms`
+          : `silt-wasm: ${siltMs.toFixed(2)} ms`;
 
         if (rows.length === 0) {
-          el.results.innerHTML = `<div class="panel empty">一致する商品がありません。条件や「在庫ありのみ」を変更してみてください。</div>`;
+          el.results.innerHTML = `<div class="panel empty">一致する商品がありません。検索語やフィルタを変更してみてください。</div>`;
           return;
         }
 
@@ -508,11 +564,11 @@
         for (const row of rows) {
           const card = document.createElement("article");
           card.className = "card";
-          const catName = state.categories[row.category_id] ?? `Category ${row.category_id}`;
+          const catName = state.meta?.categories?.[row.category_id] ?? `Category ${row.category_id}`;
           const explain = explainByDocId.get(row.id);
           const stockClass = row.stock > 0 ? "stock-in" : "stock-out";
           const stockLabel = row.stock > 0 ? `在庫あり (${row.stock})` : "在庫切れ (0)";
-          const toggleLabel = row.stock > 0 ? "SQLite で在庫 0 にする" : "SQLite で在庫を補充 (10)";
+          const toggleLabel = row.stock > 0 ? "SQLite で在庫 0 にする" : "SQLite で在庫補充 (15)";
 
           card.innerHTML = `
             <div class="card-top">
@@ -530,8 +586,8 @@
             <div class="card-actions">
               <span class="card-meta">${
                 state.sqlAdapter
-                  ? "SQLite Wasm (sql.js) でライブ JOIN 済み"
-                  : "スタンドアロン Wasm モード"
+                  ? "ブラウザ内 SQLite Wasm (sql.js) でライブ JOIN"
+                  : "silt-wasm + ローカル SQLite API ライブ在庫参照"
               }</span>
               <button type="button" data-toggle-stock="${row.id}">${toggleLabel}</button>
             </div>
@@ -542,44 +598,57 @@
             }
           `;
           card.querySelector("[data-toggle-stock]")?.addEventListener("click", () => {
-            toggleStock(Number(row.id));
+            toggleStock(Number(row.id), Number(row.stock));
           });
           fragment.appendChild(card);
         }
         el.results.replaceChildren(fragment);
       }
 
+      el.benchLikeBtn.addEventListener("click", async () => {
+        const q = el.q.value.trim();
+        if (!q) return;
+        const resp = await fetch(`/api/like-bench?q=${encodeURIComponent(q)}`);
+        const data = await resp.json();
+        if (data.elapsed_ms != null) {
+          const speedup = data.elapsed_ms / Math.max(0.01, state.lastSiltMs);
+          el.latencyText.textContent =
+            `silt-wasm: ${state.lastSiltMs.toFixed(2)} ms vs SQLite LIKE: ${data.elapsed_ms.toFixed(2)} ms (${speedup.toFixed(1)}x 高速)`;
+        }
+      });
+
       async function boot() {
         try {
-          await initSiltWasm("/silt-wasm/pkg/silt_wasm_bg.wasm");
+          const [metaResp] = await Promise.all([
+            fetch("/data/meta.json"),
+            initSiltWasm("/silt-wasm/pkg/silt_wasm_bg.wasm"),
+          ]);
+          state.meta = await metaResp.json();
+
           const silt = new SiltWasm();
+          const tOpen = performance.now();
           const opened = await silt.openUrl("catalog", "/data/catalog.silt");
+          const openMs = performance.now() - tOpen;
           state.silt = silt;
 
-          el.wasmBadge.textContent = `silt-wasm v${extensionVersion()} (${opened.doc_count} docs)`;
+          const siltMb = (state.meta.silt_bytes / (1024 * 1024)).toFixed(2);
+          el.wasmBadge.textContent =
+            `silt-wasm v${extensionVersion()} | ${opened.doc_count.toLocaleString("ja-JP")} docs (${siltMb} MB, open ${openMs.toFixed(1)} ms)`;
           el.wasmBadge.classList.add("ok");
-
-          const metaResp = await fetch("/data/items.json");
-          const meta = await metaResp.json();
-          state.categories = meta.categories;
-          state.brands = meta.brands;
-          for (const item of meta.items) {
-            state.itemsById.set(item.id, { ...item });
-          }
 
           try {
             const db = await tryLoadSqlJs();
             state.sqlDb = db;
             state.sqlAdapter = registerWithSqlJs(db, silt);
-            el.sqliteBadge.textContent = "SQLite Wasm (sql.js) 接続中";
+            el.sqliteBadge.textContent = "ブラウザ内 SQLite Wasm (sql.js) 接続中";
             el.sqliteBadge.classList.add("ok");
           } catch (err) {
-            console.warn("sql.js CDN unavailable; falling back to standalone Wasm mode:", err);
-            el.sqliteBadge.textContent = "Standalone Wasm モード (オフライン)";
+            console.info("Using server SQLite hydration:", err.message);
+            el.sqliteBadge.textContent = "silt-wasm + SQLite API モード";
             el.sqliteBadge.classList.add("warn");
           }
 
-          runSearch();
+          await runSearch();
         } catch (err) {
           el.wasmBadge.textContent = "初期化エラー";
           el.results.innerHTML = `<div class="panel empty">${escapeHtml(err.message)}</div>`;
@@ -595,12 +664,14 @@
         el.q.value = "";
         el.maxPrice.value = "";
         state.selectedCategory = null;
+        state.selectedBrand = null;
         runSearch();
       });
       for (const btn of document.querySelectorAll("[data-sample]")) {
         btn.addEventListener("click", () => {
           el.q.value = btn.getAttribute("data-sample") ?? "";
           state.selectedCategory = null;
+          state.selectedBrand = null;
           runSearch();
         });
       }
