@@ -1,0 +1,123 @@
+import Foundation
+import Silt
+
+@main
+struct SiltSmokeTest {
+    static func assertTrue(_ cond: Bool, _ msg: String) {
+        if !cond {
+            fputs("FAIL: \(msg)\n", stderr)
+            exit(1)
+        }
+    }
+
+    static func main() throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let workspaceRoot = packageRoot
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let debugCli = workspaceRoot.appendingPathComponent("target/debug/silt")
+        let releaseCli = workspaceRoot.appendingPathComponent("target/release/silt")
+        let cliPath = FileManager.default.isExecutableFile(atPath: debugCli.path)
+            ? debugCli.path
+            : releaseCli.path
+
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("silt_swift_smoke_\(ProcessInfo.processInfo.processIdentifier).silt")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: cliPath)
+        proc.arguments = ["sample", "--preset", "50", "--store", "--out", tmpURL.path]
+        try proc.run()
+        proc.waitUntilExit()
+        assertTrue(proc.terminationStatus == 0, "silt sample failed")
+
+        // 1. Version & mmap open + verify
+        assertTrue(!SiltIndex.version.isEmpty, "version empty")
+        let index = try SiltIndex(fileURL: tmpURL, verify: true)
+        assertTrue(index.docCount == 50, "expected 50 docs, got \(index.docCount)")
+        assertTrue(index.termCount > 0, "expected >0 terms")
+        try index.verify()
+        let info = try index.infoJSON()
+        assertTrue(info.contains("\"doc_count\":50"), "info missing doc_count")
+        let bounds = try index.fastFieldBoundsJSON()
+        assertTrue(bounds.contains("price_yen"), "bounds missing price_yen")
+
+        // 2. Japanese kana folding + facets + sort + stored fields + highlight
+        let resp = try index.search(SiltQuery(
+            q: "まぐかっぷ",
+            facets: ["category"],
+            sort: ["price_yen:asc"],
+            limit: 5,
+            attributesToRetrieve: ["title", "price_yen"],
+            highlight: true
+        ))
+        assertTrue(resp.totalHits > 0, "expected Japanese hits")
+        assertTrue(resp.hits.first?.fields?["title"]?.stringValue != nil, "expected stored title")
+        assertTrue(resp.hits.first?.highlights?["title"] != nil, "expected highlight")
+        assertTrue(!(resp.facets["category"] ?? []).isEmpty, "expected category facets")
+
+        // 3. Typo tolerance
+        let typoResp = try index.search(SiltQuery(q: "mabcook", limit: 5))
+        assertTrue(typoResp.totalHits > 0, "expected typo hits for mabcook")
+
+        // 4. SearchPolicy strictPublic blocks bulk dump
+        var blocked = false
+        do {
+            _ = try index.search(SiltQuery(q: "まぐかっぷ", limit: 500), policy: .strictPublic)
+        } catch SiltError.invalidQuery {
+            blocked = true
+        }
+        assertTrue(blocked, "strictPublic must block limit=500")
+        index.close()
+
+        // 5. In-memory Data open (CryptoKit decryption pattern) + corrupt rejection
+        let bytes = try Data(contentsOf: tmpURL)
+        let memIndex = try SiltIndex(data: bytes, verify: true)
+        let memResp = try memIndex.search(SiltQuery(q: "まぐかっぷ", limit: 3))
+        assertTrue(memResp.totalHits > 0, "expected in-memory hits")
+        memIndex.close()
+
+        var corruptRejected = false
+        do {
+            _ = try SiltIndex(data: Data([0, 1, 2, 3, 4]), verify: true)
+        } catch SiltError.openFailed {
+            corruptRejected = true
+        }
+        assertTrue(corruptRejected, "corrupt bytes must throw openFailed")
+
+        // 6. Registry concurrent search + atomic reload
+        let reg = try SiltRegistry()
+        defer { reg.closeAll() }
+        _ = try reg.open(alias: "catalog", path: tmpURL.path, verify: true)
+        let group = DispatchGroup()
+        let errLock = NSLock()
+        var errors: [Error] = []
+        for _ in 0..<8 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                do {
+                    let r = try reg.search(alias: "catalog", query: SiltQuery(q: "mabcook", limit: 5))
+                    if r.totalHits == 0 {
+                        throw SiltError.internalError("expected typo hit")
+                    }
+                } catch {
+                    errLock.lock()
+                    errors.append(error)
+                    errLock.unlock()
+                }
+            }
+        }
+        group.wait()
+        assertTrue(errors.isEmpty, "concurrent registry search errors: \(errors)")
+        let reloaded = try reg.reload(alias: "catalog", path: tmpURL.path, verify: true)
+        assertTrue(reloaded.contains("\"replaced\":true"), "expected replaced=true on reload")
+        assertTrue(try reg.close(alias: "catalog"), "expected close=true")
+
+        print("Swift SDK smoke test PASSED (version=\(SiltIndex.version), docs=50, concurrent=8)")
+    }
+}

@@ -3,6 +3,10 @@
 /fuzz/artifacts
 /fuzz/corpus
 /sdks/wasm/pkg
+/sdks/swift/.build
+/sdks/swift/Artifacts
+/sdks/android/build
+/sdks/android/src/main/jniLibs
 /examples/wasm/data
 **/*.rs.bk
 *.silt
