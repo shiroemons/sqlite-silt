@@ -382,6 +382,7 @@ fn build_rich_string_facet_pair() -> silt_builder::Result<(Index, ReferenceEngin
             ],
             fast_values: vec![FastFieldValue::I64(price)],
             stored_fields: stored,
+            geo: None,
         });
 
         let mut string_facets = BTreeMap::new();
@@ -400,6 +401,7 @@ fn build_rich_string_facet_pair() -> silt_builder::Result<(Index, ReferenceEngin
                 "price".to_owned(),
                 f64::from(i.saturating_add(1)) * 100.0,
             )]),
+            geo: None,
         });
     }
 

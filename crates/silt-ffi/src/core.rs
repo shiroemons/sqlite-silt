@@ -595,6 +595,7 @@ type = "i64"
                     "title".to_owned(),
                     serde_json::Value::String("有田焼 マグカップ 陶器".to_owned()),
                 )]),
+                geo: None,
             },
             BuildDocument {
                 external_id: 102,
@@ -605,6 +606,7 @@ type = "i64"
                     "title".to_owned(),
                     serde_json::Value::String("Apple MacBook Pro 14".to_owned()),
                 )]),
+                geo: None,
             },
         ];
 

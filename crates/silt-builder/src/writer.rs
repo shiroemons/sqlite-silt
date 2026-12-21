@@ -19,6 +19,7 @@ use silt_engine::format::{
     SectionKind, TermTableEntry, TextFieldMeta, TocEntry, align_up_8, compute_schema_hash, crc32c,
     field_length_column_name, quantize_max_score_q16,
 };
+use silt_engine::geo::{GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoPoint};
 use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
 use silt_engine::postings::{PostingInput, encode_posting_list};
 use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
@@ -307,6 +308,29 @@ impl BuildHierarchicalField {
     }
 }
 
+/// Source extraction strategy for a compiled [`BuildGeoField`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeoSource {
+    /// Single JSON object / string column (e.g., `"_geoloc"` with `{ "lat": ..., "lng": ... }`).
+    Object(String),
+    /// Separate latitude and longitude columns (e.g., `lat` and `lng`).
+    Columns {
+        /// Latitude column name.
+        lat: String,
+        /// Longitude column name.
+        lng: String,
+    },
+}
+
+/// Compiled geographic `_geoloc` field definition attached to [`BuildSchema`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildGeoField {
+    /// Source extraction strategy (`source` object column or `lat`/`lng` columns).
+    pub source: GeoSource,
+    /// When `true`, store synthesized `_geoloc: { "lat": ..., "lng": ... }` in `StoredDocs`.
+    pub store: bool,
+}
+
 /// Validated build-time schema for compiling `.silt` v1 snapshots.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildSchema {
@@ -331,6 +355,8 @@ pub struct BuildSchema {
     pub fast_fields: Vec<BuildFastField>,
     /// Boost normalization mode per Fast Field (defaults to [`BoostNorm::Log1p`]).
     pub fast_field_norms: BTreeMap<String, BoostNorm>,
+    /// Optional geographic coordinate configuration (`[fields.geo]`).
+    pub geo_field: Option<BuildGeoField>,
     /// Normalized synonym map (`term -> synonyms`).
     pub synonyms: BTreeMap<String, Vec<String>>,
     /// Default merchandising rules persisted into `.silt` metadata.
@@ -354,9 +380,12 @@ impl BuildSchema {
     }
 
     /// Returns `true` when `name` is a synthesized stored object produced by a
-    /// `[[fields.hierarchical]]` entry with `store = true`.
+    /// `[[fields.hierarchical]]` or `[fields.geo]` entry with `store = true`.
     #[must_use]
     pub fn is_synthesized_stored_field(&self, name: &str) -> bool {
+        if self.geo_field.as_ref().is_some_and(|g| g.store) && name == "_geoloc" {
+            return true;
+        }
         self.hierarchical_fields
             .iter()
             .any(|hf| hf.store && hf.name == name)
@@ -430,25 +459,13 @@ impl BuildSchema {
             &mut seen_facets,
         )?;
 
-        let mut fast_fields = Vec::with_capacity(config.fields.fast.len());
-        let mut fast_field_norms = BTreeMap::new();
-        let mut seen_fast = HashSet::with_capacity(config.fields.fast.len());
-        for col in &config.fields.fast {
-            if !seen_fast.insert(col.name.as_str()) {
-                return Err(BuildError::InvalidSchema(format!(
-                    "duplicate fast field `{}`",
-                    col.name
-                )));
-            }
-            let kind = parse_fast_field_kind(&col.kind, &col.name)?;
-            if let Some(norm) = col.boost_norm {
-                fast_field_norms.insert(col.name.clone(), norm);
-            }
-            fast_fields.push(BuildFastField {
-                name: col.name.clone(),
-                kind,
-            });
-        }
+        let (fast_fields, fast_field_norms) = compile_fast_fields(&config.fields.fast)?;
+        let geo_field = config
+            .fields
+            .geo
+            .as_ref()
+            .map(compile_geo_field)
+            .transpose()?;
 
         let synonyms = normalize_synonym_map(&config.synonyms);
 
@@ -469,6 +486,7 @@ impl BuildSchema {
             hierarchical_facets,
             fast_fields,
             fast_field_norms,
+            geo_field,
             synonyms,
             rules: config.rules.clone(),
             stored_fields,
@@ -556,6 +574,7 @@ impl BuildSchema {
                 },
             ],
             fast_field_norms,
+            geo_field: None,
             synonyms,
             rules: Vec::new(),
             stored_fields: Vec::new(),
@@ -619,6 +638,8 @@ pub struct BuildDocument {
     pub fast_values: Vec<FastFieldValue>,
     /// Optional stored field key-value map persisted when [`BuildSchema::stored_fields`] is non-empty.
     pub stored_fields: BTreeMap<String, serde_json::Value>,
+    /// Optional geographic coordinates (`_geoloc`) persisted in `__geo_lat` / `__geo_lng` columns.
+    pub geo: Option<GeoPoint>,
 }
 
 impl BuildDocument {
@@ -646,6 +667,7 @@ impl BuildDocument {
                 FastFieldValue::U32(item.rating_x10),
             ],
             stored_fields: BTreeMap::new(),
+            geo: None,
         }
     }
 
@@ -723,6 +745,9 @@ struct BuildAccumulator {
     facet_bitmaps: BTreeMap<FieldId, BTreeMap<i64, RoaringBitmap>>,
     string_facet_bitmaps: BTreeMap<FieldId, BTreeMap<String, RoaringBitmap>>,
     fast_buffers: Vec<Vec<u8>>,
+    has_geo: bool,
+    geo_lats: Vec<f64>,
+    geo_lngs: Vec<f64>,
     stored_offsets: Vec<u64>,
     stored_payload: Vec<u8>,
     inverted: HashMap<String, TermPostingsAcc>,
@@ -753,6 +778,9 @@ impl BuildAccumulator {
             facet_bitmaps,
             string_facet_bitmaps,
             fast_buffers,
+            has_geo: schema.geo_field.is_some(),
+            geo_lats: Vec::new(),
+            geo_lngs: Vec::new(),
             stored_offsets,
             stored_payload: Vec::new(),
             inverted: HashMap::new(),
@@ -840,6 +868,8 @@ impl BuildAccumulator {
                 }
             }
 
+            self.ingest_doc_geo(doc_id_u32, doc.geo);
+
             if !schema.stored_fields.is_empty() {
                 let encoded = serde_json::to_vec(&doc.stored_fields)?;
                 self.stored_payload.extend_from_slice(&encoded);
@@ -858,6 +888,25 @@ impl BuildAccumulator {
         }
 
         Ok(())
+    }
+
+    fn ingest_doc_geo(&mut self, doc_id_u32: u32, geo: Option<GeoPoint>) {
+        let valid_geo = geo.filter(|pt| pt.is_valid());
+        if valid_geo.is_some() && !self.has_geo {
+            self.has_geo = true;
+            let prior = usize::try_from(doc_id_u32).unwrap_or(0);
+            self.geo_lats.resize(prior, f64::NAN);
+            self.geo_lngs.resize(prior, f64::NAN);
+        }
+        if self.has_geo {
+            if let Some(pt) = valid_geo {
+                self.geo_lats.push(pt.lat);
+                self.geo_lngs.push(pt.lng);
+            } else {
+                self.geo_lats.push(f64::NAN);
+                self.geo_lngs.push(f64::NAN);
+            }
+        }
     }
 }
 
@@ -1300,7 +1349,69 @@ fn collect_stored_field_names(config: &SchemaConfig) -> Vec<String> {
             stored_fields.push(name.to_owned());
         }
     }
+    if config.fields.geo.as_ref().is_some_and(|g| g.store) && seen_stored.insert("_geoloc") {
+        stored_fields.push("_geoloc".to_owned());
+    }
     stored_fields
+}
+
+fn compile_fast_fields(
+    configs: &[crate::TypedFieldConfig],
+) -> Result<(Vec<BuildFastField>, BTreeMap<String, BoostNorm>)> {
+    let mut fast_fields = Vec::with_capacity(configs.len());
+    let mut fast_field_norms = BTreeMap::new();
+    let mut seen_fast = HashSet::with_capacity(configs.len());
+    for col in configs {
+        if !seen_fast.insert(col.name.as_str()) {
+            return Err(BuildError::InvalidSchema(format!(
+                "duplicate fast field `{}`",
+                col.name
+            )));
+        }
+        let kind = parse_fast_field_kind(&col.kind, &col.name)?;
+        if let Some(norm) = col.boost_norm {
+            fast_field_norms.insert(col.name.clone(), norm);
+        }
+        fast_fields.push(BuildFastField {
+            name: col.name.clone(),
+            kind,
+        });
+    }
+    Ok((fast_fields, fast_field_norms))
+}
+
+fn compile_geo_field(cfg: &crate::GeoFieldConfig) -> Result<BuildGeoField> {
+    let lat_col = cfg.lat.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let lng_col = cfg.lng.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let src_col = cfg
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (lat_col, lng_col, src_col) {
+        (Some(lat), Some(lng), None) => Ok(BuildGeoField {
+            source: GeoSource::Columns {
+                lat: lat.to_owned(),
+                lng: lng.to_owned(),
+            },
+            store: cfg.store,
+        }),
+        (Some(_), None, _) | (None, Some(_), _) => Err(BuildError::InvalidSchema(
+            "fields.geo requires both `lat` and `lng` when specifying separate columns".to_owned(),
+        )),
+        (Some(_), Some(_), Some(_)) => Err(BuildError::InvalidSchema(
+            "fields.geo cannot specify both `source` and `lat`/`lng`".to_owned(),
+        )),
+        (None, None, Some(src)) => Ok(BuildGeoField {
+            source: GeoSource::Object(src.to_owned()),
+            store: cfg.store,
+        }),
+        (None, None, None) => Ok(BuildGeoField {
+            source: GeoSource::Object("_geoloc".to_owned()),
+            store: cfg.store,
+        }),
+    }
 }
 
 /// Detects contiguous Algolia-style `<prefix>.lvl0`, `<prefix>.lvl1`, ... string facet chains
@@ -1512,6 +1623,37 @@ fn encode_fast_fields(
             kind: col_spec.kind,
             offset: col_offset,
             len: col_len,
+        });
+    }
+
+    // 4. Optional geographic coordinate columns (`__geo_lat`, `__geo_lng`, IEEE-754 f64 LE)
+    if acc.has_geo {
+        let lat_offset = pad_to_8(&mut bytes)?;
+        for &lat in &acc.geo_lats {
+            bytes.extend_from_slice(&lat.to_le_bytes());
+        }
+        let lat_len = u64::try_from(bytes.len())
+            .unwrap_or(0)
+            .saturating_sub(lat_offset.as_u64());
+        metas.push(FastFieldMeta {
+            name: GEO_LAT_COLUMN.to_owned(),
+            kind: FastFieldKind::F64,
+            offset: lat_offset,
+            len: lat_len,
+        });
+
+        let lng_offset = pad_to_8(&mut bytes)?;
+        for &lng in &acc.geo_lngs {
+            bytes.extend_from_slice(&lng.to_le_bytes());
+        }
+        let lng_len = u64::try_from(bytes.len())
+            .unwrap_or(0)
+            .saturating_sub(lng_offset.as_u64());
+        metas.push(FastFieldMeta {
+            name: GEO_LNG_COLUMN.to_owned(),
+            kind: FastFieldKind::F64,
+            offset: lng_offset,
+            len: lng_len,
         });
     }
 

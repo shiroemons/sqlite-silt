@@ -476,6 +476,7 @@ fn build_phase2_pair() -> silt_builder::Result<(Index, ReferenceEngine)> {
                 FastFieldValue::F32(item.rating),
             ],
             stored_fields: stored,
+            geo: None,
         });
 
         let doc_id = DocId(u32::try_from(idx).unwrap_or(0));
@@ -499,6 +500,7 @@ fn build_phase2_pair() -> silt_builder::Result<(Index, ReferenceEngine)> {
                 ),
                 ("rating".to_owned(), f64::from(item.rating)),
             ]),
+            geo: None,
         });
     }
 

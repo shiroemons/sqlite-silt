@@ -8,7 +8,7 @@ use std::io::BufReader;
 use std::path::Path;
 
 use calamine::{Data, Reader, open_workbook_auto};
-use silt_engine::FastFieldKind;
+use silt_engine::{FastFieldKind, GeoPoint};
 
 use crate::init::{
     InferredSchema, infer_schema_from_jsonl, infer_schema_from_sqlite,
@@ -16,8 +16,9 @@ use crate::init::{
 };
 use crate::{
     BuildDocument, BuildError, BuildHierarchicalField, BuildSchema, FacetFieldKind, FacetInput,
-    FastFieldValue, HierarchicalSource, Result, SchemaConfig, build_from_jsonl, build_from_sqlite,
-    build_to_file, parse_hierarchical_path_list, parse_int_list_str, parse_string_list_str,
+    FastFieldValue, GeoSource, HierarchicalSource, Result, SchemaConfig, build_from_jsonl,
+    build_from_sqlite, build_to_file, parse_geo_point_from_str, parse_hierarchical_path_list,
+    parse_int_list_str, parse_string_list_str,
 };
 
 /// Reserved `source.id_column` value that assigns 1-based sequential row numbers (`1, 2, 3, ...`)
@@ -659,6 +660,12 @@ enum TabularHierSource {
 }
 
 #[derive(Debug)]
+enum TabularGeoSource {
+    Object(usize),
+    Columns { lat_idx: usize, lng_idx: usize },
+}
+
+#[derive(Debug)]
 struct TabularColumnPlan {
     id_col: Option<usize>,
     id_col_name: String,
@@ -667,6 +674,7 @@ struct TabularColumnPlan {
     hier_plans: Vec<(BuildHierarchicalField, TabularHierSource)>,
     total_facet_count: usize,
     fast_cols: Vec<(usize, FastFieldKind)>,
+    geo_plan: Option<(TabularGeoSource, bool)>,
     stored_cols: Vec<(usize, String, Option<NumericHint>)>,
 }
 
@@ -737,6 +745,8 @@ impl TabularColumnPlan {
             hints.insert(col.name.as_str(), hint);
         }
 
+        let geo_plan = resolve_tabular_geo_plan(schema, &index_by_name, headers)?;
+
         let mut stored_cols = Vec::with_capacity(schema.stored_fields.len());
         for name in &schema.stored_fields {
             if schema.is_synthesized_stored_field(name) {
@@ -760,6 +770,7 @@ impl TabularColumnPlan {
             hier_plans,
             total_facet_count: schema.facet_fields.len(),
             fast_cols,
+            geo_plan,
             stored_cols,
         })
     }
@@ -849,14 +860,80 @@ impl TabularColumnPlan {
             fast_values.push(val);
         }
 
+        let geo = extract_tabular_geo(self.geo_plan.as_ref(), cells, &mut stored_fields);
+
         Ok(BuildDocument {
             external_id,
             text_fields,
             facet_values,
             fast_values,
             stored_fields,
+            geo,
         })
     }
+}
+
+fn resolve_tabular_geo_plan(
+    schema: &BuildSchema,
+    index_by_name: &HashMap<&str, usize>,
+    headers: &[String],
+) -> Result<Option<(TabularGeoSource, bool)>> {
+    let Some(ref gf) = schema.geo_field else {
+        return Ok(None);
+    };
+    let src = match &gf.source {
+        GeoSource::Object(col) => {
+            let idx = index_by_name.get(col.as_str()).copied().ok_or_else(|| {
+                BuildError::InvalidSchema(format!(
+                    "geo source column `{col}` not found in tabular headers (available: {})",
+                    headers.join(", ")
+                ))
+            })?;
+            TabularGeoSource::Object(idx)
+        }
+        GeoSource::Columns { lat, lng } => {
+            let lat_idx = index_by_name.get(lat.as_str()).copied().ok_or_else(|| {
+                BuildError::InvalidSchema(format!(
+                    "geo lat column `{lat}` not found in tabular headers (available: {})",
+                    headers.join(", ")
+                ))
+            })?;
+            let lng_idx = index_by_name.get(lng.as_str()).copied().ok_or_else(|| {
+                BuildError::InvalidSchema(format!(
+                    "geo lng column `{lng}` not found in tabular headers (available: {})",
+                    headers.join(", ")
+                ))
+            })?;
+            TabularGeoSource::Columns { lat_idx, lng_idx }
+        }
+    };
+    Ok(Some((src, gf.store)))
+}
+
+fn extract_tabular_geo(
+    geo_plan: Option<&(TabularGeoSource, bool)>,
+    cells: &[CellValue],
+    stored_fields: &mut BTreeMap<String, serde_json::Value>,
+) -> Option<GeoPoint> {
+    let (src, store_geo) = geo_plan?;
+    let pt = match src {
+        TabularGeoSource::Object(idx) => cells
+            .get(*idx)
+            .and_then(|c| parse_geo_point_from_str(&c.as_text_string())),
+        TabularGeoSource::Columns { lat_idx, lng_idx } => {
+            let la = cells.get(*lat_idx).and_then(CellValue::as_f64)?;
+            let lo = cells.get(*lng_idx).and_then(CellValue::as_f64)?;
+            let p = GeoPoint::new(la, lo);
+            p.is_valid().then_some(p)
+        }
+    };
+    if *store_geo && let Some(p) = pt {
+        stored_fields.insert(
+            "_geoloc".to_owned(),
+            serde_json::json!({ "lat": p.lat, "lng": p.lng }),
+        );
+    }
+    pt
 }
 
 type ResolvedTabularFacets<'a> = (Vec<(usize, FacetFieldKind)>, HashMap<&'a str, NumericHint>);

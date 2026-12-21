@@ -14,11 +14,13 @@ use serde::Serialize;
 use serde::ser::SerializeMap;
 use serde_json::{Map, Value, json};
 use silt_engine::{
-    DistinctConfig, FacetBucket, FacetOrderingFacets, FacetSortOrder, FilterExpr, FilterValue,
-    IndexInfo, OptionalFilter, OptionalFilterGroup, Query, QueryType, RatingFacetSpec,
-    RemoveWordsIfNoResults, RenderingContent, SearchHit, SearchResponse, SearchScratch, SortSpec,
-    TypoToleranceMode, escape_html, highlight_text_escaped, parse_facet_filter_atom,
-    parse_numeric_filter_atom, parse_optional_filter_atom, parse_tag_filter_atom,
+    AroundPrecision, AroundRadius, DistinctConfig, FacetBucket, FacetOrderingFacets,
+    FacetSortOrder, FilterExpr, FilterValue, GeoPoint, IndexInfo, OptionalFilter,
+    OptionalFilterGroup, Query, QueryType, RatingFacetSpec, RemoveWordsIfNoResults,
+    RenderingContent, SearchHit, SearchResponse, SearchScratch, SortSpec, TypoToleranceMode,
+    escape_html, highlight_text_escaped, parse_facet_filter_atom, parse_inside_bounding_box_value,
+    parse_inside_polygon_value, parse_numeric_filter_atom, parse_optional_filter_atom,
+    parse_tag_filter_atom,
 };
 
 use crate::serve::{HttpResponse, ServeRegistry, percent_decode};
@@ -643,6 +645,58 @@ fn apply_matching_control_params(
     }
     if let Some(click_analytics) = get_bool_param(params, "clickAnalytics") {
         query.click_analytics = click_analytics;
+    }
+    apply_geo_params(params, query)?;
+    Ok(())
+}
+
+fn apply_geo_params(params: &Map<String, Value>, query: &mut Query) -> Result<(), String> {
+    if let Some(val) = params.get("aroundLatLng") {
+        let parsed: Option<GeoPoint> = match val {
+            Value::String(s) if s.trim().is_empty() => None,
+            Value::Null => None,
+            other => Some(serde_json::from_value(other.clone()).map_err(|e| e.to_string())?),
+        };
+        query.around_lat_lng = parsed;
+    }
+    if let Some(val) = params.get("aroundRadius") {
+        let parsed: Option<AroundRadius> = match val {
+            Value::String(s) if s.trim().is_empty() => None,
+            Value::Null => None,
+            other => Some(serde_json::from_value(other.clone()).map_err(|e| e.to_string())?),
+        };
+        query.around_radius = parsed;
+    }
+    if let Some(val) = params.get("aroundPrecision") {
+        let parsed: Option<AroundPrecision> = match val {
+            Value::String(s) if s.trim().is_empty() => None,
+            Value::Null => None,
+            other => Some(serde_json::from_value(other.clone()).map_err(|e| e.to_string())?),
+        };
+        query.around_precision = parsed;
+    }
+    if let Some(val) = params.get("minimumAroundRadius") {
+        query.minimum_around_radius = match val {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) if !s.trim().is_empty() => Some(
+                s.trim()
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid minimumAroundRadius `{s}`"))?,
+            ),
+            Value::Null | Value::String(_) => None,
+            _ => return Err("minimumAroundRadius must be a non-negative integer".to_owned()),
+        };
+    }
+    if let Some(val) = params.get("insideBoundingBox")
+        && !val.is_null()
+    {
+        query.inside_bounding_box =
+            parse_inside_bounding_box_value(val).map_err(|e| e.to_string())?;
+    }
+    if let Some(val) = params.get("insidePolygon")
+        && !val.is_null()
+    {
+        query.inside_polygon = parse_inside_polygon_value(val).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

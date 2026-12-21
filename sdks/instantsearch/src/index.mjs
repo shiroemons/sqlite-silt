@@ -432,6 +432,98 @@ function unescapeAlgoliaFacetValue(val) {
 }
 
 /**
+ * Parses Algolia `insideBoundingBox` into `number[][]` (`[[p1Lat, p1Lng, p2Lat, p2Lng], ...]`).
+ * @param {unknown} raw
+ * @returns {number[][]}
+ */
+function parseGeoBoundingBoxes(raw) {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("[")) {
+      try {
+        return parseGeoBoundingBoxes(JSON.parse(trimmed));
+      } catch {
+        // fall through to CSV parsing
+      }
+    }
+    const nums = trimmed
+      .split(",")
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n));
+    /** @type {number[][]} */
+    const boxes = [];
+    for (let i = 0; i + 3 < nums.length; i += 4) {
+      boxes.push([nums[i], nums[i + 1], nums[i + 2], nums[i + 3]]);
+    }
+    return boxes;
+  }
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return [];
+    if (raw.every((x) => typeof x === "number")) {
+      /** @type {number[][]} */
+      const boxes = [];
+      for (let i = 0; i + 3 < raw.length; i += 4) {
+        boxes.push([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
+      }
+      return boxes;
+    }
+    /** @type {number[][]} */
+    const boxes = [];
+    for (const item of raw) {
+      if (Array.isArray(item) && item.length === 4) {
+        boxes.push(item.map(Number));
+      } else if (typeof item === "string") {
+        boxes.push(...parseGeoBoundingBoxes(item));
+      }
+    }
+    return boxes;
+  }
+  return [];
+}
+
+/**
+ * Parses Algolia `insidePolygon` into `number[][]` (`[[lat1, lng1, lat2, lng2, ...], ...]`).
+ * @param {unknown} raw
+ * @returns {number[][]}
+ */
+function parseGeoPolygons(raw) {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("[")) {
+      try {
+        return parseGeoPolygons(JSON.parse(trimmed));
+      } catch {
+        // fall through to CSV parsing
+      }
+    }
+    const nums = trimmed
+      .split(",")
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n));
+    return nums.length >= 6 ? [nums] : [];
+  }
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return [];
+    if (raw.every((x) => typeof x === "number")) {
+      return raw.length >= 6 ? [raw.map(Number)] : [];
+    }
+    /** @type {number[][]} */
+    const polys = [];
+    for (const item of raw) {
+      if (Array.isArray(item) && item.length >= 6) {
+        polys.push(item.map(Number));
+      } else if (typeof item === "string") {
+        polys.push(...parseGeoPolygons(item));
+      }
+    }
+    return polys;
+  }
+  return [];
+}
+
+/**
  * Parses Algolia `facets` parameter into an array of facet attribute names.
  * @param {unknown} rawFacets
  * @returns {string[]}
@@ -827,6 +919,49 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
   }
   if (params.clickAnalytics === true || params.clickAnalytics === "true") {
     siltQuery.click_analytics = true;
+  }
+
+  // GeoSearch parameters (`aroundLatLng`, `aroundRadius`, `aroundPrecision`,
+  // `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`).
+  if (params.aroundLatLng != null && params.aroundLatLng !== "") {
+    siltQuery.around_lat_lng = params.aroundLatLng;
+  }
+  if (params.aroundRadius != null && params.aroundRadius !== "") {
+    if (typeof params.aroundRadius === "string") {
+      const t = params.aroundRadius.trim();
+      if (t.toLowerCase() === "all") {
+        siltQuery.around_radius = "all";
+      } else if (/^\d+$/.test(t)) {
+        siltQuery.around_radius = Number.parseInt(t, 10);
+      } else {
+        siltQuery.around_radius = t;
+      }
+    } else {
+      siltQuery.around_radius = params.aroundRadius;
+    }
+  }
+  if (params.aroundPrecision != null && params.aroundPrecision !== "") {
+    if (typeof params.aroundPrecision === "string" && /^\d+$/.test(params.aroundPrecision.trim())) {
+      siltQuery.around_precision = Number.parseInt(params.aroundPrecision.trim(), 10);
+    } else {
+      siltQuery.around_precision = params.aroundPrecision;
+    }
+  }
+  const minAroundRadius = parseOptionalUint(params.minimumAroundRadius);
+  if (minAroundRadius !== null) {
+    siltQuery.minimum_around_radius = minAroundRadius;
+  }
+  if (params.insideBoundingBox != null && params.insideBoundingBox !== "") {
+    const boxes = parseGeoBoundingBoxes(params.insideBoundingBox);
+    if (boxes.length > 0) {
+      siltQuery.inside_bounding_box = boxes;
+    }
+  }
+  if (params.insidePolygon != null && params.insidePolygon !== "") {
+    const polys = parseGeoPolygons(params.insidePolygon);
+    if (polys.length > 0) {
+      siltQuery.inside_polygon = polys;
+    }
   }
 
   if (Array.isArray(context.sort) && context.sort.length > 0) {

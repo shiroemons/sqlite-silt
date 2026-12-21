@@ -9,6 +9,7 @@ pub mod error;
 pub mod facets;
 pub mod filter;
 pub mod format;
+pub mod geo;
 pub mod highlight;
 pub mod index;
 pub mod merchandising;
@@ -39,6 +40,12 @@ pub use format::{
     FacetOrderingValues, FastFieldKind, FastFieldMeta, FileFooter, FileHeader,
     HierarchicalFacetMeta, IndexMetadata, RenderingContent, SectionKind, TermTableEntry,
     TextFieldMeta, TocEntry,
+};
+pub use geo::{
+    AroundPrecision, AroundPrecisionRange, AroundRadius, EARTH_RADIUS_METERS, GEO_LAT_COLUMN,
+    GEO_LNG_COLUMN, GeoBoundingBox, GeoPoint, GeoPolygon, MAX_GEO_BOUNDING_BOXES,
+    MAX_GEO_POLYGON_VERTICES, MAX_GEO_POLYGONS, MatchedGeoLocation, haversine_distance_meters,
+    haversine_distance_u64, parse_inside_bounding_box_value, parse_inside_polygon_value,
 };
 pub use highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,

@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::error::Result;
 use crate::filter::{FilterExpr, FilterValue, OptionalFilterGroup, parse_algolia_filters};
 use crate::format::RenderingContent;
+use crate::geo::{
+    AroundPrecision, AroundRadius, GeoPoint, compute_minimum_around_radius_cutoff,
+    haversine_distance_u64,
+};
 pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, RuleAction};
 use crate::merchandising::{
     EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options, parse_affinity_entries,
@@ -17,7 +21,8 @@ use crate::merchandising::{
 use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, Query, QueryType,
     RankingInfo, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchResponse,
-    SortOrder, SortSpec, TermExplain, TypoToleranceMode, build_ranking_info, generate_query_id,
+    SortOrder, SortSpec, TermExplain, TypoToleranceMode, attach_geo_ranking_info,
+    build_ranking_info, generate_query_id,
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
@@ -122,6 +127,8 @@ pub struct ReferenceDocument {
     pub string_facets: BTreeMap<String, Vec<String>>,
     /// Numeric fast field values (`field_name -> f64`).
     pub fast_fields: BTreeMap<String, f64>,
+    /// Optional geographic coordinate (`_geoloc`).
+    pub geo: Option<GeoPoint>,
 }
 
 impl ReferenceDocument {
@@ -152,6 +159,7 @@ impl ReferenceDocument {
             facet_fields,
             string_facets: BTreeMap::new(),
             fast_fields,
+            geo: None,
         }
     }
 }
@@ -166,6 +174,7 @@ struct IndexedDoc {
     facet_fields: BTreeMap<String, i64>,
     string_facets: BTreeMap<String, Vec<String>>,
     fast_fields: BTreeMap<String, f64>,
+    geo: Option<GeoPoint>,
 }
 
 /// Expanded vocabulary match for a single query token.
@@ -317,6 +326,7 @@ impl ReferenceEngine {
                 facet_fields: doc.facet_fields,
                 string_facets: doc.string_facets,
                 fast_fields: doc.fast_fields,
+                geo: doc.geo.filter(|pt| pt.is_valid()),
             });
         }
 
@@ -561,7 +571,8 @@ impl ReferenceEngine {
         rules: &EvaluatedRules,
     ) -> (u64, Vec<ScoredCandidate>) {
         let total = u64::try_from(text_candidates.len()).unwrap_or(u64::MAX);
-        if query.sort.is_empty() {
+        let has_effective_sort = !query.sort.is_empty() || query.around_lat_lng.is_some();
+        if !has_effective_sort {
             text_candidates.sort_by(|a, b| {
                 b.text_score
                     .total_cmp(&a.text_score)
@@ -573,9 +584,7 @@ impl ReferenceEngine {
         }
         let mut organic =
             self.rerank_candidates(query, active_tokens, text_candidates, affinities, rules);
-        if !query.sort.is_empty()
-            && query.candidate_limit > 0
-            && organic.len() > query.candidate_limit
+        if has_effective_sort && query.candidate_limit > 0 && organic.len() > query.candidate_limit
         {
             organic.truncate(query.candidate_limit);
         }
@@ -669,14 +678,16 @@ impl ReferenceEngine {
                 - rule_penalty;
 
             let ranking_info = query.get_ranking_info.then(|| {
-                build_ranking_info(
+                let mut ri = build_ranking_info(
                     active_tokens,
                     &cand.term_explains,
                     optional_filter_matches,
                     false,
                     rule_boost,
                     total,
-                )
+                );
+                attach_geo_ranking_info(&mut ri, query, doc.geo);
+                ri
             });
             let explain = query.explain.then_some(ScoreExplain {
                 text_score: cand.text_score,
@@ -697,11 +708,12 @@ impl ReferenceEngine {
                 ranking_info,
             });
         }
-        if query.sort.is_empty() {
+        let effective_sorts = effective_reference_sorts(query);
+        if effective_sorts.is_empty() {
             organic.sort_by(compare_candidates);
         } else {
             organic.sort_by(|a, b| {
-                compare_candidates_with_sort(&self.docs, a, b, &query.sort)
+                compare_candidates_with_sort(&self.docs, query, a, b, &effective_sorts)
                     .then_with(|| compare_candidates(a, b))
             });
         }
@@ -749,7 +761,7 @@ impl ReferenceEngine {
             let mut candidates = Vec::new();
             for (doc_idx, doc) in self.docs.iter().enumerate() {
                 if rules.excluded_external_ids.contains(&doc.external_id)
-                    || !matches_filters(doc, &query.filter, combined_expr)
+                    || !matches_filters(doc, query, combined_expr)
                 {
                     continue;
                 }
@@ -760,6 +772,7 @@ impl ReferenceEngine {
                     term_explains: Vec::new(),
                 });
             }
+            self.apply_minimum_around_radius_to_candidates(query, &mut candidates);
             return (Vec::new(), Vec::new(), candidates);
         }
 
@@ -840,7 +853,7 @@ impl ReferenceEngine {
         let mut candidates = Vec::new();
         for (doc_idx, doc) in self.docs.iter().enumerate() {
             if rules.excluded_external_ids.contains(&doc.external_id)
-                || !matches_filters(doc, &query.filter, combined_expr)
+                || !matches_filters(doc, query, combined_expr)
             {
                 continue;
             }
@@ -855,7 +868,39 @@ impl ReferenceEngine {
                 });
             }
         }
+        self.apply_minimum_around_radius_to_candidates(query, &mut candidates);
         candidates
+    }
+
+    fn apply_minimum_around_radius_to_candidates(
+        &self,
+        query: &Query,
+        candidates: &mut Vec<TextCandidate>,
+    ) {
+        if !query.inside_bounding_box.is_empty() || !query.inside_polygon.is_empty() {
+            return;
+        }
+        let (Some(center), None, Some(min_radius)) = (
+            query.around_lat_lng,
+            query.around_radius,
+            query.minimum_around_radius,
+        ) else {
+            return;
+        };
+        let mut distances = Vec::with_capacity(candidates.len());
+        for cand in candidates.iter() {
+            if let Some(pt) = self.docs.get(cand.doc_idx).and_then(|d| d.geo) {
+                distances.push(haversine_distance_u64(center, pt));
+            }
+        }
+        let cutoff =
+            compute_minimum_around_radius_cutoff(&mut distances, min_radius, query.limit.max(1));
+        candidates.retain(|cand| {
+            self.docs
+                .get(cand.doc_idx)
+                .and_then(|d| d.geo)
+                .is_some_and(|pt| haversine_distance_u64(center, pt) <= cutoff)
+        });
     }
 
     #[expect(
@@ -1134,7 +1179,7 @@ impl ReferenceEngine {
             let Some(doc) = self.docs.get(doc_idx) else {
                 continue;
             };
-            if !query.pin_ignore_filters && !matches_filters(doc, &query.filter, combined_expr) {
+            if !query.pin_ignore_filters && !matches_filters_for_pin(doc, query, combined_expr) {
                 continue;
             }
 
@@ -1228,14 +1273,16 @@ impl ReferenceEngine {
                 - rule_penalty;
 
         let ranking_info = query.get_ranking_info.then(|| {
-            build_ranking_info(
+            let mut ri = build_ranking_info(
                 active_tokens,
                 &term_explains,
                 optional_filter_matches,
                 true,
                 rule_boost,
                 total,
-            )
+            );
+            attach_geo_ranking_info(&mut ri, query, doc.geo);
+            ri
         });
         let explain = query.explain.then_some(ScoreExplain {
             text_score,
@@ -1417,7 +1464,60 @@ fn update_best_match(map: &mut BTreeMap<String, MatchKind>, term: &str, kind: Ma
     }
 }
 
-fn matches_filters(
+fn matches_filters(doc: &IndexedDoc, query: &Query, filter_expr: Option<&FilterExpr>) -> bool {
+    if !matches_non_geo_filters(doc, &query.filter, filter_expr) {
+        return false;
+    }
+    matches_static_geo_filter(doc, query)
+}
+
+fn matches_filters_for_pin(
+    doc: &IndexedDoc,
+    query: &Query,
+    filter_expr: Option<&FilterExpr>,
+) -> bool {
+    if !matches_filters(doc, query, filter_expr) {
+        return false;
+    }
+    if query.inside_bounding_box.is_empty()
+        && query.inside_polygon.is_empty()
+        && query.around_radius.is_none()
+        && let (Some(center), Some(min_r)) = (query.around_lat_lng, query.minimum_around_radius)
+    {
+        return doc
+            .geo
+            .is_some_and(|pt| haversine_distance_u64(center, pt) <= min_r);
+    }
+    true
+}
+
+fn matches_static_geo_filter(doc: &IndexedDoc, query: &Query) -> bool {
+    if !query.inside_bounding_box.is_empty() || !query.inside_polygon.is_empty() {
+        let Some(pt) = doc.geo else {
+            return false;
+        };
+        if !query.inside_bounding_box.is_empty()
+            && !query.inside_bounding_box.iter().any(|b| b.contains(pt))
+        {
+            return false;
+        }
+        if !query.inside_polygon.is_empty() && !query.inside_polygon.iter().any(|p| p.contains(pt))
+        {
+            return false;
+        }
+        return true;
+    }
+    if let (Some(center), Some(AroundRadius::Meters(max_r))) =
+        (query.around_lat_lng, query.around_radius)
+    {
+        return doc
+            .geo
+            .is_some_and(|pt| haversine_distance_u64(center, pt) <= max_r);
+    }
+    true
+}
+
+fn matches_non_geo_filters(
     doc: &IndexedDoc,
     filters: &BTreeMap<String, FilterPredicate>,
     filter_expr: Option<&FilterExpr>,
@@ -1740,8 +1840,22 @@ fn compute_affinity_boost(doc: &IndexedDoc, affinities: &[(&str, i64, f64)]) -> 
     sum
 }
 
+fn effective_reference_sorts(query: &Query) -> Vec<SortSpec> {
+    if !query.sort.is_empty() {
+        return query.sort.clone();
+    }
+    if query.around_lat_lng.is_some() {
+        return vec![SortSpec {
+            field: "_geo".to_owned(),
+            order: SortOrder::Asc,
+        }];
+    }
+    Vec::new()
+}
+
 fn compare_candidates_with_sort(
     docs: &[IndexedDoc],
+    query: &Query,
     a: &ScoredCandidate,
     b: &ScoredCandidate,
     sort_specs: &[SortSpec],
@@ -1749,6 +1863,29 @@ fn compare_candidates_with_sort(
     let doc_a = docs.get(a.doc_idx);
     let doc_b = docs.get(b.doc_idx);
     for spec in sort_specs {
+        if spec.field == "_geo" {
+            let default_prec = AroundPrecision::default();
+            let prec = query.around_precision.as_ref().unwrap_or(&default_prec);
+            let dist_for = |doc_opt: Option<&IndexedDoc>| -> Option<u64> {
+                let center = query.around_lat_lng?;
+                let pt = doc_opt?.geo?;
+                let raw = haversine_distance_u64(center, pt);
+                Some(prec.quantize(raw).0)
+            };
+            let ord = match (dist_for(doc_a), dist_for(doc_b)) {
+                (Some(da), Some(db)) => match spec.order {
+                    SortOrder::Asc => da.cmp(&db),
+                    SortOrder::Desc => db.cmp(&da),
+                },
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            continue;
+        }
         let (va, vb) = if spec.field == "_score" {
             (a.score, b.score)
         } else {

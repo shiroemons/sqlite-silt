@@ -477,6 +477,7 @@ type = "i64"
                 facet_values: vec![FacetInput::Int(10)],
                 fast_values: vec![FastFieldValue::I64(1800)],
                 stored_fields: BTreeMap::new(),
+                geo: None,
             },
             BuildDocument {
                 external_id: 102,
@@ -484,6 +485,7 @@ type = "i64"
                 facet_values: vec![FacetInput::Int(20)],
                 fast_values: vec![FastFieldValue::I64(2500)],
                 stored_fields: BTreeMap::new(),
+                geo: None,
             },
         ];
 

@@ -35,6 +35,12 @@ export type AlgoliaSnippetNode =
   | AlgoliaSnippetNode[]
   | { [key: string]: AlgoliaSnippetNode };
 
+export interface AlgoliaMatchedGeoLocation {
+  lat: number;
+  lng: number;
+  distance: number;
+}
+
 export interface AlgoliaRankingInfo {
   nbTypos: number;
   firstMatchedWord: number;
@@ -43,6 +49,9 @@ export interface AlgoliaRankingInfo {
   filters: number;
   promoted: boolean;
   score: number;
+  geoDistance?: number;
+  geoPrecision?: number;
+  matchedGeoLocation?: AlgoliaMatchedGeoLocation;
 }
 
 export interface AlgoliaHit {

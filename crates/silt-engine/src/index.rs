@@ -26,6 +26,10 @@ use crate::format::{
     TOC_ENTRY_SIZE, TermTableEntry, TextFieldMeta, TocEntry, compute_schema_hash, crc32c,
     field_length_column_name, read_f32_le, read_i64_le, read_u32_le, read_u64_le,
 };
+use crate::geo::{
+    AroundPrecision, AroundRadius, GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoBoundingBox, GeoPoint,
+    GeoPolygon, compute_minimum_around_radius_cutoff, haversine_distance_u64,
+};
 use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
     HighlightNode, HighlightPlan, SnippetNode, parse_snippet_attribute_spec,
@@ -40,8 +44,8 @@ use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids_maske
 use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, NumericRange, Query,
     QueryType, RankingInfo, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit,
-    SearchPolicy, SearchResponse, SortOrder, SortSpec, TypoToleranceMode, build_ranking_info,
-    generate_query_id,
+    SearchPolicy, SearchResponse, SortOrder, TypoToleranceMode, attach_geo_ranking_info,
+    build_ranking_info, generate_query_id,
 };
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, max_typo_distance_with_thresholds,
@@ -132,32 +136,78 @@ struct RuntimeFastColumn {
 enum ResolvedSort {
     Score(SortOrder),
     FastField(RuntimeFastColumn, SortOrder),
+    GeoDistance(SortOrder),
 }
 
-/// Comparable Fast Field value preserving exact `i64` precision for integer columns.
+/// Comparable Fast Field or geo-distance value preserving exact precision.
 #[derive(Debug, Clone, Copy)]
 enum SortKey {
     I64(i64),
     F64(f64),
+    GeoDist(Option<u64>),
 }
 
 impl SortKey {
+    fn cmp_with_order(self, other: Self, order: SortOrder) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::GeoDist(Some(a)), Self::GeoDist(Some(b))) => match order {
+                SortOrder::Asc => a.cmp(&b),
+                SortOrder::Desc => b.cmp(&a),
+            },
+            // Missing geo coordinates always sort last regardless of direction.
+            (Self::GeoDist(Some(_)), Self::GeoDist(None)) => std::cmp::Ordering::Less,
+            (Self::GeoDist(None), Self::GeoDist(Some(_))) => std::cmp::Ordering::Greater,
+            (Self::GeoDist(None), Self::GeoDist(None)) => std::cmp::Ordering::Equal,
+            (a, b) => match order {
+                SortOrder::Asc => a.cmp_asc(b),
+                SortOrder::Desc => b.cmp_asc(a),
+            },
+        }
+    }
+
     fn cmp_asc(self, other: Self) -> std::cmp::Ordering {
         match (self, other) {
             (Self::I64(a), Self::I64(b)) => a.cmp(&b),
             (Self::F64(a), Self::F64(b)) => a.total_cmp(&b),
             (Self::I64(a), Self::F64(b)) => i64_to_f64(a).total_cmp(&b),
             (Self::F64(a), Self::I64(b)) => a.total_cmp(&i64_to_f64(b)),
+            (Self::GeoDist(a), Self::GeoDist(b)) => a.cmp(&b),
+            (Self::GeoDist(_), _) => std::cmp::Ordering::Greater,
+            (_, Self::GeoDist(_)) => std::cmp::Ordering::Less,
         }
     }
 }
 
+/// Prepared geographic filter evaluated against `__geo_lat` / `__geo_lng` columns.
+enum PreparedGeoFilter {
+    Shapes {
+        boxes: Vec<GeoBoundingBox>,
+        polygons: Vec<GeoPolygon>,
+    },
+    Radius {
+        center: GeoPoint,
+        max_radius_meters: u64,
+    },
+    MinimumRadius {
+        center: GeoPoint,
+        min_radius_meters: u64,
+        target_k: usize,
+    },
+}
+
+enum GeoFilterPlan {
+    Unfiltered,
+    Unsatisfiable,
+    Filter(PreparedGeoFilter),
+}
+
 /// Prepared query filter state combining Roaring facet bitmap, numeric range predicates,
-/// and optional composite boolean [`FilterExpr`].
+/// optional composite boolean [`FilterExpr`], and optional geographic spatial filter.
 struct PreparedFilters {
     facet_allowed: Option<RoaringBitmap>,
     range_filters: Vec<(RuntimeFastColumn, NumericRange)>,
     filter_expr: Option<FilterExpr>,
+    geo_filter: Option<PreparedGeoFilter>,
 }
 
 type ResolvedOptionalGroup<'a> = Vec<(Option<&'a RoaringBitmap>, f64, bool)>;
@@ -262,6 +312,9 @@ pub struct IndexInfo {
     pub rendering_content: Option<RenderingContent>,
     /// TOC entries recorded in the file.
     pub sections: Vec<TocEntry>,
+    /// `true` when this index stores geographic `_geoloc` coordinate Fast Fields (`__geo_lat`/`__geo_lng`).
+    #[serde(default)]
+    pub has_geo: bool,
     /// `true` when this index was decrypted from a `SILTENC\0` encrypted envelope.
     #[serde(default)]
     pub encrypted: bool,
@@ -308,6 +361,8 @@ pub struct Index {
     external_id_range: ByteRange,
     external_id_fallback: OnceLock<HashMap<i64, DocId>>,
     fast_columns: HashMap<String, RuntimeFastColumn>,
+    geo_lat_col: Option<RuntimeFastColumn>,
+    geo_lng_col: Option<RuntimeFastColumn>,
     text_fields: Vec<RuntimeTextField>,
 }
 
@@ -469,6 +524,7 @@ impl Index {
 
         let (external_id_range, fast_columns, text_fields) =
             validate_fast_fields(&header, &metadata, fast_fields_range)?;
+        let (geo_lat_col, geo_lng_col) = detect_geo_columns(&fast_columns);
 
         Ok(Self {
             backing,
@@ -487,6 +543,8 @@ impl Index {
             external_id_range,
             external_id_fallback: OnceLock::new(),
             fast_columns,
+            geo_lat_col,
+            geo_lng_col,
             text_fields,
         })
     }
@@ -551,8 +609,15 @@ impl Index {
             attribute_for_distinct: self.metadata.attribute_for_distinct.clone(),
             rendering_content: self.metadata.rendering_content.clone(),
             sections: self.toc.clone(),
+            has_geo: self.has_geo(),
             encrypted: self.backing.is_decrypted(),
         }
+    }
+
+    /// Returns `true` when this index stores geographic `_geoloc` columns (`__geo_lat`/`__geo_lng`).
+    #[must_use]
+    pub const fn has_geo(&self) -> bool {
+        self.geo_lat_col.is_some() && self.geo_lng_col.is_some()
     }
 
     /// Returns the total number of indexed documents.
@@ -754,7 +819,7 @@ impl Index {
         let affinities = parse_affinity_entries(&query.affinity)?;
         let resolved_affinities = self.resolve_affinity_bitmaps(&affinities)?;
         let resolved_optional = self.resolve_optional_filter_groups(&query.optional_filters)?;
-        let resolved_sorts = self.resolve_sort_specs(&query.sort)?;
+        let resolved_sorts = self.resolve_sort_specs(query)?;
         let prepared = self.prepare_filters(query)?;
 
         let query_tokens = tokenize_query(&query.q);
@@ -916,7 +981,7 @@ impl Index {
                 candidates: Vec::new(),
             },
         };
-        let organic = self.rerank_organic(
+        let mut organic = self.rerank_organic(
             query,
             &text_plan.active_tokens,
             retrieval.candidates,
@@ -926,6 +991,12 @@ impl Index {
             resolved_sorts,
             needs_rerank,
         )?;
+        if !resolved_sorts.is_empty()
+            && query.candidate_limit > 0
+            && organic.len() > query.candidate_limit
+        {
+            organic.truncate(query.candidate_limit);
+        }
         Ok(RankedStageResult {
             total_hits: retrieval.total_hits,
             facets: retrieval.facets,
@@ -1112,6 +1183,9 @@ impl Index {
         if let Some(ref expr) = filters.filter_expr {
             matched = self.eval_filter_expr_scoped(expr, Some(&matched))?;
         }
+        if let Some(ref gf) = filters.geo_filter {
+            matched = self.filter_bitmap_by_geo(&matched, gf)?;
+        }
         Ok(matched)
     }
 
@@ -1162,6 +1236,9 @@ impl Index {
 
         for excluded_doc in excluded_bm {
             eligible.remove(excluded_doc);
+        }
+        if let Some(ref gf) = filters.geo_filter {
+            eligible = self.filter_bitmap_by_geo(&eligible, gf)?;
         }
         Ok(eligible)
     }
@@ -1498,6 +1575,10 @@ impl Index {
             && resolved_sorts
                 .first()
                 .is_some_and(|s| matches!(s, ResolvedSort::FastField(_, _)));
+        let geo_primary_sort = !resolved_sorts.is_empty()
+            && resolved_sorts
+                .first()
+                .is_some_and(|s| matches!(s, ResolvedSort::GeoDistance(_)));
         let need_matched_bitmap = text_plan.precomputed_eligible.is_some()
             || text_plan.uses_field_mask
             || !query.facets.is_empty()
@@ -1506,9 +1587,11 @@ impl Index {
             || filters.facet_allowed.is_some()
             || !filters.range_filters.is_empty()
             || filters.filter_expr.is_some()
+            || filters.geo_filter.is_some()
             || !excluded_bm.is_empty()
             || text_plan.total_expanded_terms > 1
-            || fast_field_primary_sort;
+            || fast_field_primary_sort
+            || geo_primary_sort;
 
         let (total_hits, facets, facets_stats, rating_facets, wand_bitmap) = if need_matched_bitmap
         {
@@ -1557,29 +1640,17 @@ impl Index {
         }
 
         let want_term_details = query.explain || query.get_ranking_info;
-        let candidates = if fast_field_primary_sort && let Some(ref matched) = wand_bitmap {
-            self.score_fast_sorted_candidates(
-                matched,
-                expanded_groups,
-                resolved_sorts,
-                top_k,
-                want_term_details,
-                stats,
-            )?
-        } else {
-            let group_cursors = self.build_group_cursors(expanded_groups, stats)?;
-            let doc_filter = BitmapFilter {
-                allowed_bitmap: wand_bitmap.as_ref(),
-            };
-            block_max_wand(
-                group_cursors,
-                top_k,
-                self,
-                &doc_filter,
-                want_term_details,
-                stats,
-            )?
-        };
+        let candidates = self.retrieve_scored_text_candidates(
+            query,
+            expanded_groups,
+            wand_bitmap.as_ref(),
+            resolved_sorts,
+            geo_primary_sort,
+            fast_field_primary_sort,
+            top_k,
+            want_term_details,
+            stats,
+        )?;
 
         Ok(RetrievalResult {
             total_hits,
@@ -1588,6 +1659,51 @@ impl Index {
             rating_facets,
             candidates,
         })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches text candidate scoring across geo-sorted, fast-field-sorted, and WAND retrieval paths"
+    )]
+    fn retrieve_scored_text_candidates(
+        &self,
+        query: &Query,
+        expanded_groups: &[ExpandedGroup],
+        wand_bitmap: Option<&RoaringBitmap>,
+        resolved_sorts: &[ResolvedSort],
+        geo_primary_sort: bool,
+        fast_field_primary_sort: bool,
+        top_k: usize,
+        want_term_details: bool,
+        stats: &mut WandStats,
+    ) -> Result<Vec<WandHit>> {
+        if geo_primary_sort && let Some(matched) = wand_bitmap {
+            let cursors = self.build_group_cursors(expanded_groups, stats)?;
+            return score_bitmap_docs(cursors, matched, self, want_term_details, stats);
+        }
+        if fast_field_primary_sort && let Some(matched) = wand_bitmap {
+            return self.score_fast_sorted_candidates(
+                query,
+                matched,
+                expanded_groups,
+                resolved_sorts,
+                top_k,
+                want_term_details,
+                stats,
+            );
+        }
+        let group_cursors = self.build_group_cursors(expanded_groups, stats)?;
+        let doc_filter = BitmapFilter {
+            allowed_bitmap: wand_bitmap,
+        };
+        block_max_wand(
+            group_cursors,
+            top_k,
+            self,
+            &doc_filter,
+            want_term_details,
+            stats,
+        )
     }
 
     fn retrieve_browse_candidates(
@@ -1604,13 +1720,23 @@ impl Index {
         let agg = self.compute_all_aggregations(&eligible, query)?;
         let top_k = compute_retrieval_top_k(query, total_hits, needs_rerank);
 
-        let fast_field_primary_sort = !resolved_sorts.is_empty()
-            && resolved_sorts
-                .first()
-                .is_some_and(|s| matches!(s, ResolvedSort::FastField(_, _)));
+        let fast_or_geo_primary_sort = !resolved_sorts.is_empty()
+            && resolved_sorts.first().is_some_and(|s| {
+                matches!(
+                    s,
+                    ResolvedSort::FastField(_, _) | ResolvedSort::GeoDistance(_)
+                )
+            });
+        let has_score_modifiers = !query.boost.is_empty()
+            || !query.affinity.is_empty()
+            || !query.optional_filters.is_empty()
+            || query.diversity.is_some()
+            || !self.metadata.rules.is_empty();
 
-        let doc_ids: Vec<DocId> = if fast_field_primary_sort {
-            self.select_top_k_by_fast_sort(&eligible, resolved_sorts, top_k)?
+        let doc_ids: Vec<DocId> = if fast_or_geo_primary_sort && !has_score_modifiers {
+            self.select_top_k_by_fast_sort(query, &eligible, resolved_sorts, top_k)?
+        } else if fast_or_geo_primary_sort {
+            eligible.iter().map(DocId).collect()
         } else {
             eligible.iter().take(top_k).map(DocId).collect()
         };
@@ -1669,16 +1795,22 @@ impl Index {
                 hit.score + business_boost + affinity_boost + optional_filter_boost + rule_boost
                     - rule_penalty;
 
-            let ranking_info = query.get_ranking_info.then(|| {
-                build_ranking_info(
+            let ranking_info = if query.get_ranking_info {
+                let mut ri = build_ranking_info(
                     active_tokens,
                     &hit.terms,
                     optional_filter_matches,
                     false,
                     rule_boost,
                     total,
-                )
-            });
+                );
+                if query.has_geo_params() {
+                    attach_geo_ranking_info(&mut ri, query, self.read_geo_point(hit.doc_id)?);
+                }
+                Some(ri)
+            } else {
+                None
+            };
             let explain = query.explain.then_some(ScoreExplain {
                 text_score: hit.score,
                 business_boost,
@@ -1701,7 +1833,7 @@ impl Index {
         if !resolved_sorts.is_empty() {
             let mut keyed: Vec<(Vec<SortKey>, RankedCandidate)> = Vec::with_capacity(ranked.len());
             for cand in ranked {
-                let keys = self.eval_sort_keys(cand.doc_id, cand.score, resolved_sorts)?;
+                let keys = self.eval_sort_keys(query, cand.doc_id, cand.score, resolved_sorts)?;
                 keyed.push((keys, cand));
             }
             keyed.sort_by(|(ka, ca), (kb, cb)| {
@@ -1873,16 +2005,22 @@ impl Index {
             text_score + business_boost + affinity_boost + optional_filter_boost + rule_boost
                 - rule_penalty;
 
-        let ranking_info = query.get_ranking_info.then(|| {
-            build_ranking_info(
+        let ranking_info = if query.get_ranking_info {
+            let mut ri = build_ranking_info(
                 active_tokens,
                 &term_explains,
                 optional_filter_matches,
                 true,
                 rule_boost,
                 total,
-            )
-        });
+            );
+            if query.has_geo_params() {
+                attach_geo_ranking_info(&mut ri, query, self.read_geo_point(doc_id)?);
+            }
+            Some(ri)
+        } else {
+            None
+        };
         let explain = query.explain.then_some(ScoreExplain {
             text_score,
             business_boost,
@@ -2027,12 +2165,59 @@ impl Index {
             expr_parts.push(parsed);
         }
         let filter_expr = FilterExpr::and_all(expr_parts);
+        let geo_filter = match self.prepare_geo_filter(query) {
+            GeoFilterPlan::Unfiltered => None,
+            GeoFilterPlan::Unsatisfiable => return Ok(None),
+            GeoFilterPlan::Filter(f) => Some(f),
+        };
 
         Ok(Some(PreparedFilters {
             facet_allowed,
             range_filters,
             filter_expr,
+            geo_filter,
         }))
+    }
+
+    fn prepare_geo_filter(&self, query: &Query) -> GeoFilterPlan {
+        if !query.inside_bounding_box.is_empty() || !query.inside_polygon.is_empty() {
+            if !self.has_geo() {
+                return GeoFilterPlan::Unsatisfiable;
+            }
+            return GeoFilterPlan::Filter(PreparedGeoFilter::Shapes {
+                boxes: query.inside_bounding_box.clone(),
+                polygons: query.inside_polygon.clone(),
+            });
+        }
+        let Some(center) = query.around_lat_lng else {
+            return GeoFilterPlan::Unfiltered;
+        };
+        match query.around_radius {
+            Some(AroundRadius::Meters(max_radius_meters)) => {
+                if !self.has_geo() {
+                    return GeoFilterPlan::Unsatisfiable;
+                }
+                GeoFilterPlan::Filter(PreparedGeoFilter::Radius {
+                    center,
+                    max_radius_meters,
+                })
+            }
+            Some(AroundRadius::All) => GeoFilterPlan::Unfiltered,
+            None => {
+                if let Some(min_radius_meters) = query.minimum_around_radius {
+                    if !self.has_geo() {
+                        return GeoFilterPlan::Unsatisfiable;
+                    }
+                    GeoFilterPlan::Filter(PreparedGeoFilter::MinimumRadius {
+                        center,
+                        min_radius_meters,
+                        target_k: query.limit.max(1),
+                    })
+                } else {
+                    GeoFilterPlan::Unfiltered
+                }
+            }
+        }
     }
 
     fn doc_passes_filters(&self, doc_id: DocId, filters: &PreparedFilters) -> Result<bool> {
@@ -2049,7 +2234,136 @@ impl Index {
         {
             return Ok(false);
         }
+        if let Some(ref gf) = filters.geo_filter
+            && !self.doc_matches_geo_filter(doc_id, gf)?
+        {
+            return Ok(false);
+        }
         Ok(true)
+    }
+
+    fn read_geo_point(&self, doc_id: DocId) -> Result<Option<GeoPoint>> {
+        let (Some(lat_col), Some(lng_col)) = (self.geo_lat_col, self.geo_lng_col) else {
+            return Ok(None);
+        };
+        let lat = self.read_fast_value_f64(lat_col, doc_id)?;
+        let lng = self.read_fast_value_f64(lng_col, doc_id)?;
+        let pt = GeoPoint::new(lat, lng);
+        Ok(pt.is_valid().then_some(pt))
+    }
+
+    fn doc_matches_geo_filter(&self, doc_id: DocId, gf: &PreparedGeoFilter) -> Result<bool> {
+        let Some(pt) = self.read_geo_point(doc_id)? else {
+            return Ok(false);
+        };
+        match gf {
+            PreparedGeoFilter::Shapes { boxes, polygons } => {
+                if !boxes.is_empty() && !boxes.iter().any(|b| b.contains(pt)) {
+                    return Ok(false);
+                }
+                if !polygons.is_empty() && !polygons.iter().any(|p| p.contains(pt)) {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            PreparedGeoFilter::Radius {
+                center,
+                max_radius_meters,
+            } => Ok(haversine_distance_u64(*center, pt) <= *max_radius_meters),
+            PreparedGeoFilter::MinimumRadius {
+                center,
+                min_radius_meters,
+                ..
+            } => Ok(haversine_distance_u64(*center, pt) <= *min_radius_meters),
+        }
+    }
+
+    fn filter_bitmap_by_geo(
+        &self,
+        source: &RoaringBitmap,
+        gf: &PreparedGeoFilter,
+    ) -> Result<RoaringBitmap> {
+        let (Some(lat_col), Some(lng_col)) = (self.geo_lat_col, self.geo_lng_col) else {
+            return Ok(RoaringBitmap::new());
+        };
+        let bytes = self.backing.as_bytes();
+        let lat_slice = lat_col.range.slice(bytes)?;
+        let lng_slice = lng_col.range.slice(bytes)?;
+
+        let cap = usize::try_from(source.len()).unwrap_or(0).min(65_536);
+        let read_pt = |raw_id: u32| -> Result<Option<GeoPoint>> {
+            if raw_id >= self.header.doc_count {
+                return Err(SiltError::InvalidFormat(format!(
+                    "doc_id {raw_id} out of bounds"
+                )));
+            }
+            let doc_usize = usize::try_from(raw_id)
+                .map_err(|_| SiltError::InvalidFormat("doc_id usize overflow".to_owned()))?;
+            let offset = doc_usize
+                .checked_mul(8)
+                .ok_or_else(|| SiltError::InvalidFormat("geo column offset overflow".to_owned()))?;
+            let lat = f64::from_bits(read_u64_le(lat_slice, offset)?);
+            let lng = f64::from_bits(read_u64_le(lng_slice, offset)?);
+            let pt = GeoPoint::new(lat, lng);
+            Ok(pt.is_valid().then_some(pt))
+        };
+
+        let mut kept = Vec::with_capacity(cap);
+        match gf {
+            PreparedGeoFilter::Shapes { boxes, polygons } => {
+                for raw_id in source {
+                    let Some(pt) = read_pt(raw_id)? else {
+                        continue;
+                    };
+                    if !boxes.is_empty() && !boxes.iter().any(|b| b.contains(pt)) {
+                        continue;
+                    }
+                    if !polygons.is_empty() && !polygons.iter().any(|p| p.contains(pt)) {
+                        continue;
+                    }
+                    kept.push(raw_id);
+                }
+            }
+            PreparedGeoFilter::Radius {
+                center,
+                max_radius_meters,
+            } => {
+                for raw_id in source {
+                    let Some(pt) = read_pt(raw_id)? else {
+                        continue;
+                    };
+                    if haversine_distance_u64(*center, pt) <= *max_radius_meters {
+                        kept.push(raw_id);
+                    }
+                }
+            }
+            PreparedGeoFilter::MinimumRadius {
+                center,
+                min_radius_meters,
+                target_k,
+            } => {
+                let mut doc_dists: Vec<(u32, u64)> = Vec::with_capacity(cap);
+                let mut dists: Vec<u64> = Vec::with_capacity(cap);
+                for raw_id in source {
+                    let Some(pt) = read_pt(raw_id)? else {
+                        continue;
+                    };
+                    let d = haversine_distance_u64(*center, pt);
+                    doc_dists.push((raw_id, d));
+                    dists.push(d);
+                }
+                let cutoff =
+                    compute_minimum_around_radius_cutoff(&mut dists, *min_radius_meters, *target_k);
+                for (raw_id, d) in doc_dists {
+                    if d <= cutoff {
+                        kept.push(raw_id);
+                    }
+                }
+            }
+        }
+
+        RoaringBitmap::from_sorted_iter(kept)
+            .map_err(|_| SiltError::InvalidFormat("failed to build geo-filtered bitmap".to_owned()))
     }
 
     fn resolve_facet_bitmap<'a>(
@@ -2792,8 +3106,13 @@ impl Index {
             })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fast-sorted candidate scoring requires query, matched bitmap, expanded terms, sorts, top_k, and stats"
+    )]
     fn score_fast_sorted_candidates(
         &self,
+        query: &Query,
         matched: &RoaringBitmap,
         expanded_groups: &[ExpandedGroup],
         resolved_sorts: &[ResolvedSort],
@@ -2801,7 +3120,7 @@ impl Index {
         want_explain: bool,
         stats: &mut WandStats,
     ) -> Result<Vec<WandHit>> {
-        let selected = self.select_top_k_by_fast_sort(matched, resolved_sorts, top_k)?;
+        let selected = self.select_top_k_by_fast_sort(query, matched, resolved_sorts, top_k)?;
         let mut candidates = Vec::with_capacity(selected.len());
         for doc_id in selected {
             let cursors = self.build_group_cursors(expanded_groups, stats)?;
@@ -3005,16 +3324,26 @@ impl Index {
         read_i64_le(col, offset)
     }
 
-    fn resolve_sort_specs(&self, specs: &[SortSpec]) -> Result<Vec<ResolvedSort>> {
-        let mut resolved = Vec::with_capacity(specs.len());
-        for spec in specs {
+    fn resolve_sort_specs(&self, query: &Query) -> Result<Vec<ResolvedSort>> {
+        if query.sort.is_empty() {
+            if query.around_lat_lng.is_some() {
+                return Ok(vec![ResolvedSort::GeoDistance(SortOrder::Asc)]);
+            }
+            return Ok(Vec::new());
+        }
+        let mut resolved = Vec::with_capacity(query.sort.len());
+        for spec in &query.sort {
             if spec.field == "_score" {
                 resolved.push(ResolvedSort::Score(spec.order));
                 continue;
             }
+            if spec.field == "_geo" {
+                resolved.push(ResolvedSort::GeoDistance(spec.order));
+                continue;
+            }
             let Some(&col) = self.fast_columns.get(&spec.field) else {
                 return Err(SiltError::InvalidQuery(format!(
-                    "unknown sort field `{}` (must be a numeric Fast Field or `_score`)",
+                    "unknown sort field `{}` (must be a numeric Fast Field, `_geo`, or `_score`)",
                     spec.field
                 )));
             };
@@ -3047,6 +3376,7 @@ impl Index {
 
     fn eval_sort_keys(
         &self,
+        query: &Query,
         doc_id: DocId,
         score: f64,
         resolved_sorts: &[ResolvedSort],
@@ -3056,6 +3386,20 @@ impl Index {
             match spec {
                 ResolvedSort::Score(_) => keys.push(SortKey::F64(score)),
                 ResolvedSort::FastField(col, _) => keys.push(self.read_fast_sort_key(col, doc_id)?),
+                ResolvedSort::GeoDistance(_) => {
+                    let key = if let Some(center) = query.around_lat_lng
+                        && let Some(pt) = self.read_geo_point(doc_id)?
+                    {
+                        let raw = haversine_distance_u64(center, pt);
+                        let default_prec = AroundPrecision::default();
+                        let prec = query.around_precision.as_ref().unwrap_or(&default_prec);
+                        let (bucketed, _) = prec.quantize(raw);
+                        Some(bucketed)
+                    } else {
+                        None
+                    };
+                    keys.push(SortKey::GeoDist(key));
+                }
             }
         }
         Ok(keys)
@@ -3063,6 +3407,7 @@ impl Index {
 
     fn select_top_k_by_fast_sort(
         &self,
+        query: &Query,
         matched: &RoaringBitmap,
         resolved_sorts: &[ResolvedSort],
         top_k: usize,
@@ -3072,14 +3417,19 @@ impl Index {
         }
         let fast_only: Vec<ResolvedSort> = resolved_sorts
             .iter()
-            .take_while(|s| matches!(s, ResolvedSort::FastField(_, _)))
+            .take_while(|s| {
+                matches!(
+                    s,
+                    ResolvedSort::FastField(_, _) | ResolvedSort::GeoDistance(_)
+                )
+            })
             .copied()
             .collect();
         let total_usize = usize::try_from(matched.len()).unwrap_or(usize::MAX);
         let mut entries: Vec<(Vec<SortKey>, DocId)> = Vec::with_capacity(total_usize);
         for raw_id in matched {
             let doc_id = DocId(raw_id);
-            let keys = self.eval_sort_keys(doc_id, 0.0, &fast_only)?;
+            let keys = self.eval_sort_keys(query, doc_id, 0.0, &fast_only)?;
             entries.push((keys, doc_id));
         }
         let keep = top_k.min(entries.len());
@@ -3646,12 +3996,11 @@ fn compare_sort_key_slices(
 ) -> std::cmp::Ordering {
     for ((a, b), spec) in ka.iter().zip(kb.iter()).zip(resolved_sorts.iter()) {
         let order = match *spec {
-            ResolvedSort::Score(o) | ResolvedSort::FastField(_, o) => o,
+            ResolvedSort::Score(o)
+            | ResolvedSort::FastField(_, o)
+            | ResolvedSort::GeoDistance(o) => o,
         };
-        let ord = match order {
-            SortOrder::Asc => a.cmp_asc(*b),
-            SortOrder::Desc => b.cmp_asc(*a),
-        };
+        let ord = a.cmp_with_order(*b, order);
         if ord != std::cmp::Ordering::Equal {
             return ord;
         }
@@ -3977,6 +4326,22 @@ fn validate_fast_fields(
     }
 
     Ok((ext_col.range, columns, text_fields))
+}
+
+fn detect_geo_columns(
+    columns: &HashMap<String, RuntimeFastColumn>,
+) -> (Option<RuntimeFastColumn>, Option<RuntimeFastColumn>) {
+    match (
+        columns.get(GEO_LAT_COLUMN).copied(),
+        columns.get(GEO_LNG_COLUMN).copied(),
+    ) {
+        (Some(lat), Some(lng))
+            if lat.kind == FastFieldKind::F64 && lng.kind == FastFieldKind::F64 =>
+        {
+            (Some(lat), Some(lng))
+        }
+        _ => (None, None),
+    }
 }
 
 fn i64_to_f64(value: i64) -> f64 {

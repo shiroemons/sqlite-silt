@@ -36,6 +36,7 @@ fn sample_doc(ext_id: i64, title: &str, desc: &str, price: i64) -> BuildDocument
             FastFieldValue::U32(45),
         ],
         stored_fields: BTreeMap::new(),
+        geo: None,
     }
 }
 

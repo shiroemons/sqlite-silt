@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, SiltError};
 use crate::filter::{FilterExpr, OptionalFilterGroup, parse_algolia_filters};
 use crate::format::RenderingContent;
+use crate::geo::{
+    AroundPrecision, AroundRadius, GeoBoundingBox, GeoPoint, GeoPolygon, MAX_GEO_BOUNDING_BOXES,
+    MAX_GEO_POLYGONS, MatchedGeoLocation,
+};
 use crate::highlight::{HighlightNode, SnippetNode, parse_snippet_attribute_spec};
 use crate::text::tokenize_query;
 use crate::types::DocId;
@@ -1007,6 +1011,18 @@ impl SearchPolicy {
                 self.max_filters
             )));
         }
+        if query.inside_bounding_box.len() > MAX_GEO_BOUNDING_BOXES {
+            return Err(SiltError::InvalidQuery(format!(
+                "inside_bounding_box count {} exceeds limit {MAX_GEO_BOUNDING_BOXES}",
+                query.inside_bounding_box.len()
+            )));
+        }
+        if query.inside_polygon.len() > MAX_GEO_POLYGONS {
+            return Err(SiltError::InvalidQuery(format!(
+                "inside_polygon count {} exceeds limit {MAX_GEO_POLYGONS}",
+                query.inside_polygon.len()
+            )));
+        }
         Ok(())
     }
 
@@ -1211,6 +1227,28 @@ pub struct Query {
     /// When `true`, generate a 32-character hexadecimal `query_id` (`queryID`) on the response.
     #[serde(default)]
     pub click_analytics: bool,
+    /// Optional center coordinates for geographic distance ranking & radius filtering
+    /// (Algolia `aroundLatLng` parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub around_lat_lng: Option<GeoPoint>,
+    /// Optional maximum radius in meters (or `"all"`) around [`Self::around_lat_lng`]
+    /// (Algolia `aroundRadius` parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub around_radius: Option<AroundRadius>,
+    /// Optional distance quantization precision in meters or step ranges
+    /// (Algolia `aroundPrecision` parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub around_precision: Option<AroundPrecision>,
+    /// Optional minimum radius in meters when [`Self::around_lat_lng`] is set and
+    /// [`Self::around_radius`] is omitted (Algolia `minimumAroundRadius` parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_around_radius: Option<u64>,
+    /// Optional bounding box filters (`OR`-ed across boxes; Algolia `insideBoundingBox` parity).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inside_bounding_box: Vec<GeoBoundingBox>,
+    /// Optional polygon filters (`OR`-ed across polygons; Algolia `insidePolygon` parity).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inside_polygon: Vec<GeoPolygon>,
 }
 
 impl Default for Query {
@@ -1262,6 +1300,12 @@ impl Default for Query {
             rule_contexts: Vec::new(),
             get_ranking_info: false,
             click_analytics: false,
+            around_lat_lng: None,
+            around_radius: None,
+            around_precision: None,
+            minimum_around_radius: None,
+            inside_bounding_box: Vec::new(),
+            inside_polygon: Vec::new(),
         }
     }
 }
@@ -1356,6 +1400,11 @@ impl Query {
                 "min_word_size_for_2_typos must be >= 1".to_owned(),
             ));
         }
+        self.validate_geo_and_ratings()?;
+        Ok(())
+    }
+
+    fn validate_geo_and_ratings(&self) -> Result<()> {
         for spec in &self.rating_facets {
             if spec.field.trim().is_empty() {
                 return Err(SiltError::InvalidQuery(
@@ -1369,7 +1418,50 @@ impl Query {
                 )));
             }
         }
+        if let Some(pt) = self.around_lat_lng {
+            pt.validate()?;
+        }
+        if let Some(ref prec) = self.around_precision {
+            prec.validate()?;
+        }
+        for bbox in &self.inside_bounding_box {
+            bbox.validate()?;
+        }
+        for poly in &self.inside_polygon {
+            poly.validate()?;
+        }
+        if self.sort.iter().any(|s| s.field == "_geo") && self.around_lat_lng.is_none() {
+            return Err(SiltError::InvalidQuery(
+                "sorting by `_geo` requires `around_lat_lng`".to_owned(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Returns `true` when any geographic filter or `around_lat_lng` ranking parameter is present.
+    #[must_use]
+    pub const fn has_geo_params(&self) -> bool {
+        self.around_lat_lng.is_some()
+            || !self.inside_bounding_box.is_empty()
+            || !self.inside_polygon.is_empty()
+    }
+
+    /// Returns `true` when geographic parameters require filtering out documents without coordinates
+    /// or outside a spatial boundary (`inside_bounding_box`, `inside_polygon`, numeric
+    /// `around_radius`, or `minimum_around_radius`).
+    #[must_use]
+    pub const fn has_geo_filter(&self) -> bool {
+        if !self.inside_bounding_box.is_empty() || !self.inside_polygon.is_empty() {
+            return true;
+        }
+        if self.around_lat_lng.is_some() {
+            return match self.around_radius {
+                Some(AroundRadius::Meters(_)) => true,
+                Some(AroundRadius::All) => false,
+                None => self.minimum_around_radius.is_some(),
+            };
+        }
+        false
     }
 
     /// Returns `true` when multi-token `AND` matching semantics are active for this query.
@@ -1611,9 +1703,19 @@ pub struct RankingInfo {
     pub promoted: bool,
     /// Final combined ranking score computed by Silt.
     pub score: f64,
+    /// Quantized distance in meters from `around_lat_lng` (using `around_precision`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_distance: Option<u64>,
+    /// Precision step in meters applied to [`Self::geo_distance`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_precision: Option<u64>,
+    /// Matched document coordinates and raw distance in meters (`matchedGeoLocation`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_geo_location: Option<MatchedGeoLocation>,
 }
 
-/// Computes a structured [`RankingInfo`] from per-term explanations and re-ranking signals.
+/// Computes a structured [`RankingInfo`] from per-term explanations, re-ranking signals,
+/// and optional geographic match details.
 #[must_use]
 pub(crate) fn build_ranking_info(
     active_tokens: &[String],
@@ -1645,6 +1747,43 @@ pub(crate) fn build_ranking_info(
         filters: optional_filter_matches,
         promoted: pinned || rule_boost > 0.0,
         score,
+        geo_distance: None,
+        geo_precision: None,
+        matched_geo_location: None,
+    }
+}
+
+/// Populates `_rankingInfo` geographic fields (`geoDistance`, `geoPrecision`, `matchedGeoLocation`)
+/// when `query` uses geo parameters and the hit has valid coordinates.
+pub(crate) fn attach_geo_ranking_info(
+    ranking_info: &mut RankingInfo,
+    query: &Query,
+    doc_geo: Option<GeoPoint>,
+) {
+    if !query.has_geo_params() {
+        return;
+    }
+    let Some(pt) = doc_geo else {
+        return;
+    };
+    if let Some(center) = query.around_lat_lng {
+        let raw_dist = crate::geo::haversine_distance_u64(center, pt);
+        let default_prec = AroundPrecision::default();
+        let prec = query.around_precision.as_ref().unwrap_or(&default_prec);
+        let (bucketed, step) = prec.quantize(raw_dist);
+        ranking_info.geo_distance = Some(bucketed);
+        ranking_info.geo_precision = Some(step);
+        ranking_info.matched_geo_location = Some(MatchedGeoLocation {
+            lat: pt.lat,
+            lng: pt.lng,
+            distance: raw_dist,
+        });
+    } else {
+        ranking_info.matched_geo_location = Some(MatchedGeoLocation {
+            lat: pt.lat,
+            lng: pt.lng,
+            distance: 0,
+        });
     }
 }
 

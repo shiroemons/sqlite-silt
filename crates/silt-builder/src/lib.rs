@@ -9,8 +9,8 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use silt_engine::{
-    BoostNorm, CatalogPreset, DEFAULT_HIERARCHICAL_SEPARATOR, FastFieldKind, MerchandisingRule,
-    RenderingContent, SyntheticCatalogIter,
+    BoostNorm, CatalogPreset, DEFAULT_HIERARCHICAL_SEPARATOR, FastFieldKind, GeoPoint,
+    MerchandisingRule, RenderingContent, SyntheticCatalogIter,
 };
 use thiserror::Error;
 
@@ -26,9 +26,9 @@ pub use tabular::{
     infer_schema_from_xlsx, parse_delimiter_str,
 };
 pub use writer::{
-    BuildDocument, BuildFacetField, BuildFastField, BuildHierarchicalField, BuildSchema,
-    BuildStats, BuildTextField, FacetFieldKind, FacetInput, FastFieldValue, HierarchicalSource,
-    build_iter_to_bytes, build_iter_to_bytes_encrypted, build_iter_to_file,
+    BuildDocument, BuildFacetField, BuildFastField, BuildGeoField, BuildHierarchicalField,
+    BuildSchema, BuildStats, BuildTextField, FacetFieldKind, FacetInput, FastFieldValue, GeoSource,
+    HierarchicalSource, build_iter_to_bytes, build_iter_to_bytes_encrypted, build_iter_to_file,
     build_iter_to_file_encrypted, build_to_bytes, build_to_bytes_encrypted, build_to_file,
     build_to_file_encrypted, default_key_path_for, encrypt_silt_file_atomically,
     write_key_file_restricted,
@@ -138,9 +138,33 @@ pub struct FieldsConfig {
     /// Columnar fast fields for range filters and business boosts.
     #[serde(default)]
     pub fast: Vec<TypedFieldConfig>,
+    /// Optional geographic coordinate field (`[fields.geo]`) stored in `__geo_lat` / `__geo_lng`.
+    #[serde(default)]
+    pub geo: Option<GeoFieldConfig>,
     /// Additional non-text columns to store for retrieval (`attributes_to_retrieve`).
     #[serde(default)]
     pub stored: Vec<String>,
+}
+
+/// Configuration for geographic coordinates (`[fields.geo]`).
+///
+/// Supports either:
+/// - `source = "_geoloc"` (default): JSON object `{ "lat": ..., "lng": ... }` or `"lat, lng"` string.
+/// - `lat = "lat"`, `lng = "lng"`: separate numeric columns.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GeoFieldConfig {
+    /// Single source column containing `{ "lat": ..., "lng": ... }` (defaults to `"_geoloc"`).
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Separate latitude column name (used with `lng`).
+    #[serde(default)]
+    pub lat: Option<String>,
+    /// Separate longitude column name (used with `lat`).
+    #[serde(default)]
+    pub lng: Option<String>,
+    /// When `true`, store synthesized `_geoloc: { "lat": ..., "lng": ... }` in `StoredDocs`.
+    #[serde(default)]
+    pub store: bool,
 }
 
 fn default_hierarchical_separator() -> String {
@@ -243,12 +267,18 @@ enum SqliteHierSource {
     },
 }
 
+enum SqliteGeoSource {
+    Object(usize),
+    Columns { lat_idx: usize, lng_idx: usize },
+}
+
 struct SqliteColumnPlan {
     id_col_idx: usize,
     text_col_indices: Vec<usize>,
     facet_col_indices: Vec<(usize, FacetFieldKind)>,
     hier_col_plans: Vec<(BuildHierarchicalField, SqliteHierSource)>,
     fast_col_indices: Vec<(usize, FastFieldKind)>,
+    geo_plan: Option<(SqliteGeoSource, bool)>,
     stored_col_indices: Vec<(usize, String)>,
 }
 
@@ -334,6 +364,8 @@ impl SqliteColumnPlan {
             fast_col_indices.push((idx, col.kind));
         }
 
+        let geo_plan = resolve_sqlite_geo_plan(stmt, schema)?;
+
         let mut stored_col_indices = Vec::with_capacity(schema.stored_fields.len());
         for name in &schema.stored_fields {
             if schema.is_synthesized_stored_field(name) {
@@ -353,6 +385,7 @@ impl SqliteColumnPlan {
             facet_col_indices,
             hier_col_plans,
             fast_col_indices,
+            geo_plan,
             stored_col_indices,
         })
     }
@@ -416,12 +449,40 @@ impl SqliteColumnPlan {
             };
             fast_values.push(val);
         }
+        let geo = if let Some((ref src, store_geo)) = self.geo_plan {
+            let pt = match src {
+                SqliteGeoSource::Object(col_idx) => read_sqlite_optional_string(row, *col_idx)?
+                    .and_then(|raw| parse_geo_point_from_str(&raw)),
+                SqliteGeoSource::Columns { lat_idx, lng_idx } => {
+                    let lat = row.get::<_, Option<f64>>(*lat_idx)?;
+                    let lng = row.get::<_, Option<f64>>(*lng_idx)?;
+                    match (lat, lng) {
+                        (Some(la), Some(lo)) => {
+                            let pt = GeoPoint::new(la, lo);
+                            pt.is_valid().then_some(pt)
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            if store_geo && let Some(pt) = pt {
+                stored_fields.insert(
+                    "_geoloc".to_owned(),
+                    serde_json::json!({ "lat": pt.lat, "lng": pt.lng }),
+                );
+            }
+            pt
+        } else {
+            None
+        };
+
         Ok(BuildDocument {
             external_id,
             text_fields,
             facet_values,
             fast_values,
             stored_fields,
+            geo,
         })
     }
 }
@@ -595,13 +656,104 @@ fn extract_jsonl_document(
         facet_values.extend(levels);
     }
 
+    let geo = extract_jsonl_geo(obj, schema.geo_field.as_ref(), &mut stored_fields);
+
     Ok(BuildDocument {
         external_id,
         text_fields,
         facet_values,
         fast_values,
         stored_fields,
+        geo,
     })
+}
+
+fn resolve_sqlite_geo_plan(
+    stmt: &rusqlite::Statement<'_>,
+    schema: &BuildSchema,
+) -> Result<Option<(SqliteGeoSource, bool)>> {
+    let Some(ref gf) = schema.geo_field else {
+        return Ok(None);
+    };
+    let src = match &gf.source {
+        GeoSource::Object(col) => {
+            let idx = stmt.column_index(col).map_err(|_| {
+                BuildError::InvalidSchema(format!(
+                    "geo source column `{col}` not found in source.query result"
+                ))
+            })?;
+            SqliteGeoSource::Object(idx)
+        }
+        GeoSource::Columns { lat, lng } => {
+            let lat_idx = stmt.column_index(lat).map_err(|_| {
+                BuildError::InvalidSchema(format!(
+                    "geo lat column `{lat}` not found in source.query result"
+                ))
+            })?;
+            let lng_idx = stmt.column_index(lng).map_err(|_| {
+                BuildError::InvalidSchema(format!(
+                    "geo lng column `{lng}` not found in source.query result"
+                ))
+            })?;
+            SqliteGeoSource::Columns { lat_idx, lng_idx }
+        }
+    };
+    Ok(Some((src, gf.store)))
+}
+
+fn extract_jsonl_geo(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    geo_field: Option<&BuildGeoField>,
+    stored_fields: &mut BTreeMap<String, serde_json::Value>,
+) -> Option<GeoPoint> {
+    let gf = geo_field?;
+    let pt = match &gf.source {
+        GeoSource::Object(col) => lookup_json_path(obj, col).and_then(parse_geo_point_from_json),
+        GeoSource::Columns { lat, lng } => {
+            let la = lookup_json_path(obj, lat).and_then(serde_json::Value::as_f64)?;
+            let lo = lookup_json_path(obj, lng).and_then(serde_json::Value::as_f64)?;
+            let p = GeoPoint::new(la, lo);
+            p.is_valid().then_some(p)
+        }
+    };
+    if gf.store
+        && let Some(p) = pt
+    {
+        stored_fields.insert(
+            "_geoloc".to_owned(),
+            serde_json::json!({ "lat": p.lat, "lng": p.lng }),
+        );
+    }
+    pt
+}
+
+pub(crate) fn parse_geo_point_from_json(val: &serde_json::Value) -> Option<GeoPoint> {
+    match val {
+        serde_json::Value::Object(map) => {
+            let lat = map.get("lat").and_then(serde_json::Value::as_f64)?;
+            let lng = map
+                .get("lng")
+                .or_else(|| map.get("lon"))
+                .and_then(serde_json::Value::as_f64)?;
+            let pt = GeoPoint::new(lat, lng);
+            pt.is_valid().then_some(pt)
+        }
+        serde_json::Value::String(s) => parse_geo_point_from_str(s),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_geo_point_from_str(raw: &str) -> Option<GeoPoint> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        return parse_geo_point_from_json(&val);
+    }
+    GeoPoint::parse(trimmed).ok()
 }
 
 fn lookup_json_path<'a>(
