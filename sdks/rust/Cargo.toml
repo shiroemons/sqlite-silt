@@ -1,0 +1,22 @@
+[package]
+name = "silt-rusqlite"
+description = "Thin rusqlite adapter for loading and querying the Silt SQLite extension"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rusqlite = { workspace = true, features = ["load_extension"] }
+serde.workspace = true
+serde_json.workspace = true
+silt-engine.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rusqlite = { workspace = true, features = ["bundled", "load_extension"] }
+silt-builder.workspace = true

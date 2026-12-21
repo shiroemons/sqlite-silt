@@ -5,6 +5,7 @@ members = [
     "crates/silt-builder",
     "crates/silt-cli",
     "crates/silt-sqlite",
+    "sdks/rust",
 ]
 
 [workspace.package]

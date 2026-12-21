@@ -4,6 +4,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 check:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
+	cargo build -p silt-sqlite
 	cargo nextest run --workspace --all-features
 	cargo deny check
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -28,6 +29,14 @@ lint-docker:
 test-docker:
 	docker build -f docker/Dockerfile.e2e -t silt-e2e:local .
 	docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65532:65532 --memory=128m silt-e2e:local
+
+# Run all language SDK test suites (Node.js, Go, Ruby, Rust)
+test-sdks:
+	cargo build -p silt-sqlite -p silt-cli
+	node --test sdks/node/test/silt.test.mjs
+	cd sdks/go && go test -v ./...
+	ruby sdks/ruby/test/test_silt.rb
+	cargo nextest run -p silt-rusqlite
 
 # Run 1M benchmark preset
 bench-1m:

@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY sdks/rust ./sdks/rust
 
 # Build static musl CLI (`silt`) + glibc cdylib SQLite extension (`libsilt.so`)
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

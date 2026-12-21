@@ -28,6 +28,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (all targets & features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Build SQLite extension cdylib
+        run: cargo build -p silt-sqlite
       - name: Tests (nextest)
         run: cargo nextest run --workspace --all-features
       - name: Supply-chain & license check (cargo-deny)

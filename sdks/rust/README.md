@@ -1,0 +1,58 @@
+# Silt Rust SDK (`silt-rusqlite` & `silt-engine`)
+
+Rust applications have two ways to embed Silt:
+
+1. **Direct pure-Rust (`silt-engine`)** — zero SQLite dependency, zero C, zero JSON overhead:
+
+```rust
+use silt_engine::{Index, Query};
+
+let index = Index::open("/data/catalog.silt")?;
+let res = index.search(&Query {
+    q: "まぐかっぷ".to_owned(),
+    facets: vec!["brand_id".to_owned()],
+    limit: 20,
+    ..Query::default()
+})?;
+```
+
+2. **SQLite hybrid live-stock `JOIN` (`silt-rusqlite`)** — loads `libsilt.so` / `libsilt.dylib` into `rusqlite::Connection` and reuses `silt-engine`'s exact `Query` and `SearchResponse` types:
+
+```rust
+use rusqlite::{Connection, params};
+use silt_engine::Query;
+use silt_rusqlite::SiltConnectionExt;
+
+let conn = Connection::open("/data/app.sqlite")?;
+let silt = conn.load_silt(None)?; // resolves SILT_LIB_PATH / /usr/local/lib/libsilt.so
+
+silt.open("catalog", "/data/catalog.silt")?;
+
+let query = Query {
+    q: "まぐかっぷ".to_owned(),
+    limit: 50,
+    ..Query::default()
+};
+let res = silt.search("catalog", &query)?;
+
+// Live-stock JOIN via silt_hits()
+let q_json = serde_json::to_string(&query)?;
+let mut stmt = silt.connection().prepare(
+    "SELECT h.rank, i.id, i.title, i.stock
+     FROM silt_hits(?1, ?2) AS h
+     JOIN items AS i ON i.id = h.doc_id
+     WHERE i.stock > 0
+     ORDER BY h.rank ASC
+     LIMIT 20",
+)?;
+let rows = stmt.query_map(params!["catalog", q_json], |r| {
+    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
+})?;
+```
+
+## Running Tests
+
+```bash
+cargo build -p silt-sqlite
+cargo nextest run -p silt-rusqlite
+```
