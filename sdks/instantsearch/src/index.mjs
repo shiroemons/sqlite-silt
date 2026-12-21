@@ -923,6 +923,10 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
   if (params.advancedSyntax === true || params.advancedSyntax === "true") {
     siltQuery.advanced_syntax = true;
   }
+  const relStrict = parseOptionalUint(params.relevancyStrictness);
+  if (relStrict !== null) {
+    siltQuery.relevancy_strictness = relStrict;
+  }
 
   // GeoSearch parameters (`aroundLatLng`, `aroundRadius`, `aroundPrecision`,
   // `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`).
@@ -1322,6 +1326,9 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
   }
   if (typeof siltResponse?.query_id === "string" && siltResponse.query_id.length > 0) {
     result.queryID = siltResponse.query_id;
+  }
+  if (typeof siltResponse?.applied_relevancy_strictness === "number") {
+    result.appliedRelevancyStrictness = siltResponse.applied_relevancy_strictness;
   }
 
   return result;

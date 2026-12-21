@@ -23,7 +23,7 @@ use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, Query, QueryType,
     RankingInfo, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchResponse,
     SortOrder, SortSpec, TermExplain, TypoToleranceMode, attach_geo_ranking_info,
-    build_ranking_info, generate_query_id,
+    build_ranking_info, generate_query_id, relevancy_score_threshold,
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
@@ -419,12 +419,19 @@ impl ReferenceEngine {
 
         let distinct_target = query.resolve_distinct(self.schema.attribute_for_distinct.as_deref());
 
-        let (active_tokens, expanded_groups, text_candidates) = self.collect_reference_candidates(
+        let (active_tokens, expanded_groups, mut text_candidates) = self
+            .collect_reference_candidates(
+                query,
+                &parsed_query,
+                options,
+                &rules,
+                combined_expr.as_ref(),
+            );
+
+        let applied_relevancy_strictness = apply_reference_relevancy_strictness(
             query,
-            &parsed_query,
-            options,
-            &rules,
-            combined_expr.as_ref(),
+            !active_tokens.is_empty(),
+            &mut text_candidates,
         );
 
         let mut facet_counts = init_facet_counts(&query.facets);
@@ -499,6 +506,7 @@ impl ReferenceEngine {
             stats_acc,
             rating_acc,
             rules,
+            applied_relevancy_strictness,
         )
     }
 
@@ -515,6 +523,7 @@ impl ReferenceEngine {
         stats_acc: BTreeMap<String, (f64, f64, f64, u64)>,
         rating_acc: BTreeMap<String, Vec<u64>>,
         rules: EvaluatedRules,
+        applied_relevancy_strictness: Option<u32>,
     ) -> Result<SearchResponse> {
         let hits: Vec<SearchHit> = combined
             .into_iter()
@@ -543,6 +552,7 @@ impl ReferenceEngine {
             user_data: rules.user_data,
             applied_rules: rules.applied_rules,
             query_id,
+            applied_relevancy_strictness,
         })
     }
 
@@ -1399,6 +1409,27 @@ impl ReferenceEngine {
         }
         (total_text, explains)
     }
+}
+
+fn apply_reference_relevancy_strictness(
+    query: &Query,
+    has_text_tokens: bool,
+    text_candidates: &mut Vec<TextCandidate>,
+) -> Option<u32> {
+    let strictness = query.relevancy_strictness?;
+    if !query.has_virtual_replica_sort() {
+        return None;
+    }
+    let applied = if has_text_tokens { strictness } else { 0 };
+    if applied > 0 && !text_candidates.is_empty() {
+        let max_score = text_candidates
+            .iter()
+            .map(|c| c.text_score)
+            .fold(0.0_f64, f64::max);
+        let threshold = relevancy_score_threshold(max_score, applied);
+        text_candidates.retain(|c| c.text_score >= threshold);
+    }
+    Some(applied)
 }
 
 fn parse_reference_query_tokens(query: &Query) -> ParsedAdvancedQuery {

@@ -1252,6 +1252,10 @@ pub struct Query {
     /// When `true`, parse Algolia `advancedSyntax` (`"exact phrase"` and `-term` exclusions).
     #[serde(default)]
     pub advanced_syntax: bool,
+    /// Optional relevance strictness threshold (`0..=100`) applied to virtual-replica sorted
+    /// queries (Algolia `relevantSort` / `relevancyStrictness` parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevancy_strictness: Option<u32>,
 }
 
 impl Default for Query {
@@ -1310,6 +1314,7 @@ impl Default for Query {
             inside_bounding_box: Vec::new(),
             inside_polygon: Vec::new(),
             advanced_syntax: false,
+            relevancy_strictness: None,
         }
     }
 }
@@ -1439,7 +1444,20 @@ impl Query {
                 "sorting by `_geo` requires `around_lat_lng`".to_owned(),
             ));
         }
+        if let Some(strictness) = self.relevancy_strictness
+            && strictness > 100
+        {
+            return Err(SiltError::InvalidQuery(format!(
+                "relevancy_strictness {strictness} must be in 0..=100"
+            )));
+        }
         Ok(())
+    }
+
+    /// Returns `true` when `query.sort` has a non-`_score` primary sort clause (virtual replica).
+    #[must_use]
+    pub fn has_virtual_replica_sort(&self) -> bool {
+        self.sort.first().is_some_and(|spec| spec.field != "_score")
     }
 
     /// Returns `true` when any geographic filter or `around_lat_lng` ranking parameter is present.
@@ -1896,6 +1914,20 @@ pub struct SearchResponse {
     /// Optional 32-character hexadecimal analytics identifier populated when `Query::click_analytics` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_id: Option<String>,
+    /// Applied relevance strictness (`0..=100`) for virtual-replica sorted queries
+    /// (`appliedRelevancyStrictness`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_relevancy_strictness: Option<u32>,
+}
+
+/// Computes the minimum BM25F text score threshold for `relevancy_strictness` (`0..=100`).
+#[must_use]
+pub(crate) fn relevancy_score_threshold(max_text_score: f64, strictness: u32) -> f64 {
+    if strictness == 0 || !max_text_score.is_finite() || max_text_score <= 0.0 {
+        return 0.0;
+    }
+    let ratio = f64::from(strictness.min(100)) / 100.0;
+    max_text_score.mul_add(ratio, -1e-9)
 }
 
 #[cfg(test)]

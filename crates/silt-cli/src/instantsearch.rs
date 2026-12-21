@@ -84,6 +84,8 @@ struct AlgoliaSearchPayload {
     applied_rules: Option<Vec<Value>>,
     #[serde(rename = "queryID", skip_serializing_if = "Option::is_none")]
     query_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied_relevancy_strictness: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -649,6 +651,31 @@ fn apply_matching_control_params(
     if let Some(advanced_syntax) = get_bool_param(params, "advancedSyntax") {
         query.advanced_syntax = advanced_syntax;
     }
+    if let Some(val) = params.get("relevancyStrictness") {
+        query.relevancy_strictness = match val {
+            Value::Null => None,
+            Value::String(s) if s.trim().is_empty() => None,
+            Value::Number(n) => {
+                let v = n
+                    .as_u64()
+                    .and_then(|u| u32::try_from(u).ok())
+                    .ok_or_else(|| {
+                        "relevancyStrictness must be an integer in 0..=100".to_owned()
+                    })?;
+                Some(v)
+            }
+            Value::String(s) => {
+                let v = s
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid relevancyStrictness `{s}` (expected 0..=100)"))?;
+                Some(v)
+            }
+            _ => {
+                return Err("relevancyStrictness must be an integer in 0..=100".to_owned());
+            }
+        };
+    }
     apply_geo_params(params, query)?;
     Ok(())
 }
@@ -1193,6 +1220,7 @@ fn format_algolia_response(
         user_data: (!resp.user_data.is_empty()).then(|| resp.user_data.clone()),
         applied_rules,
         query_id: resp.query_id.clone(),
+        applied_relevancy_strictness: resp.applied_relevancy_strictness,
     }
 }
 

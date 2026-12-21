@@ -100,6 +100,7 @@ export interface AlgoliaSearchResult {
   userData?: unknown[];
   appliedRules?: Array<{ objectID: string }>;
   queryID?: string;
+  appliedRelevancyStrictness?: number;
 }
 
 export interface AlgoliaFacetHit {

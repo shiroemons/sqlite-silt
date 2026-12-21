@@ -46,7 +46,7 @@ use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, NumericRange, Query,
     QueryType, RankingInfo, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit,
     SearchPolicy, SearchResponse, SortOrder, TypoToleranceMode, attach_geo_ranking_info,
-    build_ranking_info, generate_query_id,
+    build_ranking_info, generate_query_id, relevancy_score_threshold,
 };
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
@@ -850,6 +850,9 @@ impl Index {
             &mut stats,
         )?;
 
+        let applied_relevancy_strictness =
+            compute_applied_relevancy_strictness(query, !text_plan.active_tokens.is_empty());
+
         let needs_rerank = query_needs_rerank(query, &affinities, &rules, &resolved_sorts);
         let distinct_target = self.resolve_distinct_target(query);
 
@@ -863,6 +866,7 @@ impl Index {
                 &resolved_optional,
                 &rules,
                 &resolved_sorts,
+                applied_relevancy_strictness,
                 distinct_field,
                 distinct_max,
                 scratch,
@@ -878,6 +882,7 @@ impl Index {
                 &resolved_optional,
                 &rules,
                 &resolved_sorts,
+                applied_relevancy_strictness,
                 needs_rerank,
                 scratch,
                 &mut stats,
@@ -903,8 +908,14 @@ impl Index {
             prepared.as_ref(),
         )?;
 
-        let response =
-            self.finalize_search_response(query, combined, &text_plan, ranked_stage, rules)?;
+        let response = self.finalize_search_response(
+            query,
+            combined,
+            &text_plan,
+            ranked_stage,
+            rules,
+            applied_relevancy_strictness,
+        )?;
         Ok((response, stats))
     }
 
@@ -915,6 +926,7 @@ impl Index {
         text_plan: &ResolvedTextPlan,
         ranked_stage: RankedStageResult,
         rules: EvaluatedRules,
+        applied_relevancy_strictness: Option<u32>,
     ) -> Result<SearchResponse> {
         let mut hits: Vec<SearchHit> = combined
             .into_iter()
@@ -950,6 +962,7 @@ impl Index {
             user_data: rules.user_data,
             applied_rules: rules.applied_rules,
             query_id,
+            applied_relevancy_strictness,
         })
     }
 
@@ -967,6 +980,7 @@ impl Index {
         resolved_optional: &[ResolvedOptionalGroup<'_>],
         rules: &EvaluatedRules,
         resolved_sorts: &[ResolvedSort],
+        applied_relevancy_strictness: Option<u32>,
         needs_rerank: bool,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
@@ -987,6 +1001,7 @@ impl Index {
                     filters,
                     excluded_bm,
                     resolved_sorts,
+                    applied_relevancy_strictness,
                     needs_rerank,
                     scratch,
                     stats,
@@ -1038,6 +1053,7 @@ impl Index {
         resolved_optional: &[ResolvedOptionalGroup<'_>],
         rules: &EvaluatedRules,
         resolved_sorts: &[ResolvedSort],
+        applied_relevancy_strictness: Option<u32>,
         distinct_field: &str,
         distinct_max: usize,
         scratch: &mut SearchScratch,
@@ -1083,7 +1099,13 @@ impl Index {
             let cursors = self.build_group_cursors(&text_plan.expanded_groups, stats)?;
             let want_term_details = query.explain || query.get_ranking_info;
             let raw = score_bitmap_docs(cursors, &eligible, self, want_term_details, stats)?;
-            (eligible, raw)
+            if let Some(strictness) = applied_relevancy_strictness
+                && strictness > 0
+            {
+                filter_wand_hits_by_strictness(raw, strictness)?
+            } else {
+                (eligible, raw)
+            }
         };
 
         if raw_hits.is_empty() {
@@ -1766,7 +1788,7 @@ impl Index {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "text retrieval combines resolved text plan, prepared filters, exclusions, sort, scratch, and WAND stats"
+        reason = "text retrieval combines resolved text plan, prepared filters, exclusions, sort, strictness, scratch, and WAND stats"
     )]
     fn retrieve_text_candidates(
         &self,
@@ -1775,11 +1797,25 @@ impl Index {
         filters: &PreparedFilters,
         excluded_bm: &RoaringBitmap,
         resolved_sorts: &[ResolvedSort],
+        applied_relevancy_strictness: Option<u32>,
         needs_rerank: bool,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<RetrievalResult> {
         let expanded_groups = &text_plan.expanded_groups;
+        if let Some(strictness) = applied_relevancy_strictness
+            && strictness > 0
+        {
+            return self.retrieve_strictness_filtered_candidates(
+                query,
+                text_plan,
+                filters,
+                excluded_bm,
+                strictness,
+                scratch,
+                stats,
+            );
+        }
         let fast_field_primary_sort = !resolved_sorts.is_empty()
             && resolved_sorts
                 .first()
@@ -1866,6 +1902,50 @@ impl Index {
             facets,
             facets_stats,
             rating_facets,
+            candidates,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "relevancy strictness retrieval needs text plan, filters, exclusions, strictness, scratch, and stats"
+    )]
+    fn retrieve_strictness_filtered_candidates(
+        &self,
+        query: &Query,
+        text_plan: &ResolvedTextPlan,
+        filters: &PreparedFilters,
+        excluded_bm: &RoaringBitmap,
+        strictness: u32,
+        scratch: &mut SearchScratch,
+        stats: &mut WandStats,
+    ) -> Result<RetrievalResult> {
+        let matched = if let Some(ref pre) = text_plan.precomputed_eligible {
+            pre.clone()
+        } else {
+            let raw_matched = self.collect_matched_doc_ids(&text_plan.expanded_groups, scratch)?;
+            self.apply_filters_to_bitmap(raw_matched, filters, excluded_bm)?
+        };
+        if matched.is_empty() {
+            return Ok(RetrievalResult {
+                total_hits: 0,
+                facets: self.empty_facet_map(&query.facets),
+                facets_stats: BTreeMap::new(),
+                rating_facets: empty_rating_facet_map(&query.rating_facets),
+                candidates: Vec::new(),
+            });
+        }
+        let cursors = self.build_group_cursors(&text_plan.expanded_groups, stats)?;
+        let want_term_details = query.explain || query.get_ranking_info;
+        let scored = score_bitmap_docs(cursors, &matched, self, want_term_details, stats)?;
+        let (filtered_bm, candidates) = filter_wand_hits_by_strictness(scored, strictness)?;
+        let total_hits = filtered_bm.len();
+        let agg = self.compute_all_aggregations(&filtered_bm, query)?;
+        Ok(RetrievalResult {
+            total_hits,
+            facets: agg.facets,
+            facets_stats: agg.facets_stats,
+            rating_facets: agg.rating_facets,
             candidates,
         })
     }
@@ -4612,6 +4692,41 @@ fn i64_to_f64(value: i64) -> f64 {
         },
         f64::from,
     )
+}
+
+fn compute_applied_relevancy_strictness(query: &Query, has_text_tokens: bool) -> Option<u32> {
+    let strictness = query.relevancy_strictness?;
+    if !query.has_virtual_replica_sort() {
+        return None;
+    }
+    if has_text_tokens {
+        Some(strictness)
+    } else {
+        Some(0)
+    }
+}
+
+fn filter_wand_hits_by_strictness(
+    scored: Vec<WandHit>,
+    strictness: u32,
+) -> Result<(RoaringBitmap, Vec<WandHit>)> {
+    if scored.is_empty() {
+        return Ok((RoaringBitmap::new(), Vec::new()));
+    }
+    let max_score = scored.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+    let threshold = relevancy_score_threshold(max_score, strictness);
+    let mut kept_hits = Vec::with_capacity(scored.len());
+    let mut kept_ids = Vec::with_capacity(scored.len());
+    for hit in scored {
+        if hit.score >= threshold {
+            kept_ids.push(hit.doc_id.as_u32());
+            kept_hits.push(hit);
+        }
+    }
+    kept_ids.sort_unstable();
+    let bm = RoaringBitmap::from_sorted_iter(kept_ids)
+        .map_err(|_| SiltError::InvalidFormat("failed to build strictness bitmap".to_owned()))?;
+    Ok((bm, kept_hits))
 }
 
 fn query_needs_rerank(
