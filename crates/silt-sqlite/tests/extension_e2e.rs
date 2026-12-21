@@ -65,6 +65,7 @@ fn write_minimal_silt(path: &Path, docs: &[(i64, &str)]) -> silt_engine::Result<
         }],
         facet_fields: Vec::new(),
         facet_dictionaries: BTreeMap::new(),
+        hierarchical_facets: Vec::new(),
         fast_fields: vec![
             FastFieldMeta {
                 name: EXTERNAL_ID_COLUMN.to_owned(),

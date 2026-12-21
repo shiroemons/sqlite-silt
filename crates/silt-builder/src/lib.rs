@@ -9,7 +9,8 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use silt_engine::{
-    BoostNorm, CatalogPreset, FastFieldKind, MerchandisingRule, SyntheticCatalogIter,
+    BoostNorm, CatalogPreset, DEFAULT_HIERARCHICAL_SEPARATOR, FastFieldKind, MerchandisingRule,
+    SyntheticCatalogIter,
 };
 use thiserror::Error;
 
@@ -25,10 +26,11 @@ pub use tabular::{
     infer_schema_from_xlsx, parse_delimiter_str,
 };
 pub use writer::{
-    BuildDocument, BuildFacetField, BuildFastField, BuildSchema, BuildStats, BuildTextField,
-    FacetFieldKind, FacetInput, FastFieldValue, build_iter_to_bytes, build_iter_to_bytes_encrypted,
-    build_iter_to_file, build_iter_to_file_encrypted, build_to_bytes, build_to_bytes_encrypted,
-    build_to_file, build_to_file_encrypted, default_key_path_for, encrypt_silt_file_atomically,
+    BuildDocument, BuildFacetField, BuildFastField, BuildHierarchicalField, BuildSchema,
+    BuildStats, BuildTextField, FacetFieldKind, FacetInput, FastFieldValue, HierarchicalSource,
+    build_iter_to_bytes, build_iter_to_bytes_encrypted, build_iter_to_file,
+    build_iter_to_file_encrypted, build_to_bytes, build_to_bytes_encrypted, build_to_file,
+    build_to_file_encrypted, default_key_path_for, encrypt_silt_file_atomically,
     write_key_file_restricted,
 };
 
@@ -124,12 +126,48 @@ pub struct FieldsConfig {
     /// Categorical fields backed by Roaring Bitmaps.
     #[serde(default)]
     pub facet: Vec<TypedFieldConfig>,
+    /// Hierarchical facet trees compiled into `<name>.lvl0`, `<name>.lvl1`, ... Roaring string facets.
+    #[serde(default)]
+    pub hierarchical: Vec<HierarchicalFieldConfig>,
     /// Columnar fast fields for range filters and business boosts.
     #[serde(default)]
     pub fast: Vec<TypedFieldConfig>,
     /// Additional non-text columns to store for retrieval (`attributes_to_retrieve`).
     #[serde(default)]
     pub stored: Vec<String>,
+}
+
+fn default_hierarchical_separator() -> String {
+    DEFAULT_HIERARCHICAL_SEPARATOR.to_owned()
+}
+
+/// Configuration for a hierarchical facet tree (`[[fields.hierarchical]]`).
+///
+/// Supports two source forms (mutually exclusive):
+/// - `columns = ["region", "prefecture", "category"]`: composes cumulative paths from ordered columns.
+/// - `source = "category_path"`: splits a single delimited path column (or JSON array of paths) into levels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HierarchicalFieldConfig {
+    /// Logical hierarchy name (generates `<name>.lvl0`, `<name>.lvl1`, ... facet fields).
+    pub name: String,
+    /// Ordered source columns forming each hierarchy level (mutually exclusive with `source`).
+    #[serde(default)]
+    pub columns: Vec<String>,
+    /// Single source column containing a delimited path or array of paths (mutually exclusive with `columns`).
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Input delimiter used to split `source` paths (defaults to `separator`).
+    #[serde(default)]
+    pub source_separator: Option<String>,
+    /// Output hierarchy delimiter stored in facet values (defaults to `" > "`, matching Algolia `InstantSearch`).
+    #[serde(default = "default_hierarchical_separator")]
+    pub separator: String,
+    /// Optional maximum hierarchy depth (`1..=16`; defaults to `columns.len()` or `4` for `source` mode).
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    /// When `true`, also store the synthesized `{ "lvl0": ..., "lvl1": ... }` object in `StoredDocs`.
+    #[serde(default)]
+    pub store: bool,
 }
 
 /// Configuration for a searchable text field.
@@ -191,6 +229,197 @@ impl SchemaConfig {
     }
 }
 
+enum SqliteHierSource {
+    Columns(Vec<usize>),
+    Path {
+        col_idx: usize,
+        source_separator: String,
+    },
+}
+
+struct SqliteColumnPlan {
+    id_col_idx: usize,
+    text_col_indices: Vec<usize>,
+    facet_col_indices: Vec<(usize, FacetFieldKind)>,
+    hier_col_plans: Vec<(BuildHierarchicalField, SqliteHierSource)>,
+    fast_col_indices: Vec<(usize, FastFieldKind)>,
+    stored_col_indices: Vec<(usize, String)>,
+}
+
+impl SqliteColumnPlan {
+    fn resolve(
+        stmt: &rusqlite::Statement<'_>,
+        config: &SchemaConfig,
+        schema: &BuildSchema,
+    ) -> Result<Self> {
+        let id_col_idx = stmt.column_index(&config.source.id_column).map_err(|_| {
+            BuildError::InvalidSchema(format!(
+                "id_column `{}` not found in source.query result",
+                config.source.id_column
+            ))
+        })?;
+
+        let mut text_col_indices = Vec::with_capacity(schema.text_fields.len());
+        for tf in &schema.text_fields {
+            let idx = stmt.column_index(&tf.name).map_err(|_| {
+                BuildError::InvalidSchema(format!(
+                    "text field column `{}` not found in source.query result",
+                    tf.name
+                ))
+            })?;
+            text_col_indices.push(idx);
+        }
+
+        let explicit_facets = schema.explicit_facet_fields();
+        let mut facet_col_indices = Vec::with_capacity(explicit_facets.len());
+        for ff in explicit_facets {
+            let idx = stmt.column_index(&ff.name).map_err(|_| {
+                BuildError::InvalidSchema(format!(
+                    "facet field column `{}` not found in source.query result",
+                    ff.name
+                ))
+            })?;
+            facet_col_indices.push((idx, ff.kind));
+        }
+
+        let mut hier_col_plans = Vec::with_capacity(schema.hierarchical_fields.len());
+        for hf in &schema.hierarchical_fields {
+            let resolved = match &hf.source {
+                HierarchicalSource::Columns(cols) => {
+                    let mut indices = Vec::with_capacity(cols.len());
+                    for col in cols {
+                        let idx = stmt.column_index(col).map_err(|_| {
+                            BuildError::InvalidSchema(format!(
+                                "hierarchical `{}` column `{col}` not found in source.query result",
+                                hf.name
+                            ))
+                        })?;
+                        indices.push(idx);
+                    }
+                    SqliteHierSource::Columns(indices)
+                }
+                HierarchicalSource::Path {
+                    column,
+                    source_separator,
+                } => {
+                    let idx = stmt.column_index(column).map_err(|_| {
+                        BuildError::InvalidSchema(format!(
+                            "hierarchical `{}` source column `{column}` not found in source.query result",
+                            hf.name
+                        ))
+                    })?;
+                    SqliteHierSource::Path {
+                        col_idx: idx,
+                        source_separator: source_separator.clone(),
+                    }
+                }
+            };
+            hier_col_plans.push((hf.clone(), resolved));
+        }
+
+        let mut fast_col_indices = Vec::with_capacity(schema.fast_fields.len());
+        for col in &schema.fast_fields {
+            let idx = stmt.column_index(&col.name).map_err(|_| {
+                BuildError::InvalidSchema(format!(
+                    "fast field column `{}` not found in source.query result",
+                    col.name
+                ))
+            })?;
+            fast_col_indices.push((idx, col.kind));
+        }
+
+        let mut stored_col_indices = Vec::with_capacity(schema.stored_fields.len());
+        for name in &schema.stored_fields {
+            if schema.is_synthesized_stored_field(name) {
+                continue;
+            }
+            let idx = stmt.column_index(name).map_err(|_| {
+                BuildError::InvalidSchema(format!(
+                    "stored field column `{name}` not found in source.query result"
+                ))
+            })?;
+            stored_col_indices.push((idx, name.clone()));
+        }
+
+        Ok(Self {
+            id_col_idx,
+            text_col_indices,
+            facet_col_indices,
+            hier_col_plans,
+            fast_col_indices,
+            stored_col_indices,
+        })
+    }
+
+    fn extract_row(&self, row: &rusqlite::Row<'_>, total_facets: usize) -> Result<BuildDocument> {
+        let external_id: i64 = row.get(self.id_col_idx)?;
+        let mut text_fields = Vec::with_capacity(self.text_col_indices.len());
+        for &col_idx in &self.text_col_indices {
+            let val: Option<String> = row.get(col_idx)?;
+            text_fields.push(val.unwrap_or_default());
+        }
+        let mut facet_values = Vec::with_capacity(total_facets);
+        for &(col_idx, kind) in &self.facet_col_indices {
+            facet_values.push(read_sqlite_facet_input(row, col_idx, kind)?);
+        }
+        let mut stored_fields = BTreeMap::new();
+        for (col_idx, name) in &self.stored_col_indices {
+            if let Some(val) = read_sqlite_json_value(row, *col_idx)? {
+                stored_fields.insert(name.clone(), val);
+            }
+        }
+        for (hf, plan) in &self.hier_col_plans {
+            let levels = match plan {
+                SqliteHierSource::Columns(indices) => {
+                    let mut owned = Vec::with_capacity(indices.len());
+                    for &col_idx in indices {
+                        owned.push(read_sqlite_optional_string(row, col_idx)?);
+                    }
+                    let refs: Vec<Option<&str>> = owned.iter().map(Option::as_deref).collect();
+                    hf.expand_column_values(&refs)
+                }
+                SqliteHierSource::Path {
+                    col_idx,
+                    source_separator,
+                } => {
+                    let paths = read_sqlite_optional_string(row, *col_idx)?
+                        .map_or_default(|raw| parse_hierarchical_path_list(&raw));
+                    hf.expand_path_strings(&paths, source_separator)
+                }
+            };
+            if hf.store
+                && let Some(obj) = hf.build_stored_object(&levels)
+            {
+                stored_fields.insert(hf.name.clone(), obj);
+            }
+            facet_values.extend(levels);
+        }
+        let mut fast_values = Vec::with_capacity(self.fast_col_indices.len());
+        for &(col_idx, kind) in &self.fast_col_indices {
+            let val = match kind {
+                FastFieldKind::I64 => {
+                    FastFieldValue::I64(row.get::<_, Option<i64>>(col_idx)?.unwrap_or(0))
+                }
+                FastFieldKind::U32 => {
+                    let raw = row.get::<_, Option<i64>>(col_idx)?.unwrap_or(0);
+                    FastFieldValue::U32(u32::try_from(raw).unwrap_or(0))
+                }
+                FastFieldKind::F32 | FastFieldKind::F64 => {
+                    FastFieldValue::F64(row.get::<_, Option<f64>>(col_idx)?.unwrap_or(0.0))
+                }
+            };
+            fast_values.push(val);
+        }
+        Ok(BuildDocument {
+            external_id,
+            text_fields,
+            facet_values,
+            fast_values,
+            stored_fields,
+        })
+    }
+}
+
 /// Extracts rows from a SQLite database using `config.source.query` and writes a `.silt` file atomically.
 ///
 /// # Errors
@@ -210,100 +439,12 @@ pub fn build_from_sqlite(
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(sqlite_path, flags)?;
     let mut stmt = conn.prepare(&config.source.query)?;
-
-    let id_col_idx = stmt.column_index(&config.source.id_column).map_err(|_| {
-        BuildError::InvalidSchema(format!(
-            "id_column `{}` not found in source.query result",
-            config.source.id_column
-        ))
-    })?;
-
-    let mut text_col_indices = Vec::with_capacity(schema.text_fields.len());
-    for tf in &schema.text_fields {
-        let idx = stmt.column_index(&tf.name).map_err(|_| {
-            BuildError::InvalidSchema(format!(
-                "text field column `{}` not found in source.query result",
-                tf.name
-            ))
-        })?;
-        text_col_indices.push(idx);
-    }
-
-    let mut facet_col_indices = Vec::with_capacity(schema.facet_fields.len());
-    for ff in &schema.facet_fields {
-        let idx = stmt.column_index(&ff.name).map_err(|_| {
-            BuildError::InvalidSchema(format!(
-                "facet field column `{}` not found in source.query result",
-                ff.name
-            ))
-        })?;
-        facet_col_indices.push((idx, ff.kind));
-    }
-
-    let mut fast_col_indices = Vec::with_capacity(schema.fast_fields.len());
-    for col in &schema.fast_fields {
-        let idx = stmt.column_index(&col.name).map_err(|_| {
-            BuildError::InvalidSchema(format!(
-                "fast field column `{}` not found in source.query result",
-                col.name
-            ))
-        })?;
-        fast_col_indices.push((idx, col.kind));
-    }
-
-    let mut stored_col_indices = Vec::with_capacity(schema.stored_fields.len());
-    for name in &schema.stored_fields {
-        let idx = stmt.column_index(name).map_err(|_| {
-            BuildError::InvalidSchema(format!(
-                "stored field column `{name}` not found in source.query result"
-            ))
-        })?;
-        stored_col_indices.push((idx, name.clone()));
-    }
+    let plan = SqliteColumnPlan::resolve(&stmt, config, &schema)?;
 
     let mut rows = stmt.query([])?;
     let mut docs = Vec::new();
-
     while let Some(row) = rows.next()? {
-        let external_id: i64 = row.get(id_col_idx)?;
-        let mut text_fields = Vec::with_capacity(text_col_indices.len());
-        for &col_idx in &text_col_indices {
-            let val: Option<String> = row.get(col_idx)?;
-            text_fields.push(val.unwrap_or_default());
-        }
-        let mut facet_values = Vec::with_capacity(facet_col_indices.len());
-        for &(col_idx, kind) in &facet_col_indices {
-            facet_values.push(read_sqlite_facet_input(row, col_idx, kind)?);
-        }
-        let mut fast_values = Vec::with_capacity(fast_col_indices.len());
-        for &(col_idx, kind) in &fast_col_indices {
-            let val = match kind {
-                FastFieldKind::I64 => {
-                    FastFieldValue::I64(row.get::<_, Option<i64>>(col_idx)?.unwrap_or(0))
-                }
-                FastFieldKind::U32 => {
-                    let raw = row.get::<_, Option<i64>>(col_idx)?.unwrap_or(0);
-                    FastFieldValue::U32(u32::try_from(raw).unwrap_or(0))
-                }
-                FastFieldKind::F32 | FastFieldKind::F64 => {
-                    FastFieldValue::F64(row.get::<_, Option<f64>>(col_idx)?.unwrap_or(0.0))
-                }
-            };
-            fast_values.push(val);
-        }
-        let mut stored_fields = BTreeMap::new();
-        for (col_idx, name) in &stored_col_indices {
-            if let Some(val) = read_sqlite_json_value(row, *col_idx)? {
-                stored_fields.insert(name.clone(), val);
-            }
-        }
-        docs.push(BuildDocument {
-            external_id,
-            text_fields,
-            facet_values,
-            fast_values,
-            stored_fields,
-        });
+        docs.push(plan.extract_row(row, schema.facet_fields.len())?);
     }
 
     build_to_file(&schema, &docs, out_path)
@@ -338,74 +479,201 @@ pub fn build_from_jsonl(
             ))
         })?;
 
-        let external_id = if config.source.id_column == AUTO_ROW_ID_COLUMN {
-            i64::try_from(row_num).map_err(|_| {
-                BuildError::InvalidSchema("JSONL row count exceeds i64::MAX".to_owned())
-            })?
-        } else {
-            obj.get(&config.source.id_column)
-                .and_then(serde_json::Value::as_i64)
-                .ok_or_else(|| {
-                    BuildError::InvalidSchema(format!(
-                        "JSONL line {} missing integer id_column `{}`",
-                        line_idx.saturating_add(1),
-                        config.source.id_column
-                    ))
-                })?
-        };
-
-        let mut text_fields = Vec::with_capacity(schema.text_fields.len());
-        for tf in &schema.text_fields {
-            let text = obj
-                .get(&tf.name)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            text_fields.push(text);
-        }
-
-        let mut facet_values = Vec::with_capacity(schema.facet_fields.len());
-        for ff in &schema.facet_fields {
-            facet_values.push(extract_json_facet_input(obj.get(&ff.name), ff.kind));
-        }
-
-        let mut fast_values = Vec::with_capacity(schema.fast_fields.len());
-        for col in &schema.fast_fields {
-            let raw = obj.get(&col.name);
-            let val = match col.kind {
-                FastFieldKind::I64 => {
-                    FastFieldValue::I64(raw.and_then(serde_json::Value::as_i64).unwrap_or(0))
-                }
-                FastFieldKind::U32 => {
-                    let n = raw.and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    FastFieldValue::U32(u32::try_from(n).unwrap_or(u32::MAX))
-                }
-                FastFieldKind::F32 | FastFieldKind::F64 => {
-                    FastFieldValue::F64(raw.and_then(serde_json::Value::as_f64).unwrap_or(0.0))
-                }
-            };
-            fast_values.push(val);
-        }
-
-        let mut stored_fields = BTreeMap::new();
-        for name in &schema.stored_fields {
-            if let Some(val) = obj.get(name)
-                && !val.is_null()
-            {
-                stored_fields.insert(name.clone(), val.clone());
-            }
-        }
-
-        docs.push(BuildDocument {
-            external_id,
-            text_fields,
-            facet_values,
-            fast_values,
-            stored_fields,
-        });
+        docs.push(extract_jsonl_document(
+            obj,
+            &schema,
+            &config.source.id_column,
+            line_idx,
+            row_num,
+        )?);
     }
 
     build_to_file(&schema, &docs, out_path)
+}
+
+fn extract_jsonl_document(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    schema: &BuildSchema,
+    id_column: &str,
+    line_idx: usize,
+    row_num: usize,
+) -> Result<BuildDocument> {
+    let external_id = if id_column == AUTO_ROW_ID_COLUMN {
+        i64::try_from(row_num)
+            .map_err(|_| BuildError::InvalidSchema("JSONL row count exceeds i64::MAX".to_owned()))?
+    } else {
+        obj.get(id_column)
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| {
+                BuildError::InvalidSchema(format!(
+                    "JSONL line {} missing integer id_column `{id_column}`",
+                    line_idx.saturating_add(1),
+                ))
+            })?
+    };
+
+    let mut text_fields = Vec::with_capacity(schema.text_fields.len());
+    for tf in &schema.text_fields {
+        let text = lookup_json_path(obj, &tf.name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        text_fields.push(text);
+    }
+
+    let mut facet_values = Vec::with_capacity(schema.facet_fields.len());
+    for ff in schema.explicit_facet_fields() {
+        facet_values.push(extract_json_facet_input(
+            lookup_json_path(obj, &ff.name),
+            ff.kind,
+        ));
+    }
+
+    let mut fast_values = Vec::with_capacity(schema.fast_fields.len());
+    for col in &schema.fast_fields {
+        let raw = lookup_json_path(obj, &col.name);
+        let val = match col.kind {
+            FastFieldKind::I64 => {
+                FastFieldValue::I64(raw.and_then(serde_json::Value::as_i64).unwrap_or(0))
+            }
+            FastFieldKind::U32 => {
+                let n = raw.and_then(serde_json::Value::as_u64).unwrap_or(0);
+                FastFieldValue::U32(u32::try_from(n).unwrap_or(u32::MAX))
+            }
+            FastFieldKind::F32 | FastFieldKind::F64 => {
+                FastFieldValue::F64(raw.and_then(serde_json::Value::as_f64).unwrap_or(0.0))
+            }
+        };
+        fast_values.push(val);
+    }
+
+    let mut stored_fields = BTreeMap::new();
+    for name in &schema.stored_fields {
+        if schema.is_synthesized_stored_field(name) {
+            continue;
+        }
+        if let Some(val) = lookup_json_path(obj, name)
+            && !val.is_null()
+        {
+            stored_fields.insert(name.clone(), val.clone());
+        }
+    }
+
+    for hf in &schema.hierarchical_fields {
+        let levels = match &hf.source {
+            HierarchicalSource::Columns(cols) => {
+                let owned: Vec<Option<String>> = cols
+                    .iter()
+                    .map(|c| {
+                        lookup_json_path(obj, c)
+                            .and_then(json_value_as_string)
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .collect();
+                let refs: Vec<Option<&str>> = owned.iter().map(Option::as_deref).collect();
+                hf.expand_column_values(&refs)
+            }
+            HierarchicalSource::Path {
+                column,
+                source_separator,
+            } => {
+                let paths = extract_json_path_list(lookup_json_path(obj, column));
+                hf.expand_path_strings(&paths, source_separator)
+            }
+        };
+        if hf.store
+            && let Some(nested) = hf.build_stored_object(&levels)
+        {
+            stored_fields.insert(hf.name.clone(), nested);
+        }
+        facet_values.extend(levels);
+    }
+
+    Ok(BuildDocument {
+        external_id,
+        text_fields,
+        facet_values,
+        fast_values,
+        stored_fields,
+    })
+}
+
+fn lookup_json_path<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    if let Some(direct) = obj.get(key) {
+        return Some(direct);
+    }
+    if !key.contains('.') {
+        return None;
+    }
+    let mut parts = key.split('.');
+    let first = parts.next()?;
+    let mut current = obj.get(first)?;
+    for seg in parts {
+        current = current.as_object()?.get(seg)?;
+    }
+    Some(current)
+}
+
+fn json_value_as_string(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_json_path_list(val: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(v) = val else {
+        return Vec::new();
+    };
+    match v {
+        serde_json::Value::String(s) => parse_hierarchical_path_list(s),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn parse_hierarchical_path_list(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        return parsed
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    vec![trimmed.to_owned()]
+}
+
+fn read_sqlite_optional_string(row: &rusqlite::Row<'_>, col_idx: usize) -> Result<Option<String>> {
+    match row.get_ref(col_idx)? {
+        rusqlite::types::ValueRef::Null | rusqlite::types::ValueRef::Blob(_) => Ok(None),
+        rusqlite::types::ValueRef::Integer(v) => Ok(Some(v.to_string())),
+        rusqlite::types::ValueRef::Real(v) => Ok(Some(v.to_string())),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).unwrap_or("").trim();
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s.to_owned()))
+            }
+        }
+    }
 }
 
 fn read_sqlite_json_value(

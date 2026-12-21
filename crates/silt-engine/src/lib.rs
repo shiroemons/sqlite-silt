@@ -28,8 +28,9 @@ pub use crypto::{
 };
 pub use error::{Result, SiltError};
 pub use format::{
-    FacetFieldMeta, FastFieldKind, FastFieldMeta, FileFooter, FileHeader, IndexMetadata,
-    SectionKind, TermTableEntry, TextFieldMeta, TocEntry,
+    DEFAULT_HIERARCHICAL_SEPARATOR, FacetFieldMeta, FastFieldKind, FastFieldMeta, FileFooter,
+    FileHeader, HierarchicalFacetMeta, IndexMetadata, SectionKind, TermTableEntry, TextFieldMeta,
+    TocEntry,
 };
 pub use highlight::{DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, highlight_text};
 pub use index::{Index, IndexInfo, SearchScratch};

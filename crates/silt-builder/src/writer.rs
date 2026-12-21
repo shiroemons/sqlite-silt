@@ -2,7 +2,7 @@
 //! Offline `.silt` v1 binary compiler with chunked parallel tokenization, portable Roaring
 //! Bitmap facets, columnar Fast Fields, and atomic file writes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use silt_engine::crypto::{SiltKey, encrypt_silt_bytes};
 use silt_engine::facets::encode_facet_store;
 use silt_engine::format::{
-    EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FastFieldMeta, FileFooter, FileHeader,
-    IndexMetadata, SectionKind, TermTableEntry, TextFieldMeta, TocEntry, align_up_8,
-    compute_schema_hash, crc32c, field_length_column_name, quantize_max_score_q16,
+    DEFAULT_HIERARCHICAL_SEPARATOR, EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind,
+    FastFieldMeta, FileFooter, FileHeader, HierarchicalFacetMeta, IndexMetadata, SectionKind,
+    TermTableEntry, TextFieldMeta, TocEntry, align_up_8, compute_schema_hash, crc32c,
+    field_length_column_name, quantize_max_score_q16,
 };
 use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
 use silt_engine::postings::{PostingInput, encode_posting_list};
@@ -172,6 +173,140 @@ impl FastFieldValue {
     }
 }
 
+/// Source extraction strategy for a compiled [`BuildHierarchicalField`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HierarchicalSource {
+    /// Ordered source columns forming each hierarchy level (e.g., `["region", "prefecture", "category"]`).
+    Columns(Vec<String>),
+    /// Single source column containing a delimited path string (or array of path strings).
+    Path {
+        /// Source column name.
+        column: String,
+        /// Input delimiter used to split each path string into level segments.
+        source_separator: String,
+    },
+}
+
+/// Compiled hierarchical facet definition attached to [`BuildSchema`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildHierarchicalField {
+    /// Logical hierarchy name (e.g., `"categories"`, `"area"`).
+    pub name: String,
+    /// Source extraction strategy (`columns` or delimited `source` path).
+    pub source: HierarchicalSource,
+    /// Output hierarchy delimiter stored in facet values (default `" > "`).
+    pub separator: String,
+    /// Number of generated level facets (`<name>.lvl0` .. `<name>.lvl{depth - 1}`).
+    pub depth: usize,
+    /// Starting index inside [`BuildSchema::facet_fields`] for `<name>.lvl0`.
+    pub facet_start_idx: usize,
+    /// When `true`, also store `{ "lvl0": ..., "lvl1": ... }` under `<name>` in `StoredDocs`.
+    pub store: bool,
+}
+
+impl BuildHierarchicalField {
+    /// Expands ordered per-level column strings (e.g. `["関東", "東京都", "駅"]`) into
+    /// cumulative Algolia-compatible [`FacetInput`] values for `lvl0..lvl{depth-1}`.
+    ///
+    /// Stops at the first missing or empty level so child levels never exist without a parent.
+    #[must_use]
+    pub fn expand_column_values(&self, level_values: &[Option<&str>]) -> Vec<FacetInput> {
+        let mut out = vec![FacetInput::None; self.depth];
+        let mut cumulative = String::new();
+        for lvl in 0..self.depth {
+            let raw = level_values
+                .get(lvl)
+                .and_then(|opt| *opt)
+                .map_or("", str::trim);
+            if raw.is_empty() {
+                break;
+            }
+            if lvl > 0 {
+                cumulative.push_str(&self.separator);
+            }
+            cumulative.push_str(raw);
+            if let Some(slot) = out.get_mut(lvl) {
+                *slot = FacetInput::Str(cumulative.clone());
+            }
+        }
+        out
+    }
+
+    /// Expands one or more delimited path strings (e.g. `"Electronics / Phones / Smartphones"`)
+    /// into cumulative [`FacetInput`] values across `lvl0..lvl{depth-1}`, deduplicated per level.
+    #[must_use]
+    pub fn expand_path_strings(&self, raw_paths: &[String], source_sep: &str) -> Vec<FacetInput> {
+        let mut per_level: Vec<Vec<String>> = vec![Vec::new(); self.depth];
+        let mut per_level_seen: Vec<BTreeSet<String>> = vec![BTreeSet::new(); self.depth];
+
+        for raw in raw_paths {
+            let mut cumulative = String::new();
+            let mut lvl = 0_usize;
+            for seg in raw.split(source_sep) {
+                let trimmed = seg.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if lvl >= self.depth {
+                    break;
+                }
+                if lvl > 0 {
+                    cumulative.push_str(&self.separator);
+                }
+                cumulative.push_str(trimmed);
+                if let (Some(seen), Some(list)) =
+                    (per_level_seen.get_mut(lvl), per_level.get_mut(lvl))
+                    && seen.insert(cumulative.clone())
+                {
+                    list.push(cumulative.clone());
+                }
+                lvl = lvl.saturating_add(1);
+            }
+        }
+
+        per_level
+            .into_iter()
+            .map(|mut list| match list.len() {
+                0 => FacetInput::None,
+                1 => list.pop().map_or(FacetInput::None, FacetInput::Str),
+                _ => FacetInput::Strs(list),
+            })
+            .collect()
+    }
+
+    /// Builds an Algolia-style nested JSON object (`{ "lvl0": ..., "lvl1": ... }`) from expanded
+    /// level inputs when [`Self::store`] is `true`. Returns `None` if all levels are empty.
+    #[must_use]
+    pub fn build_stored_object(&self, level_inputs: &[FacetInput]) -> Option<serde_json::Value> {
+        let mut obj = serde_json::Map::new();
+        for (lvl, input) in level_inputs.iter().enumerate().take(self.depth) {
+            let key = format!("lvl{lvl}");
+            match input {
+                FacetInput::Str(s) => {
+                    obj.insert(key, serde_json::Value::String(s.clone()));
+                }
+                FacetInput::Strs(list) if !list.is_empty() => {
+                    obj.insert(
+                        key,
+                        serde_json::Value::Array(
+                            list.iter()
+                                .cloned()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if obj.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(obj))
+        }
+    }
+}
+
 /// Validated build-time schema for compiling `.silt` v1 snapshots.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildSchema {
@@ -183,8 +318,15 @@ pub struct BuildSchema {
     pub bm25_b: f64,
     /// Ordered text fields (`FieldId(0)..FieldId(n)`).
     pub text_fields: Vec<BuildTextField>,
-    /// Ordered categorical facet fields backed by Roaring Bitmaps.
+    /// Ordered categorical facet fields backed by Roaring Bitmaps (explicit facets followed by
+    /// generated hierarchical level facets `<name>.lvl0`, `<name>.lvl1`, ...).
     pub facet_fields: Vec<BuildFacetField>,
+    /// Number of leading entries in [`Self::facet_fields`] declared explicitly in `[[fields.facet]]`.
+    pub explicit_facet_count: usize,
+    /// Compiled `[[fields.hierarchical]]` definitions that populate generated level facets.
+    pub hierarchical_fields: Vec<BuildHierarchicalField>,
+    /// Hierarchical facet metadata persisted into `.silt` [`IndexMetadata::hierarchical_facets`].
+    pub hierarchical_facets: Vec<HierarchicalFacetMeta>,
     /// Ordered numeric Fast Fields stored as dense columns.
     pub fast_fields: Vec<BuildFastField>,
     /// Boost normalization mode per Fast Field (defaults to [`BoostNorm::Log1p`]).
@@ -198,6 +340,24 @@ pub struct BuildSchema {
 }
 
 impl BuildSchema {
+    /// Returns the slice of explicitly declared `[[fields.facet]]` entries (excluding derived
+    /// hierarchical level facets).
+    #[must_use]
+    pub fn explicit_facet_fields(&self) -> &[BuildFacetField] {
+        self.facet_fields
+            .get(..self.explicit_facet_count)
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` when `name` is a synthesized stored object produced by a
+    /// `[[fields.hierarchical]]` entry with `store = true`.
+    #[must_use]
+    pub fn is_synthesized_stored_field(&self, name: &str) -> bool {
+        self.hierarchical_fields
+            .iter()
+            .any(|hf| hf.store && hf.name == name)
+    }
+
     /// Converts a parsed [`SchemaConfig`] into a validated [`BuildSchema`].
     ///
     /// # Errors
@@ -239,15 +399,15 @@ impl BuildSchema {
         }
 
         let mut facet_fields = Vec::with_capacity(config.fields.facet.len());
-        let mut seen_facets = HashSet::with_capacity(config.fields.facet.len());
-        for (idx, ff) in config.fields.facet.iter().enumerate() {
-            if !seen_facets.insert(ff.name.as_str()) {
+        let mut seen_facets: HashSet<String> = HashSet::with_capacity(config.fields.facet.len());
+        for ff in &config.fields.facet {
+            if !seen_facets.insert(ff.name.clone()) {
                 return Err(BuildError::InvalidSchema(format!(
                     "duplicate facet field `{}`",
                     ff.name
                 )));
             }
-            let id_u16 = u16::try_from(idx).map_err(|_| {
+            let id_u16 = u16::try_from(facet_fields.len()).map_err(|_| {
                 BuildError::InvalidSchema("facet field index exceeds u16".to_owned())
             })?;
             let kind = parse_facet_field_kind(&ff.kind, &ff.name)?;
@@ -257,6 +417,14 @@ impl BuildSchema {
                 kind,
             });
         }
+        let explicit_facet_count = facet_fields.len();
+
+        let (hierarchical_fields, hierarchical_facets) = compile_hierarchical_fields(
+            &config.fields.hierarchical,
+            explicit_facet_count,
+            &mut facet_fields,
+            &mut seen_facets,
+        )?;
 
         let mut fast_fields = Vec::with_capacity(config.fields.fast.len());
         let mut fast_field_norms = BTreeMap::new();
@@ -278,12 +446,7 @@ impl BuildSchema {
             });
         }
 
-        let mut synonyms = BTreeMap::new();
-        for (term, list) in &config.synonyms {
-            let norm_key = normalize_text(term);
-            let norm_vals: Vec<String> = list.iter().map(|s| normalize_text(s)).collect();
-            synonyms.insert(norm_key, norm_vals);
-        }
+        let synonyms = normalize_synonym_map(&config.synonyms);
 
         for rule in &config.rules {
             rule.validate()?;
@@ -297,6 +460,9 @@ impl BuildSchema {
             bm25_b: DEFAULT_BM25_B,
             text_fields,
             facet_fields,
+            explicit_facet_count,
+            hierarchical_fields,
+            hierarchical_facets,
             fast_fields,
             fast_field_norms,
             synonyms,
@@ -362,6 +528,9 @@ impl BuildSchema {
                     kind: FacetFieldKind::Integer,
                 },
             ],
+            explicit_facet_count: 4,
+            hierarchical_fields: Vec::new(),
+            hierarchical_facets: Vec::new(),
             fast_fields: vec![
                 BuildFastField {
                     name: "price_yen".to_owned(),
@@ -726,17 +895,7 @@ pub fn build_iter_to_bytes(
     }
 
     let doc_count = acc.doc_count;
-    let doc_count_f64 = f64::from(doc_count).max(1.0);
-    let mut text_field_metas = Vec::with_capacity(schema.text_fields.len());
-    for (idx, tf) in schema.text_fields.iter().enumerate() {
-        let total = acc.field_len_totals.get(idx).copied().unwrap_or(0);
-        text_field_metas.push(TextFieldMeta {
-            id: tf.id,
-            name: tf.name.clone(),
-            weight: tf.weight,
-            avg_length: u64_to_f64(total) / doc_count_f64,
-        });
-    }
+    let text_field_metas = build_text_field_metas(schema, &acc.field_len_totals, doc_count);
 
     let facet_field_metas: Vec<FacetFieldMeta> = schema
         .facet_fields
@@ -782,6 +941,7 @@ pub fn build_iter_to_bytes(
         text_fields: text_field_metas,
         facet_fields: facet_field_metas,
         facet_dictionaries,
+        hierarchical_facets: schema.hierarchical_facets.clone(),
         fast_fields: fast_field_metas,
         external_ids_sorted,
         fast_field_norms: schema.fast_field_norms.clone(),
@@ -947,6 +1107,170 @@ pub fn write_key_file_restricted(path: impl AsRef<Path>, key: &SiltKey) -> Resul
     Ok(())
 }
 
+fn build_text_field_metas(
+    schema: &BuildSchema,
+    field_len_totals: &[u64],
+    doc_count: u32,
+) -> Vec<TextFieldMeta> {
+    let doc_count_f64 = f64::from(doc_count).max(1.0);
+    schema
+        .text_fields
+        .iter()
+        .enumerate()
+        .map(|(idx, tf)| {
+            let total = field_len_totals.get(idx).copied().unwrap_or(0);
+            TextFieldMeta {
+                id: tf.id,
+                name: tf.name.clone(),
+                weight: tf.weight,
+                avg_length: u64_to_f64(total) / doc_count_f64,
+            }
+        })
+        .collect()
+}
+
+fn compile_hierarchical_fields(
+    configs: &[crate::HierarchicalFieldConfig],
+    explicit_facet_count: usize,
+    facet_fields: &mut Vec<BuildFacetField>,
+    seen_facets: &mut HashSet<String>,
+) -> Result<(Vec<BuildHierarchicalField>, Vec<HierarchicalFacetMeta>)> {
+    let mut hierarchical_fields = Vec::with_capacity(configs.len());
+    let mut hierarchical_facets = Vec::with_capacity(configs.len());
+    let mut seen_hier_names: HashSet<String> = HashSet::with_capacity(configs.len());
+
+    for hc in configs {
+        let name = hc.name.trim();
+        if name.is_empty() {
+            return Err(BuildError::InvalidSchema(
+                "fields.hierarchical.name must not be empty".to_owned(),
+            ));
+        }
+        if !seen_hier_names.insert(name.to_owned()) {
+            return Err(BuildError::InvalidSchema(format!(
+                "duplicate hierarchical field `{name}`"
+            )));
+        }
+        if hc.separator.is_empty() {
+            return Err(BuildError::InvalidSchema(format!(
+                "hierarchical field `{name}` separator must not be empty"
+            )));
+        }
+        let (source, depth) = parse_hierarchical_source(name, hc)?;
+        let facet_start_idx = facet_fields.len();
+        let mut attributes = Vec::with_capacity(depth);
+        for lvl in 0..depth {
+            let attr = format!("{name}.lvl{lvl}");
+            if !seen_facets.insert(attr.clone()) {
+                return Err(BuildError::InvalidSchema(format!(
+                    "hierarchical field `{name}` generated facet `{attr}` collides with an existing facet field"
+                )));
+            }
+            let id_u16 = u16::try_from(facet_fields.len()).map_err(|_| {
+                BuildError::InvalidSchema("facet field index exceeds u16".to_owned())
+            })?;
+            facet_fields.push(BuildFacetField {
+                id: FieldId(id_u16),
+                name: attr.clone(),
+                kind: FacetFieldKind::StringArray,
+            });
+            attributes.push(attr);
+        }
+
+        hierarchical_fields.push(BuildHierarchicalField {
+            name: name.to_owned(),
+            source,
+            separator: hc.separator.clone(),
+            depth,
+            facet_start_idx,
+            store: hc.store,
+        });
+        hierarchical_facets.push(HierarchicalFacetMeta {
+            name: name.to_owned(),
+            attributes,
+            separator: hc.separator.clone(),
+        });
+    }
+
+    for detected in detect_explicit_hierarchical_facets(
+        facet_fields.get(..explicit_facet_count).unwrap_or(&[]),
+        &seen_hier_names,
+    ) {
+        hierarchical_facets.push(detected);
+    }
+
+    Ok((hierarchical_fields, hierarchical_facets))
+}
+
+fn parse_hierarchical_source(
+    name: &str,
+    hc: &crate::HierarchicalFieldConfig,
+) -> Result<(HierarchicalSource, usize)> {
+    let has_cols = !hc.columns.is_empty();
+    let src_col = hc
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if has_cols == src_col.is_some() {
+        return Err(BuildError::InvalidSchema(format!(
+            "hierarchical field `{name}` must specify exactly one of `columns` or `source`"
+        )));
+    }
+    if has_cols {
+        let mut cols = Vec::with_capacity(hc.columns.len());
+        for c in &hc.columns {
+            let trimmed = c.trim();
+            if trimmed.is_empty() {
+                return Err(BuildError::InvalidSchema(format!(
+                    "hierarchical field `{name}` contains an empty column name"
+                )));
+            }
+            cols.push(trimmed.to_owned());
+        }
+        let depth = match hc.max_depth {
+            Some(0) => {
+                return Err(BuildError::InvalidSchema(format!(
+                    "hierarchical field `{name}` max_depth must be >= 1"
+                )));
+            }
+            Some(max_d) => max_d.min(cols.len()),
+            None => cols.len(),
+        };
+        if depth == 0 || depth > 16 {
+            return Err(BuildError::InvalidSchema(format!(
+                "hierarchical field `{name}` depth must be in 1..=16 (got {depth})"
+            )));
+        }
+        cols.truncate(depth);
+        return Ok((HierarchicalSource::Columns(cols), depth));
+    }
+
+    let column = src_col.unwrap_or("").to_owned();
+    let source_separator = match &hc.source_separator {
+        Some(sep) if sep.is_empty() => {
+            return Err(BuildError::InvalidSchema(format!(
+                "hierarchical field `{name}` source_separator must not be empty"
+            )));
+        }
+        Some(sep) => sep.clone(),
+        None => hc.separator.clone(),
+    };
+    let depth = hc.max_depth.unwrap_or(4);
+    if depth == 0 || depth > 16 {
+        return Err(BuildError::InvalidSchema(format!(
+            "hierarchical field `{name}` max_depth must be in 1..=16 (got {depth})"
+        )));
+    }
+    Ok((
+        HierarchicalSource::Path {
+            column,
+            source_separator,
+        },
+        depth,
+    ))
+}
+
 fn collect_stored_field_names(config: &SchemaConfig) -> Vec<String> {
     let mut stored_fields = Vec::new();
     let mut seen_stored = HashSet::new();
@@ -960,7 +1284,59 @@ fn collect_stored_field_names(config: &SchemaConfig) -> Vec<String> {
             stored_fields.push(name.clone());
         }
     }
+    for hc in &config.fields.hierarchical {
+        let name = hc.name.trim();
+        if hc.store && !name.is_empty() && seen_stored.insert(name) {
+            stored_fields.push(name.to_owned());
+        }
+    }
     stored_fields
+}
+
+/// Detects contiguous Algolia-style `<prefix>.lvl0`, `<prefix>.lvl1`, ... string facet chains
+/// (depth >= 2) declared directly in `[[fields.facet]]`.
+fn detect_explicit_hierarchical_facets(
+    explicit_facets: &[BuildFacetField],
+    already_defined: &HashSet<String>,
+) -> Vec<HierarchicalFacetMeta> {
+    let mut grouped: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
+    for ff in explicit_facets {
+        if !ff.kind.is_string() {
+            continue;
+        }
+        let Some((prefix, suffix)) = ff.name.rsplit_once(".lvl") else {
+            continue;
+        };
+        if prefix.trim().is_empty() || already_defined.contains(prefix) {
+            continue;
+        }
+        let Ok(level) = suffix.parse::<usize>() else {
+            continue;
+        };
+        grouped
+            .entry(prefix.to_owned())
+            .or_default()
+            .insert(level, ff.name.clone());
+    }
+
+    let mut out = Vec::new();
+    for (name, levels) in grouped {
+        let mut attrs = Vec::new();
+        for lvl in 0..16 {
+            let Some(attr) = levels.get(&lvl) else {
+                break;
+            };
+            attrs.push(attr.clone());
+        }
+        if attrs.len() >= 2 {
+            out.push(HierarchicalFacetMeta {
+                name,
+                attributes: attrs,
+                separator: DEFAULT_HIERARCHICAL_SEPARATOR.to_owned(),
+            });
+        }
+    }
+    out
 }
 
 fn normalize_synonym_map(

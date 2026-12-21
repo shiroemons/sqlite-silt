@@ -540,6 +540,26 @@ pub struct FacetFieldMeta {
     pub name: String,
 }
 
+/// Default level separator for hierarchical facets (matches Algolia `InstantSearch`).
+pub const DEFAULT_HIERARCHICAL_SEPARATOR: &str = " > ";
+
+fn default_hierarchical_separator() -> String {
+    DEFAULT_HIERARCHICAL_SEPARATOR.to_owned()
+}
+
+/// Metadata describing a hierarchical facet tree composed of ordered string facet levels
+/// (e.g., `["categories.lvl0", "categories.lvl1", "categories.lvl2"]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HierarchicalFacetMeta {
+    /// Logical hierarchy name (e.g., `"categories"`, `"area"`).
+    pub name: String,
+    /// Ordered level facet field names matching [`FacetFieldMeta::name`].
+    pub attributes: Vec<String>,
+    /// Delimiter separating parent and child segments within each level value (default `" > "`).
+    #[serde(default = "default_hierarchical_separator")]
+    pub separator: String,
+}
+
 /// Canonical JSON metadata persisted in [`SectionKind::Metadata`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexMetadata {
@@ -560,6 +580,9 @@ pub struct IndexMetadata {
     /// corresponds to `facet_dictionaries[name][i]`.
     #[serde(default)]
     pub facet_dictionaries: BTreeMap<String, Vec<String>>,
+    /// Optional hierarchical facet trees grouping ordered string facet levels (`lvl0`, `lvl1`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hierarchical_facets: Vec<HierarchicalFacetMeta>,
     /// Columnar Fast Fields inside [`SectionKind::FastFields`].
     pub fast_fields: Vec<FastFieldMeta>,
     /// `true` when `__external_id` is strictly ascending (enables O(log N) mmap binary search).

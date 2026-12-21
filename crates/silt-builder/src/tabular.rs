@@ -15,9 +15,9 @@ use crate::init::{
     infer_schema_from_tabular_sample,
 };
 use crate::{
-    BuildDocument, BuildError, BuildSchema, FacetFieldKind, FacetInput, FastFieldValue, Result,
-    SchemaConfig, build_from_jsonl, build_from_sqlite, build_to_file, parse_int_list_str,
-    parse_string_list_str,
+    BuildDocument, BuildError, BuildHierarchicalField, BuildSchema, FacetFieldKind, FacetInput,
+    FastFieldValue, HierarchicalSource, Result, SchemaConfig, build_from_jsonl, build_from_sqlite,
+    build_to_file, parse_hierarchical_path_list, parse_int_list_str, parse_string_list_str,
 };
 
 /// Reserved `source.id_column` value that assigns 1-based sequential row numbers (`1, 2, 3, ...`)
@@ -650,11 +650,22 @@ fn normalize_headers<'a>(raw: impl Iterator<Item = &'a str>) -> Vec<String> {
 }
 
 #[derive(Debug)]
+enum TabularHierSource {
+    Columns(Vec<usize>),
+    Path {
+        col_idx: usize,
+        source_separator: String,
+    },
+}
+
+#[derive(Debug)]
 struct TabularColumnPlan {
     id_col: Option<usize>,
     id_col_name: String,
     text_cols: Vec<usize>,
     facet_cols: Vec<(usize, FacetFieldKind)>,
+    hier_plans: Vec<(BuildHierarchicalField, TabularHierSource)>,
+    total_facet_count: usize,
     fast_cols: Vec<(usize, FastFieldKind)>,
     stored_cols: Vec<(usize, String, Option<NumericHint>)>,
 }
@@ -699,30 +710,12 @@ impl TabularColumnPlan {
             text_cols.push(idx);
         }
 
-        let mut facet_cols = Vec::with_capacity(schema.facet_fields.len());
-        let mut hints: HashMap<&str, NumericHint> = HashMap::new();
-        for ff in &schema.facet_fields {
-            let idx = index_by_name
-                .get(ff.name.as_str())
-                .copied()
-                .ok_or_else(|| {
-                    BuildError::InvalidSchema(format!(
-                        "facet field column `{}` not found in tabular headers (available: {})",
-                        ff.name,
-                        headers.join(", ")
-                    ))
-                })?;
-            facet_cols.push((idx, ff.kind));
-            let hint = match ff.kind {
-                FacetFieldKind::Integer => Some(NumericHint::Integer),
-                FacetFieldKind::IntegerArray => Some(NumericHint::IntegerArray),
-                FacetFieldKind::String => None,
-                FacetFieldKind::StringArray => Some(NumericHint::StringArray),
-            };
-            if let Some(h) = hint {
-                hints.insert(ff.name.as_str(), h);
-            }
-        }
+        let (facet_cols, mut hints) = resolve_tabular_explicit_facets(
+            schema.explicit_facet_fields(),
+            &index_by_name,
+            headers,
+        )?;
+        let hier_plans = resolve_tabular_hierarchical_plans(schema, &index_by_name, headers)?;
 
         let mut fast_cols = Vec::with_capacity(schema.fast_fields.len());
         for col in &schema.fast_fields {
@@ -746,6 +739,9 @@ impl TabularColumnPlan {
 
         let mut stored_cols = Vec::with_capacity(schema.stored_fields.len());
         for name in &schema.stored_fields {
+            if schema.is_synthesized_stored_field(name) {
+                continue;
+            }
             let idx = index_by_name.get(name.as_str()).copied().ok_or_else(|| {
                 BuildError::InvalidSchema(format!(
                     "stored field column `{name}` not found in tabular headers (available: {})",
@@ -761,6 +757,8 @@ impl TabularColumnPlan {
             id_col_name: config.source.id_column.clone(),
             text_cols,
             facet_cols,
+            hier_plans,
+            total_facet_count: schema.facet_fields.len(),
             fast_cols,
             stored_cols,
         })
@@ -787,21 +785,12 @@ impl TabularColumnPlan {
             text_fields.push(text);
         }
 
-        let mut facet_values = Vec::with_capacity(self.facet_cols.len());
+        let mut facet_values = Vec::with_capacity(self.total_facet_count);
         for &(idx, kind) in &self.facet_cols {
             let val = cells
                 .get(idx)
                 .map_or(FacetInput::None, |cell| cell.to_facet_input(kind));
             facet_values.push(val);
-        }
-
-        let mut fast_values = Vec::with_capacity(self.fast_cols.len());
-        for &(idx, kind) in &self.fast_cols {
-            let val = cells.get(idx).map_or_else(
-                || CellValue::Empty.to_fast_value(kind),
-                |cell| cell.to_fast_value(kind),
-            );
-            fast_values.push(val);
         }
 
         let mut stored_fields = BTreeMap::new();
@@ -813,6 +802,53 @@ impl TabularColumnPlan {
             }
         }
 
+        for (hf, source) in &self.hier_plans {
+            let levels = match source {
+                TabularHierSource::Columns(indices) => {
+                    let owned: Vec<Option<String>> = indices
+                        .iter()
+                        .map(|&idx| {
+                            cells.get(idx).and_then(|c| {
+                                let s = c.as_text_string();
+                                let trimmed = s.trim();
+                                if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed.to_owned())
+                                }
+                            })
+                        })
+                        .collect();
+                    let refs: Vec<Option<&str>> = owned.iter().map(Option::as_deref).collect();
+                    hf.expand_column_values(&refs)
+                }
+                TabularHierSource::Path {
+                    col_idx,
+                    source_separator,
+                } => {
+                    let paths = cells
+                        .get(*col_idx)
+                        .map_or_default(|c| parse_hierarchical_path_list(&c.as_text_string()));
+                    hf.expand_path_strings(&paths, source_separator)
+                }
+            };
+            if hf.store
+                && let Some(nested) = hf.build_stored_object(&levels)
+            {
+                stored_fields.insert(hf.name.clone(), nested);
+            }
+            facet_values.extend(levels);
+        }
+
+        let mut fast_values = Vec::with_capacity(self.fast_cols.len());
+        for &(idx, kind) in &self.fast_cols {
+            let val = cells.get(idx).map_or_else(
+                || CellValue::Empty.to_fast_value(kind),
+                |cell| cell.to_fast_value(kind),
+            );
+            fast_values.push(val);
+        }
+
         Ok(BuildDocument {
             external_id,
             text_fields,
@@ -821,6 +857,84 @@ impl TabularColumnPlan {
             stored_fields,
         })
     }
+}
+
+type ResolvedTabularFacets<'a> = (Vec<(usize, FacetFieldKind)>, HashMap<&'a str, NumericHint>);
+
+fn resolve_tabular_explicit_facets<'a>(
+    explicit_facets: &'a [crate::BuildFacetField],
+    index_by_name: &HashMap<&str, usize>,
+    headers: &[String],
+) -> Result<ResolvedTabularFacets<'a>> {
+    let mut facet_cols = Vec::with_capacity(explicit_facets.len());
+    let mut hints: HashMap<&'a str, NumericHint> = HashMap::new();
+    for ff in explicit_facets {
+        let idx = index_by_name
+            .get(ff.name.as_str())
+            .copied()
+            .ok_or_else(|| {
+                BuildError::InvalidSchema(format!(
+                    "facet field column `{}` not found in tabular headers (available: {})",
+                    ff.name,
+                    headers.join(", ")
+                ))
+            })?;
+        facet_cols.push((idx, ff.kind));
+        let hint = match ff.kind {
+            FacetFieldKind::Integer => Some(NumericHint::Integer),
+            FacetFieldKind::IntegerArray => Some(NumericHint::IntegerArray),
+            FacetFieldKind::String => None,
+            FacetFieldKind::StringArray => Some(NumericHint::StringArray),
+        };
+        if let Some(h) = hint {
+            hints.insert(ff.name.as_str(), h);
+        }
+    }
+    Ok((facet_cols, hints))
+}
+
+fn resolve_tabular_hierarchical_plans(
+    schema: &BuildSchema,
+    index_by_name: &HashMap<&str, usize>,
+    headers: &[String],
+) -> Result<Vec<(BuildHierarchicalField, TabularHierSource)>> {
+    let mut hier_plans = Vec::with_capacity(schema.hierarchical_fields.len());
+    for hf in &schema.hierarchical_fields {
+        let resolved = match &hf.source {
+            HierarchicalSource::Columns(cols) => {
+                let mut indices = Vec::with_capacity(cols.len());
+                for col in cols {
+                    let idx = index_by_name.get(col.as_str()).copied().ok_or_else(|| {
+                        BuildError::InvalidSchema(format!(
+                            "hierarchical `{}` column `{col}` not found in tabular headers (available: {})",
+                            hf.name,
+                            headers.join(", ")
+                        ))
+                    })?;
+                    indices.push(idx);
+                }
+                TabularHierSource::Columns(indices)
+            }
+            HierarchicalSource::Path {
+                column,
+                source_separator,
+            } => {
+                let idx = index_by_name.get(column.as_str()).copied().ok_or_else(|| {
+                    BuildError::InvalidSchema(format!(
+                        "hierarchical `{}` source column `{column}` not found in tabular headers (available: {})",
+                        hf.name,
+                        headers.join(", ")
+                    ))
+                })?;
+                TabularHierSource::Path {
+                    col_idx: idx,
+                    source_separator: source_separator.clone(),
+                }
+            }
+        };
+        hier_plans.push((hf.clone(), resolved));
+    }
+    Ok(hier_plans)
 }
 
 fn parse_trimmed_i64(raw: &str) -> Option<i64> {

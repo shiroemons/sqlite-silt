@@ -20,10 +20,10 @@ use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
 use crate::facets::FacetStore;
 use crate::format::{
-    EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader, IndexMetadata,
-    SectionKind, TERM_ENTRY_SIZE, TOC_ENTRY_SIZE, TermTableEntry, TextFieldMeta, TocEntry,
-    compute_schema_hash, crc32c, field_length_column_name, read_f32_le, read_i64_le, read_u32_le,
-    read_u64_le,
+    EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
+    HierarchicalFacetMeta, IndexMetadata, SectionKind, TERM_ENTRY_SIZE, TOC_ENTRY_SIZE,
+    TermTableEntry, TextFieldMeta, TocEntry, compute_schema_hash, crc32c, field_length_column_name,
+    read_f32_le, read_i64_le, read_u32_le, read_u64_le,
 };
 use crate::highlight::{DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, HighlightPlan};
 use crate::merchandising::{
@@ -194,6 +194,9 @@ pub struct IndexInfo {
     /// Optional string dictionaries for string / `string[]` facet fields.
     #[serde(default)]
     pub facet_dictionaries: BTreeMap<String, Vec<String>>,
+    /// Optional hierarchical facet trees grouping ordered string facet levels (`lvl0`, `lvl1`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hierarchical_facets: Vec<HierarchicalFacetMeta>,
     /// Field names stored in the optional `StoredDocs` section.
     #[serde(default)]
     pub stored_fields: Vec<String>,
@@ -480,6 +483,7 @@ impl Index {
             text_fields: self.metadata.text_fields.clone(),
             facet_fields: self.metadata.facet_fields.clone(),
             facet_dictionaries: self.metadata.facet_dictionaries.clone(),
+            hierarchical_facets: self.metadata.hierarchical_facets.clone(),
             stored_fields: self.metadata.stored_fields.clone(),
             sections: self.toc.clone(),
             encrypted: self.backing.is_decrypted(),
@@ -2101,6 +2105,53 @@ fn validate_metadata(metadata: &IndexMetadata) -> Result<()> {
                 "invalid weight or avg_length for text field `{}`",
                 field.name
             )));
+        }
+    }
+    let facet_names: BTreeSet<&str> = metadata
+        .facet_fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    let mut seen_hier_names = BTreeSet::new();
+    for hf in &metadata.hierarchical_facets {
+        if hf.name.trim().is_empty() {
+            return Err(SiltError::InvalidFormat(
+                "hierarchical_facets entry has empty name".to_owned(),
+            ));
+        }
+        if !seen_hier_names.insert(hf.name.as_str()) {
+            return Err(SiltError::InvalidFormat(format!(
+                "duplicate hierarchical_facets entry `{}`",
+                hf.name
+            )));
+        }
+        if hf.separator.is_empty() {
+            return Err(SiltError::InvalidFormat(format!(
+                "hierarchical facet `{}` has empty separator",
+                hf.name
+            )));
+        }
+        if hf.attributes.is_empty() || hf.attributes.len() > 16 {
+            return Err(SiltError::InvalidFormat(format!(
+                "hierarchical facet `{}` must declare 1..=16 attributes (got {})",
+                hf.name,
+                hf.attributes.len()
+            )));
+        }
+        let mut seen_attrs = BTreeSet::new();
+        for attr in &hf.attributes {
+            if !seen_attrs.insert(attr.as_str()) {
+                return Err(SiltError::InvalidFormat(format!(
+                    "hierarchical facet `{}` has duplicate attribute `{attr}`",
+                    hf.name
+                )));
+            }
+            if !facet_names.contains(attr.as_str()) {
+                return Err(SiltError::InvalidFormat(format!(
+                    "hierarchical facet `{}` references unknown facet field `{attr}`",
+                    hf.name
+                )));
+            }
         }
     }
     for rule in &metadata.rules {

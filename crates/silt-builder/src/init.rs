@@ -368,6 +368,21 @@ pub fn infer_schema_from_jsonl(jsonl_path: impl AsRef<Path>) -> Result<InferredS
             ))
         })?;
         for (k, v) in obj {
+            // Flatten Algolia-style nested hierarchical objects (`categories: { lvl0, lvl1, ... }`)
+            if let serde_json::Value::Object(nested) = v
+                && nested.keys().any(|nk| is_hierarchical_level_suffix(nk))
+            {
+                for (nk, nv) in nested {
+                    if is_hierarchical_level_suffix(nk) {
+                        let dotted = format!("{k}.{nk}");
+                        if seen_keys.insert(dotted.clone()) {
+                            key_order.push(dotted.clone());
+                        }
+                        observed.entry(dotted).or_default().observe(nv);
+                    }
+                }
+                continue;
+            }
             if seen_keys.insert(k.clone()) {
                 key_order.push(k.clone());
             }
@@ -402,6 +417,7 @@ pub fn infer_schema_from_jsonl(jsonl_path: impl AsRef<Path>) -> Result<InferredS
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColKind {
     Text,
+    StringArray,
     Integer,
     Float,
     Other,
@@ -414,37 +430,45 @@ struct RawColumn {
     is_pk: bool,
 }
 
+const JSON_KIND_STRING: u8 = 1 << 0;
+const JSON_KIND_STRING_ARRAY: u8 = 1 << 1;
+const JSON_KIND_INT: u8 = 1 << 2;
+const JSON_KIND_FLOAT: u8 = 1 << 3;
+
 #[derive(Debug, Clone, Copy, Default)]
 struct JsonKindTracker {
-    saw_string: bool,
-    saw_int: bool,
-    saw_float: bool,
+    flags: u8,
 }
 
 impl JsonKindTracker {
     fn observe(&mut self, val: &serde_json::Value) {
         match val {
-            serde_json::Value::String(_) => self.saw_string = true,
-            serde_json::Value::Number(n) => {
-                if n.is_i64() || n.is_u64() {
-                    self.saw_int = true;
-                } else {
-                    self.saw_float = true;
+            serde_json::Value::String(_) => self.flags |= JSON_KIND_STRING,
+            serde_json::Value::Array(arr) => {
+                if arr.iter().any(serde_json::Value::is_string) {
+                    self.flags |= JSON_KIND_STRING_ARRAY;
                 }
             }
-            serde_json::Value::Null
-            | serde_json::Value::Bool(_)
-            | serde_json::Value::Array(_)
-            | serde_json::Value::Object(_) => {}
+            serde_json::Value::Number(n) => {
+                if n.is_i64() || n.is_u64() {
+                    self.flags |= JSON_KIND_INT;
+                } else {
+                    self.flags |= JSON_KIND_FLOAT;
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Object(_) => {
+            }
         }
     }
 
     const fn to_col_kind(self) -> ColKind {
-        if self.saw_string {
+        if (self.flags & JSON_KIND_STRING_ARRAY) != 0 {
+            ColKind::StringArray
+        } else if (self.flags & JSON_KIND_STRING) != 0 {
             ColKind::Text
-        } else if self.saw_float {
+        } else if (self.flags & JSON_KIND_FLOAT) != 0 {
             ColKind::Float
-        } else if self.saw_int {
+        } else if (self.flags & JSON_KIND_INT) != 0 {
             ColKind::Integer
         } else {
             ColKind::Other
@@ -527,7 +551,9 @@ fn build_inferred_schema(table_name: &str, cols: &[RawColumn]) -> Result<Inferre
 
         match col.kind {
             ColKind::Text => {
-                if lower.ends_with("_url") || lower == "url" || lower == "image_url" {
+                if is_hierarchical_level_column(&col.name) {
+                    facet_fields.push((col.name.clone(), "string".to_owned()));
+                } else if lower.ends_with("_url") || lower == "url" || lower == "image_url" {
                     skipped_columns.push((
                         col.name.clone(),
                         "URL/asset path (fetch from SQLite after JOIN instead of indexing)"
@@ -536,6 +562,9 @@ fn build_inferred_schema(table_name: &str, cols: &[RawColumn]) -> Result<Inferre
                 } else {
                     text_fields.push((col.name.clone(), infer_text_weight(&lower)));
                 }
+            }
+            ColKind::StringArray => {
+                facet_fields.push((col.name.clone(), "string[]".to_owned()));
             }
             ColKind::Integer => {
                 if is_likely_facet_column(&lower) {
@@ -746,6 +775,8 @@ pub(crate) fn infer_schema_from_tabular_sample(
                 name.clone(),
                 "URL/asset path (add to fields.stored to display without indexing)".to_owned(),
             ));
+        } else if is_hierarchical_level_column(name) {
+            facet_fields.push((name.clone(), "string".to_owned()));
         } else {
             let is_low_cardinality = rows.len() >= 3
                 && profile.unique_strings.len() <= 50
@@ -815,30 +846,43 @@ fn is_id_column_name(name: &str) -> bool {
     )
 }
 
+fn is_hierarchical_level_suffix(key: &str) -> bool {
+    key.strip_prefix("lvl")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_hierarchical_level_column(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(prefix, suffix)| {
+        !prefix.trim().is_empty() && is_hierarchical_level_suffix(suffix)
+    })
+}
+
 fn is_likely_string_facet_column(lower: &str, original: &str) -> bool {
-    matches!(
-        lower,
-        "category"
-            | "brand"
-            | "status"
-            | "kind"
-            | "type"
-            | "color"
-            | "condition"
-            | "lang"
-            | "language"
-            | "prefecture"
-            | "region"
-            | "country"
-            | "city"
-            | "genre"
-            | "department"
-            | "feature_class"
-            | "feature_code"
-    ) || matches!(
-        original.trim(),
-        "都道府県" | "都道府県名" | "カテゴリ" | "カテゴリー" | "種別" | "分類" | "地域"
-    )
+    is_hierarchical_level_column(original)
+        || matches!(
+            lower,
+            "category"
+                | "brand"
+                | "status"
+                | "kind"
+                | "type"
+                | "color"
+                | "condition"
+                | "lang"
+                | "language"
+                | "prefecture"
+                | "region"
+                | "country"
+                | "city"
+                | "genre"
+                | "department"
+                | "feature_class"
+                | "feature_code"
+        )
+        || matches!(
+            original.trim(),
+            "都道府県" | "都道府県名" | "カテゴリ" | "カテゴリー" | "種別" | "分類" | "地域"
+        )
 }
 
 fn is_live_volatile_column(lower: &str) -> bool {
