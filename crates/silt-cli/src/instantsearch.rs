@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use silt_engine::text::normalize_text;
 use silt_engine::{
     FilterPredicate, Index, IndexInfo, NumericRange, Query, SearchHit, SearchResponse,
-    SearchScratch, SortSpec,
+    SearchScratch, SortSpec, highlight_text,
 };
 
 use crate::serve::{HttpResponse, ServeRegistry, percent_decode};
@@ -729,19 +729,8 @@ fn highlight_facet_label(label: &str, query: &str, pre_tag: &str, post_tag: &str
     if trimmed.is_empty() {
         return label.to_owned();
     }
-    let lower_label = label.to_lowercase();
-    let lower_q = trimmed.to_lowercase();
-    if let Some(byte_idx) = lower_label.find(&lower_q) {
-        let end = byte_idx.saturating_add(lower_q.len());
-        if let (Some(before), Some(mid), Some(after)) = (
-            label.get(..byte_idx),
-            label.get(byte_idx..end),
-            label.get(end..),
-        ) {
-            return format!("{before}{pre_tag}{mid}{post_tag}{after}");
-        }
-    }
-    label.to_owned()
+    let terms = [trimmed.to_owned()];
+    highlight_text(label, &terms, pre_tag, post_tag)
 }
 
 fn get_str_param(params: &Map<String, Value>, key: &str) -> Option<String> {
@@ -758,4 +747,25 @@ fn get_usize_param(params: &Map<String, Value>, key: &str) -> Option<usize> {
         Value::String(s) => s.trim().parse::<usize>().ok(),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::highlight_facet_label;
+
+    #[test]
+    fn highlights_facet_labels_with_kana_and_width_folding() {
+        assert_eq!(
+            highlight_facet_label("ホッカイドウ", "ほっかい", "<em>", "</em>"),
+            "<em>ホッカイ</em>ドウ"
+        );
+        assert_eq!(
+            highlight_facet_label("ﾏｸﾞｶｯﾌﾟ", "まぐ", "<em>", "</em>"),
+            "<em>ﾏｸﾞ</em>ｶｯﾌﾟ"
+        );
+        assert_eq!(
+            highlight_facet_label("福岡市城南区", "福岡市", "<em>", "</em>"),
+            "<em>福岡市</em>城南区"
+        );
+    }
 }

@@ -436,7 +436,8 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
 }
 
 /**
- * Highlights a facet value label matching `facetQuery` (case-insensitive substring).
+ * Highlights a facet value label matching `facetQuery` using NFKC + lowercase + Katakana-to-Hiragana
+ * folding mapped back onto original UTF-16 character spans.
  * @param {string} label
  * @param {string} facetQuery
  * @param {string} preTag
@@ -444,12 +445,48 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
  * @returns {string}
  */
 function highlightFacetValue(label, facetQuery, preTag, postTag) {
-  const q = facetQuery.trim();
-  if (!q) return label;
-  const idx = label.toLowerCase().indexOf(q.toLowerCase());
+  const normQ = normalizeJapaneseFacetText(facetQuery.trim());
+  if (!label || !normQ) return label;
+
+  let normStr = "";
+  /** @type {Array<[number, number]>} */
+  const normToOrig = [];
+
+  const units = [];
+  for (let i = 0; i < label.length; ) {
+    const cp = label.codePointAt(i);
+    const len = cp > 0xffff ? 2 : 1;
+    units.push({ start: i, end: i + len, ch: label.slice(i, i + len) });
+    i += len;
+  }
+
+  for (let i = 0; i < units.length; ) {
+    const clusterStart = units[i].start;
+    let clusterEnd = units[i].end;
+    i += 1;
+    while (i < units.length && /^[\p{Mn}\uFF9E\uFF9F]$/u.test(units[i].ch)) {
+      clusterEnd = units[i].end;
+      i += 1;
+    }
+    const piece = normalizeJapaneseFacetText(label.slice(clusterStart, clusterEnd));
+    for (let j = 0; j < piece.length; j += 1) {
+      normStr += piece[j];
+      normToOrig.push([clusterStart, clusterEnd]);
+    }
+  }
+
+  const idx = normStr.indexOf(normQ);
   if (idx < 0) return label;
+  const startSpan = normToOrig[idx];
+  const endSpan = normToOrig[idx + normQ.length - 1];
+  if (!startSpan || !endSpan || startSpan[0] >= endSpan[1]) return label;
+
   return (
-    label.slice(0, idx) + preTag + label.slice(idx, idx + q.length) + postTag + label.slice(idx + q.length)
+    label.slice(0, startSpan[0]) +
+    preTag +
+    label.slice(startSpan[0], endSpan[1]) +
+    postTag +
+    label.slice(endSpan[1])
   );
 }
 

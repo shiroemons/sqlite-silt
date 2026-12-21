@@ -268,4 +268,35 @@ test("createSiltLocalSearchClient & createSiltWasmSearchClient shape", async () 
     { indexName: "demo", params: { facetName: "category", facetQuery: "山" } },
   ]);
   assert.equal(sffvRes[0].facetHits[0].value, "山・地形");
+  assert.equal(sffvRes[0].facetHits[0].highlighted, "<em>山</em>・地形");
+
+  // Kana-folded and half-width dakuten facet value highlighting
+  const kanaWasmMock = {
+    aliases: () => ["demo"],
+    info: () => ({
+      alias: "demo",
+      info: {
+        facet_fields: [{ name: "city_kana" }],
+        facet_dictionaries: { city_kana: ["ホッカイドウ", "ﾏｸﾞｶｯﾌﾟ"] },
+        stored_fields: ["city_kana"],
+      },
+    }),
+    search: () => ({
+      total_hits: 2,
+      hits: [],
+      facets: {
+        city_kana: [
+          { value: 0, label: "ホッカイドウ", count: 5 },
+          { value: 1, label: "ﾏｸﾞｶｯﾌﾟ", count: 3 },
+        ],
+      },
+    }),
+  };
+  const kanaClient = createSiltWasmSearchClient(kanaWasmMock);
+  const kanaSffv = await kanaClient.searchForFacetValues([
+    { indexName: "demo", params: { facetName: "city_kana", facetQuery: "ほっかい" } },
+    { indexName: "demo", params: { facetName: "city_kana", facetQuery: "まぐ" } },
+  ]);
+  assert.equal(kanaSffv[0].facetHits[0].highlighted, "<em>ホッカイ</em>ドウ");
+  assert.equal(kanaSffv[1].facetHits[0].highlighted, "<em>ﾏｸﾞ</em>ｶｯﾌﾟ");
 });

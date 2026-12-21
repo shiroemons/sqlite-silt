@@ -501,7 +501,11 @@
                         ${components.Highlight({ attribute: "town", hit })}
                       </h3>
                       <p class="hit-sub">
-                        ${hit.prefecture ?? ""} • ${hit.city_kana ?? ""} ${hit.town_kana ?? ""}
+                        ${components.Highlight({ attribute: "prefecture", hit })} •
+                        ${" "}
+                        ${components.Highlight({ attribute: "city_kana", hit })}
+                        ${" "}
+                        ${components.Highlight({ attribute: "town_kana", hit })}
                       </p>
                     </article>
                   `;
@@ -567,7 +571,7 @@
                       <h3 class="hit-title">${components.Highlight({ attribute: "name_ja", hit })}</h3>
                       <p class="hit-sub">${components.Highlight({ attribute: "name", hit })}</p>
                       <div class="hit-badges">
-                        ${hit.prefecture ? html`<span class="badge badge-primary">${hit.prefecture}</span>` : ""}
+                        ${hit.prefecture ? html`<span class="badge badge-primary">${components.Highlight({ attribute: "prefecture", hit })}</span>` : ""}
                         ${hit.category ? html`<span class="badge">${hit.category}</span>` : ""}
                         ${hit.feature_code ? html`<span class="badge">${hit.feature_code}</span>` : ""}
                       </div>
