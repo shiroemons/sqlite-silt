@@ -112,18 +112,183 @@ async function downloadFile(url, destPath) {
 }
 
 /**
- * Extracts a Japanese display name from GeoNames comma-separated `alternatenames` when available.
+ * Builds JIS X 0208 Level-1 (modern Japanese Joyo/Jinmei kanji) and Level-2 sets using Node's
+ * built-in `euc-jp` decoder (zero dependencies). Used to distinguish Japanese place names from
+ * Simplified Chinese (non-JIS) and Traditional Chinese / Kyujitai (Level-2) entries in GeoNames
+ * `alternatenames`.
+ */
+function buildJisKanjiSets() {
+  const decoder = new TextDecoder("euc-jp", { fatal: true });
+  const level1 = new Set();
+  const level2 = new Set();
+  for (let b1 = 0xb0; b1 <= 0xf4; b1 += 1) {
+    for (let b2 = 0xa1; b2 <= 0xfe; b2 += 1) {
+      try {
+        const ch = decoder.decode(new Uint8Array([b1, b2]));
+        if (ch.length === 1) {
+          if (b1 <= 0xcf) level1.add(ch);
+          else level2.add(ch);
+        }
+      } catch {
+        // unassigned EUC-JP code point
+      }
+    }
+  }
+  return { level1, level2 };
+}
+
+const { level1: JIS_KANJI_L1, level2: JIS_KANJI_L2 } = buildJisKanjiSets();
+
+/** Explicit Chinese-only geographic terms that should not be chosen as Japanese display names. */
+const CHINESE_ONLY_GEO_RE =
+  /機場|机场|車站|车站|站$|國際|国际|地鐵|地铁|火車|火车|飛機場|飞机场|鐵路|铁路|高鐵|高铁/;
+
+/** Non-Japanese/non-Latin scripts (Hangul, Cyrillic, Arabic, Hebrew, Thai, Devanagari, Greek). */
+const NON_JA_EN_SCRIPT_RE =
+  /[\u0370-\u03ff\u0400-\u052f\u0590-\u06ff\u0900-\u097f\u0e00-\u0e7f\uac00-\ud7af]/;
+
+/** Preferred canonical Japanese suffixes per GeoNames `feature_code`. */
+const JP_FEATURE_SUFFIX_RE = {
+  AIRP: /(?:空港|飛行場)$/,
+  RSTN: /(?:駅|停留場|停車場)$/,
+  ADM1: /[都道府県]$/,
+  ADM2: /[市区町村郡]$/,
+  MT: /[山岳峰嶺森]$/,
+  SHRN: /(?:神社|神宮|大社|稲荷|天満宮|八幡宮)$/,
+  TMPL: /[寺院堂]$/,
+};
+
+/**
+ * Scores a GeoNames alternate name candidate for how likely it is to be the canonical Japanese
+ * name. Returns `null` for non-Japanese scripts or non-CJK/kana strings.
+ * @param {string} candidate
+ * @param {string} featureCode
+ * @returns {number | null}
+ */
+function scoreJapaneseCandidate(candidate, featureCode) {
+  if (NON_JA_EN_SCRIPT_RE.test(candidate)) return null;
+
+  let hasKanji = false;
+  let hasKana = false;
+  let nonJisKanji = 0;
+  let l2Kanji = 0;
+
+  for (const ch of candidate) {
+    const cp = ch.codePointAt(0);
+    if ((cp >= 0x3040 && cp <= 0x309f) || (cp >= 0x30a0 && cp <= 0x30ff) || cp === 0x30fc) {
+      hasKana = true;
+    } else if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf)) {
+      hasKanji = true;
+      if (JIS_KANJI_L1.has(ch)) {
+        // Modern Japanese JIS X 0208 Level 1 kanji
+      } else if (JIS_KANJI_L2.has(ch)) {
+        l2Kanji += 1;
+      } else {
+        nonJisKanji += 1;
+      }
+    }
+  }
+
+  if (!hasKanji && !hasKana) return null;
+
+  let score = 0;
+  if (hasKanji) score += 20;
+  if (hasKana && hasKanji) score += 15; // Mixed kanji + kana is uniquely Japanese
+  if (hasKana && !hasKanji) score += 5; // Pure kana (e.g. さいたま, つくば)
+
+  score -= nonJisKanji * 100;
+  score -= l2Kanji * 15;
+
+  if (CHINESE_ONLY_GEO_RE.test(candidate)) {
+    score -= 120;
+  }
+
+  const featureSuffix = JP_FEATURE_SUFFIX_RE[featureCode];
+  if (featureSuffix && featureSuffix.test(candidate)) {
+    score += 25;
+  }
+  if (/(?:空港|駅|温泉|神社|神宮|大社|[都道府県市区町村])$/.test(candidate)) {
+    score += 6;
+  }
+
+  return score;
+}
+
+/**
+ * Extracts the best Japanese display name from GeoNames comma-separated `alternatenames`.
+ *
+ * GeoNames sorts `alternatenames` by Unicode code point without language tags, so Simplified
+ * Chinese entries (e.g. `八丈岛机场`, `东京`, `冲绳县`) often precede Japanese entries
+ * (`八丈島空港`, `東京都`, `沖縄県`). This scorer prefers JIS X 0208 Level-1 kanji, kana, and
+ * Japanese geographic suffixes while rejecting Chinese-only geographic terms.
  * @param {string} name
  * @param {string} altNames
+ * @param {string} [featureCode]
  */
-function pickJapaneseName(name, altNames) {
+export function pickJapaneseName(name, altNames, featureCode = "") {
   if (!altNames) return name;
   const parts = altNames.split(",").map((s) => s.trim()).filter(Boolean);
-  const kanji = parts.find((s) => /[\u4e00-\u9fff]/.test(s));
-  if (kanji) return kanji;
-  const kana = parts.find((s) => /[\u3040-\u30ff]/.test(s));
-  if (kana) return kana;
-  return name;
+
+  let best = null;
+  let bestScore = Number.NEGATIVE_INFINITY;
+  for (const candidate of parts) {
+    const score = scoreJapaneseCandidate(candidate, featureCode);
+    if (score !== null && score > bestScore) {
+      bestScore = score;
+      best = candidate;
+    }
+  }
+
+  // If the only CJK candidates are explicit Chinese geographic terms (e.g. `佐賀機場`), fall back
+  // to the GeoNames primary name instead of displaying a Chinese name.
+  if (best && CHINESE_ONLY_GEO_RE.test(best)) {
+    return name;
+  }
+  return best ?? name;
+}
+
+/**
+ * Filters GeoNames `alternatenames` to keep Japanese and Latin/ASCII aliases while dropping
+ * unrelated scripts (Cyrillic, Arabic, Thai, Hangul, etc.) and Chinese-only variants.
+ * @param {string} altNames
+ */
+export function filterJaEnAlternateNames(altNames) {
+  if (!altNames) return "";
+  const parts = altNames.split(",").map((s) => s.trim()).filter(Boolean);
+  const hasJisCjk = parts.some((s) => {
+    if (NON_JA_EN_SCRIPT_RE.test(s) || CHINESE_ONLY_GEO_RE.test(s)) return false;
+    let hasCjk = false;
+    for (const ch of s) {
+      const cp = ch.codePointAt(0);
+      if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf)) {
+        hasCjk = true;
+        if (!JIS_KANJI_L1.has(ch) && !JIS_KANJI_L2.has(ch)) return false;
+      }
+    }
+    return hasCjk;
+  });
+
+  const kept = [];
+  for (const part of parts) {
+    if (NON_JA_EN_SCRIPT_RE.test(part) || CHINESE_ONLY_GEO_RE.test(part)) continue;
+    if (hasJisCjk) {
+      let hasNonJis = false;
+      for (const ch of part) {
+        const cp = ch.codePointAt(0);
+        if (
+          ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf)) &&
+          !JIS_KANJI_L1.has(ch) &&
+          !JIS_KANJI_L2.has(ch)
+        ) {
+          hasNonJis = true;
+          break;
+        }
+      }
+      if (hasNonJis) continue;
+    }
+    kept.push(part);
+  }
+  return kept.join(",");
 }
 
 function sanitizeTsvCell(str) {
@@ -178,12 +343,13 @@ export async function prepareGeoNamesJapan(opts = {}) {
       if (cols.length < 18) continue;
       const geonameid = cols[0];
       const name = sanitizeTsvCell(cols[1]);
-      const altNames = sanitizeTsvCell(cols[3]);
-      const nameJa = sanitizeTsvCell(pickJapaneseName(name, altNames));
+      const rawAltNames = sanitizeTsvCell(cols[3]);
       const lat = cols[4] || "0";
       const lon = cols[5] || "0";
       const featureClass = cols[6] || "";
       const featureCode = cols[7] || "OTHER";
+      const nameJa = sanitizeTsvCell(pickJapaneseName(name, rawAltNames, featureCode));
+      const altNames = sanitizeTsvCell(filterJaEnAlternateNames(rawAltNames));
       const admin1 = (cols[10] || "").padStart(2, "0");
       const prefecture = JP_ADMIN1_PREFECTURES[admin1] ?? "その他";
       const category = FEATURE_CLASS_LABELS[featureClass] ?? "その他";
