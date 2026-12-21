@@ -46,7 +46,9 @@ cargo run --release -p silt-cli -- build \
 npm install /path/to/silt/sdks/wasm
 ```
 
-## Quick Start: Standalone
+> **No SQL or SQLite required**: You can run `@shiroemons/silt-wasm` completely standalone (`silt.search({...})`) in browsers, Node.js, Deno, Bun, and Cloudflare Workers. The SQLite Wasm bridge below is completely optional (only needed for live-table `JOIN`s).
+
+## Quick Start: Standalone (No SQL / No SQLite)
 
 ### Browser (loads `.wasm` and `.silt` over HTTP / static assets)
 
@@ -61,8 +63,11 @@ await silt.openUrl("catalog", "/indexes/catalog.silt");
 
 const res = silt.search("catalog", {
   q: "まぐかっぷ",
-  filter: { category_id: [10], price_yen: { gte: 500, lte: 5000 } },
-  facets: ["brand_id", "color_id"],
+  filter: { category: ["キッチン・食器"], price_yen: { gte: 500, lte: 5000 } },
+  sort: ["price_yen:asc"],
+  facets: ["category", "brand", "color"],
+  attributes_to_retrieve: ["title", "price_yen"],
+  highlight: true,
   limit: 20,
 });
 console.log(res.hits, res.facets);
@@ -71,12 +76,11 @@ console.log(res.hits, res.facets);
 silt.free();
 ```
 
-### Node.js / Deno / Bun (loads `.wasm` and `.silt` from disk)
+### Node.js / Deno / Bun (loads `.wasm` and `.silt` from disk — no SQLite)
 
 ```ts
 import fs from "node:fs";
-import { DatabaseSync } from "node:sqlite";
-import { initSiltWasm, SiltWasm, registerWithSqliteSync } from "@shiroemons/silt-wasm";
+import { initSiltWasm, SiltWasm } from "@shiroemons/silt-wasm";
 
 const wasmBytes = fs.readFileSync("./node_modules/@shiroemons/silt-wasm/pkg/silt_wasm_bg.wasm");
 await initSiltWasm(wasmBytes);
@@ -84,20 +88,17 @@ await initSiltWasm(wasmBytes);
 const silt = new SiltWasm();
 silt.openBytes("catalog", fs.readFileSync("./catalog.silt"));
 
-// Optional: bridge into node:sqlite without native loadExtension
-const db = new DatabaseSync("./app.sqlite");
-const adapter = registerWithSqliteSync(db, silt);
-const rows = adapter.queryJoin(
-  "catalog",
-  { q: "まぐかっぷ", limit: 20 },
-  `SELECT h.rank, i.id, i.title
-   FROM silt_hits AS h
-   JOIN items AS i ON i.id = h.doc_id
-   ORDER BY h.rank ASC`,
-);
+const res = silt.search("catalog", {
+  q: "まぐかっぷ",
+  sort: ["price_yen:asc"],
+  facets: ["category", "color"],
+  highlight: true,
+  limit: 20,
+});
+console.log(res.hits);
 ```
 
-## SQLite Wasm Integration
+## Optional: SQLite Wasm Integration (Live-Table `JOIN`)
 
 ### 1. Official `@sqlite.org/sqlite-wasm` (`oo1.DB`)
 

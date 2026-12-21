@@ -2,7 +2,9 @@
 
 Zero-dependency `database/sql` adapter for [Silt](../../README.md). Works with any SQLite driver that supports loadable extensions (such as `github.com/mattn/go-sqlite3`).
 
-## Usage (`mattn/go-sqlite3`)
+> **No SQL required**: Standard search, filtering, sorting, facets, stored attributes, highlighting, and hot reloads use typed Go methods (even against `:memory:`). You only write SQL if you opt in to a live-table `JOIN` (`QueryJoin`).
+
+## Quick Start (No SQL Required)
 
 ```go
 package main
@@ -29,7 +31,8 @@ func main() {
 		},
 	})
 
-	db, err := sql.Open("sqlite3_silt", "file:/data/app.sqlite?mode=ro&immutable=1")
+	// Use ":memory:" when you don't need to join against an existing SQLite file.
+	db, err := sql.Open("sqlite3_silt", ":memory:")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -45,39 +48,46 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// Typed JSON search with filters & facets
 	res, err := client.Search(ctx, "catalog", silt.Query{
 		Q: "まぐかっぷ",
 		Filter: map[string]silt.FilterPredicate{
-			"category_id": silt.FilterIn(10),
-			"price_yen":   silt.FilterRange(silt.NumericRange{Gte: silt.Float64Ptr(500), Lte: silt.Float64Ptr(5000)}),
+			"category":  silt.FilterInStrings("キッチン・食器"),
+			"price_yen": silt.FilterRange(silt.NumericRange{Gte: silt.Float64Ptr(500), Lte: silt.Float64Ptr(5000)}),
 		},
-		Facets: []string{"brand_id", "color_id"},
-		Limit:  20,
+		Sort:                 []string{"price_yen:asc"},
+		Facets:               []string{"category", "brand", "color"},
+		AttributesToRetrieve: []string{"title", "price_yen"},
+		Highlight:            true,
+		Limit:                20,
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("total_hits=%d first=%d\n", res.TotalHits, res.Hits[0].ExternalID)
-
-	// Hybrid live-stock JOIN via silt_hits()
-	rows, err := client.QueryJoin(
-		ctx,
-		"catalog",
-		silt.Query{Q: "まぐかっぷ", Limit: 50},
-		`SELECT h.rank, i.id, i.title, i.stock
-		 FROM silt_hits(?, ?) AS h
-		 JOIN items AS i ON i.id = h.doc_id
-		 WHERE i.stock > ? AND i.is_deleted = 0
-		 ORDER BY h.rank ASC
-		 LIMIT 20`,
-		0,
-	)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer rows.Close()
 }
+```
+
+## Optional: Live SQLite `JOIN` (e.g. Real-Time Stock)
+
+To filter or enrich hits with live SQLite columns, open your SQLite file (e.g. `"file:/data/app.sqlite?mode=ro"`) and call `QueryJoin`:
+
+```go
+rows, err := client.QueryJoin(
+	ctx,
+	"catalog",
+	silt.Query{Q: "まぐかっぷ", Limit: 50},
+	`SELECT h.rank, i.id, i.title, i.stock
+	 FROM silt_hits(?, ?) AS h
+	 JOIN items AS i ON i.id = h.doc_id
+	 WHERE i.stock > ? AND i.is_deleted = 0
+	 ORDER BY h.rank ASC
+	 LIMIT 20`,
+	0,
+)
+if err != nil {
+	log.Fatal(err)
+}
+defer rows.Close()
 ```
 
 ## Running Tests

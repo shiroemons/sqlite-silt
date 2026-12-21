@@ -2,21 +2,23 @@
 
 Rust applications have two ways to embed Silt:
 
-1. **Direct pure-Rust (`silt-engine`)** — zero SQLite dependency, zero C, zero JSON overhead:
+1. **Direct pure-Rust (`silt-engine`) — No SQL, zero SQLite dependency, zero C**:
 
 ```rust
-use silt_engine::{Index, Query};
+use silt_engine::{Index, Query, SortSpec};
 
 let index = Index::open("/data/catalog.silt")?;
 let res = index.search(&Query {
     q: "まぐかっぷ".to_owned(),
-    facets: vec!["brand_id".to_owned()],
+    sort: vec![SortSpec::parse("price_yen:asc")?],
+    facets: vec!["category".to_owned(), "color".to_owned()],
+    highlight: true,
     limit: 20,
     ..Query::default()
 })?;
 ```
 
-2. **SQLite hybrid live-stock `JOIN` (`silt-rusqlite`)** — loads `libsilt.so` / `libsilt.dylib` into `rusqlite::Connection` and reuses `silt-engine`'s exact `Query` and `SearchResponse` types:
+2. **Optional: SQLite hybrid live-stock `JOIN` (`silt-rusqlite`)** — loads `libsilt.so` / `libsilt.dylib` into `rusqlite::Connection` when you want live-table SQL `JOIN`s via `silt_hits()`:
 
 ```rust
 use rusqlite::{Connection, params};

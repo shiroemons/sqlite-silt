@@ -5,15 +5,19 @@ Read-only, `mmap`-backed, typo-tolerant search engine and SQLite extension writt
 ## How Silt Works (30-Second Overview)
 
 ```text
-SQLite / JSONL ──(schema.toml)──▶ `silt build` ──▶ catalog.silt (immutable read-only index)
+SQLite / JSONL ──(schema.toml)──▶ `silt build` ──▶ catalog.silt (single read-only index)
                                                         │
-                         Native `mmap` (libsilt.so) ────┴──── WebAssembly (silt-wasm)
-                                    │                                    │
-                       `silt_hits()` JOIN live SQLite      `json_each()` JOIN SQLite Wasm
+                     ┌──────────────────────────────────┼──────────────────────────────────┐
+                     ▼                                  ▼                                  ▼
+             HTTP (`silt serve`)            SDKs (`silt.search(...)`)              WebAssembly (`silt-wasm`)
+           Zero-dep API & Playground      No SQL needed (Rust/JS/Go/Ruby)         Browser / Edge / Workers
+                                                        │
+                                                        ▼ (Optional)
+                                          Live SQLite `JOIN` (real-time stock)
 ```
 
-- **Searchable text, categories, and prices** are compiled offline into a compact `.silt` file (Japanese kana folding, typo tolerance, integer/string/array Roaring Bitmap facets, explicit Fast Field sorting, optional stored attributes & match highlighting, BM25F + Block-Max WAND, merchandising, score `explain`).
-- **Frequently changing fields** (like live `stock` or visibility) stay in SQLite and are joined with top-K hits at query time — or serve any `.silt` file directly over HTTP with `silt serve` and its built-in browser playground.
+- **No SQL required for search**: Query via JSON (`silt.search({...})` or `silt serve` HTTP API) with Japanese kana folding, typo tolerance, integer/string/array facets, explicit sorting (`price_yen:asc`), stored attributes, match highlighting, merchandising, and score `explain`.
+- **Optional live SQLite `JOIN`**: Keep volatile columns (like real-time `stock`) in SQLite and join them with top-K hits only when needed.
 - **New to Silt?** Read the step-by-step **[Schema & Getting Started Guide (`docs/schema-guide.md`)](docs/schema-guide.md)** first.
 
 ## Quick Start (3 Commands)
@@ -46,15 +50,18 @@ just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
 
 ## Language SDKs & Distribution Status
 
+**No SQL is required** to search, filter, sort, facet, or highlight in any SDK — SQL is only used if you opt in to a live-table `JOIN` (e.g. `WHERE stock > 0`).
+
 > **Note (`v0.1.0`)**: Binary releases (`silt` CLI & Linux `libsilt.so`) are published via GitHub Releases / GHCR; **npm, RubyGems, and crates.io packages are not published yet**. See [`docs/deployment.md`](docs/deployment.md#sdk-distribution--install-status) for current install methods and [`sdks/`](sdks/) for per-language guides.
 
-| Runtime / Language | SDK Guide | Notes |
-| :--- | :--- | :--- |
-| **JavaScript / TypeScript (Node.js & Bun)** | [`sdks/js/README.md`](sdks/js/README.md) | Zero-dep thin adapter for `node:sqlite`, `bun:sqlite`, `better-sqlite3` |
-| **WebAssembly & SQLite Wasm** | [`sdks/wasm/README.md`](sdks/wasm/README.md) | Browser (`@sqlite.org/sqlite-wasm`, `sql.js`, `wa-sqlite`), Node, Deno, Bun, Cloudflare Workers |
-| **Go** | [`sdks/go/README.md`](sdks/go/README.md) | Zero-dep `database/sql` adapter (`mattn/go-sqlite3`, etc.) |
-| **Ruby** | [`sdks/ruby/README.md`](sdks/ruby/README.md) | `silt-search` gemspec for `sqlite3` gem & ActiveRecord |
-| **Rust** | [`sdks/rust/README.md`](sdks/rust/README.md) | Direct `silt-engine` (zero SQLite) or `silt-rusqlite` hybrid `JOIN` |
+| Runtime / Language | SDK Guide | SQL Needed? | Notes |
+| :--- | :--- | :--- | :--- |
+| **JavaScript / TypeScript (Node.js & Bun)** | [`sdks/js/README.md`](sdks/js/README.md) | No (`:memory:` OK) | `silt.search({...})` over `node:sqlite`, `bun:sqlite`, `better-sqlite3` |
+| **WebAssembly & SQLite Wasm** | [`sdks/wasm/README.md`](sdks/wasm/README.md) | No (zero SQLite) | Standalone in Browser/Node/Deno/Bun/Workers; optional SQLite Wasm `JOIN` |
+| **Go** | [`sdks/go/README.md`](sdks/go/README.md) | No (`:memory:` OK) | Typed `client.Search(...)` over `database/sql` (`mattn/go-sqlite3`, etc.) |
+| **Ruby** | [`sdks/ruby/README.md`](sdks/ruby/README.md) | No (`:memory:` OK) | `silt.search(...)` for `sqlite3` gem & ActiveRecord |
+| **Rust** | [`sdks/rust/README.md`](sdks/rust/README.md) | No (zero SQLite) | Direct `silt-engine` (zero SQLite) or `silt-rusqlite` optional `JOIN` |
+| **HTTP (`silt serve`)** | [`docs/query-spec.md`](docs/query-spec.md#embedded-http-api-silt-serve) | No (zero SQLite) | Any language via `POST /indexes/:alias/search` + built-in Playground UI |
 
 ## Benchmarks (1M & 5M Docs)
 
