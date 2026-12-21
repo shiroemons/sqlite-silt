@@ -14,8 +14,8 @@ use crate::merchandising::{
     EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
 };
 use crate::query::{
-    FacetBucket, FilterPredicate, MatchKind, Query, ScoreExplain, SearchHit, SearchResponse,
-    SortOrder, SortSpec, TermExplain,
+    FacetBucket, FacetStats, FilterPredicate, MatchKind, Query, ScoreExplain, SearchHit,
+    SearchResponse, SortOrder, SortSpec, TermExplain,
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
@@ -381,16 +381,7 @@ impl ReferenceEngine {
 
         let rules = evaluate_rules(&self.schema.rules, &normalized_q, &query.exclude);
         let affinities = parse_affinity_entries(&query.affinity)?;
-        let mut expr_parts = Vec::new();
-        if let Some(expr) = &query.filter_expr {
-            expr_parts.push(expr.clone());
-        }
-        if let Some(raw_filters) = &query.filters
-            && let Some(parsed) = parse_algolia_filters(raw_filters)?
-        {
-            expr_parts.push(parsed);
-        }
-        let combined_expr = FilterExpr::and_all(expr_parts);
+        let combined_expr = build_combined_filter_expr(query)?;
 
         // Stage 3 & 4 (brute-force): scan all docs linearly for text relevance & facets.
         let mut text_candidates = Vec::new();
@@ -398,6 +389,10 @@ impl ReferenceEngine {
         for facet_name in &query.facets {
             facet_counts.insert(facet_name.clone(), BTreeMap::new());
         }
+        let stats_wants_all = query.facet_stats.iter().any(|f| f == "*");
+        let stats_requested: BTreeSet<&str> =
+            query.facet_stats.iter().map(String::as_str).collect();
+        let mut stats_acc: BTreeMap<String, (f64, f64, f64, u64)> = BTreeMap::new();
 
         for (doc_idx, doc) in self.docs.iter().enumerate() {
             if rules.excluded_external_ids.contains(&doc.external_id)
@@ -413,6 +408,9 @@ impl ReferenceEngine {
             };
 
             accumulate_facets(doc, &self.string_facet_label_to_id, &mut facet_counts);
+            if !query.facet_stats.is_empty() {
+                accumulate_facets_stats(doc, stats_wants_all, &stats_requested, &mut stats_acc);
+            }
             text_candidates.push(TextCandidate {
                 doc_idx,
                 doc_id: doc.doc_id,
@@ -470,11 +468,13 @@ impl ReferenceEngine {
             .collect();
 
         let facets = finalize_facets(facet_counts, &self.string_facet_dicts, query.facet_limit);
+        let facets_stats = finalize_facets_stats(stats_acc);
 
         Ok(SearchResponse {
             hits,
             total_hits,
             facets,
+            facets_stats,
         })
     }
 
@@ -821,6 +821,19 @@ impl ReferenceEngine {
     }
 }
 
+fn build_combined_filter_expr(query: &Query) -> Result<Option<FilterExpr>> {
+    let mut expr_parts = Vec::new();
+    if let Some(expr) = &query.filter_expr {
+        expr_parts.push(expr.clone());
+    }
+    if let Some(raw_filters) = &query.filters
+        && let Some(parsed) = parse_algolia_filters(raw_filters)?
+    {
+        expr_parts.push(parsed);
+    }
+    Ok(FilterExpr::and_all(expr_parts))
+}
+
 fn update_best_match(map: &mut BTreeMap<String, MatchKind>, term: &str, kind: MatchKind) {
     if let Some(existing) = map.get_mut(term) {
         if kind.decay() > existing.decay() {
@@ -935,6 +948,49 @@ fn accumulate_facets(
             *entry = entry.saturating_add(1);
         }
     }
+}
+
+fn accumulate_facets_stats(
+    doc: &IndexedDoc,
+    wants_all: bool,
+    requested: &BTreeSet<&str>,
+    acc: &mut BTreeMap<String, (f64, f64, f64, u64)>,
+) {
+    for (field, &val) in &doc.fast_fields {
+        if !val.is_finite() {
+            continue;
+        }
+        if !wants_all && !requested.contains(field.as_str()) {
+            continue;
+        }
+        let entry = acc
+            .entry(field.clone())
+            .or_insert((f64::INFINITY, f64::NEG_INFINITY, 0.0, 0));
+        entry.0 = entry.0.min(val);
+        entry.1 = entry.1.max(val);
+        entry.2 += val;
+        entry.3 = entry.3.saturating_add(1);
+    }
+}
+
+fn finalize_facets_stats(
+    acc: BTreeMap<String, (f64, f64, f64, u64)>,
+) -> BTreeMap<String, FacetStats> {
+    let mut out = BTreeMap::new();
+    for (field, (min, max, sum, count)) in acc {
+        if count > 0 && min.is_finite() && max.is_finite() {
+            out.insert(
+                field,
+                FacetStats {
+                    min,
+                    max,
+                    avg: sum / u64_to_f64(count),
+                    sum,
+                },
+            );
+        }
+    }
+    out
 }
 
 fn finalize_facets(

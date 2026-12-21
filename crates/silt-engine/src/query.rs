@@ -570,6 +570,13 @@ impl SearchPolicy {
                 self.max_facets
             )));
         }
+        if query.facet_stats.len() > self.max_facets {
+            return Err(SiltError::InvalidQuery(format!(
+                "facet_stats field count {} exceeds policy max_facets {}",
+                query.facet_stats.len(),
+                self.max_facets
+            )));
+        }
         Ok(())
     }
 
@@ -712,6 +719,10 @@ pub struct Query {
     /// Facet field names to aggregate counts for.
     #[serde(default)]
     pub facets: Vec<String>,
+    /// Numeric Fast Field names to compute query-scoped summary statistics (`min`, `max`, `avg`,
+    /// `sum`) over the matched document set. Pass `["*"]` for all user-defined Fast Fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facet_stats: Vec<String>,
     /// Maximum number of buckets returned per facet field.
     #[serde(default = "default_facet_limit")]
     pub facet_limit: usize,
@@ -774,6 +785,7 @@ impl Default for Query {
             optional_filters: Vec::new(),
             sum_or_filters_scores: false,
             facets: Vec::new(),
+            facet_stats: Vec::new(),
             facet_limit: DEFAULT_FACET_LIMIT,
             sort: Vec::new(),
             boost: BTreeMap::new(),
@@ -981,6 +993,20 @@ pub struct FacetBucket {
     pub count: u64,
 }
 
+/// Summary statistics for a numeric Fast Field over the matched document set
+/// (Algolia `facets_stats` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FacetStats {
+    /// Minimum finite value across matched documents.
+    pub min: f64,
+    /// Maximum finite value across matched documents.
+    pub max: f64,
+    /// Arithmetic mean (`sum / count`) across matched documents.
+    pub avg: f64,
+    /// Sum of finite values across matched documents.
+    pub sum: f64,
+}
+
 /// Full search response returned by the engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResponse {
@@ -990,6 +1016,10 @@ pub struct SearchResponse {
     pub total_hits: u64,
     /// Facet counts keyed by facet field name.
     pub facets: BTreeMap<String, Vec<FacetBucket>>,
+    /// Query-scoped numeric Fast Field summary statistics (`min`, `max`, `avg`, `sum`) over the
+    /// matched document set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facets_stats: BTreeMap<String, FacetStats>,
 }
 
 #[cfg(test)]

@@ -34,8 +34,8 @@ use crate::merchandising::{
 use crate::mmap::MappedFile;
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids};
 use crate::query::{
-    FacetBucket, FilterPredicate, MatchKind, NumericRange, Query, ScoreExplain, SearchHit,
-    SearchPolicy, SearchResponse, SortOrder, SortSpec,
+    FacetBucket, FacetStats, FilterPredicate, MatchKind, NumericRange, Query, ScoreExplain,
+    SearchHit, SearchPolicy, SearchResponse, SortOrder, SortSpec,
 };
 use crate::text::{normalize_text, tokenize_query};
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
@@ -162,10 +162,11 @@ struct RankedCandidate {
     explain: Option<ScoreExplain>,
 }
 
-/// Stage 3–4 candidate retrieval output (total eligible hits, facet buckets, Top-K organic hits).
+/// Stage 3–4 candidate retrieval output (total eligible hits, facet buckets, numeric stats, Top-K organic hits).
 struct RetrievalResult {
     total_hits: u64,
     facets: BTreeMap<String, Vec<FacetBucket>>,
+    facets_stats: BTreeMap<String, FacetStats>,
     candidates: Vec<WandHit>,
 }
 
@@ -202,6 +203,9 @@ pub struct IndexInfo {
     /// Optional hierarchical facet trees grouping ordered string facet levels (`lvl0`, `lvl1`, ...).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hierarchical_facets: Vec<HierarchicalFacetMeta>,
+    /// User-defined numeric Fast Field names sorted alphabetically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast_fields: Vec<String>,
     /// Field names stored in the optional `StoredDocs` section.
     #[serde(default)]
     pub stored_fields: Vec<String>,
@@ -489,6 +493,7 @@ impl Index {
             facet_fields: self.metadata.facet_fields.clone(),
             facet_dictionaries: self.metadata.facet_dictionaries.clone(),
             hierarchical_facets: self.metadata.hierarchical_facets.clone(),
+            fast_fields: self.fast_field_names(),
             stored_fields: self.metadata.stored_fields.clone(),
             sections: self.toc.clone(),
             encrypted: self.backing.is_decrypted(),
@@ -710,6 +715,7 @@ impl Index {
                 RetrievalResult {
                     total_hits: 0,
                     facets: self.empty_facet_map(&query.facets),
+                    facets_stats: BTreeMap::new(),
                     candidates: Vec::new(),
                 }
             } else {
@@ -729,6 +735,7 @@ impl Index {
             RetrievalResult {
                 total_hits: 0,
                 facets: self.empty_facet_map(&query.facets),
+                facets_stats: BTreeMap::new(),
                 candidates: Vec::new(),
             }
         };
@@ -777,6 +784,7 @@ impl Index {
                 hits,
                 total_hits: retrieval.total_hits,
                 facets: retrieval.facets,
+                facets_stats: retrieval.facets_stats,
             },
             stats,
         ))
@@ -836,6 +844,7 @@ impl Index {
                 .first()
                 .is_some_and(|s| matches!(s, ResolvedSort::FastField(_, _)));
         let need_matched_bitmap = !query.facets.is_empty()
+            || !query.facet_stats.is_empty()
             || filters.facet_allowed.is_some()
             || !filters.range_filters.is_empty()
             || filters.filter_expr.is_some()
@@ -843,7 +852,7 @@ impl Index {
             || total_expanded_terms > 1
             || fast_field_primary_sort;
 
-        let (total_hits, facets, wand_bitmap) = if need_matched_bitmap {
+        let (total_hits, facets, facets_stats, wand_bitmap) = if need_matched_bitmap {
             let mut matched = self.collect_matched_doc_ids(expanded_groups, scratch)?;
             if let Some(ref allowed) = filters.facet_allowed {
                 matched &= allowed;
@@ -859,19 +868,21 @@ impl Index {
             }
             let hits_count = matched.len();
             let facets = self.compute_facets(&matched, &query.facets, query.facet_limit)?;
-            (hits_count, facets, Some(matched))
+            let facets_stats = self.compute_facets_stats(&matched, &query.facet_stats)?;
+            (hits_count, facets, facets_stats, Some(matched))
         } else {
             let single_df = expanded_groups
                 .first()
                 .and_then(|(_, list)| list.first())
                 .map_or(0, |(_, e)| u64::from(e.df));
-            (single_df, BTreeMap::new(), None)
+            (single_df, BTreeMap::new(), BTreeMap::new(), None)
         };
 
         if total_hits == 0 {
             return Ok(RetrievalResult {
                 total_hits: 0,
                 facets,
+                facets_stats,
                 candidates: Vec::new(),
             });
         }
@@ -881,6 +892,7 @@ impl Index {
             return Ok(RetrievalResult {
                 total_hits,
                 facets,
+                facets_stats,
                 candidates: Vec::new(),
             });
         }
@@ -900,6 +912,7 @@ impl Index {
             return Ok(RetrievalResult {
                 total_hits,
                 facets,
+                facets_stats,
                 candidates,
             });
         }
@@ -920,6 +933,7 @@ impl Index {
         Ok(RetrievalResult {
             total_hits,
             facets,
+            facets_stats,
             candidates: wand_hits,
         })
     }
@@ -978,6 +992,7 @@ impl Index {
 
         let total_hits = eligible.len();
         let facets = self.compute_facets(&eligible, &query.facets, query.facet_limit)?;
+        let facets_stats = self.compute_facets_stats(&eligible, &query.facet_stats)?;
         let top_k = compute_retrieval_top_k(query, total_hits, needs_rerank);
 
         let fast_field_primary_sort = !resolved_sorts.is_empty()
@@ -1003,6 +1018,7 @@ impl Index {
         Ok(RetrievalResult {
             total_hits,
             facets,
+            facets_stats,
             candidates,
         })
     }
@@ -1859,6 +1875,86 @@ impl Index {
         Ok(out)
     }
 
+    fn compute_facets_stats(
+        &self,
+        matched: &RoaringBitmap,
+        requested: &[String],
+    ) -> Result<BTreeMap<String, FacetStats>> {
+        let mut out = BTreeMap::new();
+        if requested.is_empty() || matched.is_empty() {
+            return Ok(out);
+        }
+
+        let target_fields: Vec<String> = if requested.iter().any(|f| f == "*") {
+            self.fast_field_names()
+        } else {
+            let mut dedup = BTreeSet::new();
+            for field in requested {
+                if !field.starts_with("__") && self.fast_columns.contains_key(field) {
+                    dedup.insert(field.clone());
+                }
+            }
+            dedup.into_iter().collect()
+        };
+
+        if target_fields.is_empty() {
+            return Ok(out);
+        }
+
+        let bytes = self.backing.as_bytes();
+        for field_name in target_fields {
+            let Some(&col) = self.fast_columns.get(&field_name) else {
+                continue;
+            };
+            let slice = col.range.slice(bytes)?;
+            let elem = usize::try_from(col.kind.element_size()).unwrap_or(8);
+
+            let mut min_v = f64::INFINITY;
+            let mut max_v = f64::NEG_INFINITY;
+            let mut sum = 0.0_f64;
+            let mut count = 0_u64;
+
+            for raw_id in matched {
+                if raw_id >= self.header.doc_count {
+                    return Err(SiltError::InvalidFormat(format!(
+                        "doc_id {raw_id} out of bounds"
+                    )));
+                }
+                let doc_usize = usize::try_from(raw_id)
+                    .map_err(|_| SiltError::InvalidFormat("doc_id usize overflow".to_owned()))?;
+                let offset = doc_usize.checked_mul(elem).ok_or_else(|| {
+                    SiltError::InvalidFormat("fast field offset overflow".to_owned())
+                })?;
+                let val = match col.kind {
+                    FastFieldKind::I64 => i64_to_f64(read_i64_le(slice, offset)?),
+                    FastFieldKind::U32 => f64::from(read_u32_le(slice, offset)?),
+                    FastFieldKind::F32 => f64::from(read_f32_le(slice, offset)?),
+                    FastFieldKind::F64 => f64::from_bits(read_u64_le(slice, offset)?),
+                };
+                if val.is_finite() {
+                    min_v = min_v.min(val);
+                    max_v = max_v.max(val);
+                    sum += val;
+                    count = count.saturating_add(1);
+                }
+            }
+
+            if count > 0 && min_v.is_finite() && max_v.is_finite() {
+                out.insert(
+                    field_name,
+                    FacetStats {
+                        min: min_v,
+                        max: max_v,
+                        avg: sum / u64_to_f64(count),
+                        sum,
+                    },
+                );
+            }
+        }
+
+        Ok(out)
+    }
+
     fn empty_facet_map(&self, requested_facets: &[String]) -> BTreeMap<String, Vec<FacetBucket>> {
         let mut facets = BTreeMap::new();
         for field in requested_facets {
@@ -2618,6 +2714,20 @@ fn i64_to_f64(value: i64) -> f64 {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "i64 fast field values beyond i32 range are converted to f64 for range comparisons"
+            )]
+            let v = value as f64;
+            v
+        },
+        f64::from,
+    )
+}
+
+fn u64_to_f64(value: u64) -> f64 {
+    u32::try_from(value).map_or_else(
+        |_| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "matched document counts above u32::MAX do not occur in Silt (DocId is u32)"
             )]
             let v = value as f64;
             v

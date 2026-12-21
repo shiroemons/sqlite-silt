@@ -433,6 +433,10 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     ? indexInfo.facet_fields.map((f) => String(f.name))
     : null;
   const facetFieldSet = facetFieldsList ? new Set(facetFieldsList) : null;
+  const fastFieldsList = Array.isArray(indexInfo.fast_fields)
+    ? indexInfo.fast_fields.map(String)
+    : null;
+  const fastFieldSet = fastFieldsList ? new Set(fastFieldsList) : null;
   const stringFacetSet = new Set(
     indexInfo.facet_dictionaries && typeof indexInfo.facet_dictionaries === "object"
       ? Object.keys(indexInfo.facet_dictionaries)
@@ -447,6 +451,16 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     siltFacets = requestedFacets.filter((f) => facetFieldSet.has(f));
   } else {
     siltFacets = requestedFacets;
+  }
+
+  /** @type {string[]} */
+  let siltFacetStats = [];
+  if (requestedFacets.includes("*")) {
+    siltFacetStats = fastFieldsList ?? ["*"];
+  } else if (fastFieldSet) {
+    siltFacetStats = requestedFacets.filter((f) => fastFieldSet.has(f));
+  } else if (facetFieldSet) {
+    siltFacetStats = requestedFacets.filter((f) => !facetFieldSet.has(f));
   }
 
   /** @type {Record<string, any>} */
@@ -596,6 +610,10 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     facet_limit: maxValuesPerFacet,
   };
 
+  if (siltFacetStats.length > 0) {
+    siltQuery.facet_stats = siltFacetStats;
+  }
+
   if (Object.keys(filter).length > 0) {
     siltQuery.filter = filter;
   }
@@ -743,7 +761,27 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
     facets,
   };
 
-  if (meta.fastFieldBounds && typeof meta.fastFieldBounds === "object") {
+  const engineStats =
+    siltResponse?.facets_stats && typeof siltResponse.facets_stats === "object"
+      ? siltResponse.facets_stats
+      : null;
+  if (engineStats && Object.keys(engineStats).length > 0) {
+    /** @type {Record<string, { min: number; max: number; avg: number; sum: number }>} */
+    const facetsStats = {};
+    for (const [field, stats] of Object.entries(engineStats)) {
+      if (stats && typeof stats === "object") {
+        facetsStats[field] = {
+          min: Number(stats.min),
+          max: Number(stats.max),
+          avg: Number(stats.avg),
+          sum: Number(stats.sum),
+        };
+      }
+    }
+    if (Object.keys(facetsStats).length > 0) {
+      result.facets_stats = facetsStats;
+    }
+  } else if (nbHits > 0 && meta.fastFieldBounds && typeof meta.fastFieldBounds === "object") {
     const requested = meta.requestedFacets ?? [];
     const wantsAll = requested.includes("*");
     /** @type {Record<string, { min: number; max: number; avg: number; sum: number }>} */

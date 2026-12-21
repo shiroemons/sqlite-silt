@@ -12,8 +12,8 @@ use std::time::Instant;
 use serde_json::{Map, Value, json};
 use silt_engine::text::normalize_text;
 use silt_engine::{
-    FilterExpr, FilterValue, Index, IndexInfo, OptionalFilter, OptionalFilterGroup, Query,
-    SearchHit, SearchResponse, SearchScratch, SortSpec, highlight_text, parse_facet_filter_atom,
+    FilterExpr, FilterValue, IndexInfo, OptionalFilter, OptionalFilterGroup, Query, SearchHit,
+    SearchResponse, SearchScratch, SortSpec, highlight_text, parse_facet_filter_atom,
     parse_numeric_filter_atom, parse_optional_filter_atom, parse_tag_filter_atom,
 };
 
@@ -131,6 +131,7 @@ pub(crate) fn handle_algolia_facet_values_query(
     silt_query.limit = 0;
     silt_query.offset = 0;
     silt_query.facets = vec![facet_name.to_owned()];
+    silt_query.facet_stats.clear();
     silt_query.facet_limit = policy.max_facet_limit;
     silt_query.attributes_to_retrieve = None;
     silt_query.highlight = false;
@@ -241,7 +242,6 @@ fn execute_single_algolia_request(
         .map_err(|err| (400, "Bad Request", err.to_string()))?;
     let processing_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let requested_facets = parse_requested_facets(&params);
     let algolia_resp = format_algolia_response(
         raw_index_name,
         &silt_query.q,
@@ -251,8 +251,6 @@ fn execute_single_algolia_request(
         processing_ms,
         &pre_tag,
         &post_tag,
-        &requested_facets,
-        idx.as_ref(),
         &search_resp,
     );
 
@@ -353,16 +351,23 @@ fn build_silt_query(
     }
 
     let facet_names: BTreeSet<&str> = info.facet_fields.iter().map(|f| f.name.as_str()).collect();
+    let fast_names: BTreeSet<&str> = info.fast_fields.iter().map(String::as_str).collect();
     let string_facets: BTreeSet<&str> =
         info.facet_dictionaries.keys().map(String::as_str).collect();
 
     let requested_facets = parse_requested_facets(params);
     if requested_facets.iter().any(|f| f == "*") {
         query.facets = info.facet_fields.iter().map(|f| f.name.clone()).collect();
+        query.facet_stats.clone_from(&info.fast_fields);
     } else {
         query.facets = requested_facets
-            .into_iter()
+            .iter()
             .filter(|f| facet_names.contains(f.as_str()))
+            .cloned()
+            .collect();
+        query.facet_stats = requested_facets
+            .into_iter()
+            .filter(|f| fast_names.contains(f.as_str()))
             .collect();
     }
 
@@ -733,8 +738,6 @@ fn format_algolia_response(
     processing_ms: u64,
     pre_tag: &str,
     post_tag: &str,
-    requested_facets: &[String],
-    index: &Index,
     resp: &SearchResponse,
 ) -> Value {
     let query_words: Vec<&str> = query_text.split_whitespace().collect();
@@ -755,21 +758,16 @@ fn format_algolia_response(
     }
 
     let mut facets_stats = Map::new();
-    let wants_all_facets = requested_facets.iter().any(|f| f == "*");
-    if let Ok(bounds) = index.fast_field_bounds() {
-        for (field, (min, max)) in bounds {
-            if wants_all_facets || requested_facets.iter().any(|f| f == &field) {
-                facets_stats.insert(
-                    field,
-                    json!({
-                        "min": min,
-                        "max": max,
-                        "avg": f64::midpoint(min, max),
-                        "sum": 0.0,
-                    }),
-                );
-            }
-        }
+    for (field, stats) in &resp.facets_stats {
+        facets_stats.insert(
+            field.clone(),
+            json!({
+                "min": stats.min,
+                "max": stats.max,
+                "avg": stats.avg,
+                "sum": stats.sum,
+            }),
+        );
     }
 
     let nb_pages = if hits_per_page == 0 {
