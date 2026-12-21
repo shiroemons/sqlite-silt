@@ -74,7 +74,7 @@ Map every column in your source table to one of five roles:
 | :--- | :--- | :--- | :--- |
 | **1. Searchable text** | `[[fields.text]]` | `title`, `brand_name`, `description`, `body` | Full-text search, Japanese kana/width folding, typo tolerance, trailing prefix search. Higher `weight` ranks matches higher |
 | **2. Categorical filters & facets** | `[[fields.facet]]` / `[[fields.hierarchical]]` | `category_id`, `brand_id`, `category`, `tags`, `area` (`region > prefecture > category`) | Instant exact filtering (`filter: {"category": ["kitchen"]}`), facet counts, and Algolia InstantSearch `hierarchicalMenu` / `breadcrumb` trees (`<name>.lvl0`, `<name>.lvl1`, ...) |
-| **3. Numeric ranges, sorting & boosts** | `[[fields.fast]]` | `price_yen`, `sales_30d`, `published_at`, `rating` | Range filters (`gte`/`lte`), explicit sorting (`sort: ["price_yen:asc"]`), and business score boosts (`boost: {"sales_30d": 0.3}`) |
+| **3. Numeric ranges, sorting & boosts** | `[[fields.fast]]` / `[fields.geo]` | `price_yen`, `sales_30d`, `rating`, `_geoloc` (`lat`/`lng`) | Range filters (`gte`/`lte`/`ne`), explicit sorting (`sort: ["price_yen:asc"]`), business boosts, dynamic `facets_stats`, and `geoSearch` (radius / bbox / polygon / `_geo` sort) |
 | **4. Optional stored display fields** | `store = true` / `fields.stored` | `title`, `description`, `price_yen` | Return fields directly in `hit.fields` (`attributes_to_retrieve`) and enable match highlighting (`highlight: true`) without a SQLite JOIN |
 | **5. Live / volatile columns** | **Omit** (keep in SQLite) | `stock`, `is_published`, `image_url`, `updated_at` | Joined live via `silt_hits()` in SQLite (`WHERE i.stock > 0`) without rebuilding `.silt` |
 
@@ -93,6 +93,9 @@ Map every column in your source table to one of five roles:
 | `[[fields.facet]] name = "brand_id", type = "u32"` | `{"diversity": {"field": "brand_id", "max_per_window": 2, "window": 10}}` |
 | `[[fields.fast]] name = "price_yen", type = "i64"` | `{"filter": {"price_yen": {"gte": 500, "lte": 5000}}, "sort": ["price_yen:asc"]}` |
 | `[[fields.fast]] name = "sales_30d", type = "f32"` | `{"boost": {"sales_30d": 0.3}}` |
+| `[fields.geo] lat = "latitude", lng = "longitude", store = true` | `{"around_lat_lng": "35.6812, 139.7671", "around_radius": 10000, "get_ranking_info": true}` |
+| `store_positions = true` (or `silt build --positions`) | `{"q": "\"coffee mug\" -budget", "advanced_syntax": true}` (exact phrase matching) |
+| `attribute_for_distinct = "product_group"` | `{"q": "coffee", "distinct": true}` (variant deduplication with consistent `facets`) |
 | `[source] id_column = "id"` | Returned as `external_id` / `silt_hits.doc_id`, and used in `pin` / `exclude` |
 
 ---
@@ -100,6 +103,11 @@ Map every column in your source table to one of five roles:
 ## 5. Full `schema.toml` Reference
 
 ```toml
+# [Optional] Default grouping attribute for `distinct: true | N` deduplication
+# attribute_for_distinct = "product_group"
+# [Optional] Emit SectionKind::Positions (8) for fast exact `"phrase search"` (`advanced_syntax`)
+# store_positions = true
+
 # [Required] Source extraction settings
 [source]
 # SQL SELECT streamed during `silt build` (required for SQLite; optional for JSONL/CSV/TSV/Excel)
@@ -169,6 +177,17 @@ type = "i64"
 name = "sales_30d"
 type = "f32"
 boost_norm = "log1p"  # Optional: "log1p" (default) or "linear"
+
+# [Optional] Geographic coordinates stored in __geo_lat / __geo_lng F64 Fast Fields
+# Choose EITHER `source = "_geoloc"` OR separate `lat` / `lng` columns (`lat_column`/`lng_column` aliases accepted):
+# [fields.geo]
+# lat = "latitude"
+# lng = "longitude"
+# store = true        # Optional: embed `_geoloc: { "lat": ..., "lng": ... }` in StoredDocs
+
+# [Optional] Facet ordering metadata for Algolia InstantSearch `dynamicWidgets`
+# [rendering_content.facetOrdering.facets]
+# order = ["category_id", "tags"]
 
 # [Optional] Synonym dictionary (expanded at query time with 0.6x decay)
 [synonyms]

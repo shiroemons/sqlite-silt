@@ -16,7 +16,7 @@ SQLite / JSONL / CSV / TSV / Excel (.xlsx) ──(schema.toml or auto)──▶ 
                                           Live SQLite `JOIN` (real-time stock)
 ```
 
-- **No SQL required for search**: Query via JSON (`silt.search({...})` or `silt serve` HTTP API) with Japanese kana folding, typo tolerance, integer/string/array & hierarchical facets (`HierarchicalMenu`), explicit sorting (`price_yen:asc`), stored attributes, match highlighting, merchandising, and score `explain`.
+- **No SQL required for search**: Query via JSON (`silt.search({...})` or `silt serve` HTTP API) with Japanese kana folding, typo tolerance, boolean `filters` AST & `optionalFilters`, integer/string/array & hierarchical facets (`HierarchicalMenu`), `distinct` variant grouping, `geoSearch` (radius / bbox / polygon / distance sort), `advancedSyntax` (`"exact phrase"` & `-term`), `relevantSort` (`relevancyStrictness`), EN/JA `removeStopWords` / `ignorePlurals`, explicit sorting (`price_yen:asc`), stored attributes, match highlighting & snippets (`_highlightResult` / `_snippetResult`), merchandising rules, and `_rankingInfo` / `explain`.
 - **Optional live SQLite `JOIN`**: Keep volatile columns (like real-time `stock`) in SQLite and join them with top-K hits only when needed.
 - **New to Silt?** Read the step-by-step **[Schema & Getting Started Guide (`docs/schema-guide.md`)](docs/schema-guide.md)** first.
 
@@ -57,7 +57,7 @@ just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
 
 **No SQL is required** to search, filter, sort, facet, or highlight in any SDK — SQL is only used if you opt in to a live-table `JOIN` (e.g. `WHERE stock > 0`).
 
-> **Distribution (`v0.4.0`)**: Published on **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`), **RubyGems** (`silt-search`), and **GitHub Releases / GHCR** (`silt` CLI & Linux `libsilt.so`). See [`docs/deployment.md`](docs/deployment.md#sdk-distribution--install-status) for install commands and [`sdks/`](sdks/) for per-language guides.
+> **Distribution (`v0.5.0`)**: Published on **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`), **RubyGems** (`silt-search`), and **GitHub Releases / GHCR** (`silt` CLI & Linux `libsilt.so`). See [`docs/deployment.md`](docs/deployment.md#sdk-distribution--install-status) for install commands and [`sdks/`](sdks/) for per-language guides.
 
 | Runtime / Language | SDK Guide | SQL Needed? | Notes |
 | :--- | :--- | :--- | :--- |
@@ -68,7 +68,7 @@ just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
 | **Go** | [`sdks/go/README.md`](sdks/go/README.md) | No (`:memory:` OK) | Typed `client.Search(...)` over `database/sql` (`mattn/go-sqlite3`, etc.) |
 | **Ruby** | [`sdks/ruby/README.md`](sdks/ruby/README.md) | No (`:memory:` OK) | `silt.search(...)` for `sqlite3` gem & ActiveRecord |
 | **Rust** | [`sdks/rust/README.md`](sdks/rust/README.md) | No (zero SQLite) | Direct `silt-engine` (zero SQLite) or `silt-rusqlite` optional `JOIN` |
-| **Algolia InstantSearch (`sdks/instantsearch`)** | [`sdks/instantsearch/README.md`](sdks/instantsearch/README.md) | No (zero SQLite) | `instantsearch.js` / React / Vue InstantSearch (`HierarchicalMenu`, `Breadcrumb`, `RefinementList`, `RangeInput`, `SortBy`) via `silt serve` HTTP or browser `silt-wasm` |
+| **Algolia InstantSearch (`sdks/instantsearch`)** | [`sdks/instantsearch/README.md`](sdks/instantsearch/README.md) | No (zero SQLite) | Full `instantsearch.js` / React / Vue InstantSearch search parity (`HierarchicalMenu`, `RefinementList`, `RangeSlider`, `RatingMenu`, `GeoSearch`, `RelevantSort`, `Snippet`, `DynamicWidgets`, `QueryRuleCustomData`) via `silt serve` HTTP, browser `silt-wasm`, or local SSR |
 | **HTTP (`silt serve`)** | [`docs/query-spec.md`](docs/query-spec.md#embedded-http-api-silt-serve) | No (zero SQLite) | Any language via `POST /indexes/:alias/search`, `POST /1/indexes/*/queries` & Playground UI |
 
 ## Benchmarks (100K, 1M & 5M Docs — Plaintext `mmap` & XChaCha20-Poly1305 Encrypted)
