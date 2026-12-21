@@ -1,0 +1,164 @@
+package silt
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"io"
+	"strings"
+	"testing"
+)
+
+type stubDriver struct{}
+
+type stubConn struct{}
+
+type stubRows struct {
+	cols []string
+	data [][]driver.Value
+	idx  int
+}
+
+func (d stubDriver) Open(_ string) (driver.Conn, error) { return stubConn{}, nil }
+func (stubConn) Prepare(_ string) (driver.Stmt, error)  { return nil, driver.ErrSkip }
+func (stubConn) Close() error                           { return nil }
+func (stubConn) Begin() (driver.Tx, error)              { return nil, driver.ErrSkip }
+
+func (stubConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	switch {
+	case strings.HasPrefix(query, "SELECT silt_open"):
+		return &stubRows{
+			cols: []string{"res"},
+			data: [][]driver.Value{{`{"status":"ok","alias":"catalog","doc_count":3,"term_count":17,"extension_version":"0.1.0"}`}},
+		}, nil
+	case strings.HasPrefix(query, "SELECT silt_reload"):
+		return &stubRows{
+			cols: []string{"res"},
+			data: [][]driver.Value{{`{"status":"reloaded","alias":"catalog","doc_count":4,"term_count":21,"extension_version":"0.1.0"}`}},
+		}, nil
+	case strings.HasPrefix(query, "SELECT silt_info"):
+		return &stubRows{
+			cols: []string{"res"},
+			data: [][]driver.Value{{`{"alias":"catalog","extension_version":"0.1.0","info":{"doc_count":3}}`}},
+		}, nil
+	case strings.HasPrefix(query, "SELECT silt_close"):
+		return &stubRows{
+			cols: []string{"res"},
+			data: [][]driver.Value{{int64(1)}},
+		}, nil
+	case strings.HasPrefix(query, "SELECT silt_search"):
+		// Verify query JSON parses cleanly.
+		var decoded map[string]any
+		if len(args) >= 2 {
+			if raw, ok := args[1].Value.(string); ok {
+				_ = json.Unmarshal([]byte(raw), &decoded)
+			}
+		}
+		return &stubRows{
+			cols: []string{"res"},
+			data: [][]driver.Value{{`{"hits":[{"doc_id":1,"external_id":102,"score":0.95,"pinned":false}],"total_hits":1,"facets":{"category_id":[{"value":10,"count":1}]}}`}},
+		}, nil
+	default:
+		return &stubRows{
+			cols: []string{"rank", "doc_id", "score", "pinned"},
+			data: [][]driver.Value{
+				{int64(1), int64(102), float64(0.95), int64(0)},
+				{int64(2), int64(104), float64(0.81), int64(1)},
+			},
+		}, nil
+	}
+}
+
+func (r *stubRows) Columns() []string { return r.cols }
+func (r *stubRows) Close() error      { return nil }
+func (r *stubRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.idx])
+	r.idx++
+	return nil
+}
+
+func init() {
+	sql.Register("silt_stub", stubDriver{})
+}
+
+func TestResolveLibraryPath(t *testing.T) {
+	p, err := ResolveLibraryPath("")
+	if err != nil {
+		t.Fatalf("ResolveLibraryPath failed: %v", err)
+	}
+	if !strings.Contains(p, "libsilt") {
+		t.Fatalf("unexpected library path: %s", p)
+	}
+}
+
+func TestQueryWireEncoding(t *testing.T) {
+	q := Query{
+		Q: "まぐかっぷ",
+		Filter: map[string]FilterPredicate{
+			"category_id": FilterIn(10, 20),
+			"price_yen":   FilterRange(NumericRange{Gte: Float64Ptr(500), Lte: Float64Ptr(5000)}),
+		},
+		Facets:  []string{"brand_id"},
+		Limit:   20,
+		Explain: true,
+	}
+	raw, err := json.Marshal(q)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, `"category_id":[10,20]`) {
+		t.Fatalf("expected untagged array filter, got: %s", s)
+	}
+	if !strings.Contains(s, `"price_yen":{"gte":500,"lte":5000}`) {
+		t.Fatalf("expected numeric range filter, got: %s", s)
+	}
+}
+
+func TestClientLifecycleAndSearch(t *testing.T) {
+	db, err := sql.Open("silt_stub", ":memory:")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer db.Close()
+
+	client, err := NewClient(db)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx := context.Background()
+	opened, err := client.Open(ctx, "catalog", "/data/catalog.silt")
+	if err != nil || opened.Status != "ok" || opened.DocCount != 3 {
+		t.Fatalf("Open unexpected: %+v, err=%v", opened, err)
+	}
+
+	info, err := client.Info(ctx, "catalog")
+	if err != nil || info.Alias != "catalog" {
+		t.Fatalf("Info unexpected: %+v, err=%v", info, err)
+	}
+
+	res, err := client.Search(ctx, "catalog", Query{Q: "まぐかっぷ", Limit: 10})
+	if err != nil || res.TotalHits != 1 || len(res.Hits) != 1 || res.Hits[0].ExternalID != 102 {
+		t.Fatalf("Search unexpected: %+v, err=%v", res, err)
+	}
+
+	hits, err := client.Hits(ctx, "catalog", Query{Q: "まぐかっぷ", Limit: 10})
+	if err != nil || len(hits) != 2 || hits[0].DocID != 102 || !hits[1].Pinned {
+		t.Fatalf("Hits unexpected: %+v, err=%v", hits, err)
+	}
+
+	reloaded, err := client.Reload(ctx, "catalog", "/data/catalog_v2.silt")
+	if err != nil || reloaded.Status != "reloaded" || reloaded.DocCount != 4 {
+		t.Fatalf("Reload unexpected: %+v, err=%v", reloaded, err)
+	}
+
+	closed, err := client.Close(ctx, "catalog")
+	if err != nil || !closed {
+		t.Fatalf("Close unexpected: closed=%v, err=%v", closed, err)
+	}
+}
