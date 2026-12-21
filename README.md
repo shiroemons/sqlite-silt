@@ -98,6 +98,7 @@ Measured on Apple Silicon (`--release`, deterministic JA + ASCII synthetic e-com
 - **[`docs/format-spec.md`](docs/format-spec.md)** — `.silt` binary format v1 specification
 - **[`docs/milestones.md`](docs/milestones.md)** — Verification harness & benchmark targets
 - **[`AGENTS.md`](AGENTS.md)** — Engineering guardrails & quality gate (`just check`)
+- **[`llms.txt`](llms.txt)** — LLM-friendly index of documentation, SDK guides, and specifications (`llmstxt.org`)
 
 ## Development
 

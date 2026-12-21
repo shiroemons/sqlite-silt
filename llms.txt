@@ -1,0 +1,56 @@
+# sqlite-silt
+
+> Read-only, `mmap`-backed, typo-tolerant search engine and SQLite loadable extension written in Pure Rust — built for Japanese + English catalogs (10K–5M docs), sub-15ms p99 latency, and low-memory containers, mobile apps, and WebAssembly without a separate search daemon.
+
+Silt follows a read-only CQRS model: compile source data (SQLite, JSONL, CSV, TSV, or Excel/ODS `.xlsx`/`.xls`/`.ods`) offline into a single architecture-independent Little-Endian `.silt` file via `silt build`, then query it online via `mmap` or in-memory buffers.
+
+Key facts to know before integrating or modifying Silt:
+
+- **No SQL required for search**: Query via JSON through `silt serve` (HTTP API + Algolia InstantSearch endpoints + embedded playground), native SDKs (Rust, JS/TS, Go, Ruby, Swift, Kotlin/Android), WebAssembly (`@shiroemons/silt-wasm`), or `@shiroemons/silt-instantsearch`. Use SQLite's `silt_hits()` table-valued function only when joining top-K hits against volatile live columns (e.g., `stock`).
+- **Encrypted by default (`SILTENC\0` v1)**: `silt build` wraps snapshots in authenticated `XChaCha20-Poly1305` (64 KiB STREAM) encryption and writes a `0600` 256-bit key to `<out>.key` (HKDF-SHA256). Pass `--passphrase` for Argon2id key derivation or `--no-encrypt` for plaintext `mmap` snapshots.
+- **Japanese + English search**: Default `ja_en_default` tokenizer performs NFKC normalization, full/half-width folding, katakana-to-hiragana folding, ASCII/model-number protection, CJK 2-gram fallback, staged Damerau-Levenshtein typo tolerance (dist 0/1/2), trailing prefix matching, Roaring Bitmap integer/string/array facets, numeric Fast Field range filters/sorting/boosts, synonyms, merchandising (`pin`, `exclude`, `diversity`, `affinity`, rules), optional stored attributes, `<mark>`/`<em>` match highlighting, and score `explain`.
+- **CLI subcommands**: `silt init`, `silt build`, `silt query`, `silt inspect`, `silt sample`, `silt serve`, `silt bench`.
+- **Distribution (`v0.3.1`)**:
+  - crates.io: `silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`
+  - npm: `@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`
+  - RubyGems: `silt-search`
+  - Go: `github.com/shiroemons/sqlite-silt/sdks/go`
+  - Container artifact image: `ghcr.io/shiroemons/sqlite-silt:v0.3` (`/usr/local/bin/silt`, `/usr/local/lib/libsilt.so`)
+- **Non-goals (v1)**: No real-time SQLite `INSERT`/`UPDATE`/`DELETE` or WAL sync, no long-document snippet optimization, no built-in LLM inference or dense vector search, and no distributed clustering/replication.
+
+## Core Documentation
+
+- [Project Overview](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/README.md): Architecture overview, 3-command quick start, runnable examples, SDK matrix, and 100K/1M/5M benchmark results.
+- [Schema & Getting Started Guide](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/schema-guide.md): Step-by-step guide to `silt init`, column classification, full `schema.toml` reference, and mapping schema fields to query JSON.
+- [Query & Merchandising Specification](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/query-spec.md): SQL API (`silt_open*`, `silt_reload*`, `silt_search`, `silt_hits`), Query JSON schema, `silt serve` HTTP & Algolia InstantSearch endpoints, typo thresholds, BM25F scoring, and merchandising precedence.
+- [Security & Data Protection Guide](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/security.md): Threat model, default `XChaCha20-Poly1305` encryption, `SearchPolicy` anti-scraping guardrails, hardened `silt serve` flags, SQLite `SILT_ALLOWED_DIR` path confinement, and mobile/macOS key management.
+- [Deployment, SQL API & SDK Distribution](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/deployment.md): Package install commands across ecosystems, direct `sqlite3` SQL extension usage, and multi-stage Docker / `distroless/cc-debian12:nonroot` deployment.
+- [System Architecture](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/architecture.md): CQRS build/query pipeline, lock-free `Arc<Index>` reload safety, container patterns (Cloud Run, Fly.io), WebAssembly bridge, and native mobile `silt-ffi` design.
+
+## Language & Framework SDKs
+
+- [Rust SDK (`silt-engine` & `silt-rusqlite`)](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/sdks/rust/README.md): Pure-Rust zero-SQLite embedding via `silt-engine` and optional `rusqlite` hybrid live-table `JOIN` via `silt-rusqlite`.
+- [JavaScript / TypeScript SDK (`@shiroemons/silt`)](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/sdks/js/README.md): Zero-dependency adapter for Node.js `node:sqlite`, Bun `bun:sqlite`, and `better-sqlite3`.
+- [WebAssembly SDK (`@shiroemons/silt-wasm`)](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/sdks/wasm/README.md): Standalone Wasm search for browsers, Node.js, Deno, Bun, and Cloudflare Workers, plus optional SQLite Wasm (`sql.js`, `@sqlite.org/sqlite-wasm`, `wa-sqlite`) `JOIN` bridge.
+- [Algolia InstantSearch Adapter (`@shiroemons/silt-instantsearch`)](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/sdks/instantsearch/README.md): Zero-dependency `instantsearch.js` / React / Vue InstantSearch client for `silt serve` HTTP, in-browser `silt-wasm`, and local Node/Bun SSR.
+- [Go SDK](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/sdks/go/README.md): Typed `database/sql` adapter (e.g., `mattn/go-sqlite3`) with optional `QueryJoin`.
+- [Ruby SDK (`silt-search`)](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/sdks/ruby/README.md): Thin adapter for the `sqlite3` gem and Rails / ActiveRecord.
+- [Swift SDK (iOS / iPadOS / macOS)](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/sdks/swift/README.md): Native SwiftPM package backed by `SiltFFI.xcframework` with O(1) `mmap` and encrypted Keychain/passphrase opening (no SQLite extension loading required).
+- [Android SDK (Kotlin / Java JNI)](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/sdks/android/README.md): 16 KB ELF page-aligned zero-dep JNI library (`libsilt_ffi.so`) for Android API 24+ with `mmap` and Keystore/passphrase decryption.
+- [C-ABI Header (`silt.h`)](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/crates/silt-ffi/include/silt.h): Panic-safe C interface for embedding `silt-ffi` from C/C++/Swift or custom language bindings.
+
+## Examples & Deployment Templates
+
+- [Runnable Examples Matrix](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/examples/README.md): Single-command `just` recipes for open-data InstantSearch, `silt serve`, 100K scale comparisons, Wasm demos, and all language SDKs.
+- [Public Open-Data & InstantSearch Example](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/examples/open-data/README.md): Importing GeoNames Japan TSV (~95K rows) and Japan Post UTF-8 CSV (~124K rows) with Algolia InstantSearch over HTTP or browser Wasm.
+- [WebAssembly & SQLite Wasm Examples](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/examples/wasm/README.md): Node.js `node:sqlite` (`allowExtension: false`) and interactive browser `sql.js` live-stock `JOIN` demos.
+- [Distroless Container Example](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docker/examples/Dockerfile.distroless): Multi-stage `FROM scratch` index build + `gcr.io/distroless/cc-debian12:nonroot` runtime Dockerfile.
+- [Sample `schema.toml`](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docker/examples/schema.toml): Reference schema configuration for Japanese + English e-commerce catalogs.
+
+## Optional
+
+- [`.silt` Binary Format Specification](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/format-spec.md): Exact Little-Endian v1 header/section/TOC/footer byte layout, integrity invariants, and `SILTENC\0` v1 encrypted envelope specification.
+- [Milestones & Verification Targets](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/milestones.md): Quantitative 1M/5M latency, RSS, size, and build-time pass lines plus the 3-layer verification harness.
+- [Benchmarks](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/benchmarks/README.md): Synthetic catalog generator presets, golden query suite, and measured plaintext vs `XChaCha20-Poly1305` encryption overhead.
+- [Fuzzing Harness](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/fuzz/README.md): `cargo-fuzz` targets (`silt_binary_open`, `query_json_decode`) for untrusted binary and adversarial query JSON safety.
+- [Engineering & Agent Guardrails](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/AGENTS.md): Workspace crate boundaries, `#![forbid(unsafe_code)]` rules, no-panic/no-`unwrap` invariants, FFI `catch_unwind` rules, and the `just check` quality gate.
