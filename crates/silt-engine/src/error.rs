@@ -38,4 +38,12 @@ pub enum SiltError {
     /// Malformed or invalid query JSON / parameters.
     #[error("invalid query: {0}")]
     InvalidQuery(String),
+
+    /// Attempted to open an encrypted `.silt` file without supplying a decryption key.
+    #[error("encrypted .silt file requires a decryption key or passphrase")]
+    EncryptionKeyRequired,
+
+    /// AEAD decryption, key derivation, or key parsing failed.
+    #[error("decryption failed: {0}")]
+    DecryptionFailed(String),
 }

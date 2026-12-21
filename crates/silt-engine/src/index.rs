@@ -16,6 +16,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::automaton::{ExpandedVocabMatch, expand_fst_token};
+use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
 use crate::facets::FacetStore;
 use crate::format::{
@@ -49,22 +50,23 @@ enum IndexBacking {
     #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
     Mapped(MappedFile),
     Owned(Vec<u8>),
+    /// Plaintext bytes decrypted in memory from an encrypted `.silt` envelope; automatically
+    /// zeroized from RAM when the [`Index`] is dropped.
+    Decrypted(zeroize::Zeroizing<Vec<u8>>),
 }
 
 impl IndexBacking {
-    #[cfg_attr(
-        not(all(feature = "mmap", not(target_family = "wasm"))),
-        expect(
-            clippy::missing_const_for_fn,
-            reason = "cannot be const when the mmap backing variant is enabled"
-        )
-    )]
     fn as_bytes(&self) -> &[u8] {
         match self {
             #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
             Self::Mapped(mapped) => mapped.as_bytes(),
             Self::Owned(vec) => vec.as_slice(),
+            Self::Decrypted(vec) => vec.as_slice(),
         }
+    }
+
+    const fn is_decrypted(&self) -> bool {
+        matches!(self, Self::Decrypted(_))
     }
 }
 
@@ -197,6 +199,9 @@ pub struct IndexInfo {
     pub stored_fields: Vec<String>,
     /// TOC entries recorded in the file.
     pub sections: Vec<TocEntry>,
+    /// `true` when this index was decrypted from a `SILTENC\0` encrypted envelope.
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 /// Reusable scratch buffers for low-allocation hot query execution.
@@ -244,23 +249,72 @@ pub struct Index {
 impl Index {
     /// Opens an immutable `.silt` file via `mmap` and performs O(1) structural validation.
     ///
+    /// Returns [`SiltError::EncryptionKeyRequired`] if the file is an encrypted `SILTENC\0`
+    /// envelope (use [`Index::open_with_key`] instead).
+    ///
     /// # Errors
-    /// Returns [`SiltError`] if the file cannot be mapped or violates any `.silt` v1 invariant.
+    /// Returns [`SiltError`] if the file cannot be mapped, requires a key, or violates any `.silt` v1 invariant.
     #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mapped = MappedFile::open(path)?;
+        if is_encrypted_silt(mapped.as_bytes()) {
+            return Err(SiltError::EncryptionKeyRequired);
+        }
         Self::parse(IndexBacking::Mapped(mapped))
     }
 
-    /// Parses and validates a `.silt` v1 image from an owned byte vector.
+    /// Opens an immutable `.silt` file (encrypted `SILTENC\0` or plaintext `SILTIDX\0`).
     ///
-    /// This constructor works on all targets, including WebAssembly (`wasm32-unknown-unknown`)
-    /// where OS `mmap` is unavailable.
+    /// Encrypted files are authenticated and decrypted into a `zeroize::Zeroizing` in-memory
+    /// buffer (plaintext never touches disk and is wiped from RAM on drop). Plaintext files are
+    /// mapped read-only via `mmap`.
     ///
     /// # Errors
-    /// Returns [`SiltError`] if the buffer violates any `.silt` v1 invariant.
+    /// Returns [`SiltError`] if the file cannot be read, decryption fails, or structural checks fail.
+    #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
+    pub fn open_with_key(path: impl AsRef<Path>, key: &SiltKey) -> Result<Self> {
+        let mapped = MappedFile::open(path)?;
+        if is_encrypted_silt(mapped.as_bytes()) {
+            let plain = decrypt_silt_bytes(mapped.as_bytes(), key)?;
+            Self::parse(IndexBacking::Decrypted(plain))
+        } else {
+            Self::parse(IndexBacking::Mapped(mapped))
+        }
+    }
+
+    /// Parses and validates a plaintext `.silt` v1 image from an owned byte vector.
+    ///
+    /// Returns [`SiltError::EncryptionKeyRequired`] if `bytes` is an encrypted `SILTENC\0`
+    /// envelope (use [`Index::from_bytes_with_key`] instead).
+    ///
+    /// # Errors
+    /// Returns [`SiltError`] if the buffer requires a key or violates any `.silt` v1 invariant.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        if is_encrypted_silt(&bytes) {
+            return Err(SiltError::EncryptionKeyRequired);
+        }
         Self::parse(IndexBacking::Owned(bytes))
+    }
+
+    /// Parses and validates an encrypted (`SILTENC\0`) or plaintext (`SILTIDX\0`) `.silt` buffer.
+    ///
+    /// Works on all targets including WebAssembly (`wasm32-unknown-unknown`), iOS, and Android.
+    ///
+    /// # Errors
+    /// Returns [`SiltError`] if decryption or structural validation fails.
+    pub fn from_bytes_with_key(bytes: Vec<u8>, key: &SiltKey) -> Result<Self> {
+        if is_encrypted_silt(&bytes) {
+            let plain = decrypt_silt_bytes(&bytes, key)?;
+            Self::parse(IndexBacking::Decrypted(plain))
+        } else {
+            Self::parse(IndexBacking::Owned(bytes))
+        }
+    }
+
+    /// Returns `true` if this index was opened by decrypting a `SILTENC\0` encrypted envelope.
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        self.backing.is_decrypted()
     }
 
     fn parse(backing: IndexBacking) -> Result<Self> {
@@ -428,6 +482,7 @@ impl Index {
             facet_dictionaries: self.metadata.facet_dictionaries.clone(),
             stored_fields: self.metadata.stored_fields.clone(),
             sections: self.toc.clone(),
+            encrypted: self.backing.is_decrypted(),
         }
     }
 
