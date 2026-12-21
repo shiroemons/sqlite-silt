@@ -322,6 +322,7 @@ fn build_rich_string_facet_pair() -> silt_builder::Result<(Index, ReferenceEngin
         bm25_b: 0.75,
         synonyms: BTreeMap::new(),
         rules: Vec::new(),
+        attribute_for_distinct: None,
     };
 
     let mut build_docs = Vec::with_capacity(160);

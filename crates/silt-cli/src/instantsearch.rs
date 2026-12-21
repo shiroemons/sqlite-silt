@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 use silt_engine::{
-    FilterExpr, FilterValue, IndexInfo, OptionalFilter, OptionalFilterGroup, Query, SearchHit,
-    SearchResponse, SearchScratch, SortSpec, escape_html, highlight_text_escaped,
+    DistinctConfig, FilterExpr, FilterValue, IndexInfo, OptionalFilter, OptionalFilterGroup, Query,
+    SearchHit, SearchResponse, SearchScratch, SortSpec, escape_html, highlight_text_escaped,
     parse_facet_filter_atom, parse_numeric_filter_atom, parse_optional_filter_atom,
     parse_tag_filter_atom,
 };
@@ -460,47 +460,64 @@ fn build_silt_query(
     if let Some(sum_or) = get_bool_param(params, "sumOrFiltersScores") {
         query.sum_or_filters_scores = sum_or;
     }
-
-    if !info.stored_fields.is_empty() {
-        let explicit_empty_attrs = matches!(
-            params.get("attributesToRetrieve"),
-            Some(Value::Array(arr)) if arr.is_empty()
-        );
-        let explicit_empty_hl = matches!(
-            params.get("attributesToHighlight"),
-            Some(Value::Array(arr)) if arr.is_empty()
-        );
-        let parsed_hl_attrs = parse_string_list_param(params.get("attributesToHighlight"));
-        let parsed_snippet_attrs = parse_string_list_param(params.get("attributesToSnippet"));
-
-        if !explicit_empty_attrs {
-            query.attributes_to_retrieve =
-                match parse_string_list_param(params.get("attributesToRetrieve")) {
-                    Some(list) if !list.is_empty() => Some(list),
-                    _ => Some(vec!["*".to_owned()]),
-                };
-        }
-
-        let should_highlight =
-            !explicit_empty_hl && (!explicit_empty_attrs || parsed_hl_attrs.is_some());
-        if should_highlight {
-            query.highlight = true;
-            query.attributes_to_highlight = parsed_hl_attrs;
-        }
-        if let Some(snippet_attrs) = parsed_snippet_attrs
-            && !snippet_attrs.is_empty()
-        {
-            query.attributes_to_snippet = Some(snippet_attrs);
-            query.snippet_ellipsis_text = get_str_param(params, "snippetEllipsisText");
-        }
-        if query.highlight || query.attributes_to_snippet.is_some() {
-            query.highlight_pre_tag = get_str_param(params, "highlightPreTag");
-            query.highlight_post_tag = get_str_param(params, "highlightPostTag");
-        }
+    if let Some(distinct_cfg) = parse_distinct_param(params.get("distinct")) {
+        query.distinct = Some(distinct_cfg);
     }
+    if let Some(attr_distinct) = get_str_param(params, "attributeForDistinct")
+        && !attr_distinct.trim().is_empty()
+    {
+        query.attribute_for_distinct = Some(attr_distinct);
+    }
+
+    apply_stored_and_highlight_params(params, info, &mut query);
 
     query.validate().map_err(|e| e.to_string())?;
     Ok(query)
+}
+
+fn apply_stored_and_highlight_params(
+    params: &Map<String, Value>,
+    info: &IndexInfo,
+    query: &mut Query,
+) {
+    if info.stored_fields.is_empty() {
+        return;
+    }
+    let explicit_empty_attrs = matches!(
+        params.get("attributesToRetrieve"),
+        Some(Value::Array(arr)) if arr.is_empty()
+    );
+    let explicit_empty_hl = matches!(
+        params.get("attributesToHighlight"),
+        Some(Value::Array(arr)) if arr.is_empty()
+    );
+    let parsed_hl_attrs = parse_string_list_param(params.get("attributesToHighlight"));
+    let parsed_snippet_attrs = parse_string_list_param(params.get("attributesToSnippet"));
+
+    if !explicit_empty_attrs {
+        query.attributes_to_retrieve =
+            match parse_string_list_param(params.get("attributesToRetrieve")) {
+                Some(list) if !list.is_empty() => Some(list),
+                _ => Some(vec!["*".to_owned()]),
+            };
+    }
+
+    let should_highlight =
+        !explicit_empty_hl && (!explicit_empty_attrs || parsed_hl_attrs.is_some());
+    if should_highlight {
+        query.highlight = true;
+        query.attributes_to_highlight = parsed_hl_attrs;
+    }
+    if let Some(snippet_attrs) = parsed_snippet_attrs
+        && !snippet_attrs.is_empty()
+    {
+        query.attributes_to_snippet = Some(snippet_attrs);
+        query.snippet_ellipsis_text = get_str_param(params, "snippetEllipsisText");
+    }
+    if query.highlight || query.attributes_to_snippet.is_some() {
+        query.highlight_pre_tag = get_str_param(params, "highlightPreTag");
+        query.highlight_post_tag = get_str_param(params, "highlightPostTag");
+    }
 }
 
 fn parse_requested_facets(params: &Map<String, Value>) -> Vec<String> {
@@ -942,6 +959,44 @@ fn get_bool_param(params: &Map<String, Value>, key: &str) -> Option<bool> {
         },
         _ => None,
     })
+}
+
+fn parse_distinct_param(val: Option<&Value>) -> Option<DistinctConfig> {
+    match val? {
+        Value::Bool(flag) => Some(DistinctConfig::count(usize::from(*flag))),
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|u| usize::try_from(u).ok())
+            .map(DistinctConfig::count),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("true") {
+                Some(DistinctConfig::count(1))
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Some(DistinctConfig::count(0))
+            } else {
+                trimmed.parse::<usize>().ok().map(DistinctConfig::count)
+            }
+        }
+        Value::Object(obj) => {
+            let field = obj
+                .get("field")
+                .or_else(|| obj.get("attribute"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let max_per_group = obj
+                .get("max_per_group")
+                .or_else(|| obj.get("max"))
+                .and_then(Value::as_u64)
+                .and_then(|u| usize::try_from(u).ok())
+                .unwrap_or(1);
+            Some(DistinctConfig {
+                field,
+                max_per_group,
+            })
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

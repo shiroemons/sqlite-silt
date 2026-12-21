@@ -92,6 +92,9 @@ pub struct SchemaConfig {
     /// Optional default merchandising rules (`boost`, `demote`, `exclude`).
     #[serde(default)]
     pub rules: Vec<MerchandisingRule>,
+    /// Optional default grouping attribute for `Query::distinct` (facet or Fast Field name).
+    #[serde(default)]
+    pub attribute_for_distinct: Option<String>,
 }
 
 /// Source database or tabular file extraction configuration.

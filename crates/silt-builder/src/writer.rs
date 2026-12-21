@@ -337,6 +337,8 @@ pub struct BuildSchema {
     pub rules: Vec<MerchandisingRule>,
     /// Field names stored in the optional `StoredDocs` section (`attributes_to_retrieve` / `highlight`).
     pub stored_fields: Vec<String>,
+    /// Optional default attribute name used by `Query::distinct` (facet or Fast Field name).
+    pub attribute_for_distinct: Option<String>,
 }
 
 impl BuildSchema {
@@ -468,6 +470,7 @@ impl BuildSchema {
             synonyms,
             rules: config.rules.clone(),
             stored_fields,
+            attribute_for_distinct: config.attribute_for_distinct.clone(),
         })
     }
 
@@ -553,6 +556,7 @@ impl BuildSchema {
             synonyms,
             rules: Vec::new(),
             stored_fields: Vec::new(),
+            attribute_for_distinct: None,
         }
     }
 
@@ -948,6 +952,7 @@ pub fn build_iter_to_bytes(
         synonyms: normalized_synonyms,
         rules: schema.rules.clone(),
         stored_fields: schema.stored_fields.clone(),
+        attribute_for_distinct: schema.attribute_for_distinct.clone(),
     };
     let metadata_bytes = serde_json::to_vec(&metadata)?;
     let schema_hash = compute_schema_hash(&metadata_bytes);

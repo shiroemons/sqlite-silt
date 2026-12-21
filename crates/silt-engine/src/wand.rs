@@ -911,6 +911,60 @@ pub fn score_single_doc<S: PostingScorer>(
     Ok((total_score, explains))
 }
 
+/// Evaluates exact BM25F text relevance for every [`DocId`] in `matched` by advancing `groups`
+/// monotonically in a single linear pass (used when full-set ranking is needed, such as `distinct`).
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if any posting block or Fast Field is malformed.
+pub fn score_bitmap_docs<S: PostingScorer>(
+    mut groups: Vec<GroupCursor<'_>>,
+    matched: &RoaringBitmap,
+    scorer: &S,
+    want_explain: bool,
+    stats: &mut WandStats,
+) -> Result<Vec<WandHit>> {
+    if matched.is_empty() || groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    groups.sort_by_key(|g| g.query_pos);
+    let filter = BitmapFilter {
+        allowed_bitmap: Some(matched),
+    };
+    let cap = usize::try_from(matched.len()).unwrap_or(0).min(65_536);
+    let mut hits = Vec::with_capacity(cap);
+
+    for raw_id in matched {
+        let doc_id = DocId(raw_id);
+        let mut total_score = 0.0_f64;
+        let mut explains = Vec::new();
+
+        for group in &mut groups {
+            if group.doc_id() < raw_id {
+                group.advance_to(raw_id, 0.0, &filter, stats)?;
+            }
+            if group.doc_id() == raw_id
+                && let Some((contrib, maybe_exp)) = group.score_at(doc_id, scorer, want_explain)?
+            {
+                total_score += contrib;
+                if let Some(exp) = maybe_exp {
+                    explains.push(exp);
+                }
+            }
+        }
+
+        stats.docs_scored = stats.docs_scored.saturating_add(1);
+        if total_score > 0.0 {
+            hits.push(WandHit {
+                doc_id,
+                score: total_score,
+                terms: explains,
+            });
+        }
+    }
+
+    Ok(hits)
+}
+
 fn current_threshold(heap: &BinaryHeap<WorstFirstHit>, top_k: usize) -> f64 {
     if heap.len() < top_k {
         0.0

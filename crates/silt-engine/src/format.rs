@@ -600,6 +600,9 @@ pub struct IndexMetadata {
     /// Field names stored in the optional [`SectionKind::StoredDocs`] section.
     #[serde(default)]
     pub stored_fields: Vec<String>,
+    /// Optional default attribute name used by `Query::distinct` (facet or Fast Field name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_for_distinct: Option<String>,
 }
 
 fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {

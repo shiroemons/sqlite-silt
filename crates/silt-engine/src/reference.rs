@@ -56,6 +56,8 @@ pub struct ReferenceSchema {
     pub synonyms: BTreeMap<String, Vec<String>>,
     /// Configured merchandising rules.
     pub rules: Vec<ReferenceRule>,
+    /// Optional default attribute name used by `Query::distinct`.
+    pub attribute_for_distinct: Option<String>,
 }
 
 impl ReferenceSchema {
@@ -95,6 +97,7 @@ impl ReferenceSchema {
             bm25_b: DEFAULT_BM25_B,
             synonyms,
             rules: Vec::new(),
+            attribute_for_distinct: None,
         }
     }
 }
@@ -373,6 +376,8 @@ impl ReferenceEngine {
         let affinities = parse_affinity_entries(&query.affinity)?;
         let combined_expr = build_combined_filter_expr(query)?;
 
+        let distinct_target = query.resolve_distinct(self.schema.attribute_for_distinct.as_deref());
+
         // Stage 3 & 4 (brute-force): scan all docs linearly for text relevance & facets.
         let mut text_candidates = Vec::new();
         let mut facet_counts: BTreeMap<String, BTreeMap<i64, u64>> = BTreeMap::new();
@@ -397,9 +402,11 @@ impl ReferenceEngine {
                 continue;
             };
 
-            accumulate_facets(doc, &self.string_facet_label_to_id, &mut facet_counts);
-            if !query.facet_stats.is_empty() {
-                accumulate_facets_stats(doc, stats_wants_all, &stats_requested, &mut stats_acc);
+            if distinct_target.is_none() {
+                accumulate_facets(doc, &self.string_facet_label_to_id, &mut facet_counts);
+                if !query.facet_stats.is_empty() {
+                    accumulate_facets_stats(doc, stats_wants_all, &stats_requested, &mut stats_acc);
+                }
             }
             text_candidates.push(TextCandidate {
                 doc_idx,
@@ -409,26 +416,22 @@ impl ReferenceEngine {
             });
         }
 
-        let total_hits = u64::try_from(text_candidates.len()).unwrap_or(u64::MAX);
-        if query.sort.is_empty() {
-            text_candidates.sort_by(|a, b| {
-                b.text_score
-                    .total_cmp(&a.text_score)
-                    .then_with(|| a.doc_id.cmp(&b.doc_id))
-            });
-            if query.candidate_limit > 0 && text_candidates.len() > query.candidate_limit {
-                text_candidates.truncate(query.candidate_limit);
-            }
-        }
-
-        // Stage 5 (Top-K Merchandising & Re-ranking per `docs/query-spec.md`).
-        let mut organic = self.rerank_candidates(query, text_candidates, &affinities, &rules);
-        if !query.sort.is_empty()
-            && query.candidate_limit > 0
-            && organic.len() > query.candidate_limit
-        {
-            organic.truncate(query.candidate_limit);
-        }
+        let (total_hits, mut organic) =
+            if let Some((distinct_field, distinct_max)) = distinct_target {
+                let ranked = self.rerank_candidates(query, text_candidates, &affinities, &rules);
+                self.deduplicate_candidates(
+                    query,
+                    ranked,
+                    distinct_field,
+                    distinct_max,
+                    stats_wants_all,
+                    &stats_requested,
+                    &mut facet_counts,
+                    &mut stats_acc,
+                )
+            } else {
+                self.rank_standard_candidates(query, text_candidates, &affinities, &rules)
+            };
 
         // Stage 6a: Diversity pass on organic hits before pinning.
         if let Some(div) = &query.diversity {
@@ -471,6 +474,78 @@ impl ReferenceEngine {
             facets,
             facets_stats,
         })
+    }
+
+    fn rank_standard_candidates(
+        &self,
+        query: &Query,
+        mut text_candidates: Vec<TextCandidate>,
+        affinities: &[(&str, i64, f64)],
+        rules: &EvaluatedRules,
+    ) -> (u64, Vec<ScoredCandidate>) {
+        let total = u64::try_from(text_candidates.len()).unwrap_or(u64::MAX);
+        if query.sort.is_empty() {
+            text_candidates.sort_by(|a, b| {
+                b.text_score
+                    .total_cmp(&a.text_score)
+                    .then_with(|| a.doc_id.cmp(&b.doc_id))
+            });
+            if query.candidate_limit > 0 && text_candidates.len() > query.candidate_limit {
+                text_candidates.truncate(query.candidate_limit);
+            }
+        }
+        let mut organic = self.rerank_candidates(query, text_candidates, affinities, rules);
+        if !query.sort.is_empty()
+            && query.candidate_limit > 0
+            && organic.len() > query.candidate_limit
+        {
+            organic.truncate(query.candidate_limit);
+        }
+        (total, organic)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "distinct deduplication updates facets and facets_stats accumulators over kept docs"
+    )]
+    fn deduplicate_candidates(
+        &self,
+        query: &Query,
+        ranked: Vec<ScoredCandidate>,
+        distinct_field: &str,
+        distinct_max: usize,
+        stats_wants_all: bool,
+        stats_requested: &BTreeSet<&str>,
+        facet_counts: &mut BTreeMap<String, BTreeMap<i64, u64>>,
+        stats_acc: &mut BTreeMap<String, (f64, f64, f64, u64)>,
+    ) -> (u64, Vec<ScoredCandidate>) {
+        let mut deduped = Vec::with_capacity(ranked.len());
+        let mut counts: HashMap<DistinctGroupKey, usize> = HashMap::new();
+        for cand in ranked {
+            if let Some(doc) = self.docs.get(cand.doc_idx) {
+                if let Some(key) = lookup_reference_distinct_key(
+                    doc,
+                    distinct_field,
+                    &self.string_facet_label_to_id,
+                ) {
+                    let count = counts.entry(key).or_insert(0);
+                    if *count >= distinct_max {
+                        continue;
+                    }
+                    *count = count.saturating_add(1);
+                }
+                accumulate_facets(doc, &self.string_facet_label_to_id, facet_counts);
+                if !query.facet_stats.is_empty() {
+                    accumulate_facets_stats(doc, stats_wants_all, stats_requested, stats_acc);
+                }
+                deduped.push(cand);
+            }
+        }
+        let total = u64::try_from(deduped.len()).unwrap_or(u64::MAX);
+        if query.candidate_limit > 0 && deduped.len() > query.candidate_limit {
+            deduped.truncate(query.candidate_limit);
+        }
+        (total, deduped)
     }
 
     fn rerank_candidates(
@@ -838,6 +913,40 @@ impl ReferenceEngine {
         }
         final_hits
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DistinctGroupKey {
+    Facet(i64),
+    Fast(u64),
+}
+
+fn lookup_reference_distinct_key(
+    doc: &IndexedDoc,
+    field: &str,
+    string_label_to_id: &BTreeMap<String, HashMap<String, i64>>,
+) -> Option<DistinctGroupKey> {
+    if let Some(labels) = doc.string_facets.get(field)
+        && let Some(label_map) = string_label_to_id.get(field)
+    {
+        let min_id = labels
+            .iter()
+            .filter_map(|lbl| label_map.get(lbl).copied())
+            .min();
+        return min_id.map(DistinctGroupKey::Facet);
+    }
+    if let Some(&val) = doc.facet_fields.get(field) {
+        return Some(DistinctGroupKey::Facet(val));
+    }
+    if let Some(&val) = doc.fast_fields.get(field) {
+        let bits = if val == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            val.to_bits()
+        };
+        return Some(DistinctGroupKey::Fast(bits));
+    }
+    None
 }
 
 fn build_combined_filter_expr(query: &Query) -> Result<Option<FilterExpr>> {

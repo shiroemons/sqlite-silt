@@ -44,7 +44,7 @@ use crate::text::{normalize_text, tokenize_query};
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
 use crate::wand::{
     BitmapFilter, GroupCursor, PostingScorer, TermCursor, WandHit, WandStats, block_max_wand,
-    score_single_doc,
+    score_bitmap_docs, score_single_doc,
 };
 use crate::{FOOTER_SIZE, HEADER_SIZE};
 
@@ -173,6 +173,14 @@ struct RetrievalResult {
     candidates: Vec<WandHit>,
 }
 
+/// Combined Stage 3–5 output after retrieval, re-ranking, and optional `distinct` deduplication.
+struct RankedStageResult {
+    total_hits: u64,
+    facets: BTreeMap<String, Vec<FacetBucket>>,
+    facets_stats: BTreeMap<String, FacetStats>,
+    organic: Vec<RankedCandidate>,
+}
+
 type ExpandedGroup = (String, Vec<(ExpandedVocabMatch, TermTableEntry)>);
 
 /// Diagnostic summary returned by [`Index::info`] (and `silt inspect`).
@@ -212,6 +220,9 @@ pub struct IndexInfo {
     /// Field names stored in the optional `StoredDocs` section.
     #[serde(default)]
     pub stored_fields: Vec<String>,
+    /// Optional default grouping attribute used by `Query::distinct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_for_distinct: Option<String>,
     /// TOC entries recorded in the file.
     pub sections: Vec<TocEntry>,
     /// `true` when this index was decrypted from a `SILTENC\0` encrypted envelope.
@@ -498,6 +509,7 @@ impl Index {
             hierarchical_facets: self.metadata.hierarchical_facets.clone(),
             fast_fields: self.fast_field_names(),
             stored_fields: self.metadata.stored_fields.clone(),
+            attribute_for_distinct: self.metadata.attribute_for_distinct.clone(),
             sections: self.toc.clone(),
             encrypted: self.backing.is_decrypted(),
         }
@@ -713,47 +725,49 @@ impl Index {
             || query.diversity.is_some()
             || !resolved_sorts.is_empty();
 
-        let retrieval = match prepared.as_ref() {
-            Some(filters) if query_tokens.is_empty() => self.retrieve_browse_candidates(
+        let distinct_target = query
+            .resolve_distinct(self.metadata.attribute_for_distinct.as_deref())
+            .filter(|&(field, _)| {
+                self.facet_name_to_id.contains_key(field) || self.fast_columns.contains_key(field)
+            });
+
+        let mut ranked_stage = if let Some((distinct_field, distinct_max)) = distinct_target {
+            self.retrieve_and_rerank_distinct(
                 query,
-                filters,
+                &query_tokens,
+                &expanded_groups,
+                prepared.as_ref(),
                 &excluded_bm,
+                &resolved_affinities,
+                &resolved_optional,
+                &rules,
                 &resolved_sorts,
-                needs_rerank,
-            )?,
-            Some(filters) if !expanded_groups.is_empty() => self.retrieve_text_candidates(
+                distinct_field,
+                distinct_max,
+                scratch,
+                &mut stats,
+            )?
+        } else {
+            self.retrieve_and_rerank_standard(
                 query,
+                &query_tokens,
                 &expanded_groups,
                 total_expanded_terms,
-                filters,
+                prepared.as_ref(),
                 &excluded_bm,
+                &resolved_affinities,
+                &resolved_optional,
+                &rules,
                 &resolved_sorts,
                 needs_rerank,
                 scratch,
                 &mut stats,
-            )?,
-            _ => RetrievalResult {
-                total_hits: 0,
-                facets: self.empty_facet_map(&query.facets),
-                facets_stats: BTreeMap::new(),
-                candidates: Vec::new(),
-            },
+            )?
         };
-
-        // Stage 5: Re-rank Top-K organic candidates with Fast Field boosts, affinity, optionalFilters, rules, and sort.
-        let mut organic = self.rerank_organic(
-            query,
-            retrieval.candidates,
-            &resolved_affinities,
-            &resolved_optional,
-            &rules,
-            &resolved_sorts,
-            needs_rerank,
-        )?;
 
         // Stage 6a: Apply top-window organic diversity before pinning.
         if let Some(div) = &query.diversity {
-            organic = apply_organic_diversity(organic, div, |cand| {
+            ranked_stage.organic = apply_organic_diversity(ranked_stage.organic, div, |cand| {
                 self.lookup_facet_value(&div.field, cand.doc_id)
             })?;
         }
@@ -761,7 +775,7 @@ impl Index {
         // Stage 6b: Apply pinning (deduplicated from organic, `exclude` always overrides `pin`).
         let combined = self.apply_pinning(
             query,
-            organic,
+            ranked_stage.organic,
             &expanded_groups,
             &rules,
             &resolved_affinities,
@@ -785,12 +799,303 @@ impl Index {
         Ok((
             SearchResponse {
                 hits,
-                total_hits: retrieval.total_hits,
-                facets: retrieval.facets,
-                facets_stats: retrieval.facets_stats,
+                total_hits: ranked_stage.total_hits,
+                facets: ranked_stage.facets,
+                facets_stats: ranked_stage.facets_stats,
             },
             stats,
         ))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "standard Stage 3-5 pipeline combines retrieval and re-ranking inputs"
+    )]
+    fn retrieve_and_rerank_standard(
+        &self,
+        query: &Query,
+        query_tokens: &[String],
+        expanded_groups: &[ExpandedGroup],
+        total_expanded_terms: usize,
+        prepared: Option<&PreparedFilters>,
+        excluded_bm: &RoaringBitmap,
+        resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
+        resolved_optional: &[ResolvedOptionalGroup<'_>],
+        rules: &EvaluatedRules,
+        resolved_sorts: &[ResolvedSort],
+        needs_rerank: bool,
+        scratch: &mut SearchScratch,
+        stats: &mut WandStats,
+    ) -> Result<RankedStageResult> {
+        let retrieval = match prepared {
+            Some(filters) if query_tokens.is_empty() => self.retrieve_browse_candidates(
+                query,
+                filters,
+                excluded_bm,
+                resolved_sorts,
+                needs_rerank,
+            )?,
+            Some(filters) if !expanded_groups.is_empty() => self.retrieve_text_candidates(
+                query,
+                expanded_groups,
+                total_expanded_terms,
+                filters,
+                excluded_bm,
+                resolved_sorts,
+                needs_rerank,
+                scratch,
+                stats,
+            )?,
+            _ => RetrievalResult {
+                total_hits: 0,
+                facets: self.empty_facet_map(&query.facets),
+                facets_stats: BTreeMap::new(),
+                candidates: Vec::new(),
+            },
+        };
+        let organic = self.rerank_organic(
+            query,
+            retrieval.candidates,
+            resolved_affinities,
+            resolved_optional,
+            rules,
+            resolved_sorts,
+            needs_rerank,
+        )?;
+        Ok(RankedStageResult {
+            total_hits: retrieval.total_hits,
+            facets: retrieval.facets,
+            facets_stats: retrieval.facets_stats,
+            organic,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "distinct deduplication combines retrieval, full-set re-ranking, and post-dedup facet aggregation"
+    )]
+    fn retrieve_and_rerank_distinct(
+        &self,
+        query: &Query,
+        query_tokens: &[String],
+        expanded_groups: &[ExpandedGroup],
+        prepared: Option<&PreparedFilters>,
+        excluded_bm: &RoaringBitmap,
+        resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
+        resolved_optional: &[ResolvedOptionalGroup<'_>],
+        rules: &EvaluatedRules,
+        resolved_sorts: &[ResolvedSort],
+        distinct_field: &str,
+        distinct_max: usize,
+        scratch: &mut SearchScratch,
+        stats: &mut WandStats,
+    ) -> Result<RankedStageResult> {
+        let Some(filters) = prepared else {
+            return Ok(RankedStageResult {
+                total_hits: 0,
+                facets: self.empty_facet_map(&query.facets),
+                facets_stats: BTreeMap::new(),
+                organic: Vec::new(),
+            });
+        };
+        if !query_tokens.is_empty() && expanded_groups.is_empty() {
+            return Ok(RankedStageResult {
+                total_hits: 0,
+                facets: self.empty_facet_map(&query.facets),
+                facets_stats: BTreeMap::new(),
+                organic: Vec::new(),
+            });
+        }
+
+        let (eligible, raw_hits) = if query_tokens.is_empty() {
+            let eligible = self.compute_browse_eligible_bitmap(filters, excluded_bm)?;
+            let raw: Vec<WandHit> = eligible
+                .iter()
+                .map(|raw_id| WandHit {
+                    doc_id: DocId(raw_id),
+                    score: 0.0,
+                    terms: Vec::new(),
+                })
+                .collect();
+            (eligible, raw)
+        } else {
+            let matched = self.collect_matched_doc_ids(expanded_groups, scratch)?;
+            let eligible = self.apply_filters_to_bitmap(matched, filters, excluded_bm)?;
+            let cursors = self.build_group_cursors(expanded_groups, stats)?;
+            let raw = score_bitmap_docs(cursors, &eligible, self, query.explain, stats)?;
+            (eligible, raw)
+        };
+
+        if raw_hits.is_empty() {
+            return Ok(RankedStageResult {
+                total_hits: 0,
+                facets: self.empty_facet_map(&query.facets),
+                facets_stats: BTreeMap::new(),
+                organic: Vec::new(),
+            });
+        }
+
+        let ranked = self.rerank_organic(
+            query,
+            raw_hits,
+            resolved_affinities,
+            resolved_optional,
+            rules,
+            resolved_sorts,
+            true,
+        )?;
+
+        let (deduped_organic, deduped_bitmap) =
+            self.deduplicate_ranked(ranked, &eligible, distinct_field, distinct_max)?;
+        let total_hits = deduped_bitmap.len();
+        let facets = self.compute_facets(
+            &deduped_bitmap,
+            &query.facets,
+            query.facet_limit,
+            query.facet_query.as_deref(),
+        )?;
+        let facets_stats = self.compute_facets_stats(&deduped_bitmap, &query.facet_stats)?;
+
+        let mut organic = deduped_organic;
+        if query.candidate_limit > 0 && organic.len() > query.candidate_limit {
+            organic.truncate(query.candidate_limit);
+        }
+        Ok(RankedStageResult {
+            total_hits,
+            facets,
+            facets_stats,
+            organic,
+        })
+    }
+
+    fn deduplicate_ranked(
+        &self,
+        ranked: Vec<RankedCandidate>,
+        eligible: &RoaringBitmap,
+        distinct_field: &str,
+        distinct_max: usize,
+    ) -> Result<(Vec<RankedCandidate>, RoaringBitmap)> {
+        let mut deduped = Vec::with_capacity(ranked.len());
+        let mut deduped_bitmap = RoaringBitmap::new();
+
+        if let Some(&field_id) = self.facet_name_to_id.get(distinct_field) {
+            let facets_sec = self.facets_section_slice()?;
+            let mut doc_to_val: HashMap<u32, i64> =
+                HashMap::with_capacity(usize::try_from(eligible.len()).unwrap_or(0).min(65_536));
+            for entry in self.facet_store.entries_for_field(field_id) {
+                let bm = entry.bitmap(facets_sec)?;
+                for raw_id in eligible & bm {
+                    doc_to_val.entry(raw_id).or_insert(entry.value_key);
+                }
+            }
+            let mut counts: HashMap<i64, usize> = HashMap::new();
+            for cand in ranked {
+                if let Some(&key) = doc_to_val.get(&cand.doc_id.as_u32()) {
+                    let count = counts.entry(key).or_insert(0);
+                    if *count >= distinct_max {
+                        continue;
+                    }
+                    *count = count.saturating_add(1);
+                }
+                deduped_bitmap.insert(cand.doc_id.as_u32());
+                deduped.push(cand);
+            }
+            return Ok((deduped, deduped_bitmap));
+        }
+
+        if let Some(&col) = self.fast_columns.get(distinct_field) {
+            let mut counts: HashMap<u64, usize> = HashMap::new();
+            for cand in ranked {
+                let val = self.read_fast_value_f64(col, cand.doc_id)?;
+                let key = canonical_f64_bits(val);
+                let count = counts.entry(key).or_insert(0);
+                if *count >= distinct_max {
+                    continue;
+                }
+                *count = count.saturating_add(1);
+                deduped_bitmap.insert(cand.doc_id.as_u32());
+                deduped.push(cand);
+            }
+            return Ok((deduped, deduped_bitmap));
+        }
+
+        for cand in ranked {
+            deduped_bitmap.insert(cand.doc_id.as_u32());
+            deduped.push(cand);
+        }
+        Ok((deduped, deduped_bitmap))
+    }
+
+    fn apply_filters_to_bitmap(
+        &self,
+        mut matched: RoaringBitmap,
+        filters: &PreparedFilters,
+        excluded_bm: &RoaringBitmap,
+    ) -> Result<RoaringBitmap> {
+        if let Some(ref allowed) = filters.facet_allowed {
+            matched &= allowed;
+        }
+        for excluded_doc in excluded_bm {
+            matched.remove(excluded_doc);
+        }
+        if !filters.range_filters.is_empty() {
+            matched = self.filter_bitmap_by_ranges(&matched, &filters.range_filters)?;
+        }
+        if let Some(ref expr) = filters.filter_expr {
+            matched = self.eval_filter_expr_scoped(expr, Some(&matched))?;
+        }
+        Ok(matched)
+    }
+
+    fn compute_browse_eligible_bitmap(
+        &self,
+        filters: &PreparedFilters,
+        excluded_bm: &RoaringBitmap,
+    ) -> Result<RoaringBitmap> {
+        let mut eligible = match (
+            &filters.facet_allowed,
+            filters.range_filters.is_empty(),
+            &filters.filter_expr,
+        ) {
+            (None, true, Some(expr)) => self.eval_filter_expr_scoped(expr, None)?,
+            (Some(bm), true, expr_opt) => {
+                if let Some(expr) = expr_opt {
+                    self.eval_filter_expr_scoped(expr, Some(bm))?
+                } else {
+                    bm.clone()
+                }
+            }
+            (Some(bm), false, expr_opt) => {
+                let ranged = self.filter_bitmap_by_ranges(bm, &filters.range_filters)?;
+                if let Some(expr) = expr_opt {
+                    self.eval_filter_expr_scoped(expr, Some(&ranged))?
+                } else {
+                    ranged
+                }
+            }
+            (None, true, None) => all_docs_bitmap(self.header.doc_count),
+            (None, false, expr_opt) => {
+                let mut matched = Vec::new();
+                for raw_id in 0..self.header.doc_count {
+                    if self.matches_ranges(DocId(raw_id), &filters.range_filters)? {
+                        matched.push(raw_id);
+                    }
+                }
+                let ranged = RoaringBitmap::from_sorted_iter(matched).map_err(|_| {
+                    SiltError::InvalidFormat("failed to build sorted RoaringBitmap".to_owned())
+                })?;
+                if let Some(expr) = expr_opt {
+                    self.eval_filter_expr_scoped(expr, Some(&ranged))?
+                } else {
+                    ranged
+                }
+            }
+        };
+
+        for excluded_doc in excluded_bm {
+            eligible.remove(excluded_doc);
+        }
+        Ok(eligible)
     }
 
     fn expand_query_groups(&self, query_tokens: &[String]) -> Result<(Vec<ExpandedGroup>, usize)> {
@@ -856,19 +1161,8 @@ impl Index {
             || fast_field_primary_sort;
 
         let (total_hits, facets, facets_stats, wand_bitmap) = if need_matched_bitmap {
-            let mut matched = self.collect_matched_doc_ids(expanded_groups, scratch)?;
-            if let Some(ref allowed) = filters.facet_allowed {
-                matched &= allowed;
-            }
-            for excluded_doc in excluded_bm {
-                matched.remove(excluded_doc);
-            }
-            if !filters.range_filters.is_empty() {
-                matched = self.filter_bitmap_by_ranges(&matched, &filters.range_filters)?;
-            }
-            if let Some(ref expr) = filters.filter_expr {
-                matched = self.eval_filter_expr_scoped(expr, Some(&matched))?;
-            }
+            let matched = self.collect_matched_doc_ids(expanded_groups, scratch)?;
+            let matched = self.apply_filters_to_bitmap(matched, filters, excluded_bm)?;
             let hits_count = matched.len();
             let facets = self.compute_facets(
                 &matched,
@@ -954,49 +1248,7 @@ impl Index {
         resolved_sorts: &[ResolvedSort],
         needs_rerank: bool,
     ) -> Result<RetrievalResult> {
-        let mut eligible = match (
-            &filters.facet_allowed,
-            filters.range_filters.is_empty(),
-            &filters.filter_expr,
-        ) {
-            (None, true, Some(expr)) => self.eval_filter_expr_scoped(expr, None)?,
-            (Some(bm), true, expr_opt) => {
-                if let Some(expr) = expr_opt {
-                    self.eval_filter_expr_scoped(expr, Some(bm))?
-                } else {
-                    bm.clone()
-                }
-            }
-            (Some(bm), false, expr_opt) => {
-                let ranged = self.filter_bitmap_by_ranges(bm, &filters.range_filters)?;
-                if let Some(expr) = expr_opt {
-                    self.eval_filter_expr_scoped(expr, Some(&ranged))?
-                } else {
-                    ranged
-                }
-            }
-            (None, true, None) => all_docs_bitmap(self.header.doc_count),
-            (None, false, expr_opt) => {
-                let mut matched = Vec::new();
-                for raw_id in 0..self.header.doc_count {
-                    if self.matches_ranges(DocId(raw_id), &filters.range_filters)? {
-                        matched.push(raw_id);
-                    }
-                }
-                let ranged = RoaringBitmap::from_sorted_iter(matched).map_err(|_| {
-                    SiltError::InvalidFormat("failed to build sorted RoaringBitmap".to_owned())
-                })?;
-                if let Some(expr) = expr_opt {
-                    self.eval_filter_expr_scoped(expr, Some(&ranged))?
-                } else {
-                    ranged
-                }
-            }
-        };
-
-        for excluded_doc in excluded_bm {
-            eligible.remove(excluded_doc);
-        }
+        let eligible = self.compute_browse_eligible_bitmap(filters, excluded_bm)?;
 
         let total_hits = eligible.len();
         let facets = self.compute_facets(
@@ -3092,6 +3344,14 @@ fn i64_to_f64(value: i64) -> f64 {
         },
         f64::from,
     )
+}
+
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        v.to_bits()
+    }
 }
 
 fn u64_to_f64(value: u64) -> f64 {

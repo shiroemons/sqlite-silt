@@ -47,8 +47,9 @@ pub use highlight::{
 pub use index::{Index, IndexInfo, SearchScratch};
 pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
 pub use query::{
-    DiversityConfig, FacetBucket, FacetStats, FilterPredicate, MatchKind, NumericRange, Query,
-    ScoreExplain, SearchHit, SearchPolicy, SearchResponse, SortOrder, SortSpec, TermExplain,
+    DistinctConfig, DiversityConfig, FacetBucket, FacetStats, FilterPredicate, MatchKind,
+    NumericRange, Query, ScoreExplain, SearchHit, SearchPolicy, SearchResponse, SortOrder,
+    SortSpec, TermExplain,
 };
 pub use reference::{
     ReferenceDocument, ReferenceEngine, ReferenceRule, ReferenceSchema, ReferenceSearchOptions,

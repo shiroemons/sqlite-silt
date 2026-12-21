@@ -719,6 +719,24 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     siltQuery.sum_or_filters_scores = true;
   }
 
+  if (params.distinct !== undefined && params.distinct !== null) {
+    if (typeof params.distinct === "boolean") {
+      siltQuery.distinct = params.distinct;
+    } else if (typeof params.distinct === "number" && Number.isInteger(params.distinct) && params.distinct >= 0) {
+      siltQuery.distinct = params.distinct;
+    } else if (typeof params.distinct === "string") {
+      const t = params.distinct.trim().toLowerCase();
+      if (t === "true") siltQuery.distinct = true;
+      else if (t === "false") siltQuery.distinct = false;
+      else if (/^\d+$/.test(t)) siltQuery.distinct = Number.parseInt(t, 10);
+    } else if (typeof params.distinct === "object") {
+      siltQuery.distinct = params.distinct;
+    }
+  }
+  if (typeof params.attributeForDistinct === "string" && params.attributeForDistinct.trim()) {
+    siltQuery.attribute_for_distinct = params.attributeForDistinct.trim();
+  }
+
   if (Array.isArray(context.sort) && context.sort.length > 0) {
     siltQuery.sort = context.sort;
   }

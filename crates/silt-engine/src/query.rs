@@ -279,6 +279,109 @@ pub struct DiversityConfig {
     pub window: usize,
 }
 
+/// Attribute-based deduplication / variant grouping configuration (Algolia `distinct` parity).
+///
+/// Unlike [`DiversityConfig`] (which only defers excess hits past a top window), `distinct`
+/// permanently retains at most `max_per_group` highest-ranked documents per distinct attribute
+/// value across the entire matched set and keeps `total_hits`, `facets`, and `facets_stats`
+/// consistent with the deduplicated result set.
+///
+/// Deserializes from:
+/// - `true` (`max_per_group = 1`) / `false` (`max_per_group = 0`, disabled)
+/// - `0` (disabled) / `N` (`max_per_group = N`)
+/// - `{ "field": "brand", "max_per_group": 1 }` (or `{ "attribute": "brand", "max": 2 }`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistinctConfig {
+    /// Optional facet or Fast Field name used to group variants.
+    /// When `None`, falls back to `Query::attribute_for_distinct` and then
+    /// `IndexMetadata::attribute_for_distinct`.
+    pub field: Option<String>,
+    /// Maximum number of documents kept per unique attribute value (`0` disables distinct).
+    pub max_per_group: usize,
+}
+
+impl DistinctConfig {
+    /// Constructs a [`DistinctConfig`] keeping at most `max_per_group` hits per attribute value,
+    /// inheriting the grouping field from `Query::attribute_for_distinct` or index metadata.
+    #[must_use]
+    pub const fn count(max_per_group: usize) -> Self {
+        Self {
+            field: None,
+            max_per_group,
+        }
+    }
+
+    /// Constructs a [`DistinctConfig`] explicitly grouping by `field` with cap `max_per_group`.
+    #[must_use]
+    pub fn on_field(field: impl Into<String>, max_per_group: usize) -> Self {
+        Self {
+            field: Some(field.into()),
+            max_per_group,
+        }
+    }
+}
+
+impl Serialize for DistinctConfig {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct DistinctObj<'a> {
+            field: &'a str,
+            max_per_group: usize,
+        }
+
+        if let Some(ref field) = self.field {
+            DistinctObj {
+                field,
+                max_per_group: self.max_per_group,
+            }
+            .serialize(serializer)
+        } else {
+            serializer.serialize_u64(u64::try_from(self.max_per_group).unwrap_or(u64::MAX))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DistinctConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawDistinct {
+            Bool(bool),
+            Count(usize),
+            Object {
+                #[serde(default, alias = "attribute")]
+                field: Option<String>,
+                #[serde(default, alias = "max")]
+                max_per_group: Option<usize>,
+            },
+        }
+
+        match RawDistinct::deserialize(deserializer)? {
+            RawDistinct::Bool(flag) => Ok(Self {
+                field: None,
+                max_per_group: usize::from(flag),
+            }),
+            RawDistinct::Count(n) => Ok(Self {
+                field: None,
+                max_per_group: n,
+            }),
+            RawDistinct::Object {
+                field,
+                max_per_group,
+            } => Ok(Self {
+                field,
+                max_per_group: max_per_group.unwrap_or(1),
+            }),
+        }
+    }
+}
+
 const fn default_limit() -> usize {
     DEFAULT_LIMIT
 }
@@ -759,6 +862,14 @@ pub struct Query {
     /// Optional top-window diversity constraint.
     #[serde(default)]
     pub diversity: Option<DiversityConfig>,
+    /// Optional attribute-based deduplication / variant grouping (`distinct: true | 1 | N` or
+    /// `{ "field": "...", "max_per_group": N }`), distinct from top-window [`Self::diversity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct: Option<DistinctConfig>,
+    /// Optional per-query override for the grouping attribute used by [`Self::distinct`] (when
+    /// omitted, falls back to `IndexMetadata::attribute_for_distinct`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute_for_distinct: Option<String>,
     /// External document IDs pinned to the top in declared order.
     #[serde(default)]
     pub pin: Vec<i64>,
@@ -824,6 +935,8 @@ impl Default for Query {
             boost: BTreeMap::new(),
             affinity: BTreeMap::new(),
             diversity: None,
+            distinct: None,
+            attribute_for_distinct: None,
             pin: Vec::new(),
             exclude: Vec::new(),
             pin_ignore_filters: false,
@@ -907,7 +1020,45 @@ impl Query {
                 ));
             }
         }
+        if let Some(dist) = &self.distinct
+            && let Some(ref field) = dist.field
+            && field.trim().is_empty()
+        {
+            return Err(SiltError::InvalidQuery(
+                "distinct.field must not be empty".to_owned(),
+            ));
+        }
+        if let Some(ref attr) = self.attribute_for_distinct
+            && attr.trim().is_empty()
+        {
+            return Err(SiltError::InvalidQuery(
+                "attribute_for_distinct must not be empty".to_owned(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Resolves the effective `(field_name, max_per_group)` distinct configuration against an
+    /// optional index-level default `attribute_for_distinct`.
+    ///
+    /// Returns `None` when `distinct` is unset, `max_per_group == 0`, or no attribute name is
+    /// configured on either the query or the index.
+    #[must_use]
+    pub fn resolve_distinct<'a>(
+        &'a self,
+        index_default_attr: Option<&'a str>,
+    ) -> Option<(&'a str, usize)> {
+        let cfg = self.distinct.as_ref()?;
+        if cfg.max_per_group == 0 {
+            return None;
+        }
+        let field = cfg
+            .field
+            .as_deref()
+            .or(self.attribute_for_distinct.as_deref())
+            .or(index_default_attr)?;
+        let trimmed = field.trim();
+        (!trimmed.is_empty()).then_some((trimmed, cfg.max_per_group))
     }
 }
 
