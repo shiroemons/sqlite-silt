@@ -14,9 +14,9 @@ use clap::{Parser, Subcommand};
 mod serve;
 use serde_json::json;
 use silt_builder::{
-    BuildDocument, BuildSchema, SchemaConfig, SchemaTemplate, build_from_jsonl, build_from_sqlite,
-    build_iter_to_file, export_synthetic_dataset_with_options, infer_schema_from_jsonl,
-    infer_schema_from_sqlite,
+    BuildDocument, BuildSchema, ImportOptions, SchemaConfig, SchemaTemplate, SourceFormat,
+    build_from_path, build_iter_to_file, export_synthetic_dataset_with_options,
+    infer_schema_from_path, parse_delimiter_str,
 };
 use silt_engine::{
     CatalogPreset, FilterPredicate, Index, NumericRange, Query, SearchScratch,
@@ -32,14 +32,23 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Generate an annotated starter `schema.toml` from an existing SQLite DB, JSONL file, or template.
+    /// Generate an annotated starter `schema.toml` from SQLite, JSONL, CSV, TSV, Excel, or a template.
     Init {
-        /// Optional existing SQLite database or `.jsonl` file to inspect and infer columns from.
+        /// Optional source file (`.sqlite`, `.db`, `.jsonl`, `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`).
         #[arg(long)]
         source: Option<PathBuf>,
         /// SQLite table name to inspect when `--source` is a SQLite database with multiple tables.
         #[arg(long)]
         table: Option<String>,
+        /// Worksheet name to inspect when `--source` is an Excel/ODS file (defaults to first sheet).
+        #[arg(long)]
+        sheet: Option<String>,
+        /// Custom delimiter for CSV/TSV files (e.g. `,`, `;`, `|`, `\t`, or `tab`).
+        #[arg(long)]
+        delimiter: Option<String>,
+        /// Mark text fields `store = true` and populate `fields.stored` for `silt serve` / `InstantSearch`.
+        #[arg(long)]
+        store: bool,
         /// Starter template when `--source` is omitted (`ec`, `blog`, or `docs`).
         #[arg(long, default_value = "ec")]
         template: String,
@@ -50,17 +59,29 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Compile a SQLite database (or JSONL) into an immutable `.silt` snapshot.
+    /// Compile SQLite, JSONL, CSV, TSV, or Excel (`.xlsx`/`.xls`/`.ods`) into an immutable `.silt` snapshot.
     Build {
-        /// Path to `schema.toml`.
+        /// Path to `schema.toml` (optional: when omitted, schema is auto-inferred from `--source`).
         #[arg(long)]
-        config: PathBuf,
-        /// Path to source SQLite database (or `.jsonl` file).
+        config: Option<PathBuf>,
+        /// Path to source file (`.sqlite`, `.db`, `.jsonl`, `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`).
         #[arg(long)]
         source: PathBuf,
         /// Destination `.silt` output path.
         #[arg(long)]
         out: PathBuf,
+        /// SQLite table name when `--config` is omitted on a multi-table database.
+        #[arg(long)]
+        table: Option<String>,
+        /// Worksheet name override for `.xlsx` / `.xls` / `.ods` sources (defaults to first sheet).
+        #[arg(long)]
+        sheet: Option<String>,
+        /// Delimiter override for `.csv` / `.tsv` sources (e.g. `,`, `;`, `|`, `\t`, or `tab`).
+        #[arg(long)]
+        delimiter: Option<String>,
+        /// When `--config` is omitted, embed stored display fields (`store = true` / `fields.stored`).
+        #[arg(long)]
+        store: bool,
     },
     /// Execute a JSON query directly against a `.silt` snapshot.
     Query {
@@ -131,22 +152,35 @@ fn main() -> Result<()> {
         Command::Init {
             source,
             table,
+            sheet,
+            delimiter,
+            store,
             template,
             out: dest,
             force,
-        } => cmd_init(
-            source.as_deref(),
-            table.as_deref(),
-            &template,
-            dest.as_deref(),
-            force,
-            &mut out,
-        )?,
+        } => {
+            let options = build_import_options(table, sheet, delimiter.as_deref(), store)?;
+            cmd_init(
+                source.as_deref(),
+                &options,
+                &template,
+                dest.as_deref(),
+                force,
+                &mut out,
+            )?;
+        }
         Command::Build {
             config,
             source,
             out: dest,
-        } => cmd_build(&config, &source, &dest, &mut out)?,
+            table,
+            sheet,
+            delimiter,
+            store,
+        } => {
+            let options = build_import_options(table, sheet, delimiter.as_deref(), store)?;
+            cmd_build(config.as_deref(), &source, &options, &dest, &mut out)?;
+        }
         Command::Query { index, query_json } => cmd_query(&index, &query_json, &mut out)?,
         Command::Inspect { index, verify } => cmd_inspect(&index, verify, &mut out)?,
         Command::Sample {
@@ -178,24 +212,31 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn build_import_options(
+    table: Option<String>,
+    sheet: Option<String>,
+    delimiter: Option<&str>,
+    store: bool,
+) -> Result<ImportOptions> {
+    let parsed_delim = delimiter.map(parse_delimiter_str).transpose()?;
+    Ok(ImportOptions {
+        table,
+        sheet,
+        delimiter: parsed_delim,
+        store,
+    })
+}
+
 fn cmd_init(
     source: Option<&Path>,
-    table: Option<&str>,
+    options: &ImportOptions,
     template_raw: &str,
     dest: Option<&Path>,
     force: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     let toml_content = if let Some(src) = source {
-        let is_jsonl = src
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
-        let inferred = if is_jsonl {
-            infer_schema_from_jsonl(src)?
-        } else {
-            infer_schema_from_sqlite(src, table)?
-        };
+        let inferred = infer_schema_from_path(src, options)?;
         inferred.render_toml()
     } else {
         let template = SchemaTemplate::parse(template_raw)?;
@@ -235,23 +276,30 @@ fn cmd_init(
     Ok(())
 }
 
-fn cmd_build(config_path: &Path, source: &Path, dest: &Path, out: &mut impl Write) -> Result<()> {
+fn cmd_build(
+    config_path: Option<&Path>,
+    source: &Path,
+    options: &ImportOptions,
+    dest: &Path,
+    out: &mut impl Write,
+) -> Result<()> {
     let start = Instant::now();
-    let config = SchemaConfig::from_toml_file(config_path)?;
-    let is_jsonl = source
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
-
-    let stats = if is_jsonl {
-        build_from_jsonl(&config, source, dest)?
+    let (config, auto_inferred) = if let Some(path) = config_path {
+        (SchemaConfig::from_toml_file(path)?, false)
     } else {
-        build_from_sqlite(&config, source, dest)?
+        let inferred = infer_schema_from_path(source, options)?;
+        let cfg = SchemaConfig::from_toml_str(&inferred.render_toml())?;
+        (cfg, true)
     };
+
+    let format = SourceFormat::from_path(source);
+    let stats = build_from_path(&config, source, options, dest)?;
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let report = json!({
         "status": "ok",
+        "format": format.as_str(),
+        "auto_inferred_schema": auto_inferred,
         "out": dest.display().to_string(),
         "doc_count": stats.doc_count,
         "term_count": stats.term_count,

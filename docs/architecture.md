@@ -3,7 +3,7 @@
 ## Overview
 Silt separates **offline index compilation** from **online read-only querying** (CQRS).
 
-1. **Build Phase (`silt build`)**: Reads source rows from SQLite (or JSONL) via `schema.toml`, builds normalized tokens, FST vocabulary, block-compressed postings, Roaring bitmaps, Fast Fields, and default rules, and writes a single immutable `.silt` file atomically.
+1. **Build Phase (`silt build`)**: Reads source rows from SQLite, JSONL, CSV, TSV, or Excel/OpenDocument (`.xlsx`/`.xls`/`.ods`) via `schema.toml` (or auto-inferred schema), builds normalized tokens, FST vocabulary, block-compressed postings, Roaring bitmaps, Fast Fields, and default rules, and writes a single immutable `.silt` file atomically.
 2. **Query Phase (`silt-sqlite` / `silt-engine`)**: Maps `.silt` read-only via `mmap`, executes typo-tolerant search + facet counts + merchandising in milliseconds, and optionally joins top-K `doc_id`s with live SQLite tables for dynamic fields (stock, live price, visibility).
 
 ## Non-Goals (v1)

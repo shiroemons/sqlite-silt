@@ -11,7 +11,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+calamine.workspace = true
 crc32fast.workspace = true
+csv.workspace = true
 fst.workspace = true
 rayon.workspace = true
 roaring.workspace = true

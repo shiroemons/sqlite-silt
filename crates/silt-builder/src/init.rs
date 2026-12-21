@@ -9,6 +9,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
+use crate::tabular::{AUTO_ROW_ID_COLUMN, CellValue};
 use crate::{BuildError, Result};
 
 /// Built-in starter templates for `silt init --template <name>`.
@@ -49,21 +50,29 @@ impl SchemaTemplate {
     }
 }
 
-/// Summary of columns inferred from an existing SQLite table or JSONL file.
+/// Summary of columns inferred from an existing SQLite table, JSONL, CSV, TSV, or Excel file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InferredSchema {
-    /// Source table name (for SQLite sources) or `"items"` placeholder for JSONL.
+    /// Source table name (for SQLite sources) or format label for file sources.
     pub table_name: String,
-    /// Integer primary key column mapped to Silt `external_id`.
+    /// Integer primary key column mapped to Silt `external_id` (or `"_row"` for auto-incrementing row IDs).
     pub id_column: String,
-    /// SQL `SELECT` query used when building from SQLite.
+    /// SQL `SELECT` query used when building from SQLite (empty for CSV/TSV/Excel sources).
     pub query: String,
+    /// Optional explicit delimiter for CSV/TSV sources (e.g., `"\\t"` or `";"`).
+    pub delimiter: Option<String>,
+    /// Optional explicit worksheet name for Excel/ODS sources.
+    pub sheet: Option<String>,
     /// Full-text searchable fields (`(name, bm25f_weight)`).
     pub text_fields: Vec<(String, f32)>,
-    /// Categorical integer fields backed by Roaring Bitmaps (`(name, type)`).
+    /// Categorical fields backed by Roaring Bitmaps (`(name, type)`).
     pub facet_fields: Vec<(String, String)>,
     /// Numeric columnar fields for range filters and boosts (`(name, type)`).
     pub fast_fields: Vec<(String, String)>,
+    /// When `true`, emit `store = true` on text fields and populate `fields.stored`.
+    pub include_stored: bool,
+    /// Additional non-text columns to embed in `fields.stored` when `include_stored` is `true`.
+    pub stored_fields: Vec<String>,
     /// Columns intentionally left in SQLite for live `JOIN` filtering (e.g., `stock`, `is_deleted`).
     pub live_sqlite_columns: Vec<String>,
     /// Columns skipped during inference with a short explanation.
@@ -71,11 +80,54 @@ pub struct InferredSchema {
 }
 
 impl InferredSchema {
+    /// Enables or disables embedding stored display fields (`store = true` / `fields.stored`).
+    #[must_use]
+    pub fn with_stored(mut self, include_stored: bool) -> Self {
+        self.include_stored = include_stored;
+        if include_stored && self.stored_fields.is_empty() {
+            let text_names: BTreeSet<&str> =
+                self.text_fields.iter().map(|(n, _)| n.as_str()).collect();
+            let mut extra = Vec::new();
+            let mut seen = BTreeSet::new();
+            for (name, _) in &self.facet_fields {
+                if !text_names.contains(name.as_str()) && seen.insert(name.clone()) {
+                    extra.push(name.clone());
+                }
+            }
+            for (name, _) in &self.fast_fields {
+                if !text_names.contains(name.as_str()) && seen.insert(name.clone()) {
+                    extra.push(name.clone());
+                }
+            }
+            self.stored_fields = extra;
+        } else if !include_stored {
+            self.stored_fields.clear();
+        }
+        self
+    }
+
     /// Renders an annotated `schema.toml` with explanations for each section.
     #[must_use]
     pub fn render_toml(&self) -> String {
         let mut out = String::with_capacity(2048);
-        write_schema_header(&mut out, &self.query, &self.id_column);
+        write_schema_header(
+            &mut out,
+            &self.query,
+            &self.id_column,
+            self.delimiter.as_deref(),
+            self.sheet.as_deref(),
+        );
+
+        if self.include_stored && !self.stored_fields.is_empty() {
+            let quoted: Vec<String> = self
+                .stored_fields
+                .iter()
+                .map(|name| format!("\"{}\"", escape_toml_str(name)))
+                .collect();
+            let _ = writeln!(out, "[fields]");
+            let _ = writeln!(out, "stored = [{}]", quoted.join(", "));
+            let _ = writeln!(out);
+        }
 
         let _ = writeln!(
             out,
@@ -85,13 +137,16 @@ impl InferredSchema {
             let _ = writeln!(out, "[[fields.text]]");
             let _ = writeln!(out, "name = \"{}\"", escape_toml_str(name));
             let _ = writeln!(out, "weight = {weight:.1}");
+            if self.include_stored {
+                let _ = writeln!(out, "store = true");
+            }
             let _ = writeln!(out);
         }
 
         if !self.facet_fields.is_empty() {
             let _ = writeln!(
                 out,
-                "# --- 2. Categorical integer columns (filter & facet counts) ---"
+                "# --- 2. Categorical columns (filter & facet counts) ---"
             );
             for (name, kind) in &self.facet_fields {
                 let _ = writeln!(out, "[[fields.facet]]");
@@ -104,7 +159,7 @@ impl InferredSchema {
         if !self.fast_fields.is_empty() {
             let _ = writeln!(
                 out,
-                "# --- 3. Numeric columns (range filters & score boosts) ---"
+                "# --- 3. Numeric columns (range filters, sorting & score boosts) ---"
             );
             for (name, kind) in &self.fast_fields {
                 let _ = writeln!(out, "[[fields.fast]]");
@@ -119,7 +174,13 @@ impl InferredSchema {
     }
 }
 
-fn write_schema_header(out: &mut String, query: &str, id_column: &str) {
+fn write_schema_header(
+    out: &mut String,
+    query: &str,
+    id_column: &str,
+    delimiter: Option<&str>,
+    sheet: Option<&str>,
+) {
     let _ = writeln!(
         out,
         "# Silt schema configuration (generated by `silt init`)"
@@ -133,11 +194,11 @@ fn write_schema_header(out: &mut String, query: &str, id_column: &str) {
     );
     let _ = writeln!(
         out,
-        "#   [[fields.facet]] -> Exact integer filtering & instant facet counts (e.g. category_id)"
+        "#   [[fields.facet]] -> Exact filtering & instant facet counts (integers, strings, arrays)"
     );
     let _ = writeln!(
         out,
-        "#   [[fields.fast]]  -> Numeric range filters (gte/lte) & popularity/recency boosts"
+        "#   [[fields.fast]]  -> Numeric range filters (gte/lte), sorting & popularity boosts"
     );
     let _ = writeln!(
         out,
@@ -145,8 +206,16 @@ fn write_schema_header(out: &mut String, query: &str, id_column: &str) {
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "[source]");
-    let _ = writeln!(out, "query = \"{}\"", escape_toml_str(query));
+    if !query.trim().is_empty() {
+        let _ = writeln!(out, "query = \"{}\"", escape_toml_str(query));
+    }
     let _ = writeln!(out, "id_column = \"{}\"", escape_toml_str(id_column));
+    if let Some(delim) = delimiter {
+        let _ = writeln!(out, "delimiter = \"{}\"", escape_toml_str(delim));
+    }
+    if let Some(sheet_name) = sheet {
+        let _ = writeln!(out, "sheet = \"{}\"", escape_toml_str(sheet_name));
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "[tokenizer]");
     let _ = writeln!(
@@ -520,12 +589,256 @@ fn build_inferred_schema(table_name: &str, cols: &[RawColumn]) -> Result<Inferre
         table_name: table_name.to_owned(),
         id_column,
         query,
+        delimiter: None,
+        sheet: None,
         text_fields,
         facet_fields,
         fast_fields,
+        include_stored: false,
+        stored_fields: Vec::new(),
         live_sqlite_columns,
         skipped_columns,
     })
+}
+
+#[derive(Debug, Default)]
+struct TabularColProfile {
+    non_empty: usize,
+    all_int: bool,
+    all_float: bool,
+    saw_decimal: bool,
+    unique_ints: BTreeSet<i64>,
+    unique_strings: BTreeSet<String>,
+    max_string_len: usize,
+}
+
+impl TabularColProfile {
+    fn is_complete_unique_int(&self, sample_rows: usize) -> bool {
+        self.all_int
+            && self.non_empty == sample_rows
+            && self.non_empty > 0
+            && self.unique_ints.len() == self.non_empty
+    }
+}
+
+fn profile_tabular_columns(col_count: usize, rows: &[Vec<CellValue>]) -> Vec<TabularColProfile> {
+    let mut profiles: Vec<TabularColProfile> = (0..col_count)
+        .map(|_| TabularColProfile {
+            non_empty: 0,
+            all_int: true,
+            all_float: true,
+            saw_decimal: false,
+            unique_ints: BTreeSet::new(),
+            unique_strings: BTreeSet::new(),
+            max_string_len: 0,
+        })
+        .collect();
+
+    for row in rows {
+        for (col_idx, profile) in profiles.iter_mut().enumerate() {
+            let Some(cell) = row.get(col_idx) else {
+                continue;
+            };
+            observe_tabular_cell(profile, cell);
+        }
+    }
+    profiles
+}
+
+fn observe_tabular_cell(profile: &mut TabularColProfile, cell: &CellValue) {
+    if matches!(cell, CellValue::Empty) {
+        return;
+    }
+    profile.non_empty = profile.non_empty.saturating_add(1);
+
+    match cell {
+        CellValue::Int(v) => {
+            if profile.unique_ints.len() <= 512 {
+                profile.unique_ints.insert(*v);
+            }
+        }
+        CellValue::Float(v) => {
+            profile.all_int = false;
+            if v.is_finite() {
+                profile.saw_decimal = true;
+            } else {
+                profile.all_float = false;
+            }
+        }
+        CellValue::Bool(_) => {
+            profile.all_int = false;
+            profile.all_float = false;
+            if profile.unique_strings.len() <= 64 {
+                profile.unique_strings.insert(format!("{cell:?}"));
+            }
+        }
+        CellValue::Text(s) => {
+            let trimmed = s.trim();
+            profile.max_string_len = profile.max_string_len.max(trimmed.chars().count());
+            if profile.unique_strings.len() <= 64 {
+                profile.unique_strings.insert(trimmed.to_owned());
+            }
+            if let Ok(v) = trimmed.parse::<i64>() {
+                if profile.unique_ints.len() <= 512 {
+                    profile.unique_ints.insert(v);
+                }
+            } else if trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
+                profile.all_int = false;
+                profile.saw_decimal = true;
+            } else {
+                profile.all_int = false;
+                profile.all_float = false;
+            }
+        }
+        CellValue::Empty => {}
+    }
+}
+
+/// Infers a starter [`InferredSchema`] from sampled tabular headers and rows (CSV/TSV/Excel).
+///
+/// Automatically detects an integer primary ID column (falling back to `"_row"` if absent),
+/// classifies low-cardinality string columns as `string` facets, and infers `i64`/`f32` fast fields.
+pub(crate) fn infer_schema_from_tabular_sample(
+    source_label: &str,
+    headers: &[String],
+    rows: &[Vec<CellValue>],
+    delimiter: Option<String>,
+    sheet: Option<String>,
+    include_stored: bool,
+) -> Result<InferredSchema> {
+    let profiles = profile_tabular_columns(headers.len(), rows);
+
+    let id_column = pick_tabular_id_column(headers, &profiles, rows.len());
+
+    let mut text_fields = Vec::new();
+    let mut facet_fields = Vec::new();
+    let mut fast_fields = Vec::new();
+    let mut live_sqlite_columns = Vec::new();
+    let mut skipped_columns = Vec::new();
+
+    for (idx, name) in headers.iter().enumerate() {
+        if name.is_empty() || name == &id_column {
+            continue;
+        }
+        let Some(profile) = profiles.get(idx) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if is_live_volatile_column(&lower) || lower == "is_deleted" {
+            live_sqlite_columns.push(name.clone());
+            continue;
+        }
+        if profile.non_empty == 0 {
+            text_fields.push((name.clone(), infer_text_weight(&lower)));
+            continue;
+        }
+
+        if profile.all_int {
+            if is_likely_facet_column(&lower) {
+                facet_fields.push((name.clone(), "u32".to_owned()));
+            } else {
+                fast_fields.push((name.clone(), "i64".to_owned()));
+            }
+        } else if profile.all_float && profile.saw_decimal {
+            fast_fields.push((name.clone(), "f32".to_owned()));
+        } else if lower.ends_with("_url") || lower == "url" || lower == "image_url" {
+            skipped_columns.push((
+                name.clone(),
+                "URL/asset path (add to fields.stored to display without indexing)".to_owned(),
+            ));
+        } else {
+            let is_low_cardinality = rows.len() >= 3
+                && profile.unique_strings.len() <= 50
+                && profile.unique_strings.len() < profile.non_empty
+                && profile.max_string_len <= 48;
+            let is_named_string_facet = is_likely_string_facet_column(&lower, name);
+
+            if is_named_string_facet || is_low_cardinality {
+                facet_fields.push((name.clone(), "string".to_owned()));
+            }
+            text_fields.push((name.clone(), infer_text_weight(&lower)));
+        }
+    }
+
+    if text_fields.is_empty() {
+        if let Some((first_facet, _)) = facet_fields.first() {
+            text_fields.push((first_facet.clone(), 2.0));
+        } else {
+            return Err(BuildError::InvalidSchema(
+                "could not find any text columns to index (at least one [[fields.text]] is required)"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    let inferred = InferredSchema {
+        table_name: source_label.to_owned(),
+        id_column,
+        query: String::new(),
+        delimiter,
+        sheet,
+        text_fields,
+        facet_fields,
+        fast_fields,
+        include_stored: false,
+        stored_fields: Vec::new(),
+        live_sqlite_columns,
+        skipped_columns,
+    };
+    Ok(inferred.with_stored(include_stored))
+}
+
+fn pick_tabular_id_column(
+    headers: &[String],
+    profiles: &[TabularColProfile],
+    sample_rows: usize,
+) -> String {
+    // 1. Prefer explicit integer ID columns (`id`, `doc_id`, `geonameid`, `item_id`).
+    for (idx, name) in headers.iter().enumerate() {
+        if let Some(p) = profiles.get(idx)
+            && p.is_complete_unique_int(sample_rows)
+            && is_id_column_name(name)
+        {
+            return name.clone();
+        }
+    }
+    // 2. Otherwise fall back to synthetic 1-based row numbers (`_row`), which never fails on
+    // real-world CSV/TSV/Excel open datasets without an integer primary key.
+    AUTO_ROW_ID_COLUMN.to_owned()
+}
+
+fn is_id_column_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "id" | "doc_id" | "geonameid" | "item_id" | "product_id" | "record_id" | "object_id"
+    )
+}
+
+fn is_likely_string_facet_column(lower: &str, original: &str) -> bool {
+    matches!(
+        lower,
+        "category"
+            | "brand"
+            | "status"
+            | "kind"
+            | "type"
+            | "color"
+            | "condition"
+            | "lang"
+            | "language"
+            | "prefecture"
+            | "region"
+            | "country"
+            | "city"
+            | "genre"
+            | "department"
+            | "feature_class"
+            | "feature_code"
+    ) || matches!(
+        original.trim(),
+        "都道府県" | "都道府県名" | "カテゴリ" | "カテゴリー" | "種別" | "分類" | "地域"
+    )
 }
 
 fn is_live_volatile_column(lower: &str) -> bool {

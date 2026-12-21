@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Offline `.silt` index builder, TOML schema definitions, and SQLite/JSONL extractors.
+//! Offline `.silt` index builder, TOML schema definitions, and SQLite/JSONL/CSV/TSV/Excel extractors.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -14,9 +14,16 @@ use silt_engine::{
 use thiserror::Error;
 
 pub mod init;
+pub mod tabular;
 pub mod writer;
 
 pub use init::{InferredSchema, SchemaTemplate, infer_schema_from_jsonl, infer_schema_from_sqlite};
+pub use tabular::{
+    AUTO_ROW_ID_COLUMN, ImportOptions, SourceFormat, build_from_csv, build_from_delimited,
+    build_from_path, build_from_tsv, build_from_xlsx, infer_schema_from_csv,
+    infer_schema_from_delimited, infer_schema_from_path, infer_schema_from_tsv,
+    infer_schema_from_xlsx, parse_delimiter_str,
+};
 pub use writer::{
     BuildDocument, BuildFacetField, BuildFastField, BuildSchema, BuildStats, BuildTextField,
     FacetFieldKind, FacetInput, FastFieldValue, build_iter_to_bytes, build_iter_to_file,
@@ -44,6 +51,14 @@ pub enum BuildError {
     /// JSON serialization or JSONL source parse error.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// CSV or TSV source parse error.
+    #[error("CSV/TSV parse error: {0}")]
+    Csv(#[from] csv::Error),
+
+    /// Excel or `OpenDocument` spreadsheet read error.
+    #[error("spreadsheet error: {0}")]
+    Spreadsheet(String),
 
     /// FST construction error.
     #[error("FST build error: {0}")]
@@ -75,13 +90,20 @@ pub struct SchemaConfig {
     pub rules: Vec<MerchandisingRule>,
 }
 
-/// Source database query configuration.
+/// Source database or tabular file extraction configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceConfig {
-    /// SQL `SELECT` query used to stream documents.
+    /// SQL `SELECT` query used to stream documents from SQLite (optional for JSONL/CSV/TSV/Excel).
+    #[serde(default)]
     pub query: String,
-    /// Name of the integer primary ID column.
+    /// Name of the integer primary ID column (or `"_row"` for auto-assigned 1-based row numbers).
     pub id_column: String,
+    /// Optional single-character delimiter override for CSV/TSV sources (e.g. `","`, `"\t"`, `";"`).
+    #[serde(default)]
+    pub delimiter: Option<String>,
+    /// Optional worksheet name for Excel/ODS workbooks (defaults to the first sheet).
+    #[serde(default)]
+    pub sheet: Option<String>,
 }
 
 /// Tokenizer selection configuration.
@@ -141,15 +163,13 @@ impl SchemaConfig {
     /// [`BuildError::InvalidSchema`] if required fields are empty.
     pub fn from_toml_str(input: &str) -> Result<Self> {
         let cfg: Self = toml::from_str(input)?;
-        if cfg.source.query.trim().is_empty() {
-            return Err(BuildError::InvalidSchema(
-                "source.query must not be empty".to_owned(),
-            ));
-        }
         if cfg.source.id_column.trim().is_empty() {
             return Err(BuildError::InvalidSchema(
                 "source.id_column must not be empty".to_owned(),
             ));
+        }
+        if let Some(delim) = cfg.source.delimiter.as_deref() {
+            let _ = parse_delimiter_str(delim)?;
         }
         if cfg.fields.text.is_empty() {
             return Err(BuildError::InvalidSchema(
@@ -179,6 +199,11 @@ pub fn build_from_sqlite(
     sqlite_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
+    if config.source.query.trim().is_empty() {
+        return Err(BuildError::InvalidSchema(
+            "source.query must not be empty for SQLite sources".to_owned(),
+        ));
+    }
     let schema = BuildSchema::from_config(config)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(sqlite_path, flags)?;
@@ -296,11 +321,13 @@ pub fn build_from_jsonl(
     let reader = BufReader::new(file);
     let mut docs = Vec::new();
 
+    let mut row_num = 0_usize;
     for (line_idx, line_res) in reader.lines().enumerate() {
         let line = line_res?;
         if line.trim().is_empty() {
             continue;
         }
+        row_num = row_num.saturating_add(1);
         let value: serde_json::Value = serde_json::from_str(&line)?;
         let obj = value.as_object().ok_or_else(|| {
             BuildError::InvalidSchema(format!(
@@ -309,16 +336,21 @@ pub fn build_from_jsonl(
             ))
         })?;
 
-        let external_id = obj
-            .get(&config.source.id_column)
-            .and_then(serde_json::Value::as_i64)
-            .ok_or_else(|| {
-                BuildError::InvalidSchema(format!(
-                    "JSONL line {} missing integer id_column `{}`",
-                    line_idx.saturating_add(1),
-                    config.source.id_column
-                ))
-            })?;
+        let external_id = if config.source.id_column == AUTO_ROW_ID_COLUMN {
+            i64::try_from(row_num).map_err(|_| {
+                BuildError::InvalidSchema("JSONL row count exceeds i64::MAX".to_owned())
+            })?
+        } else {
+            obj.get(&config.source.id_column)
+                .and_then(serde_json::Value::as_i64)
+                .ok_or_else(|| {
+                    BuildError::InvalidSchema(format!(
+                        "JSONL line {} missing integer id_column `{}`",
+                        line_idx.saturating_add(1),
+                        config.source.id_column
+                    ))
+                })?
+        };
 
         let mut text_fields = Vec::with_capacity(schema.text_fields.len());
         for tf in &schema.text_fields {
@@ -449,7 +481,7 @@ fn extract_json_facet_input(val: Option<&serde_json::Value>, kind: FacetFieldKin
     }
 }
 
-fn parse_string_list_str(raw: &str) -> Vec<String> {
+pub(crate) fn parse_string_list_str(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -466,7 +498,7 @@ fn parse_string_list_str(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_int_list_str(raw: &str) -> Vec<i64> {
+pub(crate) fn parse_int_list_str(raw: &str) -> Vec<i64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();

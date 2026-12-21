@@ -9,7 +9,7 @@ A beginner-friendly guide to designing `schema.toml` and understanding how Silt 
 Silt compiles your data offline into a **single read-only `.silt` file**, then queries it at sub-millisecond speed:
 
 ```text
-Your data (SQLite / JSONL)
+Your data (SQLite / JSONL / CSV / TSV / Excel .xlsx)
         │
         │  1) Create schema.toml (`silt init` generates one automatically)
         ▼
@@ -28,13 +28,17 @@ Your data (SQLite / JSONL)
 
 ## 2. Fastest Way to Start: `silt init`
 
-You do not need to write `schema.toml` from scratch. Point `silt init` at an existing SQLite database or JSONL file, or pick a starter template:
+You do not need to write `schema.toml` from scratch. Point `silt init` at an existing SQLite database, JSONL, CSV, TSV, or Excel (`.xlsx`/`.xls`/`.ods`) file, or pick a starter template:
 
 ```bash
 # Infer columns automatically from an existing SQLite database
 silt init --source app.sqlite --table items --out schema.toml
 
-# Infer columns automatically from a JSONL file
+# Infer columns from CSV, TSV, Excel (.xlsx/.xls/.ods), or JSONL
+# Add `--store` to embed display attributes for `silt serve` and InstantSearch
+silt init --source catalog.csv --store --out schema.toml
+silt init --source places.tsv --store --out schema.toml
+silt init --source catalog.xlsx --sheet Products --store --out schema.toml
 silt init --source catalog.jsonl --out schema.toml
 
 # Or start from a built-in template (ec | blog | docs)
@@ -43,10 +47,16 @@ silt init --template blog --out schema.toml
 silt init --template docs --out schema.toml
 ```
 
-Then build and query immediately:
+Then build and query immediately (you can also omit `--config` to auto-infer on the fly):
 
 ```bash
+# With explicit schema.toml
 silt build --config schema.toml --source app.sqlite --out catalog.silt
+
+# Or one-command zero-config import from CSV / TSV / Excel
+silt build --source catalog.csv --store --out catalog.silt
+silt build --source catalog.xlsx --sheet Products --store --out catalog.silt
+
 silt query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}'
 ```
 
@@ -87,10 +97,14 @@ Map every column in your source table to one of five roles:
 ```toml
 # [Required] Source extraction settings
 [source]
-# SQL SELECT streamed during `silt build` (ignored when --source is .jsonl)
+# SQL SELECT streamed during `silt build` (required for SQLite; optional for JSONL/CSV/TSV/Excel)
 query = "SELECT id, title, brand_name, description, category_id, brand_id, price_yen, sales_30d FROM items WHERE is_deleted = 0"
-# Unique 64-bit integer primary key column (join key for SQLite)
+# Unique 64-bit integer primary key column (or "_row" to auto-assign 1-based row numbers for CSV/TSV/Excel/JSONL)
 id_column = "id"
+# Optional CSV/TSV delimiter override (e.g. ",", ";", "|", "\t")
+# delimiter = ","
+# Optional Excel/ODS worksheet name (defaults to the first sheet)
+# sheet = "Products"
 
 # [Required] Tokenizer configuration
 [tokenizer]
@@ -152,6 +166,10 @@ weight = 0.5
 
 ## 6. Common Questions
 
+- **What if my CSV/TSV/Excel file has no integer ID column?**
+  - Set `id_column = "_row"` in `[source]` (which `silt init` selects automatically when no unique integer ID column is found). Silt assigns 1-based row numbers (`1, 2, 3, ...`) as `external_id`.
+- **How do I import multi-sheet `.xlsx` or custom-delimited CSV files?**
+  - Pass `--sheet <SheetName>` for Excel/ODS workbooks (or set `sheet = "..."` in `[source]`), and `--delimiter ";"` (or `"\t"`) for custom delimiters. UTF-8 BOM headers are stripped automatically.
 - **Can I use UUID strings as `id_column`?**
   - `id_column` must be a 64-bit integer (such as SQLite's `INTEGER PRIMARY KEY` or `rowid`). If your table uses UUIDs, index the integer `rowid` (or a surrogate integer ID) and join back to your UUID column in SQLite.
 - **How do I pass `string[]` tag arrays from SQLite?**
