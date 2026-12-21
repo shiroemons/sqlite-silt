@@ -371,6 +371,75 @@ pub fn decode_block_doc_ids(
     Ok(())
 }
 
+/// Decodes [`DocId`]s from a compressed posting block whose `field_mask` intersects
+/// `allowed_field_mask`, skipping `field_tfs` decoding completely.
+///
+/// When `allowed_field_mask == u16::MAX`, falls back to [`decode_block_doc_ids`] directly.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] on truncation, corrupt bit widths, or overflow.
+pub fn decode_block_doc_ids_masked(
+    header: BlockHeader,
+    payload: &[u8],
+    prev_last_doc_id: Option<DocId>,
+    allowed_field_mask: u16,
+    raw_scratch: &mut Vec<u32>,
+    mask_scratch: &mut Vec<u32>,
+    out_doc_ids: &mut Vec<u32>,
+) -> Result<()> {
+    if allowed_field_mask == u16::MAX {
+        return decode_block_doc_ids(header, payload, prev_last_doc_id, raw_scratch, out_doc_ids);
+    }
+    if allowed_field_mask == 0 {
+        return Ok(());
+    }
+
+    let expected_len = usize::try_from(header.byte_len)
+        .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
+    if payload.len() != expected_len {
+        return Err(SiltError::InvalidFormat(format!(
+            "block payload length mismatch: got {}, expected {expected_len}",
+            payload.len()
+        )));
+    }
+
+    let count = usize::from(header.doc_count);
+    let consumed = unpack_u32_stream(payload, count, raw_scratch)?;
+    let _mask_consumed = unpack_u32_stream(
+        payload
+            .get(consumed..)
+            .ok_or_else(|| SiltError::InvalidFormat("truncated field_mask stream".to_owned()))?,
+        count,
+        mask_scratch,
+    )?;
+
+    out_doc_ids.reserve(count);
+    let mut prev = prev_last_doc_id.map(DocId::as_u32);
+    for (&delta, &raw_mask) in raw_scratch.iter().zip(mask_scratch.iter()) {
+        let doc_id = match prev {
+            None => delta,
+            Some(p) => p
+                .checked_add(1)
+                .and_then(|v| v.checked_add(delta))
+                .ok_or_else(|| SiltError::InvalidFormat("doc_id delta overflow".to_owned()))?,
+        };
+        prev = Some(doc_id);
+        let mask = u16::try_from(raw_mask).map_err(|_| {
+            SiltError::InvalidFormat("field_mask value exceeds u16::MAX".to_owned())
+        })?;
+        if (mask & allowed_field_mask) != 0 {
+            out_doc_ids.push(doc_id);
+        }
+    }
+
+    if prev != Some(header.last_doc_id.as_u32()) {
+        return Err(SiltError::InvalidFormat(
+            "decoded block last_doc_id does not match block header".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Bitpacks `values` into `out`, prefixed by a 1-byte `bit_width` (`0..=32`).
 fn pack_u32_stream(values: &[u32], out: &mut Vec<u8>) {
     let max_val = values.iter().copied().max().unwrap_or(0);

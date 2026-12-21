@@ -5,7 +5,7 @@
 //! facets, numeric Fast Field range filters, Block-Max WAND Top-K retrieval, and full
 //! merchandising (business boosts, affinity, rules, diversity, pinning, and explain).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 use std::path::Path;
@@ -15,7 +15,7 @@ use fst::Map;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use crate::automaton::{ExpandedVocabMatch, expand_fst_token};
+use crate::automaton::{ExpandedVocabMatch, TokenExpandOptions, expand_fst_token_with_options};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
 use crate::facets::FacetStore;
@@ -35,12 +35,16 @@ use crate::merchandising::{
 };
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 use crate::mmap::MappedFile;
-use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids};
+use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids_masked};
 use crate::query::{
-    FacetBucket, FacetStats, FilterPredicate, MatchKind, NumericRange, Query, ScoreExplain,
-    SearchHit, SearchPolicy, SearchResponse, SortOrder, SortSpec,
+    FacetBucket, FacetStats, FilterPredicate, MatchKind, NumericRange, Query, QueryType,
+    RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy, SearchResponse, SortOrder,
+    SortSpec, TypoToleranceMode,
 };
-use crate::text::{normalize_text, tokenize_query};
+use crate::text::{
+    DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, max_typo_distance_with_thresholds,
+    normalize_text, tokenize_query,
+};
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
 use crate::wand::{
     BitmapFilter, GroupCursor, PostingScorer, TermCursor, WandHit, WandStats, block_max_wand,
@@ -181,7 +185,25 @@ struct RankedStageResult {
     organic: Vec<RankedCandidate>,
 }
 
-type ExpandedGroup = (String, Vec<(ExpandedVocabMatch, TermTableEntry)>);
+#[derive(Debug, Clone)]
+struct ExpandedTermItem {
+    matched: ExpandedVocabMatch,
+    entry: TermTableEntry,
+    field_mask: u16,
+}
+
+type ExpandedGroup = (String, Vec<ExpandedTermItem>);
+
+/// Resolved query text execution plan after applying `restrict_searchable_attributes`,
+/// `typo_tolerance`, `query_type`, `match_all_terms`, `optional_words`, and
+/// `remove_words_if_no_results`.
+struct ResolvedTextPlan {
+    active_tokens: Vec<String>,
+    expanded_groups: Vec<ExpandedGroup>,
+    total_expanded_terms: usize,
+    precomputed_eligible: Option<RoaringBitmap>,
+    uses_field_mask: bool,
+}
 
 /// Diagnostic summary returned by [`Index::info`] (and `silt inspect`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -234,6 +256,7 @@ pub struct IndexInfo {
 #[derive(Debug, Default)]
 pub struct SearchScratch {
     raw_deltas: Vec<u32>,
+    mask_scratch: Vec<u32>,
     doc_ids: Vec<u32>,
 }
 
@@ -246,6 +269,7 @@ impl SearchScratch {
 
     fn clear(&mut self) {
         self.raw_deltas.clear();
+        self.mask_scratch.clear();
         self.doc_ids.clear();
     }
 }
@@ -712,11 +736,14 @@ impl Index {
         let prepared = self.prepare_filters(query)?;
 
         let query_tokens = tokenize_query(&query.q);
-        let (expanded_groups, total_expanded_terms) = if query_tokens.is_empty() {
-            (Vec::new(), 0)
-        } else {
-            self.expand_query_groups(&query_tokens)?
-        };
+        let text_plan = self.resolve_text_plan(
+            query,
+            &query_tokens,
+            prepared.as_ref(),
+            &excluded_bm,
+            scratch,
+            &mut stats,
+        )?;
 
         let needs_rerank = !query.boost.is_empty()
             || !affinities.is_empty()
@@ -734,8 +761,7 @@ impl Index {
         let mut ranked_stage = if let Some((distinct_field, distinct_max)) = distinct_target {
             self.retrieve_and_rerank_distinct(
                 query,
-                &query_tokens,
-                &expanded_groups,
+                &text_plan,
                 prepared.as_ref(),
                 &excluded_bm,
                 &resolved_affinities,
@@ -750,9 +776,7 @@ impl Index {
         } else {
             self.retrieve_and_rerank_standard(
                 query,
-                &query_tokens,
-                &expanded_groups,
-                total_expanded_terms,
+                &text_plan,
                 prepared.as_ref(),
                 &excluded_bm,
                 &resolved_affinities,
@@ -776,7 +800,7 @@ impl Index {
         let combined = self.apply_pinning(
             query,
             ranked_stage.organic,
-            &expanded_groups,
+            &text_plan.expanded_groups,
             &rules,
             &resolved_affinities,
             &resolved_optional,
@@ -793,7 +817,12 @@ impl Index {
             || query.highlight
             || query.attributes_to_snippet.is_some()
         {
-            self.populate_stored_and_highlights(query, &query_tokens, &expanded_groups, &mut hits)?;
+            self.populate_stored_and_highlights(
+                query,
+                &text_plan.active_tokens,
+                &text_plan.expanded_groups,
+                &mut hits,
+            )?;
         }
 
         Ok((
@@ -814,9 +843,7 @@ impl Index {
     fn retrieve_and_rerank_standard(
         &self,
         query: &Query,
-        query_tokens: &[String],
-        expanded_groups: &[ExpandedGroup],
-        total_expanded_terms: usize,
+        text_plan: &ResolvedTextPlan,
         prepared: Option<&PreparedFilters>,
         excluded_bm: &RoaringBitmap,
         resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
@@ -828,24 +855,25 @@ impl Index {
         stats: &mut WandStats,
     ) -> Result<RankedStageResult> {
         let retrieval = match prepared {
-            Some(filters) if query_tokens.is_empty() => self.retrieve_browse_candidates(
-                query,
-                filters,
-                excluded_bm,
-                resolved_sorts,
-                needs_rerank,
-            )?,
-            Some(filters) if !expanded_groups.is_empty() => self.retrieve_text_candidates(
-                query,
-                expanded_groups,
-                total_expanded_terms,
-                filters,
-                excluded_bm,
-                resolved_sorts,
-                needs_rerank,
-                scratch,
-                stats,
-            )?,
+            Some(filters) if text_plan.active_tokens.is_empty() => self
+                .retrieve_browse_candidates(
+                    query,
+                    filters,
+                    excluded_bm,
+                    resolved_sorts,
+                    needs_rerank,
+                )?,
+            Some(filters) if !text_plan.expanded_groups.is_empty() => self
+                .retrieve_text_candidates(
+                    query,
+                    text_plan,
+                    filters,
+                    excluded_bm,
+                    resolved_sorts,
+                    needs_rerank,
+                    scratch,
+                    stats,
+                )?,
             _ => RetrievalResult {
                 total_hits: 0,
                 facets: self.empty_facet_map(&query.facets),
@@ -877,8 +905,7 @@ impl Index {
     fn retrieve_and_rerank_distinct(
         &self,
         query: &Query,
-        query_tokens: &[String],
-        expanded_groups: &[ExpandedGroup],
+        text_plan: &ResolvedTextPlan,
         prepared: Option<&PreparedFilters>,
         excluded_bm: &RoaringBitmap,
         resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
@@ -898,7 +925,7 @@ impl Index {
                 organic: Vec::new(),
             });
         };
-        if !query_tokens.is_empty() && expanded_groups.is_empty() {
+        if !text_plan.active_tokens.is_empty() && text_plan.expanded_groups.is_empty() {
             return Ok(RankedStageResult {
                 total_hits: 0,
                 facets: self.empty_facet_map(&query.facets),
@@ -907,7 +934,7 @@ impl Index {
             });
         }
 
-        let (eligible, raw_hits) = if query_tokens.is_empty() {
+        let (eligible, raw_hits) = if text_plan.active_tokens.is_empty() {
             let eligible = self.compute_browse_eligible_bitmap(filters, excluded_bm)?;
             let raw: Vec<WandHit> = eligible
                 .iter()
@@ -919,9 +946,13 @@ impl Index {
                 .collect();
             (eligible, raw)
         } else {
-            let matched = self.collect_matched_doc_ids(expanded_groups, scratch)?;
-            let eligible = self.apply_filters_to_bitmap(matched, filters, excluded_bm)?;
-            let cursors = self.build_group_cursors(expanded_groups, stats)?;
+            let eligible = if let Some(ref pre) = text_plan.precomputed_eligible {
+                pre.clone()
+            } else {
+                let matched = self.collect_matched_doc_ids(&text_plan.expanded_groups, scratch)?;
+                self.apply_filters_to_bitmap(matched, filters, excluded_bm)?
+            };
+            let cursors = self.build_group_cursors(&text_plan.expanded_groups, stats)?;
             let raw = score_bitmap_docs(cursors, &eligible, self, query.explain, stats)?;
             (eligible, raw)
         };
@@ -1098,48 +1129,326 @@ impl Index {
         Ok(eligible)
     }
 
-    fn expand_query_groups(&self, query_tokens: &[String]) -> Result<(Vec<ExpandedGroup>, usize)> {
-        let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
-        let fst_map = Map::new(vocab_bytes)
-            .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
-
-        let mut expanded_groups = Vec::with_capacity(query_tokens.len());
-        let mut total_expanded_terms = 0_usize;
-
-        for (idx, token) in query_tokens.iter().enumerate() {
-            let is_trailing = idx.saturating_add(1) == query_tokens.len();
-            let matches = expand_fst_token(
-                &fst_map,
-                token,
-                is_trailing,
-                &self.metadata.synonyms,
-                self.header.term_count,
-            )?;
-            let mut with_entries = Vec::with_capacity(matches.len());
-            for m in matches {
-                let entry = self.read_term_entry(m.term_id)?;
-                if entry.df > 0 && entry.block_count > 0 {
-                    with_entries.push((m, entry));
+    fn resolve_text_field_masks(&self, query: &Query) -> (u16, u16) {
+        let allowed = match &query.restrict_searchable_attributes {
+            None => u16::MAX,
+            Some(attrs) if attrs.iter().any(|a| a == "*") => u16::MAX,
+            Some(attrs) => {
+                let mut mask = 0_u16;
+                for tf in &self.metadata.text_fields {
+                    if attrs.iter().any(|a| a == &tf.name) {
+                        mask |= 1_u16 << tf.id.as_u16();
+                    }
+                }
+                mask
+            }
+        };
+        let mut disable_typo = 0_u16;
+        if !query.disable_typo_tolerance_on_attributes.is_empty() {
+            for tf in &self.metadata.text_fields {
+                if query
+                    .disable_typo_tolerance_on_attributes
+                    .iter()
+                    .any(|a| a == &tf.name)
+                {
+                    disable_typo |= 1_u16 << tf.id.as_u16();
                 }
             }
-            total_expanded_terms = total_expanded_terms.saturating_add(with_entries.len());
-            if !with_entries.is_empty() {
-                expanded_groups.push((token.clone(), with_entries));
+        }
+        (allowed, disable_typo)
+    }
+
+    fn resolve_text_plan(
+        &self,
+        query: &Query,
+        query_tokens: &[String],
+        prepared: Option<&PreparedFilters>,
+        excluded_bm: &RoaringBitmap,
+        scratch: &mut SearchScratch,
+        stats: &mut WandStats,
+    ) -> Result<ResolvedTextPlan> {
+        if query_tokens.is_empty() {
+            return Ok(ResolvedTextPlan {
+                active_tokens: Vec::new(),
+                expanded_groups: Vec::new(),
+                total_expanded_terms: 0,
+                precomputed_eligible: None,
+                uses_field_mask: false,
+            });
+        }
+        let (allowed_field_mask, disable_typo_field_mask) = self.resolve_text_field_masks(query);
+        let uses_field_mask = allowed_field_mask != u16::MAX || disable_typo_field_mask != 0;
+
+        if allowed_field_mask == 0 || prepared.is_none() {
+            return Ok(ResolvedTextPlan {
+                active_tokens: query_tokens.to_vec(),
+                expanded_groups: Vec::new(),
+                total_expanded_terms: 0,
+                precomputed_eligible: None,
+                uses_field_mask,
+            });
+        }
+
+        let optional_set = build_optional_word_set(&query.optional_words);
+        let use_and = query.uses_and_matching();
+        let needs_precompute = use_and
+            || matches!(
+                query.typo_tolerance,
+                TypoToleranceMode::Min | TypoToleranceMode::Strict
+            );
+
+        if !needs_precompute {
+            let (expanded_groups, total_expanded_terms, _) = self.expand_query_groups_configured(
+                query,
+                query_tokens,
+                None,
+                allowed_field_mask,
+                disable_typo_field_mask,
+                &optional_set,
+                true,
+            )?;
+            return Ok(ResolvedTextPlan {
+                active_tokens: query_tokens.to_vec(),
+                expanded_groups,
+                total_expanded_terms,
+                precomputed_eligible: None,
+                uses_field_mask,
+            });
+        }
+
+        let Some(filters) = prepared else {
+            return Ok(ResolvedTextPlan {
+                active_tokens: query_tokens.to_vec(),
+                expanded_groups: Vec::new(),
+                total_expanded_terms: 0,
+                precomputed_eligible: None,
+                uses_field_mask,
+            });
+        };
+
+        let slices = build_fallback_slices(
+            query_tokens.len(),
+            use_and,
+            query.remove_words_if_no_results,
+        );
+        for (start, end, force_all_optional) in slices {
+            let active = query_tokens.get(start..end).unwrap_or(&[]);
+            if active.is_empty() {
+                continue;
+            }
+            if let Some(plan) = self.try_resolve_slice(
+                query,
+                active,
+                force_all_optional,
+                allowed_field_mask,
+                disable_typo_field_mask,
+                uses_field_mask,
+                &optional_set,
+                filters,
+                excluded_bm,
+                scratch,
+                stats,
+            )? {
+                return Ok(plan);
             }
         }
 
-        Ok((expanded_groups, total_expanded_terms))
+        Ok(ResolvedTextPlan {
+            active_tokens: query_tokens.to_vec(),
+            expanded_groups: Vec::new(),
+            total_expanded_terms: 0,
+            precomputed_eligible: Some(RoaringBitmap::new()),
+            uses_field_mask,
+        })
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "text retrieval combines expanded groups, prepared filters, exclusions, sort, scratch, and WAND stats"
+        reason = "slice evaluation combines typo tiering, field masks, optional words, filters, and WAND stats"
+    )]
+    fn try_resolve_slice(
+        &self,
+        query: &Query,
+        active: &[String],
+        force_all_optional: bool,
+        allowed_field_mask: u16,
+        disable_typo_field_mask: u16,
+        uses_field_mask: bool,
+        optional_set: &HashSet<String>,
+        filters: &PreparedFilters,
+        excluded_bm: &RoaringBitmap,
+        scratch: &mut SearchScratch,
+        stats: &mut WandStats,
+    ) -> Result<Option<ResolvedTextPlan>> {
+        let caps: &[Option<usize>] = match query.typo_tolerance {
+            TypoToleranceMode::True => &[None],
+            TypoToleranceMode::False => &[Some(0)],
+            TypoToleranceMode::Min => &[Some(0), Some(1), Some(2)],
+            TypoToleranceMode::Strict => &[Some(0), Some(2)],
+        };
+
+        for &cap in caps {
+            let (expanded_groups, total_expanded_terms, per_group_required) = self
+                .expand_query_groups_configured(
+                    query,
+                    active,
+                    cap,
+                    allowed_field_mask,
+                    disable_typo_field_mask,
+                    optional_set,
+                    force_all_optional,
+                )?;
+            let Some(matched) = self.collect_matched_doc_ids_by_mode(
+                &expanded_groups,
+                &per_group_required,
+                scratch,
+            )?
+            else {
+                continue;
+            };
+            let mut eligible = self.apply_filters_to_bitmap(matched, filters, excluded_bm)?;
+            if eligible.is_empty() {
+                continue;
+            }
+            if query.typo_tolerance == TypoToleranceMode::Strict && cap != Some(0) {
+                eligible = self.filter_strict_min_typos(&expanded_groups, &eligible, stats)?;
+                if eligible.is_empty() {
+                    continue;
+                }
+            }
+            return Ok(Some(ResolvedTextPlan {
+                active_tokens: active.to_vec(),
+                expanded_groups,
+                total_expanded_terms,
+                precomputed_eligible: Some(eligible),
+                uses_field_mask,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    fn filter_strict_min_typos(
+        &self,
+        expanded_groups: &[ExpandedGroup],
+        eligible: &RoaringBitmap,
+        stats: &mut WandStats,
+    ) -> Result<RoaringBitmap> {
+        let cursors = self.build_group_cursors(expanded_groups, stats)?;
+        let scored = score_bitmap_docs(cursors, eligible, self, true, stats)?;
+        let mut min_typos = u32::MAX;
+        let mut doc_typos: Vec<(u32, u32)> = Vec::with_capacity(scored.len());
+        for hit in scored {
+            let typos: u32 = hit
+                .terms
+                .iter()
+                .map(|t| t.match_kind.typo_distance())
+                .fold(0_u32, u32::saturating_add);
+            min_typos = min_typos.min(typos);
+            doc_typos.push((hit.doc_id.as_u32(), typos));
+        }
+        let mut kept = Vec::new();
+        for (raw_id, typos) in doc_typos {
+            if typos == min_typos {
+                kept.push(raw_id);
+            }
+        }
+        RoaringBitmap::from_sorted_iter(kept)
+            .map_err(|_| SiltError::InvalidFormat("failed to build strict typo bitmap".to_owned()))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "token expansion combines query controls, typo cap, field masks, and optional word flags"
+    )]
+    fn expand_query_groups_configured(
+        &self,
+        query: &Query,
+        query_tokens: &[String],
+        typo_cap: Option<usize>,
+        allowed_field_mask: u16,
+        disable_typo_field_mask: u16,
+        optional_set: &HashSet<String>,
+        force_all_optional: bool,
+    ) -> Result<(Vec<ExpandedGroup>, usize, Vec<bool>)> {
+        let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
+        let fst_map = Map::new(vocab_bytes)
+            .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
+
+        let min_1 = query
+            .min_word_size_for_1_typo
+            .unwrap_or(DEFAULT_MIN_WORD_SIZE_1_TYPO);
+        let min_2 = query
+            .min_word_size_for_2_typos
+            .unwrap_or(DEFAULT_MIN_WORD_SIZE_2_TYPOS);
+
+        let mut expanded_groups = Vec::with_capacity(query_tokens.len());
+        let mut per_group_required = Vec::with_capacity(query_tokens.len());
+        let mut total_expanded_terms = 0_usize;
+
+        for (idx, token) in query_tokens.iter().enumerate() {
+            let is_trailing = idx.saturating_add(1) == query_tokens.len();
+            let allow_prefix = match query.query_type {
+                QueryType::PrefixLast => is_trailing,
+                QueryType::PrefixAll => true,
+                QueryType::PrefixNone => false,
+            };
+            let base_typo = match query.typo_tolerance {
+                TypoToleranceMode::False => 0,
+                TypoToleranceMode::True | TypoToleranceMode::Min | TypoToleranceMode::Strict => {
+                    max_typo_distance_with_thresholds(token.chars().count(), min_1, min_2)
+                }
+            };
+            let max_typo_dist = typo_cap.map_or(base_typo, |cap| base_typo.min(cap));
+
+            let matches = expand_fst_token_with_options(
+                &fst_map,
+                token,
+                TokenExpandOptions {
+                    allow_prefix,
+                    max_typo_dist,
+                    enable_synonyms: query.enable_synonyms,
+                },
+                &self.metadata.synonyms,
+                self.header.term_count,
+            )?;
+
+            let mut with_entries = Vec::with_capacity(matches.len());
+            for m in matches {
+                let field_mask =
+                    effective_term_field_mask(m.kind, allowed_field_mask, disable_typo_field_mask);
+                if field_mask == 0 {
+                    continue;
+                }
+                let entry = self.read_term_entry(m.term_id)?;
+                if entry.df > 0 && entry.block_count > 0 {
+                    with_entries.push(ExpandedTermItem {
+                        matched: m,
+                        entry,
+                        field_mask,
+                    });
+                }
+            }
+
+            let is_required = !force_all_optional && !optional_set.contains(token.as_str());
+            total_expanded_terms = total_expanded_terms.saturating_add(with_entries.len());
+            if !with_entries.is_empty() || is_required {
+                expanded_groups.push((token.clone(), with_entries));
+                per_group_required.push(is_required);
+            }
+        }
+
+        Ok((expanded_groups, total_expanded_terms, per_group_required))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "text retrieval combines resolved text plan, prepared filters, exclusions, sort, scratch, and WAND stats"
     )]
     fn retrieve_text_candidates(
         &self,
         query: &Query,
-        expanded_groups: &[ExpandedGroup],
-        total_expanded_terms: usize,
+        text_plan: &ResolvedTextPlan,
         filters: &PreparedFilters,
         excluded_bm: &RoaringBitmap,
         resolved_sorts: &[ResolvedSort],
@@ -1147,22 +1456,29 @@ impl Index {
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<RetrievalResult> {
+        let expanded_groups = &text_plan.expanded_groups;
         let fast_field_primary_sort = !resolved_sorts.is_empty()
             && resolved_sorts
                 .first()
                 .is_some_and(|s| matches!(s, ResolvedSort::FastField(_, _)));
-        let need_matched_bitmap = !query.facets.is_empty()
+        let need_matched_bitmap = text_plan.precomputed_eligible.is_some()
+            || text_plan.uses_field_mask
+            || !query.facets.is_empty()
             || !query.facet_stats.is_empty()
             || filters.facet_allowed.is_some()
             || !filters.range_filters.is_empty()
             || filters.filter_expr.is_some()
             || !excluded_bm.is_empty()
-            || total_expanded_terms > 1
+            || text_plan.total_expanded_terms > 1
             || fast_field_primary_sort;
 
         let (total_hits, facets, facets_stats, wand_bitmap) = if need_matched_bitmap {
-            let matched = self.collect_matched_doc_ids(expanded_groups, scratch)?;
-            let matched = self.apply_filters_to_bitmap(matched, filters, excluded_bm)?;
+            let matched = if let Some(ref pre) = text_plan.precomputed_eligible {
+                pre.clone()
+            } else {
+                let raw_matched = self.collect_matched_doc_ids(expanded_groups, scratch)?;
+                self.apply_filters_to_bitmap(raw_matched, filters, excluded_bm)?
+            };
             let hits_count = matched.len();
             let facets = self.compute_facets(
                 &matched,
@@ -1176,7 +1492,7 @@ impl Index {
             let single_df = expanded_groups
                 .first()
                 .and_then(|(_, list)| list.first())
-                .map_or(0, |(_, e)| u64::from(e.df));
+                .map_or(0, |item| u64::from(item.entry.df));
             (single_df, BTreeMap::new(), BTreeMap::new(), None)
         };
 
@@ -1532,21 +1848,22 @@ impl Index {
         let mut group_cursors = Vec::with_capacity(expanded_groups.len());
         for (query_pos, (query_term, entries)) in expanded_groups.iter().enumerate() {
             let mut term_cursors = Vec::with_capacity(entries.len());
-            for &(ref matched, entry) in entries {
+            for item in entries {
                 let rel = ByteRange::from_offset_len(
-                    entry.posting_offset,
-                    u64::from(entry.posting_len),
+                    item.entry.posting_offset,
+                    u64::from(item.entry.posting_len),
                     postings_sec.len(),
                 )?;
                 let pbytes = rel.slice(postings_sec)?;
                 let tc = TermCursor::new(
-                    matched.term.clone(),
-                    matched.kind,
-                    entry,
+                    item.matched.term.clone(),
+                    item.matched.kind,
+                    item.entry,
                     pbytes,
                     self.header.doc_count,
                     stats,
-                )?;
+                )?
+                .with_allowed_field_mask(item.field_mask);
                 term_cursors.push(tc);
             }
             group_cursors.push(GroupCursor::new(
@@ -1986,6 +2303,63 @@ impl Index {
             .and_then(|m| m.get(&external_id).copied()))
     }
 
+    fn collect_group_doc_ids(
+        entries: &[ExpandedTermItem],
+        postings_sec: &[u8],
+        scratch: &mut SearchScratch,
+    ) -> Result<RoaringBitmap> {
+        let mut group_bm = RoaringBitmap::new();
+        for item in entries {
+            let rel = ByteRange::from_offset_len(
+                item.entry.posting_offset,
+                u64::from(item.entry.posting_len),
+                postings_sec.len(),
+            )?;
+            let posting_bytes = rel.slice(postings_sec)?;
+            scratch.doc_ids.clear();
+
+            let mut cursor = 0_usize;
+            let mut prev_last: Option<DocId> = None;
+
+            for _ in 0..item.entry.block_count {
+                let hdr_slice = posting_bytes.get(cursor..).ok_or_else(|| {
+                    SiltError::InvalidFormat("truncated posting block".to_owned())
+                })?;
+                let header = BlockHeader::decode(hdr_slice)?;
+                cursor = cursor.saturating_add(BLOCK_HEADER_SIZE);
+
+                let payload_len = usize::try_from(header.byte_len).map_err(|_| {
+                    SiltError::InvalidFormat("posting block byte_len overflow".to_owned())
+                })?;
+                let payload_end = cursor.checked_add(payload_len).ok_or_else(|| {
+                    SiltError::InvalidFormat("posting block end overflow".to_owned())
+                })?;
+                let payload = posting_bytes.get(cursor..payload_end).ok_or_else(|| {
+                    SiltError::InvalidFormat("truncated posting block payload".to_owned())
+                })?;
+                cursor = payload_end;
+
+                decode_block_doc_ids_masked(
+                    header,
+                    payload,
+                    prev_last,
+                    item.field_mask,
+                    &mut scratch.raw_deltas,
+                    &mut scratch.mask_scratch,
+                    &mut scratch.doc_ids,
+                )?;
+                prev_last = Some(header.last_doc_id);
+            }
+
+            let term_bm = RoaringBitmap::from_sorted_iter(scratch.doc_ids.iter().copied())
+                .map_err(|_| {
+                    SiltError::InvalidFormat("non-monotonic doc_ids in posting list".to_owned())
+                })?;
+            group_bm |= term_bm;
+        }
+        Ok(group_bm)
+    }
+
     fn collect_matched_doc_ids(
         &self,
         expanded_groups: &[ExpandedGroup],
@@ -1993,57 +2367,48 @@ impl Index {
     ) -> Result<RoaringBitmap> {
         let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
         let mut union_bm = RoaringBitmap::new();
-
         for (_, entries) in expanded_groups {
-            for &(_, entry) in entries {
-                let rel = ByteRange::from_offset_len(
-                    entry.posting_offset,
-                    u64::from(entry.posting_len),
-                    postings_sec.len(),
-                )?;
-                let posting_bytes = rel.slice(postings_sec)?;
-                scratch.doc_ids.clear();
+            union_bm |= Self::collect_group_doc_ids(entries, postings_sec, scratch)?;
+        }
+        Ok(union_bm)
+    }
 
-                let mut cursor = 0_usize;
-                let mut prev_last: Option<DocId> = None;
-
-                for _ in 0..entry.block_count {
-                    let hdr_slice = posting_bytes.get(cursor..).ok_or_else(|| {
-                        SiltError::InvalidFormat("truncated posting block".to_owned())
-                    })?;
-                    let header = BlockHeader::decode(hdr_slice)?;
-                    cursor = cursor.saturating_add(BLOCK_HEADER_SIZE);
-
-                    let payload_len = usize::try_from(header.byte_len).map_err(|_| {
-                        SiltError::InvalidFormat("posting block byte_len overflow".to_owned())
-                    })?;
-                    let payload_end = cursor.checked_add(payload_len).ok_or_else(|| {
-                        SiltError::InvalidFormat("posting block end overflow".to_owned())
-                    })?;
-                    let payload = posting_bytes.get(cursor..payload_end).ok_or_else(|| {
-                        SiltError::InvalidFormat("truncated posting block payload".to_owned())
-                    })?;
-                    cursor = payload_end;
-
-                    decode_block_doc_ids(
-                        header,
-                        payload,
-                        prev_last,
-                        &mut scratch.raw_deltas,
-                        &mut scratch.doc_ids,
-                    )?;
-                    prev_last = Some(header.last_doc_id);
-                }
-
-                let term_bm = RoaringBitmap::from_sorted_iter(scratch.doc_ids.iter().copied())
-                    .map_err(|_| {
-                        SiltError::InvalidFormat("non-monotonic doc_ids in posting list".to_owned())
-                    })?;
-                union_bm |= term_bm;
-            }
+    fn collect_matched_doc_ids_by_mode(
+        &self,
+        expanded_groups: &[ExpandedGroup],
+        per_group_required: &[bool],
+        scratch: &mut SearchScratch,
+    ) -> Result<Option<RoaringBitmap>> {
+        let has_required = per_group_required.iter().any(|&req| req);
+        if !has_required {
+            let union = self.collect_matched_doc_ids(expanded_groups, scratch)?;
+            return Ok((!union.is_empty()).then_some(union));
         }
 
-        Ok(union_bm)
+        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
+        let mut intersected: Option<RoaringBitmap> = None;
+        for ((_, entries), &is_req) in expanded_groups.iter().zip(per_group_required.iter()) {
+            if !is_req {
+                continue;
+            }
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            let group_bm = Self::collect_group_doc_ids(entries, postings_sec, scratch)?;
+            if group_bm.is_empty() {
+                return Ok(None);
+            }
+            match intersected.as_mut() {
+                Some(acc) => {
+                    *acc &= &group_bm;
+                    if acc.is_empty() {
+                        return Ok(None);
+                    }
+                }
+                None => intersected = Some(group_bm),
+            }
+        }
+        Ok(intersected.filter(|bm| !bm.is_empty()))
     }
 
     fn filter_bitmap_by_ranges(
@@ -2562,6 +2927,20 @@ impl PostingScorer for Index {
         field_tfs: &[u32],
         idf: f64,
     ) -> Result<f64> {
+        self.score_posting_masked(doc_id, field_mask, field_tfs, idf, u16::MAX)
+    }
+
+    fn score_posting_masked(
+        &self,
+        doc_id: DocId,
+        field_mask: u16,
+        field_tfs: &[u32],
+        idf: f64,
+        allowed_field_mask: u16,
+    ) -> Result<f64> {
+        if (field_mask & allowed_field_mask) == 0 {
+            return Ok(0.0);
+        }
         if doc_id.as_u32() >= self.header.doc_count {
             return Err(SiltError::InvalidFormat(format!(
                 "posting doc_id {} exceeds doc_count {}",
@@ -2590,6 +2969,9 @@ impl PostingScorer for Index {
             })?;
             tf_idx = tf_idx.saturating_add(1);
 
+            if (allowed_field_mask & (1_u16 << bit)) == 0 {
+                continue;
+            }
             if let Some(field) = self.find_text_field(FieldId(bit))
                 && field.avg_length > 0.0
             {
@@ -2966,13 +3348,13 @@ fn build_highlight_plan(
     for (query_term, matches) in expanded_groups {
         let mut exact_terms = Vec::new();
         let mut has_prefix_match = false;
-        for (m, _) in matches {
-            match m.kind {
+        for item in matches {
+            match item.matched.kind {
                 MatchKind::Prefix => {
                     has_prefix_match = true;
                 }
                 MatchKind::Exact | MatchKind::Typo1 | MatchKind::Typo2 | MatchKind::Synonym => {
-                    exact_terms.push(m.term.clone());
+                    exact_terms.push(item.matched.term.clone());
                 }
             }
         }
@@ -2980,6 +3362,55 @@ fn build_highlight_plan(
         plan.add_group(query_term, exact_terms, prefix);
     }
     plan
+}
+
+const fn effective_term_field_mask(
+    kind: MatchKind,
+    allowed_field_mask: u16,
+    disable_typo_field_mask: u16,
+) -> u16 {
+    match kind {
+        MatchKind::Typo1 | MatchKind::Typo2 => allowed_field_mask & !disable_typo_field_mask,
+        MatchKind::Exact | MatchKind::Prefix | MatchKind::Synonym => allowed_field_mask,
+    }
+}
+
+fn build_optional_word_set(optional_words: &[String]) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for raw in optional_words {
+        for tok in tokenize_query(raw) {
+            set.insert(tok);
+        }
+    }
+    set
+}
+
+fn build_fallback_slices(
+    token_count: usize,
+    use_and: bool,
+    mode: Option<RemoveWordsIfNoResults>,
+) -> Vec<(usize, usize, bool)> {
+    let mut slices = vec![(0, token_count, !use_and)];
+    if !use_and || token_count <= 1 {
+        return slices;
+    }
+    match mode {
+        Some(RemoveWordsIfNoResults::LastWords) => {
+            for end in (1..token_count).rev() {
+                slices.push((0, end, false));
+            }
+        }
+        Some(RemoveWordsIfNoResults::FirstWords) => {
+            for start in 1..token_count {
+                slices.push((start, token_count, false));
+            }
+        }
+        Some(RemoveWordsIfNoResults::AllOptional) => {
+            slices.push((0, token_count, true));
+        }
+        Some(RemoveWordsIfNoResults::None) | None => {}
+    }
+    slices
 }
 
 fn build_facet_label_index(

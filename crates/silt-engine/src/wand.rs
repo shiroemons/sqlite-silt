@@ -45,6 +45,24 @@ pub trait PostingScorer {
         field_tfs: &[u32],
         idf: f64,
     ) -> Result<f64>;
+
+    /// Returns exact BM25F score restricted to text fields set in `allowed_field_mask`.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] on out-of-bounds field length reads.
+    fn score_posting_masked(
+        &self,
+        doc_id: DocId,
+        field_mask: u16,
+        field_tfs: &[u32],
+        idf: f64,
+        allowed_field_mask: u16,
+    ) -> Result<f64> {
+        if (field_mask & allowed_field_mask) == 0 {
+            return Ok(0.0);
+        }
+        self.score_posting(doc_id, field_mask, field_tfs, idf)
+    }
 }
 
 /// Callback predicate determining whether a candidate [`DocId`] passes query filters.
@@ -166,6 +184,7 @@ pub struct TermCursor<'a> {
     pos_in_block: usize,
     tf_cursor: usize,
     cur_doc_id: u32,
+    allowed_field_mask: u16,
 }
 
 impl<'a> TermCursor<'a> {
@@ -210,6 +229,7 @@ impl<'a> TermCursor<'a> {
             pos_in_block: 0,
             tf_cursor: 0,
             cur_doc_id: EXHAUSTED_DOC,
+            allowed_field_mask: u16::MAX,
         };
 
         if entry.df == 0 || entry.block_count == 0 {
@@ -219,6 +239,17 @@ impl<'a> TermCursor<'a> {
         cursor.load_block_header(0, 0, None)?;
         cursor.decode_current_block(stats)?;
         Ok(cursor)
+    }
+
+    /// Restricts this cursor to match and score only text fields whose bits are set in `mask`.
+    #[must_use]
+    pub const fn with_allowed_field_mask(mut self, mask: u16) -> Self {
+        self.allowed_field_mask = mask;
+        if mask == 0 {
+            self.cur_doc_id = EXHAUSTED_DOC;
+            self.cur_header = None;
+        }
+        self
     }
 
     const fn doc_id(&self) -> u32 {
@@ -474,13 +505,17 @@ impl<'a> TermCursor<'a> {
             .get(self.pos_in_block)
             .copied()
             .ok_or_else(|| SiltError::InvalidFormat("missing decoded field_mask".to_owned()))?;
+        if (mask & self.allowed_field_mask) == 0 {
+            return Ok(None);
+        }
         let tf_count = usize::try_from(mask.count_ones()).unwrap_or(0);
         let tfs = self
             .decoded
             .field_tfs
             .get(self.tf_cursor..self.tf_cursor.saturating_add(tf_count))
             .ok_or_else(|| SiltError::InvalidFormat("missing decoded field_tfs".to_owned()))?;
-        let bm25f = scorer.score_posting(doc_id, mask, tfs, self.idf)?;
+        let bm25f =
+            scorer.score_posting_masked(doc_id, mask, tfs, self.idf, self.allowed_field_mask)?;
         if bm25f <= 0.0 {
             return Ok(None);
         }

@@ -48,8 +48,8 @@ pub use index::{Index, IndexInfo, SearchScratch};
 pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
 pub use query::{
     DistinctConfig, DiversityConfig, FacetBucket, FacetStats, FilterPredicate, MatchKind,
-    NumericRange, Query, ScoreExplain, SearchHit, SearchPolicy, SearchResponse, SortOrder,
-    SortSpec, TermExplain,
+    NumericRange, Query, QueryType, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy,
+    SearchResponse, SortOrder, SortSpec, TermExplain, TypoToleranceMode,
 };
 pub use reference::{
     ReferenceDocument, ReferenceEngine, ReferenceRule, ReferenceSchema, ReferenceSearchOptions,

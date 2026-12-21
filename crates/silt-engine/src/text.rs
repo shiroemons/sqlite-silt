@@ -241,14 +241,38 @@ pub fn tokenize_query(input: &str) -> Vec<String> {
     tokenize_inner(input, false)
 }
 
+/// Default minimum token character length for 1-typo Damerau-Levenshtein matching.
+pub const DEFAULT_MIN_WORD_SIZE_1_TYPO: usize = 4;
+
+/// Default minimum token character length for 2-typo Damerau-Levenshtein matching.
+pub const DEFAULT_MIN_WORD_SIZE_2_TYPOS: usize = 8;
+
 /// Returns the default maximum Damerau-Levenshtein edit distance for a query token
 /// of `char_len` Unicode characters, per `docs/query-spec.md`.
 #[must_use]
 pub const fn max_typo_distance(char_len: usize) -> usize {
-    match char_len {
-        0..=3 => 0,
-        4..=7 => 1,
-        _ => 2,
+    max_typo_distance_with_thresholds(
+        char_len,
+        DEFAULT_MIN_WORD_SIZE_1_TYPO,
+        DEFAULT_MIN_WORD_SIZE_2_TYPOS,
+    )
+}
+
+/// Returns the maximum Damerau-Levenshtein edit distance (`0`, `1`, or `2`) for a query token of
+/// `char_len` characters using custom `min_1` (`minWordSizefor1Typo`) and `min_2`
+/// (`minWordSizefor2Typos`) thresholds.
+#[must_use]
+pub const fn max_typo_distance_with_thresholds(
+    char_len: usize,
+    min_1: usize,
+    min_2: usize,
+) -> usize {
+    if min_2 > 0 && char_len >= min_2 {
+        2
+    } else if min_1 > 0 && char_len >= min_1 {
+        1
+    } else {
+        0
     }
 }
 

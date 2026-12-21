@@ -12,9 +12,9 @@ use std::time::Instant;
 use serde_json::{Map, Value, json};
 use silt_engine::{
     DistinctConfig, FilterExpr, FilterValue, IndexInfo, OptionalFilter, OptionalFilterGroup, Query,
-    SearchHit, SearchResponse, SearchScratch, SortSpec, escape_html, highlight_text_escaped,
-    parse_facet_filter_atom, parse_numeric_filter_atom, parse_optional_filter_atom,
-    parse_tag_filter_atom,
+    QueryType, RemoveWordsIfNoResults, SearchHit, SearchResponse, SearchScratch, SortSpec,
+    TypoToleranceMode, escape_html, highlight_text_escaped, parse_facet_filter_atom,
+    parse_numeric_filter_atom, parse_optional_filter_atom, parse_tag_filter_atom,
 };
 
 use crate::serve::{HttpResponse, ServeRegistry, percent_decode};
@@ -469,10 +469,90 @@ fn build_silt_query(
         query.attribute_for_distinct = Some(attr_distinct);
     }
 
+    apply_matching_control_params(params, &mut query)?;
     apply_stored_and_highlight_params(params, info, &mut query);
 
     query.validate().map_err(|e| e.to_string())?;
     Ok(query)
+}
+
+fn apply_matching_control_params(
+    params: &Map<String, Value>,
+    query: &mut Query,
+) -> Result<(), String> {
+    // Algolia InstantSearch defaults to multi-word AND matching.
+    query.match_all_terms = true;
+
+    if let Some(restricted) = parse_string_list_param(params.get("restrictSearchableAttributes")) {
+        query.restrict_searchable_attributes = Some(restricted);
+    }
+    if let Some(val) = params.get("typoTolerance") {
+        query.typo_tolerance = parse_typo_tolerance_param(val)?;
+    }
+    if let Some(min_1) = get_usize_param(params, "minWordSizefor1Typo") {
+        query.min_word_size_for_1_typo = Some(min_1);
+    }
+    if let Some(min_2) = get_usize_param(params, "minWordSizefor2Typos") {
+        query.min_word_size_for_2_typos = Some(min_2);
+    }
+    if let Some(disabled_attrs) =
+        parse_string_list_param(params.get("disableTypoToleranceOnAttributes"))
+    {
+        query.disable_typo_tolerance_on_attributes = disabled_attrs;
+    }
+    if let Some(qt_raw) = get_str_param(params, "queryType") {
+        query.query_type = parse_query_type_param(&qt_raw)?;
+    }
+    if let Some(rw_raw) = get_str_param(params, "removeWordsIfNoResults") {
+        query.remove_words_if_no_results = Some(parse_remove_words_param(&rw_raw)?);
+    }
+    if let Some(opt_words) = parse_string_list_param(params.get("optionalWords")) {
+        query.optional_words = opt_words;
+    }
+    if let Some(enable_syns) = get_bool_param(params, "enableSynonyms") {
+        query.enable_synonyms = enable_syns;
+    }
+    Ok(())
+}
+
+fn parse_typo_tolerance_param(val: &Value) -> Result<TypoToleranceMode, String> {
+    match val {
+        Value::Bool(true) => Ok(TypoToleranceMode::True),
+        Value::Bool(false) => Ok(TypoToleranceMode::False),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(TypoToleranceMode::True),
+            "false" => Ok(TypoToleranceMode::False),
+            "min" => Ok(TypoToleranceMode::Min),
+            "strict" => Ok(TypoToleranceMode::Strict),
+            other => Err(format!(
+                "invalid typoTolerance `{other}` (expected true, false, \"min\", or \"strict\")"
+            )),
+        },
+        _ => Err("typoTolerance must be a boolean or \"min\" / \"strict\"".to_owned()),
+    }
+}
+
+fn parse_query_type_param(raw: &str) -> Result<QueryType, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prefixlast" | "prefix_last" => Ok(QueryType::PrefixLast),
+        "prefixall" | "prefix_all" => Ok(QueryType::PrefixAll),
+        "prefixnone" | "prefix_none" => Ok(QueryType::PrefixNone),
+        other => Err(format!(
+            "invalid queryType `{other}` (expected \"prefixLast\", \"prefixAll\", or \"prefixNone\")"
+        )),
+    }
+}
+
+fn parse_remove_words_param(raw: &str) -> Result<RemoveWordsIfNoResults, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(RemoveWordsIfNoResults::None),
+        "lastwords" | "last_words" => Ok(RemoveWordsIfNoResults::LastWords),
+        "firstwords" | "first_words" => Ok(RemoveWordsIfNoResults::FirstWords),
+        "alloptional" | "all_optional" => Ok(RemoveWordsIfNoResults::AllOptional),
+        other => Err(format!(
+            "invalid removeWordsIfNoResults `{other}` (expected \"none\", \"lastWords\", \"firstWords\", or \"allOptional\")"
+        )),
+    }
 }
 
 fn apply_stored_and_highlight_params(

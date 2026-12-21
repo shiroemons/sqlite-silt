@@ -14,13 +14,13 @@ use crate::merchandising::{
     EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
 };
 use crate::query::{
-    FacetBucket, FacetStats, FilterPredicate, MatchKind, Query, ScoreExplain, SearchHit,
-    SearchResponse, SortOrder, SortSpec, TermExplain,
+    FacetBucket, FacetStats, FilterPredicate, MatchKind, Query, QueryType, RemoveWordsIfNoResults,
+    ScoreExplain, SearchHit, SearchResponse, SortOrder, SortSpec, TermExplain, TypoToleranceMode,
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
-    damerau_levenshtein_within, max_typo_distance, normalize_text, tokenize_document,
-    tokenize_query,
+    DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, damerau_levenshtein_within,
+    max_typo_distance_with_thresholds, normalize_text, tokenize_document, tokenize_query,
 };
 use crate::types::{DocId, FieldId};
 
@@ -168,6 +168,15 @@ struct IndexedDoc {
 struct ExpandedTerm {
     term: String,
     kind: MatchKind,
+    field_mask: u16,
+}
+
+/// Expanded token group with required/optional status.
+#[derive(Debug, Clone)]
+struct ReferenceTokenGroup {
+    query_term: String,
+    candidates: Vec<ExpandedTerm>,
+    required: bool,
 }
 
 /// Stage 4 text candidate before Top-K merchandising re-ranking.
@@ -370,7 +379,6 @@ impl ReferenceEngine {
 
         let normalized_q = normalize_text(&query.q);
         let query_tokens = tokenize_query(&query.q);
-        let expanded_groups = self.expand_query_groups(&query_tokens, options);
 
         let rules = evaluate_rules(&self.schema.rules, &normalized_q, &query.exclude);
         let affinities = parse_affinity_entries(&query.affinity)?;
@@ -378,8 +386,14 @@ impl ReferenceEngine {
 
         let distinct_target = query.resolve_distinct(self.schema.attribute_for_distinct.as_deref());
 
-        // Stage 3 & 4 (brute-force): scan all docs linearly for text relevance & facets.
-        let mut text_candidates = Vec::new();
+        let (expanded_groups, text_candidates) = self.collect_reference_candidates(
+            query,
+            &query_tokens,
+            options,
+            &rules,
+            combined_expr.as_ref(),
+        );
+
         let mut facet_counts: BTreeMap<String, BTreeMap<i64, u64>> = BTreeMap::new();
         for facet_name in &query.facets {
             facet_counts.insert(facet_name.clone(), BTreeMap::new());
@@ -389,31 +403,20 @@ impl ReferenceEngine {
             query.facet_stats.iter().map(String::as_str).collect();
         let mut stats_acc: BTreeMap<String, (f64, f64, f64, u64)> = BTreeMap::new();
 
-        for (doc_idx, doc) in self.docs.iter().enumerate() {
-            if rules.excluded_external_ids.contains(&doc.external_id)
-                || !matches_filters(doc, &query.filter, combined_expr.as_ref())
-            {
-                continue;
-            }
-
-            let Some((text_score, term_explains)) =
-                self.score_text(doc, &expanded_groups, query.explain)
-            else {
-                continue;
-            };
-
-            if distinct_target.is_none() {
-                accumulate_facets(doc, &self.string_facet_label_to_id, &mut facet_counts);
-                if !query.facet_stats.is_empty() {
-                    accumulate_facets_stats(doc, stats_wants_all, &stats_requested, &mut stats_acc);
+        if distinct_target.is_none() {
+            for cand in &text_candidates {
+                if let Some(doc) = self.docs.get(cand.doc_idx) {
+                    accumulate_facets(doc, &self.string_facet_label_to_id, &mut facet_counts);
+                    if !query.facet_stats.is_empty() {
+                        accumulate_facets_stats(
+                            doc,
+                            stats_wants_all,
+                            &stats_requested,
+                            &mut stats_acc,
+                        );
+                    }
                 }
             }
-            text_candidates.push(TextCandidate {
-                doc_idx,
-                doc_id: doc.doc_id,
-                text_score,
-                term_explains,
-            });
         }
 
         let (total_hits, mut organic) =
@@ -613,20 +616,210 @@ impl ReferenceEngine {
         organic
     }
 
-    fn expand_query_groups(
+    fn resolve_field_masks(&self, query: &Query) -> (u16, u16) {
+        let allowed = match &query.restrict_searchable_attributes {
+            None => u16::MAX,
+            Some(attrs) if attrs.iter().any(|a| a == "*") => u16::MAX,
+            Some(attrs) => {
+                let mut mask = 0_u16;
+                for tf in &self.schema.text_fields {
+                    if attrs.iter().any(|a| a == &tf.name) {
+                        mask |= 1_u16 << tf.id.as_u16();
+                    }
+                }
+                mask
+            }
+        };
+        let mut disable_typo = 0_u16;
+        if !query.disable_typo_tolerance_on_attributes.is_empty() {
+            for tf in &self.schema.text_fields {
+                if query
+                    .disable_typo_tolerance_on_attributes
+                    .iter()
+                    .any(|a| a == &tf.name)
+                {
+                    disable_typo |= 1_u16 << tf.id.as_u16();
+                }
+            }
+        }
+        (allowed, disable_typo)
+    }
+
+    fn collect_reference_candidates(
         &self,
+        query: &Query,
         query_tokens: &[String],
         options: ReferenceSearchOptions,
-    ) -> Vec<(String, Vec<ExpandedTerm>)> {
+        rules: &EvaluatedRules,
+        combined_expr: Option<&FilterExpr>,
+    ) -> (Vec<ReferenceTokenGroup>, Vec<TextCandidate>) {
+        if query_tokens.is_empty() {
+            let mut candidates = Vec::new();
+            for (doc_idx, doc) in self.docs.iter().enumerate() {
+                if rules.excluded_external_ids.contains(&doc.external_id)
+                    || !matches_filters(doc, &query.filter, combined_expr)
+                {
+                    continue;
+                }
+                candidates.push(TextCandidate {
+                    doc_idx,
+                    doc_id: doc.doc_id,
+                    text_score: 0.0,
+                    term_explains: Vec::new(),
+                });
+            }
+            return (Vec::new(), candidates);
+        }
+
+        let (allowed_field_mask, disable_typo_field_mask) = self.resolve_field_masks(query);
+        if allowed_field_mask == 0 {
+            return (Vec::new(), Vec::new());
+        }
+
+        let mut optional_set = HashSet::new();
+        for raw in &query.optional_words {
+            for tok in tokenize_query(raw) {
+                optional_set.insert(tok);
+            }
+        }
+
+        let use_and = query.uses_and_matching();
+        let slices = build_ref_fallback_slices(
+            query_tokens.len(),
+            use_and,
+            query.remove_words_if_no_results,
+        );
+        let caps: &[Option<usize>] = match query.typo_tolerance {
+            TypoToleranceMode::True => &[None],
+            TypoToleranceMode::False => &[Some(0)],
+            TypoToleranceMode::Min => &[Some(0), Some(1), Some(2)],
+            TypoToleranceMode::Strict => &[Some(0), Some(2)],
+        };
+
+        for (start, end, force_all_optional) in slices {
+            let active = query_tokens.get(start..end).unwrap_or(&[]);
+            if active.is_empty() {
+                continue;
+            }
+            for &cap in caps {
+                let groups = self.expand_query_groups_configured(
+                    query,
+                    active,
+                    options,
+                    cap,
+                    allowed_field_mask,
+                    disable_typo_field_mask,
+                    &optional_set,
+                    force_all_optional,
+                );
+                let need_term_details = query.explain
+                    || (query.typo_tolerance == TypoToleranceMode::Strict && cap != Some(0));
+                let mut candidates = self.scan_candidates_for_groups(
+                    query,
+                    &groups,
+                    rules,
+                    combined_expr,
+                    need_term_details,
+                );
+                if candidates.is_empty() {
+                    continue;
+                }
+                if query.typo_tolerance == TypoToleranceMode::Strict && cap != Some(0) {
+                    retain_strict_min_typos(&mut candidates, query.explain);
+                }
+                if !candidates.is_empty() {
+                    return (groups, candidates);
+                }
+            }
+        }
+
+        (Vec::new(), Vec::new())
+    }
+
+    fn scan_candidates_for_groups(
+        &self,
+        query: &Query,
+        groups: &[ReferenceTokenGroup],
+        rules: &EvaluatedRules,
+        combined_expr: Option<&FilterExpr>,
+        need_term_details: bool,
+    ) -> Vec<TextCandidate> {
+        let mut candidates = Vec::new();
+        for (doc_idx, doc) in self.docs.iter().enumerate() {
+            if rules.excluded_external_ids.contains(&doc.external_id)
+                || !matches_filters(doc, &query.filter, combined_expr)
+            {
+                continue;
+            }
+            if let Some((text_score, term_explains)) =
+                self.score_text(doc, groups, need_term_details)
+            {
+                candidates.push(TextCandidate {
+                    doc_idx,
+                    doc_id: doc.doc_id,
+                    text_score,
+                    term_explains,
+                });
+            }
+        }
+        candidates
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reference expansion mirrors Index::expand_query_groups_configured"
+    )]
+    fn expand_query_groups_configured(
+        &self,
+        query: &Query,
+        query_tokens: &[String],
+        options: ReferenceSearchOptions,
+        typo_cap: Option<usize>,
+        allowed_field_mask: u16,
+        disable_typo_field_mask: u16,
+        optional_set: &HashSet<String>,
+        force_all_optional: bool,
+    ) -> Vec<ReferenceTokenGroup> {
+        let min_1 = query
+            .min_word_size_for_1_typo
+            .unwrap_or(DEFAULT_MIN_WORD_SIZE_1_TYPO);
+        let min_2 = query
+            .min_word_size_for_2_typos
+            .unwrap_or(DEFAULT_MIN_WORD_SIZE_2_TYPOS);
+
         query_tokens
             .iter()
             .enumerate()
             .map(|(idx, token)| {
                 let is_trailing = idx.saturating_add(1) == query_tokens.len();
-                (
-                    token.clone(),
-                    self.expand_query_token(token, is_trailing, options),
-                )
+                let allow_prefix = options.enable_prefix
+                    && match query.query_type {
+                        QueryType::PrefixLast => is_trailing,
+                        QueryType::PrefixAll => true,
+                        QueryType::PrefixNone => false,
+                    };
+                let base_typo =
+                    if !options.enable_typo || query.typo_tolerance == TypoToleranceMode::False {
+                        0
+                    } else {
+                        max_typo_distance_with_thresholds(token.chars().count(), min_1, min_2)
+                    };
+                let max_dist = typo_cap.map_or(base_typo, |cap| base_typo.min(cap));
+                let enable_syns = options.enable_synonyms && query.enable_synonyms;
+                let required = !force_all_optional && !optional_set.contains(token.as_str());
+                let candidates = self.expand_query_token(
+                    token,
+                    allow_prefix,
+                    max_dist,
+                    enable_syns,
+                    allowed_field_mask,
+                    disable_typo_field_mask,
+                );
+                ReferenceTokenGroup {
+                    query_term: token.clone(),
+                    candidates,
+                    required,
+                }
             })
             .collect()
     }
@@ -634,20 +827,18 @@ impl ReferenceEngine {
     fn expand_query_token(
         &self,
         token: &str,
-        is_trailing: bool,
-        options: ReferenceSearchOptions,
+        allow_prefix: bool,
+        max_dist: usize,
+        enable_synonyms: bool,
+        allowed_field_mask: u16,
+        disable_typo_field_mask: u16,
     ) -> Vec<ExpandedTerm> {
-        let max_dist = if options.enable_typo {
-            max_typo_distance(token.chars().count())
-        } else {
-            0
-        };
         let mut best_by_term: BTreeMap<String, MatchKind> = BTreeMap::new();
 
         for vocab_term in self.doc_freqs.keys() {
             let candidate_kind = if vocab_term == token {
                 Some(MatchKind::Exact)
-            } else if options.enable_prefix && is_trailing && vocab_term.starts_with(token) {
+            } else if allow_prefix && vocab_term.starts_with(token) {
                 Some(MatchKind::Prefix)
             } else if max_dist > 0 {
                 match damerau_levenshtein_within(token, vocab_term, max_dist) {
@@ -664,9 +855,7 @@ impl ReferenceEngine {
             }
         }
 
-        if options.enable_synonyms
-            && let Some(syns) = self.schema.synonyms.get(token)
-        {
+        if enable_synonyms && let Some(syns) = self.schema.synonyms.get(token) {
             for syn in syns {
                 if self.doc_freqs.contains_key(syn) {
                     update_best_match(&mut best_by_term, syn, MatchKind::Synonym);
@@ -676,29 +865,42 @@ impl ReferenceEngine {
 
         best_by_term
             .into_iter()
-            .map(|(term, kind)| ExpandedTerm { term, kind })
+            .filter_map(|(term, kind)| {
+                let field_mask = match kind {
+                    MatchKind::Typo1 | MatchKind::Typo2 => {
+                        allowed_field_mask & !disable_typo_field_mask
+                    }
+                    MatchKind::Exact | MatchKind::Prefix | MatchKind::Synonym => allowed_field_mask,
+                };
+                (field_mask != 0).then_some(ExpandedTerm {
+                    term,
+                    kind,
+                    field_mask,
+                })
+            })
             .collect()
     }
 
     fn score_text(
         &self,
         doc: &IndexedDoc,
-        expanded_groups: &[(String, Vec<ExpandedTerm>)],
+        expanded_groups: &[ReferenceTokenGroup],
         want_explain: bool,
     ) -> Option<(f64, Vec<TermExplain>)> {
         if expanded_groups.is_empty() {
             return Some((0.0, Vec::new()));
         }
 
+        let has_required = expanded_groups.iter().any(|g| g.required);
         let mut total_text = 0.0_f64;
         let mut matched_any = false;
         let mut explains = Vec::new();
 
-        for (query_term, candidates) in expanded_groups {
+        for group in expanded_groups {
             let mut best: Option<TermExplain> = None;
 
-            for expanded in candidates {
-                let bm25 = self.bm25f_term(doc, &expanded.term);
+            for expanded in &group.candidates {
+                let bm25 = self.bm25f_term_masked(doc, &expanded.term, expanded.field_mask);
                 if bm25 <= 0.0 {
                     continue;
                 }
@@ -711,7 +913,7 @@ impl ReferenceEngine {
                 });
                 if is_better {
                     best = Some(TermExplain {
-                        query_term: query_term.clone(),
+                        query_term: group.query_term.clone(),
                         matched_term: expanded.term.clone(),
                         match_kind: expanded.kind,
                         decay,
@@ -727,13 +929,18 @@ impl ReferenceEngine {
                 if want_explain {
                     explains.push(chosen);
                 }
+            } else if group.required {
+                return None;
             }
         }
 
-        matched_any.then_some((total_text, explains))
+        (has_required || matched_any).then_some((total_text, explains))
     }
 
-    fn bm25f_term(&self, doc: &IndexedDoc, term: &str) -> f64 {
+    fn bm25f_term_masked(&self, doc: &IndexedDoc, term: &str, allowed_field_mask: u16) -> f64 {
+        if allowed_field_mask == 0 {
+            return 0.0;
+        }
         let Some(&df) = self.doc_freqs.get(term) else {
             return 0.0;
         };
@@ -745,6 +952,9 @@ impl ReferenceEngine {
         let b = self.schema.bm25_b;
 
         for field in &self.schema.text_fields {
+            if (allowed_field_mask & (1_u16 << field.id.as_u16())) == 0 {
+                continue;
+            }
             let tf = doc
                 .field_term_freqs
                 .get(&field.id)
@@ -802,7 +1012,7 @@ impl ReferenceEngine {
         query: &Query,
         organic: Vec<ScoredCandidate>,
         rules: &EvaluatedRules,
-        expanded_groups: &[(String, Vec<ExpandedTerm>)],
+        expanded_groups: &[ReferenceTokenGroup],
         affinities: &[(&str, i64, f64)],
         combined_expr: Option<&FilterExpr>,
     ) -> Vec<SearchHit> {
@@ -842,9 +1052,8 @@ impl ReferenceEngine {
                     snippet_result: None,
                 });
             } else {
-                let (text_score, term_explains) = self
-                    .score_text(doc, expanded_groups, query.explain)
-                    .unwrap_or((0.0, Vec::new()));
+                let (text_score, term_explains) =
+                    self.score_text_unconstrained(doc, expanded_groups, query.explain);
                 let business_boost = self.compute_business_boost(doc, &query.boost);
                 let affinity_boost = compute_affinity_boost(doc, affinities);
                 let optional_filter_boost = compute_optional_filter_boost(
@@ -913,6 +1122,103 @@ impl ReferenceEngine {
         }
         final_hits
     }
+
+    fn score_text_unconstrained(
+        &self,
+        doc: &IndexedDoc,
+        expanded_groups: &[ReferenceTokenGroup],
+        want_explain: bool,
+    ) -> (f64, Vec<TermExplain>) {
+        let mut total_text = 0.0_f64;
+        let mut explains = Vec::new();
+        for group in expanded_groups {
+            let mut best: Option<TermExplain> = None;
+            for expanded in &group.candidates {
+                let bm25 = self.bm25f_term_masked(doc, &expanded.term, expanded.field_mask);
+                if bm25 <= 0.0 {
+                    continue;
+                }
+                let decay = expanded.kind.decay();
+                let contribution = bm25 * decay;
+                let is_better = best.as_ref().is_none_or(|prev| {
+                    contribution > prev.contribution
+                        || ((contribution - prev.contribution).abs() <= f64::EPSILON
+                            && expanded.term < prev.matched_term)
+                });
+                if is_better {
+                    best = Some(TermExplain {
+                        query_term: group.query_term.clone(),
+                        matched_term: expanded.term.clone(),
+                        match_kind: expanded.kind,
+                        decay,
+                        bm25f: bm25,
+                        contribution,
+                    });
+                }
+            }
+            if let Some(chosen) = best {
+                total_text += chosen.contribution;
+                if want_explain {
+                    explains.push(chosen);
+                }
+            }
+        }
+        (total_text, explains)
+    }
+}
+
+fn retain_strict_min_typos(candidates: &mut Vec<TextCandidate>, keep_explain: bool) {
+    let min_typos = candidates
+        .iter()
+        .map(|c| {
+            c.term_explains
+                .iter()
+                .map(|t| t.match_kind.typo_distance())
+                .fold(0_u32, u32::saturating_add)
+        })
+        .min()
+        .unwrap_or(0);
+    candidates.retain(|c| {
+        let typos = c
+            .term_explains
+            .iter()
+            .map(|te| te.match_kind.typo_distance())
+            .fold(0_u32, u32::saturating_add);
+        typos == min_typos
+    });
+    if !keep_explain {
+        for cand in candidates {
+            cand.term_explains.clear();
+        }
+    }
+}
+
+fn build_ref_fallback_slices(
+    token_count: usize,
+    use_and: bool,
+    mode: Option<RemoveWordsIfNoResults>,
+) -> Vec<(usize, usize, bool)> {
+    let mut slices = vec![(0, token_count, !use_and)];
+    if !use_and || token_count <= 1 {
+        return slices;
+    }
+    match mode {
+        Some(RemoveWordsIfNoResults::LastWords) => {
+            for end in (1..token_count).rev() {
+                slices.push((0, end, false));
+            }
+        }
+        Some(RemoveWordsIfNoResults::FirstWords) => {
+            for start in 1..token_count {
+                slices.push((start, token_count, false));
+            }
+        }
+        Some(RemoveWordsIfNoResults::AllOptional) => {
+            slices.push((0, token_count, true));
+        }
+        Some(RemoveWordsIfNoResults::None) | None => {}
+    }
+    slices
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -308,11 +308,19 @@ pub struct ExpandedVocabMatch {
     pub kind: MatchKind,
 }
 
-/// Expands a single normalized query token against `fst_map` using:
-/// 1. Exact lookup (`1.00`)
-/// 2. Trailing-token [`PrefixAutomaton`] (`0.85`)
-/// 3. Staged [`DamerauLevenshteinAutomaton`] (`0` / `1` -> `0.70` / `2` -> `0.50`)
-/// 4. Configured synonym lookup (`0.60`)
+/// Per-token expansion controls for [`expand_fst_token_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenExpandOptions {
+    /// Whether prefix expansion (`MatchKind::Prefix`) is enabled for this token.
+    pub allow_prefix: bool,
+    /// Maximum Damerau-Levenshtein edit distance (`0`, `1`, or `2`) allowed for this token.
+    pub max_typo_dist: usize,
+    /// Whether configured synonyms (`MatchKind::Synonym`) are expanded for this token.
+    pub enable_synonyms: bool,
+}
+
+/// Expands a single normalized query token against `fst_map` using default staged typo thresholds
+/// (`4` / `8`), trailing prefix, and synonym expansion.
 ///
 /// Deduplicates terms by keeping the highest-decay [`MatchKind`].
 ///
@@ -323,6 +331,32 @@ pub fn expand_fst_token(
     fst_map: &Map<&[u8]>,
     token: &str,
     is_trailing: bool,
+    synonyms: &BTreeMap<String, Vec<String>>,
+    term_count: u32,
+) -> Result<Vec<ExpandedVocabMatch>> {
+    expand_fst_token_with_options(
+        fst_map,
+        token,
+        TokenExpandOptions {
+            allow_prefix: is_trailing,
+            max_typo_dist: max_typo_distance(token.chars().count()),
+            enable_synonyms: true,
+        },
+        synonyms,
+        term_count,
+    )
+}
+
+/// Expands a single normalized query token against `fst_map` with explicit prefix, typo distance,
+/// and synonym toggles.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if FST traversal encounters corrupted bytes or out-of-range
+/// term IDs.
+pub fn expand_fst_token_with_options(
+    fst_map: &Map<&[u8]>,
+    token: &str,
+    options: TokenExpandOptions,
     synonyms: &BTreeMap<String, Vec<String>>,
     term_count: u32,
 ) -> Result<Vec<ExpandedVocabMatch>> {
@@ -341,8 +375,8 @@ pub fn expand_fst_token(
         );
     }
 
-    // 2. Trailing-token prefix search
-    if is_trailing {
+    // 2. Prefix search (when allowed by `QueryType`)
+    if options.allow_prefix {
         let auto = PrefixAutomaton::new(token);
         let matches = collect_fst_matches(fst_map, auto, term_count)?;
         for (term, term_id) in matches {
@@ -356,7 +390,7 @@ pub fn expand_fst_token(
     }
 
     // 3. Staged Damerau-Levenshtein DFA
-    let max_dist = max_typo_distance(token.chars().count());
+    let max_dist = options.max_typo_dist.min(2);
     if max_dist > 0 {
         let max_dist_u8 = u8::try_from(max_dist).unwrap_or(2);
         if let Some(dfa) = DamerauLevenshteinAutomaton::new(token, max_dist_u8) {
@@ -376,7 +410,9 @@ pub fn expand_fst_token(
     }
 
     // 4. Synonym expansion (`decay = 0.60`)
-    if let Some(syns) = synonyms.get(token) {
+    if options.enable_synonyms
+        && let Some(syns) = synonyms.get(token)
+    {
         for syn in syns {
             let syn_opt = catch_unwind(AssertUnwindSafe(|| fst_map.get(syn))).map_err(|_| {
                 SiltError::InvalidFormat("corrupted FST traversal state".to_owned())

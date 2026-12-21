@@ -737,6 +737,51 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     siltQuery.attribute_for_distinct = params.attributeForDistinct.trim();
   }
 
+  // Algolia InstantSearch defaults to multi-word AND matching.
+  siltQuery.match_all_terms = true;
+
+  const restrictedAttrs = parseStringListParam(params.restrictSearchableAttributes);
+  if (restrictedAttrs !== null) {
+    siltQuery.restrict_searchable_attributes = restrictedAttrs;
+  }
+  if (params.typoTolerance !== undefined && params.typoTolerance !== null) {
+    if (typeof params.typoTolerance === "boolean") {
+      siltQuery.typo_tolerance = params.typoTolerance;
+    } else if (typeof params.typoTolerance === "string") {
+      const t = params.typoTolerance.trim().toLowerCase();
+      if (t === "true") siltQuery.typo_tolerance = true;
+      else if (t === "false") siltQuery.typo_tolerance = false;
+      else if (t === "min" || t === "strict") siltQuery.typo_tolerance = t;
+    }
+  }
+  const min1Typo = parseOptionalUint(params.minWordSizefor1Typo);
+  if (min1Typo !== null) {
+    siltQuery.min_word_size_for_1_typo = min1Typo;
+  }
+  const min2Typos = parseOptionalUint(params.minWordSizefor2Typos);
+  if (min2Typos !== null) {
+    siltQuery.min_word_size_for_2_typos = min2Typos;
+  }
+  const disableTypoAttrs = parseStringListParam(params.disableTypoToleranceOnAttributes);
+  if (disableTypoAttrs && disableTypoAttrs.length > 0) {
+    siltQuery.disable_typo_tolerance_on_attributes = disableTypoAttrs;
+  }
+  if (typeof params.queryType === "string" && params.queryType.trim()) {
+    siltQuery.query_type = params.queryType.trim();
+  }
+  if (typeof params.removeWordsIfNoResults === "string" && params.removeWordsIfNoResults.trim()) {
+    siltQuery.remove_words_if_no_results = params.removeWordsIfNoResults.trim();
+  }
+  const optionalWords = parseStringListParam(params.optionalWords);
+  if (optionalWords && optionalWords.length > 0) {
+    siltQuery.optional_words = optionalWords;
+  }
+  if (params.enableSynonyms === false || params.enableSynonyms === "false") {
+    siltQuery.enable_synonyms = false;
+  } else if (params.enableSynonyms === true || params.enableSynonyms === "true") {
+    siltQuery.enable_synonyms = true;
+  }
+
   if (Array.isArray(context.sort) && context.sort.length > 0) {
     siltQuery.sort = context.sort;
   }

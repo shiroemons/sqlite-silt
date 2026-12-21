@@ -87,6 +87,106 @@ impl MatchKind {
             Self::Synonym => 0.60,
         }
     }
+
+    /// Returns the edit-distance typo count represented by this match kind (`0`, `1`, or `2`).
+    #[must_use]
+    pub const fn typo_distance(self) -> u32 {
+        match self {
+            Self::Exact | Self::Prefix | Self::Synonym => 0,
+            Self::Typo1 => 1,
+            Self::Typo2 => 2,
+        }
+    }
+}
+
+/// Per-query typo tolerance mode (Algolia `typoTolerance` parity).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TypoToleranceMode {
+    /// Standard staged typo tolerance (`min_word_size_for_1_typo` / `min_word_size_for_2_typos`).
+    #[default]
+    True,
+    /// Disable typo matching completely (exact / prefix / synonym only).
+    False,
+    /// Return only hits from the lowest typo tier (`0` if any 0-typo hit exists, else `1`, else `2`).
+    Min,
+    /// Keep only hits achieving the minimum total typo count across all query tokens.
+    Strict,
+}
+
+impl Serialize for TypoToleranceMode {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::True => serializer.serialize_bool(true),
+            Self::False => serializer.serialize_bool(false),
+            Self::Min => serializer.serialize_str("min"),
+            Self::Strict => serializer.serialize_str("strict"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TypoToleranceMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawTypoMode {
+            Bool(bool),
+            Str(String),
+        }
+
+        match RawTypoMode::deserialize(deserializer)? {
+            RawTypoMode::Bool(true) => Ok(Self::True),
+            RawTypoMode::Bool(false) => Ok(Self::False),
+            RawTypoMode::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" => Ok(Self::True),
+                "false" => Ok(Self::False),
+                "min" => Ok(Self::Min),
+                "strict" => Ok(Self::Strict),
+                other => Err(serde::de::Error::custom(format!(
+                    "invalid typo_tolerance `{other}` (expected true, false, \"min\", or \"strict\")"
+                ))),
+            },
+        }
+    }
+}
+
+/// Prefix matching behavior across query tokens (Algolia `queryType` parity).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueryType {
+    /// Only the trailing (last) query token performs prefix matching (default).
+    #[default]
+    #[serde(alias = "prefix_last")]
+    PrefixLast,
+    /// Every query token performs prefix matching.
+    #[serde(alias = "prefix_all")]
+    PrefixAll,
+    /// Prefix matching is disabled for all query tokens.
+    #[serde(alias = "prefix_none")]
+    PrefixNone,
+}
+
+/// Fallback strategy when a multi-token `AND` query produces zero results
+/// (Algolia `removeWordsIfNoResults` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoveWordsIfNoResults {
+    /// Do not drop any words; return zero results when no document matches all required tokens.
+    None,
+    /// Drop tokens from the right one by one until at least one hit is found.
+    #[serde(alias = "last_words")]
+    LastWords,
+    /// Drop tokens from the left one by one until at least one hit is found.
+    #[serde(alias = "first_words")]
+    FirstWords,
+    /// Retry treating every query token as optional (`OR` semantics across all tokens).
+    #[serde(alias = "all_optional")]
+    AllOptional,
 }
 
 /// Numeric range filter predicate on a Fast Field.
@@ -628,6 +728,27 @@ impl SearchPolicy {
                 self.max_query_tokens
             )));
         }
+        if query.optional_words.len() > self.max_query_tokens {
+            return Err(SiltError::InvalidQuery(format!(
+                "optional_words count {} exceeds policy max_query_tokens {}",
+                query.optional_words.len(),
+                self.max_query_tokens
+            )));
+        }
+        if let Some(ref restricted) = query.restrict_searchable_attributes
+            && restricted.len() > 32
+        {
+            return Err(SiltError::InvalidQuery(format!(
+                "restrict_searchable_attributes count {} exceeds limit 32",
+                restricted.len()
+            )));
+        }
+        if query.disable_typo_tolerance_on_attributes.len() > 32 {
+            return Err(SiltError::InvalidQuery(format!(
+                "disable_typo_tolerance_on_attributes count {} exceeds limit 32",
+                query.disable_typo_tolerance_on_attributes.len()
+            )));
+        }
         Ok(())
     }
 
@@ -916,6 +1037,38 @@ pub struct Query {
     /// Ellipsis text inserted around truncated snippet boundaries (defaults to `"…"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet_ellipsis_text: Option<String>,
+    /// Optional subset of indexed `[[fields.text]]` names to restrict BM25F matching & scoring to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restrict_searchable_attributes: Option<Vec<String>>,
+    /// Per-query typo tolerance mode (`true`, `false`, `"min"`, or `"strict"`).
+    #[serde(default)]
+    pub typo_tolerance: TypoToleranceMode,
+    /// Minimum character length for 1-typo matching (defaults to `4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_word_size_for_1_typo: Option<usize>,
+    /// Minimum character length for 2-typo matching (defaults to `8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_word_size_for_2_typos: Option<usize>,
+    /// Indexed text field names where typo tolerance (`Typo1`/`Typo2`) is disabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disable_typo_tolerance_on_attributes: Vec<String>,
+    /// Prefix matching policy across query tokens (`"prefixLast"`, `"prefixAll"`, `"prefixNone"`).
+    #[serde(default)]
+    pub query_type: QueryType,
+    /// When `true`, all non-optional query tokens must match a document (`AND` semantics).
+    /// Also enabled automatically when `remove_words_if_no_results` or `optional_words` is set.
+    #[serde(default)]
+    pub match_all_terms: bool,
+    /// Fallback strategy when a multi-token `AND` query matches zero documents
+    /// (`"none"`, `"lastWords"`, `"firstWords"`, `"allOptional"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_words_if_no_results: Option<RemoveWordsIfNoResults>,
+    /// Query tokens treated as optional even when multi-token `AND` matching is enabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_words: Vec<String>,
+    /// Whether index synonyms are expanded for this query (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enable_synonyms: bool,
 }
 
 impl Default for Query {
@@ -951,6 +1104,16 @@ impl Default for Query {
             highlight_post_tag: None,
             attributes_to_snippet: None,
             snippet_ellipsis_text: None,
+            restrict_searchable_attributes: None,
+            typo_tolerance: TypoToleranceMode::True,
+            min_word_size_for_1_typo: None,
+            min_word_size_for_2_typos: None,
+            disable_typo_tolerance_on_attributes: Vec::new(),
+            query_type: QueryType::PrefixLast,
+            match_all_terms: false,
+            remove_words_if_no_results: None,
+            optional_words: Vec::new(),
+            enable_synonyms: true,
         }
     }
 }
@@ -1035,7 +1198,25 @@ impl Query {
                 "attribute_for_distinct must not be empty".to_owned(),
             ));
         }
+        if self.min_word_size_for_1_typo == Some(0) {
+            return Err(SiltError::InvalidQuery(
+                "min_word_size_for_1_typo must be >= 1".to_owned(),
+            ));
+        }
+        if self.min_word_size_for_2_typos == Some(0) {
+            return Err(SiltError::InvalidQuery(
+                "min_word_size_for_2_typos must be >= 1".to_owned(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Returns `true` when multi-token `AND` matching semantics are active for this query.
+    #[must_use]
+    pub const fn uses_and_matching(&self) -> bool {
+        self.match_all_terms
+            || self.remove_words_if_no_results.is_some()
+            || !self.optional_words.is_empty()
     }
 
     /// Resolves the effective `(field_name, max_per_group)` distinct configuration against an
