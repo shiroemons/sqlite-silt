@@ -98,10 +98,18 @@ export interface OpenResponse {
   extension_version: string;
 }
 
+export interface HierarchicalFacetMeta {
+  name: string;
+  attributes: string[];
+  separator: string;
+}
+
 export interface InfoResponse {
   alias: string;
   extension_version: string;
-  info: Record<string, unknown>;
+  info: Record<string, unknown> & {
+    hierarchical_facets?: HierarchicalFacetMeta[];
+  };
 }
 
 export interface HitRow {

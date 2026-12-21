@@ -300,6 +300,19 @@ public struct SiltSearchHit: Codable, Sendable, Equatable {
     }
 }
 
+/// Hierarchical facet definition persisted in `.silt` index metadata (`info.hierarchical_facets`).
+public struct SiltHierarchicalFacetMeta: Codable, Sendable, Equatable {
+    public let name: String
+    public let attributes: [String]
+    public let separator: String
+
+    public init(name: String, attributes: [String], separator: String = " > ") {
+        self.name = name
+        self.attributes = attributes
+        self.separator = separator
+    }
+}
+
 /// Full search response returned by `SiltIndex.search(_:policy:)`.
 public struct SiltSearchResponse: Codable, Sendable, Equatable {
     public let hits: [SiltSearchHit]

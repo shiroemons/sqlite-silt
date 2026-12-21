@@ -126,6 +126,48 @@ export function formatSiltResponseForAlgolia(
   },
 ): AlgoliaSearchResult;
 
+export interface HierarchicalFacetMeta {
+  name: string;
+  attributes: string[];
+  separator: string;
+}
+
+export interface HierarchicalBreadcrumbItem {
+  label: string;
+  value: string;
+}
+
+export interface HierarchicalMenuItem {
+  label: string;
+  value: string;
+  count: number;
+  isRefined: boolean;
+  data: HierarchicalMenuItem[] | null;
+}
+
+export interface BuildHierarchicalTreeOptions {
+  attributes: string[];
+  separator?: string;
+  currentPath?: string | null;
+  rootPath?: string | null;
+  showParentLevel?: boolean;
+  limit?: number;
+}
+
+export function getHierarchicalFacets(
+  indexInfoOrEnvelope: Record<string, unknown> | null | undefined,
+): HierarchicalFacetMeta[];
+
+export function getHierarchicalBreadcrumb(
+  path: string | null | undefined,
+  separator?: string,
+): HierarchicalBreadcrumbItem[];
+
+export function buildHierarchicalTree(
+  facets: Record<string, unknown>,
+  options: BuildHierarchicalTreeOptions,
+): HierarchicalMenuItem[];
+
 export function createSiltHttpSearchClient(
   options: SiltHttpSearchClientOptions,
 ): InstantSearchClient;

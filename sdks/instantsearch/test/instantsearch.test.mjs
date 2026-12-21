@@ -8,10 +8,13 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  buildHierarchicalTree,
   createSiltHttpSearchClient,
   createSiltLocalSearchClient,
   createSiltWasmSearchClient,
   formatSiltResponseForAlgolia,
+  getHierarchicalBreadcrumb,
+  getHierarchicalFacets,
   parseAlgoliaParams,
   parseIndexNameAndSort,
   translateAlgoliaRequestToSiltQuery,
@@ -302,4 +305,225 @@ test("createSiltLocalSearchClient & createSiltWasmSearchClient shape", async () 
   assert.equal(kanaSffv[0].facetHits[0].highlighted, "<em>ホッカイ</em>ドウ");
   assert.equal(kanaSffv[1].facetHits[0].highlighted, "<em>ﾏｸﾞ</em>ｶｯﾌﾟ");
   assert.equal(kanaSffv[2].facetHits[0].highlighted, "<em>トキオ</em> <em>トキオ</em>");
+});
+
+test("hierarchical helpers: getHierarchicalFacets, getHierarchicalBreadcrumb, buildHierarchicalTree", () => {
+  // Explicit metadata
+  const fromMeta = getHierarchicalFacets({
+    info: {
+      hierarchical_facets: [
+        { name: "area", attributes: ["area.lvl0", "area.lvl1", "area.lvl2"], separator: " > " },
+      ],
+    },
+  });
+  assert.deepEqual(fromMeta, [
+    { name: "area", attributes: ["area.lvl0", "area.lvl1", "area.lvl2"], separator: " > " },
+  ]);
+
+  // Auto-detection fallback when metadata omits hierarchical_facets
+  const detected = getHierarchicalFacets({
+    facet_fields: [
+      { name: "categories.lvl0" },
+      { name: "categories.lvl1" },
+      { name: "categories.lvl2" },
+      { name: "brand" },
+    ],
+  });
+  assert.deepEqual(detected, [
+    {
+      name: "categories",
+      attributes: ["categories.lvl0", "categories.lvl1", "categories.lvl2"],
+      separator: " > ",
+    },
+  ]);
+
+  // Breadcrumb splitting
+  assert.deepEqual(getHierarchicalBreadcrumb("関東 > 東京都 > 施設"), [
+    { label: "関東", value: "関東" },
+    { label: "東京都", value: "関東 > 東京都" },
+    { label: "施設", value: "関東 > 東京都 > 施設" },
+  ]);
+  assert.deepEqual(getHierarchicalBreadcrumb(null), []);
+
+  // Nested tree from Algolia facets map (showParentLevel: true vs false, rootPath)
+  const algoliaFacets = {
+    "area.lvl0": { 関東: 3, 近畿: 1 },
+    "area.lvl1": { "関東 > 東京都": 2, "関東 > 神奈川県": 1, "近畿 > 京都府": 1 },
+    "area.lvl2": { "関東 > 東京都 > 施設": 1, "関東 > 東京都 > 山": 1 },
+  };
+  const tree = buildHierarchicalTree(algoliaFacets, {
+    attributes: ["area.lvl0", "area.lvl1", "area.lvl2"],
+    currentPath: "関東 > 東京都",
+    showParentLevel: true,
+  });
+  assert.equal(tree.length, 2);
+  assert.equal(tree[0].label, "関東");
+  assert.equal(tree[0].isRefined, true);
+  assert.equal(tree[0].data.length, 2);
+  assert.equal(tree[0].data[0].label, "東京都");
+  assert.equal(tree[0].data[0].isRefined, true);
+  assert.equal(tree[0].data[0].data.length, 2);
+
+  const subtree = buildHierarchicalTree(algoliaFacets, {
+    attributes: ["area.lvl0", "area.lvl1", "area.lvl2"],
+    rootPath: "関東",
+    currentPath: "関東 > 東京都",
+  });
+  assert.equal(subtree.length, 2);
+  assert.equal(subtree[0].label, "東京都");
+  assert.equal(subtree[0].data.length, 2);
+
+  // Also works with native Silt FacetBucket[] responses
+  const siltFacets = {
+    "area.lvl0": [{ value: 0, label: "関東", count: 3 }],
+    "area.lvl1": [{ value: 0, label: "関東 > 東京都", count: 2 }],
+  };
+  const siltTree = buildHierarchicalTree(siltFacets, {
+    attributes: ["area.lvl0", "area.lvl1"],
+    currentPath: "関東",
+  });
+  assert.equal(siltTree[0].data[0].value, "関東 > 東京都");
+});
+
+test("translateAlgoliaRequestToSiltQuery handles facet-only subqueries and escaped hyphens", () => {
+  const translated = translateAlgoliaRequestToSiltQuery(
+    {
+      indexName: "places",
+      params:
+        'analytics=false&attributesToRetrieve=%5B%5D&facets=%22area.lvl0%22&facetFilters=%5B%5B%22area.lvl0%3A%5C%5C-Special%22%5D%5D&hitsPerPage=0&query=%E6%9D%B1%E4%BA%AC',
+    },
+    {
+      indexInfo: {
+        facet_fields: [{ name: "area.lvl0" }],
+        facet_dictionaries: { "area.lvl0": ["-Special", "関東"] },
+        stored_fields: ["name"],
+      },
+    },
+  );
+  assert.equal(translated.siltQuery.limit, 0);
+  assert.equal(translated.siltQuery.attributes_to_retrieve, undefined);
+  assert.equal(translated.siltQuery.highlight, undefined);
+  assert.deepEqual(translated.siltQuery.facets, ["area.lvl0"]);
+  assert.deepEqual(translated.siltQuery.filter, { "area.lvl0": ["-Special"] });
+});
+
+test("HierarchicalMenu E2E against `silt serve` with [[fields.hierarchical]]", async () => {
+  const siltBin = findSiltCli();
+  assert.ok(siltBin, "expected compiled silt CLI in target/{release,debug}/silt");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "silt-is-hier-e2e-"));
+  const csvPath = path.join(tmpDir, "places.csv");
+  const schemaPath = path.join(tmpDir, "schema.toml");
+  const indexPath = path.join(tmpDir, "places.silt");
+
+  fs.writeFileSync(
+    csvPath,
+    [
+      "id,name,region,prefecture,category",
+      "1,東京駅,関東,東京都,施設",
+      "2,高尾山,関東,東京都,山",
+      "3,鎌倉市,関東,神奈川県,都市",
+      "4,清水寺,近畿,京都府,施設",
+      "5,特売品,-Special,東京都,施設",
+    ].join("\n"),
+    "utf8",
+  );
+  fs.writeFileSync(
+    schemaPath,
+    `
+[source]
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "name"
+weight = 3.0
+store = true
+
+[[fields.hierarchical]]
+name = "area"
+columns = ["region", "prefecture", "category"]
+separator = " > "
+store = true
+`,
+    "utf8",
+  );
+
+  execFileSync(siltBin, [
+    "build",
+    "--no-encrypt",
+    "--config",
+    schemaPath,
+    "--source",
+    csvPath,
+    "--out",
+    indexPath,
+  ]);
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(
+    siltBin,
+    ["serve", indexPath, "--alias", "places", "--host", "127.0.0.1", "--port", String(port)],
+    { stdio: "ignore" },
+  );
+
+  try {
+    await waitForHealth(baseUrl);
+
+    // Confirm `/indexes/places/info` exposes `hierarchical_facets`
+    const infoRes = await fetch(`${baseUrl}/indexes/places/info`).then((r) => r.json());
+    assert.deepEqual(getHierarchicalFacets(infoRes), [
+      { name: "area", attributes: ["area.lvl0", "area.lvl1", "area.lvl2"], separator: " > " },
+    ]);
+
+    const searchClient = createSiltHttpSearchClient({ url: baseUrl });
+
+    // Full HierarchicalMenu drill-down batch (algoliasearch-helper format) at "関東 > 東京都"
+    const batch = await searchClient.search([
+      {
+        indexName: "places",
+        params:
+          "facets=%5B%22area.lvl0%22%2C%22area.lvl1%22%2C%22area.lvl2%22%5D&facetFilters=%5B%5B%22area.lvl1%3A%E9%96%A2%E6%9D%B1%20%3E%20%E6%9D%B1%E4%BA%AC%E9%83%BD%22%5D%5D&hitsPerPage=10&maxValuesPerFacet=1000&query=",
+      },
+      {
+        indexName: "places",
+        params:
+          "analytics=false&attributesToRetrieve=%5B%5D&facets=%5B%22area.lvl0%22%2C%22area.lvl1%22%5D&facetFilters=%5B%5B%22area.lvl0%3A%E9%96%A2%E6%9D%B1%22%5D%5D&hitsPerPage=0&maxValuesPerFacet=1000&query=",
+      },
+      {
+        indexName: "places",
+        params:
+          "analytics=false&attributesToRetrieve=%5B%5D&facets=%5B%22area.lvl0%22%5D&hitsPerPage=0&maxValuesPerFacet=1000&query=",
+      },
+    ]);
+
+    assert.equal(batch.results.length, 3);
+    assert.equal(batch.results[0].nbHits, 2);
+    assert.equal(batch.results[0].facets["area.lvl2"]["関東 > 東京都 > 施設"], 1);
+    assert.equal(batch.results[0].facets["area.lvl2"]["関東 > 東京都 > 山"], 1);
+    assert.equal(batch.results[1].hits.length, 0);
+    assert.equal(batch.results[1].facets["area.lvl1"]["関東 > 神奈川県"], 1);
+    assert.equal(batch.results[2].facets["area.lvl0"]["近畿"], 1);
+
+    // Combine merged facets into nested tree via `buildHierarchicalTree`
+    const mergedFacets = {
+      "area.lvl0": batch.results[2].facets["area.lvl0"],
+      "area.lvl1": batch.results[1].facets["area.lvl1"],
+      "area.lvl2": batch.results[0].facets["area.lvl2"],
+    };
+    const tree = buildHierarchicalTree(mergedFacets, {
+      attributes: ["area.lvl0", "area.lvl1", "area.lvl2"],
+      currentPath: "関東 > 東京都",
+    });
+    assert.equal(tree[0].label, "関東");
+    assert.equal(tree[0].count, 3);
+    assert.equal(tree[0].data[0].label, "東京都");
+    assert.equal(tree[0].data[0].data.length, 2);
+  } finally {
+    child.kill("SIGTERM");
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

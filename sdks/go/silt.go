@@ -237,6 +237,14 @@ type OpenResponse struct {
 	ExtensionVersion string `json:"extension_version"`
 }
 
+// HierarchicalFacetMeta describes an ordered hierarchical facet tree (`lvl0`, `lvl1`, ...)
+// persisted in index metadata (`InfoResponse.Info`).
+type HierarchicalFacetMeta struct {
+	Name       string   `json:"name"`
+	Attributes []string `json:"attributes"`
+	Separator  string   `json:"separator"`
+}
+
 // InfoResponse is returned by `silt_info`.
 type InfoResponse struct {
 	Alias            string          `json:"alias"`

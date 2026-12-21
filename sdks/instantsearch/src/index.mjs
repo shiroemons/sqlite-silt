@@ -80,7 +80,11 @@ export function parseAlgoliaParams(request) {
   if (typeof rawParams === "string") {
     const sp = new URLSearchParams(rawParams);
     for (const [k, rawVal] of sp.entries()) {
-      if (rawVal.startsWith("[") || rawVal.startsWith("{")) {
+      if (
+        rawVal.startsWith("[") ||
+        rawVal.startsWith("{") ||
+        (rawVal.length >= 2 && rawVal.startsWith('"') && rawVal.endsWith('"'))
+      ) {
         try {
           merged[k] = JSON.parse(rawVal);
           continue;
@@ -131,6 +135,15 @@ function unquote(val) {
     return val.slice(1, -1);
   }
   return val;
+}
+
+/**
+ * Unescapes `algoliasearch-helper`'s leading hyphen escape (`\-foo` -> `-foo`).
+ * @param {string} val
+ * @returns {string}
+ */
+function unescapeAlgoliaFacetValue(val) {
+  return val.startsWith("\\-") ? `-${val.slice(2)}` : val;
 }
 
 /**
@@ -218,7 +231,7 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
       const colonIdx = expr.indexOf(":");
       if (colonIdx <= 0) continue;
       const field = expr.slice(0, colonIdx).trim();
-      const val = unquote(expr.slice(colonIdx + 1).trim());
+      const val = unescapeAlgoliaFacetValue(unquote(expr.slice(colonIdx + 1).trim()));
       if (!field || !val) continue;
 
       const isStringFacet = stringFacetSet.has(field);
@@ -296,7 +309,9 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
 
   const hasStored =
     !Array.isArray(indexInfo.stored_fields) || indexInfo.stored_fields.length > 0;
-  if (hasStored) {
+  const explicitEmptyAttrs =
+    Array.isArray(params.attributesToRetrieve) && params.attributesToRetrieve.length === 0;
+  if (hasStored && hitsPerPage > 0 && !explicitEmptyAttrs) {
     if (Array.isArray(params.attributesToRetrieve) && params.attributesToRetrieve.length > 0) {
       siltQuery.attributes_to_retrieve = params.attributesToRetrieve.map(String);
     } else {
@@ -433,6 +448,177 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
   }
 
   return result;
+}
+
+/**
+ * Extracts hierarchical facet definitions (`{ name, attributes, separator }`) from Silt index
+ * metadata (`indexInfo` or `{ info }`), with fallback auto-detection of contiguous `*.lvl0`,
+ * `*.lvl1`, ... string facet chains.
+ *
+ * @param {Record<string, any> | null | undefined} indexInfoOrEnvelope
+ * @returns {Array<{ name: string; attributes: string[]; separator: string }>}
+ */
+export function getHierarchicalFacets(indexInfoOrEnvelope) {
+  const info =
+    indexInfoOrEnvelope?.info && typeof indexInfoOrEnvelope.info === "object"
+      ? indexInfoOrEnvelope.info
+      : (indexInfoOrEnvelope ?? {});
+  if (Array.isArray(info.hierarchical_facets) && info.hierarchical_facets.length > 0) {
+    return info.hierarchical_facets.map((hf) => ({
+      name: String(hf.name),
+      attributes: Array.isArray(hf.attributes) ? hf.attributes.map(String) : [],
+      separator: typeof hf.separator === "string" && hf.separator ? hf.separator : " > ",
+    }));
+  }
+
+  const facetFields = Array.isArray(info.facet_fields) ? info.facet_fields : [];
+  /** @type {Map<string, Map<number, string>>} */
+  const grouped = new Map();
+  for (const field of facetFields) {
+    const name = typeof field === "string" ? field : String(field?.name ?? "");
+    const match = /^(.+)\.lvl(\d+)$/.exec(name);
+    if (!match) continue;
+    const prefix = match[1];
+    const lvl = Number.parseInt(match[2], 10);
+    if (!grouped.has(prefix)) grouped.set(prefix, new Map());
+    grouped.get(prefix).set(lvl, name);
+  }
+
+  /** @type {Array<{ name: string; attributes: string[]; separator: string }>} */
+  const detected = [];
+  for (const [name, levelMap] of grouped.entries()) {
+    const attributes = [];
+    for (let lvl = 0; lvl < 16; lvl += 1) {
+      const attr = levelMap.get(lvl);
+      if (!attr) break;
+      attributes.push(attr);
+    }
+    if (attributes.length >= 2) {
+      detected.push({ name, attributes, separator: " > " });
+    }
+  }
+  return detected;
+}
+
+/**
+ * Splits a hierarchical facet path (e.g., `"関東 > 東京都 > 施設"`) into cumulative breadcrumb items.
+ *
+ * @param {string | null | undefined} path
+ * @param {string} [separator=" > "]
+ * @returns {Array<{ label: string; value: string }>}
+ */
+export function getHierarchicalBreadcrumb(path, separator = " > ") {
+  if (typeof path !== "string" || !path.trim()) {
+    return [];
+  }
+  const sep = separator || " > ";
+  const segments = path.split(sep).map((s) => s.trim()).filter(Boolean);
+  /** @type {Array<{ label: string; value: string }>} */
+  const items = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    items.push({
+      label: segments[i],
+      value: segments.slice(0, i + 1).join(sep),
+    });
+  }
+  return items;
+}
+
+/**
+ * Normalizes a single facet field entry from either Algolia (`{ label: count }`) or Silt
+ * (`Array<{ value, label?, count }>`) into `Array<{ path: string; count: number }>`.
+ * @param {unknown} raw
+ * @returns {Array<{ path: string; count: number }>}
+ */
+function normalizeFacetCountEntries(raw) {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((b) => ({
+        path: b?.label != null ? String(b.label) : String(b?.value ?? ""),
+        count: Number(b?.count ?? 0),
+      }))
+      .filter((e) => e.path && e.count > 0);
+  }
+  if (raw && typeof raw === "object") {
+    return Object.entries(raw)
+      .map(([path, count]) => ({ path, count: Number(count) }))
+      .filter((e) => e.path && e.count > 0);
+  }
+  return [];
+}
+
+/**
+ * Builds a nested `HierarchicalMenu` tree from flat level facet counts (either Algolia
+ * `result.facets` or native Silt `response.facets`).
+ *
+ * @param {Record<string, any>} facets
+ * @param {{
+ *   attributes: string[];
+ *   separator?: string;
+ *   currentPath?: string | null;
+ *   rootPath?: string | null;
+ *   showParentLevel?: boolean;
+ *   limit?: number;
+ * }} options
+ * @returns {Array<{ label: string; value: string; count: number; isRefined: boolean; data: any[] | null }>}
+ */
+export function buildHierarchicalTree(facets, options) {
+  const attributes = Array.isArray(options?.attributes) ? options.attributes : [];
+  if (attributes.length === 0 || !facets || typeof facets !== "object") {
+    return [];
+  }
+  const separator = options.separator || " > ";
+  const currentPath = typeof options.currentPath === "string" && options.currentPath ? options.currentPath : null;
+  const rootPath = typeof options.rootPath === "string" && options.rootPath ? options.rootPath : null;
+  const showParentLevel = options.showParentLevel !== false;
+  const limit = typeof options.limit === "number" && options.limit > 0 ? options.limit : Infinity;
+
+  const rootSegments = rootPath ? rootPath.split(separator).filter(Boolean) : [];
+  const startLevel = rootSegments.length;
+  const currentSegments = currentPath ? currentPath.split(separator).filter(Boolean) : [];
+
+  /**
+   * @param {number} level
+   * @param {string | null} parentPrefix
+   */
+  function buildLevel(level, parentPrefix) {
+    if (level >= attributes.length) return null;
+    const attr = attributes[level];
+    const entries = normalizeFacetCountEntries(facets[attr]);
+    const prefix = parentPrefix ? `${parentPrefix}${separator}` : null;
+
+    let filtered = entries.filter((e) => (prefix ? e.path.startsWith(prefix) : true));
+    if (!showParentLevel && currentSegments.length > level + 1) {
+      const targetAncestor = currentSegments.slice(0, level + 1).join(separator);
+      filtered = filtered.filter((e) => e.path === targetAncestor);
+    }
+
+    filtered.sort((a, b) => b.count - a.count || a.path.localeCompare(b.path));
+    if (filtered.length > limit) {
+      filtered = filtered.slice(0, limit);
+    }
+
+    const nodes = filtered.map((e) => {
+      const segs = e.path.split(separator);
+      const label = segs[segs.length - 1] ?? e.path;
+      const isRefined =
+        currentPath === e.path ||
+        (currentSegments.length > level &&
+          currentSegments.slice(0, level + 1).join(separator) === e.path);
+      const children = isRefined ? buildLevel(level + 1, e.path) : null;
+      return {
+        label,
+        value: e.path,
+        count: e.count,
+        isRefined,
+        data: children && children.length > 0 ? children : null,
+      };
+    });
+
+    return nodes;
+  }
+
+  return buildLevel(startLevel, rootPath) ?? [];
 }
 
 /**
