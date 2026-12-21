@@ -20,7 +20,7 @@ use silt_builder::{
     infer_schema_from_path, parse_delimiter_str,
 };
 use silt_engine::{
-    CatalogPreset, FilterPredicate, Index, NumericRange, Query, SearchScratch,
+    CatalogPreset, FilterPredicate, Index, NumericRange, Query, SearchPolicy, SearchScratch,
     SyntheticCatalogIter, WandStats,
 };
 
@@ -115,19 +115,7 @@ enum Command {
         store: bool,
     },
     /// Start a lightweight HTTP search server & embedded playground UI (Meilisearch/Algolia-style).
-    Serve {
-        /// Path to `.silt` snapshot to serve.
-        index: PathBuf,
-        /// Index alias exposed under `/indexes/<alias>/search`.
-        #[arg(long, default_value = "default")]
-        alias: String,
-        /// Bind host address.
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// Bind TCP port.
-        #[arg(long, default_value_t = 7700)]
-        port: u16,
-    },
+    Serve(Box<ServeArgs>),
     /// Run latency, build-time, file-size, and RSS benchmarks.
     Bench {
         /// Synthetic dataset preset (e.g., `10k`, `1m`, `5m`).
@@ -190,12 +178,7 @@ fn main() -> Result<()> {
             out: dest,
             store,
         } => cmd_sample(&preset, sqlite.as_deref(), &dest, store, &mut out)?,
-        Command::Serve {
-            index,
-            alias,
-            host,
-            port,
-        } => serve::run_server(&index, &alias, &host, port, &mut out)?,
+        Command::Serve(args) => cmd_serve(*args, &mut out)?,
         Command::Bench {
             preset,
             index,
@@ -211,6 +194,118 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[derive(Debug, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI security flags map one-to-one to independent serve hardening switches"
+)]
+struct ServeArgs {
+    /// Path to `.silt` snapshot to serve.
+    index: PathBuf,
+    /// Index alias exposed under `/indexes/<alias>/search`.
+    #[arg(long, default_value = "default")]
+    alias: String,
+    /// Bind host address.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Bind TCP port.
+    #[arg(long, default_value_t = 7700)]
+    port: u16,
+    /// Require an API key (`Authorization: Bearer`, `X-API-Key`, or `x-algolia-api-key`) for API calls.
+    #[arg(long)]
+    api_key: Option<String>,
+    /// Optional separate admin key required for `POST /indexes/:alias/reload`.
+    #[arg(long)]
+    admin_key: Option<String>,
+    /// Explicitly enable `POST /indexes/:alias/reload` (disabled by default).
+    #[arg(long)]
+    allow_reload: bool,
+    /// Confine `POST /indexes/:alias/reload` paths strictly to this directory.
+    #[arg(long)]
+    reload_dir: Option<PathBuf>,
+    /// Optional `Access-Control-Allow-Origin` header value (omitted by default).
+    #[arg(long)]
+    cors_origin: Option<String>,
+    /// Enable hardened internet-facing search policy (caps limit/offset, disables empty-query dump, explain, custom highlight tags).
+    #[arg(long)]
+    strict_public: bool,
+    /// Maximum hits returned per request (`SearchPolicy::max_limit`).
+    #[arg(long)]
+    max_limit: Option<usize>,
+    /// Maximum pagination offset / window (`SearchPolicy::max_offset` and `max_total_window`).
+    #[arg(long)]
+    max_offset: Option<usize>,
+    /// Comma-separated allowlist of stored fields retrievable via `attributes_to_retrieve`.
+    #[arg(long)]
+    allowed_attributes: Option<String>,
+    /// Disable `explain: true` score internals in search responses.
+    #[arg(long)]
+    disable_explain: bool,
+    /// Block empty browse-all queries (`q == ""`).
+    #[arg(long)]
+    disable_empty_query: bool,
+    /// Disable the embedded HTML playground (`GET /`).
+    #[arg(long)]
+    disable_playground: bool,
+    /// Disable metadata introspection (`GET /indexes` and `GET /indexes/:alias/info`).
+    #[arg(long)]
+    disable_introspection: bool,
+}
+
+fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
+    let mut search_policy = if args.strict_public {
+        SearchPolicy::strict_public()
+    } else {
+        SearchPolicy::default()
+    };
+    if let Some(lim) = args.max_limit {
+        search_policy.max_limit = lim;
+        if search_policy.max_total_window < lim {
+            search_policy.max_total_window = lim;
+        }
+    }
+    if let Some(off) = args.max_offset {
+        search_policy.max_offset = off;
+        search_policy.max_total_window = off.max(search_policy.max_limit);
+    }
+    if args.disable_explain {
+        search_policy.allow_explain = false;
+    }
+    if args.disable_empty_query {
+        search_policy.allow_empty_query = false;
+    }
+    if let Some(raw_attrs) = args.allowed_attributes {
+        let list: Vec<String> = raw_attrs
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        search_policy.allowed_attributes = Some(list);
+    }
+    let api_key_resolved = args.api_key.or_else(|| {
+        std::env::var("SILT_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
+    let admin_key_resolved = args.admin_key.or_else(|| {
+        std::env::var("SILT_ADMIN_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
+    let config = serve::ServeConfig {
+        api_key: api_key_resolved,
+        admin_key: admin_key_resolved,
+        allow_reload: args.allow_reload,
+        reload_dir: args.reload_dir,
+        cors_origin: args.cors_origin,
+        disable_playground: args.disable_playground,
+        disable_introspection: args.disable_introspection,
+        search_policy,
+        ..serve::ServeConfig::default()
+    };
+    serve::run_server(&args.index, &args.alias, &args.host, args.port, config, out)
 }
 
 fn build_import_options(

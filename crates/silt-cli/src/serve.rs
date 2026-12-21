@@ -7,20 +7,121 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use silt_engine::{Index, Query, SearchScratch, SortSpec};
+use silt_engine::{Index, Query, SearchPolicy, SearchScratch, SortSpec};
 
 use crate::instantsearch::{handle_algolia_facet_values_query, handle_algolia_multi_queries};
 
 const PLAYGROUND_HTML: &str = include_str!("playground.html");
 const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
 const MAX_HEADER_LINES: usize = 64;
+const MAX_HEADER_LINE_BYTES: usize = 8_192;
+const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
+
+/// Security and policy configuration for `silt serve`.
+#[derive(Debug, Clone)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) struct ServeConfig {
+    /// Optional API key required for search and metadata endpoints (`Bearer`, `X-API-Key`, or `x-algolia-api-key`).
+    pub(crate) api_key: Option<String>,
+    /// Optional separate admin key required for `POST /indexes/:alias/reload`.
+    pub(crate) admin_key: Option<String>,
+    /// Explicitly enables `POST /indexes/:alias/reload` (disabled by default).
+    pub(crate) allow_reload: bool,
+    /// Optional canonicalized directory confining reload target paths.
+    pub(crate) reload_dir: Option<PathBuf>,
+    /// Optional `Access-Control-Allow-Origin` header value (omitted by default).
+    pub(crate) cors_origin: Option<String>,
+    /// Disables the embedded HTML playground (`GET /`).
+    pub(crate) disable_playground: bool,
+    /// Disables index metadata introspection (`GET /indexes`, `GET /indexes/:alias/info`).
+    pub(crate) disable_introspection: bool,
+    /// Engine-level anti-scraping and anti-DoS query policy.
+    pub(crate) search_policy: SearchPolicy,
+    /// Maximum concurrent TCP worker threads allowed simultaneously.
+    pub(crate) max_concurrent_connections: usize,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            admin_key: None,
+            allow_reload: false,
+            reload_dir: None,
+            cors_origin: None,
+            disable_playground: false,
+            disable_introspection: false,
+            search_policy: SearchPolicy::default(),
+            max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+        }
+    }
+}
+
+impl ServeConfig {
+    /// Validates security configuration invariants before starting the listener.
+    ///
+    /// # Errors
+    /// Returns an error if `reload_dir` cannot be canonicalized or is not a directory.
+    pub(crate) fn validate(mut self) -> Result<Self> {
+        if let Some(dir) = self.reload_dir {
+            let canonical = std::fs::canonicalize(&dir).with_context(|| {
+                format!("--reload-dir `{}` could not be resolved", dir.display())
+            })?;
+            if !canonical.is_dir() {
+                anyhow::bail!("--reload-dir `{}` is not a directory", dir.display());
+            }
+            self.reload_dir = Some(canonical);
+        }
+        if let Some(origin) = &self.cors_origin
+            && (origin.contains('\r') || origin.contains('\n'))
+        {
+            anyhow::bail!("--cors-origin must not contain CR or LF characters");
+        }
+        self.max_concurrent_connections = self.max_concurrent_connections.max(1);
+        Ok(self)
+    }
+
+    const fn requires_search_auth(&self) -> bool {
+        self.api_key.is_some()
+    }
+
+    fn is_search_authorized(&self, req: &HttpRequest) -> bool {
+        let Some(expected) = &self.api_key else {
+            return true;
+        };
+        if let Some(provided) = req.extract_token() {
+            if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+            if let Some(admin) = &self.admin_key
+                && constant_time_eq(provided.as_bytes(), admin.as_bytes())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_admin_authorized(&self, req: &HttpRequest) -> bool {
+        let required = self.admin_key.as_deref().or(self.api_key.as_deref());
+        let Some(expected) = required else {
+            return true;
+        };
+        req.extract_token()
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+    }
+}
 
 /// Thread-safe alias registry shared across HTTP worker threads.
 #[derive(Debug, Default)]
@@ -52,22 +153,57 @@ impl ServeRegistry {
     /// Validates a new `.silt` snapshot before atomically swapping `alias`.
     ///
     /// # Errors
-    /// Returns an error string if `alias` is empty or the snapshot fails validation.
-    fn reload(&self, alias: &str, path: &str) -> std::result::Result<serde_json::Value, String> {
+    /// Returns `(status, reason, message)` if `alias` is empty, `path` escapes `reload_dir`,
+    /// or the snapshot fails validation.
+    fn reload(
+        &self,
+        alias: &str,
+        path: &str,
+        reload_dir: Option<&Path>,
+    ) -> std::result::Result<serde_json::Value, (u16, &'static str, String)> {
         if alias.trim().is_empty() {
-            return Err("index alias must not be empty".to_owned());
+            return Err((
+                400,
+                "Bad Request",
+                "index alias must not be empty".to_owned(),
+            ));
         }
-        let next = Arc::new(
-            Index::open(path)
-                .map_err(|err| format!("reload failed for `{alias}` ({path}): {err}"))?,
-        );
+        let resolved_path = if let Some(allowed_root) = reload_dir {
+            let candidate = std::fs::canonicalize(path).map_err(|_| {
+                (
+                    403,
+                    "Forbidden",
+                    "reload path could not be resolved inside allowed directory".to_owned(),
+                )
+            })?;
+            if !candidate.starts_with(allowed_root) {
+                return Err((
+                    403,
+                    "Forbidden",
+                    "reload path is outside allowed directory".to_owned(),
+                ));
+            }
+            candidate
+        } else {
+            PathBuf::from(path)
+        };
+        let next = Arc::new(Index::open(&resolved_path).map_err(|err| {
+            (
+                400,
+                "Bad Request",
+                format!("reload failed for `{alias}`: {err}"),
+            )
+        })?);
         let doc_count = next.doc_count();
         let term_count = next.term_count();
         let replaced = {
-            let mut guard = self
-                .indices
-                .write()
-                .map_err(|_| "registry write lock poisoned".to_owned())?;
+            let mut guard = self.indices.write().map_err(|_| {
+                (
+                    500,
+                    "Internal Server Error",
+                    "registry write lock poisoned".to_owned(),
+                )
+            })?;
             guard.insert(alias.to_owned(), next).is_some()
         };
         Ok(json!({
@@ -141,8 +277,77 @@ struct HttpRequest {
     path: String,
     /// Raw query string after `?` (empty if absent).
     query_string: String,
+    /// Optional `Authorization` header value.
+    authorization: Option<String>,
+    /// Optional `X-API-Key` or `x-algolia-api-key` header value.
+    api_key_header: Option<String>,
     /// Raw request body bytes.
     body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn extract_token(&self) -> Option<&str> {
+        if let Some(auth) = self.authorization.as_deref() {
+            let trimmed = auth.trim();
+            if let Some(rest) = trimmed.strip_prefix("Bearer ") {
+                let token = rest.trim();
+                if !token.is_empty() {
+                    return Some(token);
+                }
+            }
+        }
+        self.api_key_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// Constant-time byte slice equality to prevent API key timing side channels.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for idx in 0..max_len {
+        let ba = a.get(idx).copied().unwrap_or(0);
+        let bb = b.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
+    }
+    diff == 0
+}
+
+/// RAII guard tracking active worker connections against `max_concurrent_connections`.
+struct ConnectionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ConnectionGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max_connections: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            if current >= max_connections {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Serialized HTTP/1.1 response envelope.
@@ -199,7 +404,7 @@ impl HttpResponse {
 /// Starts the blocking HTTP search server on `host:port`.
 ///
 /// # Errors
-/// Returns an error if opening the initial index or binding the TCP listener fails.
+/// Returns an error if opening the initial index, validating `config`, or binding the TCP listener fails.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "pub(crate) satisfies rustc unreachable_pub inside private module serve"
@@ -209,57 +414,130 @@ pub(crate) fn run_server(
     alias: &str,
     host: &str,
     port: u16,
+    config: ServeConfig,
     out: &mut impl Write,
 ) -> Result<()> {
+    let config = Arc::new(config.validate()?);
     let registry = Arc::new(ServeRegistry::open_initial(alias, index_path)?);
+    let active_connections = Arc::new(AtomicUsize::new(0));
     let addr = format!("{host}:{port}");
     let listener =
         TcpListener::bind(&addr).with_context(|| format!("failed to bind HTTP listener {addr}"))?;
 
     writeln!(out, "Silt HTTP search server listening on http://{addr}")?;
-    writeln!(out, "  Playground : http://{addr}/")?;
+    if !config.disable_playground {
+        writeln!(out, "  Playground : http://{addr}/")?;
+    }
     writeln!(
         out,
         "  Search API : POST http://{addr}/indexes/{alias}/search"
     )?;
     writeln!(out, "  Algolia/IS : POST http://{addr}/1/indexes/*/queries")?;
+    if config.allow_reload {
+        writeln!(
+            out,
+            "  Reload API : POST http://{addr}/indexes/{alias}/reload (enabled)"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "  Reload API : disabled (pass --allow-reload to enable)"
+        )?;
+    }
     writeln!(
         out,
-        "  Reload API : POST http://{addr}/indexes/{alias}/reload"
+        "  Auth       : {}",
+        if config.requires_search_auth() {
+            "API key required"
+        } else {
+            "none (local/dev mode)"
+        }
+    )?;
+    writeln!(
+        out,
+        "  Policy     : max_limit={}, max_offset={}, max_window={}, explain={}",
+        config.search_policy.max_limit,
+        config.search_policy.max_offset,
+        config.search_policy.max_total_window,
+        config.search_policy.allow_explain
     )?;
     writeln!(out, "  Health     : GET  http://{addr}/health")?;
     out.flush()?;
 
     for stream_res in listener.incoming() {
-        let Ok(stream) = stream_res else {
+        let Ok(mut stream) = stream_res else {
+            continue;
+        };
+        let Some(guard) =
+            ConnectionGuard::try_acquire(&active_connections, config.max_concurrent_connections)
+        else {
+            let busy = HttpResponse::error(
+                503,
+                "Service Unavailable",
+                "server busy: too many concurrent connections",
+            );
+            let _ = write_http_response(&mut stream, &busy, config.cors_origin.as_deref());
             continue;
         };
         let reg = Arc::clone(&registry);
+        let cfg = Arc::clone(&config);
         let _ = thread::spawn(move || {
-            let _ = handle_connection(stream, &reg);
+            let _conn_guard = guard;
+            let _ = handle_connection(stream, &reg, &cfg);
         });
     }
     Ok(())
 }
 
-fn handle_connection(mut stream: TcpStream, registry: &ServeRegistry) -> Result<()> {
+fn handle_connection(
+    mut stream: TcpStream,
+    registry: &ServeRegistry,
+    config: &ServeConfig,
+) -> Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let response = match read_http_request(&stream) {
-        Ok(Some(req)) => dispatch_request(&req, registry),
+        Ok(Some(req)) => dispatch_request(&req, registry, config),
         Ok(None) => return Ok(()),
-        Err(msg) => HttpResponse::error(400, "Bad Request", &msg),
+        Err((status, reason, msg)) => HttpResponse::error(status, reason, &msg),
     };
-    write_http_response(&mut stream, &response)
+    write_http_response(&mut stream, &response, config.cors_origin.as_deref())
 }
 
-fn read_http_request(stream: &TcpStream) -> std::result::Result<Option<HttpRequest>, String> {
+fn read_bounded_line(
+    reader: &mut BufReader<&TcpStream>,
+    buf: &mut String,
+) -> std::result::Result<usize, (u16, &'static str, String)> {
+    buf.clear();
+    let max_read = u64::try_from(MAX_HEADER_LINE_BYTES.saturating_add(1)).unwrap_or(8_193);
+    let n = reader
+        .by_ref()
+        .take(max_read)
+        .read_line(buf)
+        .map_err(|err| {
+            (
+                400,
+                "Bad Request",
+                format!("failed to read HTTP line: {err}"),
+            )
+        })?;
+    if n > MAX_HEADER_LINE_BYTES {
+        return Err((
+            431,
+            "Request Header Fields Too Large",
+            format!("HTTP header line exceeds {MAX_HEADER_LINE_BYTES} bytes"),
+        ));
+    }
+    Ok(n)
+}
+
+fn read_http_request(
+    stream: &TcpStream,
+) -> std::result::Result<Option<HttpRequest>, (u16, &'static str, String)> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|err| format!("failed to read request line: {err}"))?;
+    let n = read_bounded_line(&mut reader, &mut request_line)?;
     if n == 0 {
         return Ok(None);
     }
@@ -267,62 +545,94 @@ fn read_http_request(stream: &TcpStream) -> std::result::Result<Option<HttpReque
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
-        .ok_or_else(|| "missing HTTP method".to_owned())?
+        .ok_or_else(|| (400, "Bad Request", "missing HTTP method".to_owned()))?
         .to_owned();
     let target = parts
         .next()
-        .ok_or_else(|| "missing HTTP target".to_owned())?;
+        .ok_or_else(|| (400, "Bad Request", "missing HTTP target".to_owned()))?;
     let (raw_path, query_string) = target.split_once('?').map_or((target, ""), |(p, q)| (p, q));
 
     let mut content_length = 0_usize;
+    let mut authorization: Option<String> = None;
+    let mut api_key_header: Option<String> = None;
+    let mut line = String::new();
     for _ in 0..MAX_HEADER_LINES {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|err| format!("failed to read header: {err}"))?;
+        let read = read_bounded_line(&mut reader, &mut line)?;
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((name, val)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = val
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| "invalid Content-Length header".to_owned())?;
+        if let Some((name, val)) = line.split_once(':') {
+            let header_name = name.trim();
+            if header_name.eq_ignore_ascii_case("content-length") {
+                content_length = val.trim().parse::<usize>().map_err(|_| {
+                    (
+                        400,
+                        "Bad Request",
+                        "invalid Content-Length header".to_owned(),
+                    )
+                })?;
+            } else if header_name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(val.trim().to_owned());
+            } else if header_name.eq_ignore_ascii_case("x-api-key")
+                || header_name.eq_ignore_ascii_case("x-algolia-api-key")
+            {
+                api_key_header = Some(val.trim().to_owned());
+            }
         }
     }
 
     if content_length > MAX_REQUEST_BODY_BYTES {
-        return Err(format!(
-            "request body exceeds limit ({MAX_REQUEST_BODY_BYTES} bytes)"
+        return Err((
+            413,
+            "Payload Too Large",
+            format!("request body exceeds limit ({MAX_REQUEST_BODY_BYTES} bytes)"),
         ));
     }
 
     let mut body = vec![0_u8; content_length];
     if content_length > 0 {
-        reader
-            .read_exact(&mut body)
-            .map_err(|err| format!("failed to read request body: {err}"))?;
+        reader.read_exact(&mut body).map_err(|err| {
+            (
+                400,
+                "Bad Request",
+                format!("failed to read request body: {err}"),
+            )
+        })?;
     }
 
     Ok(Some(HttpRequest {
         method,
         path: percent_decode(raw_path),
         query_string: query_string.to_owned(),
+        authorization,
+        api_key_header,
         body,
     }))
 }
 
-fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<()> {
+fn write_http_response(
+    stream: &mut TcpStream,
+    resp: &HttpResponse,
+    cors_origin: Option<&str>,
+) -> Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, x-algolia-api-key, x-algolia-application-id, x-algolia-agent\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
         resp.body.len()
     )?;
+    if resp.content_type.starts_with("application/json") {
+        write!(stream, "Cache-Control: no-store\r\n")?;
+    }
+    if let Some(origin) = cors_origin {
+        write!(
+            stream,
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, x-algolia-api-key, x-algolia-application-id, x-algolia-agent\r\n"
+        )?;
+    }
+    write!(stream, "Connection: close\r\n\r\n")?;
     if !resp.body.is_empty() {
         stream.write_all(&resp.body)?;
     }
@@ -330,46 +640,101 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<()
     Ok(())
 }
 
-/// Routes a parsed [`HttpRequest`] against `registry` and produces an [`HttpResponse`].
+/// Routes a parsed [`HttpRequest`] against `registry` under `config` and produces an [`HttpResponse`].
 #[must_use]
-fn dispatch_request(req: &HttpRequest, registry: &ServeRegistry) -> HttpResponse {
+fn dispatch_request(
+    req: &HttpRequest,
+    registry: &ServeRegistry,
+    config: &ServeConfig,
+) -> HttpResponse {
     if req.method == "OPTIONS" {
         return HttpResponse::no_content();
     }
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        if config.disable_playground {
+            return HttpResponse::error(404, "Not Found", "playground is disabled");
+        }
         return HttpResponse::html(PLAYGROUND_HTML);
     }
     if req.method == "GET" && req.path == "/health" {
-        return HttpResponse::json(
-            200,
-            "OK",
-            &json!({ "status": "ok", "aliases": registry.aliases() }),
-        );
+        return if config.disable_introspection || config.requires_search_auth() {
+            HttpResponse::json(200, "OK", &json!({ "status": "ok" }))
+        } else {
+            HttpResponse::json(
+                200,
+                "OK",
+                &json!({ "status": "ok", "aliases": registry.aliases() }),
+            )
+        };
     }
+
+    let segments: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+
+    // Reload endpoint has dedicated opt-in and admin-key checks.
+    if let ["indexes", alias, "reload"] = segments.as_slice()
+        && req.method == "POST"
+    {
+        if !config.allow_reload {
+            return HttpResponse::error(
+                403,
+                "Forbidden",
+                "reload endpoint is disabled; start server with --allow-reload",
+            );
+        }
+        if !config.is_admin_authorized(req) {
+            return HttpResponse::error(401, "Unauthorized", "invalid or missing admin API key");
+        }
+        return handle_reload(alias, &req.body, registry, config.reload_dir.as_deref());
+    }
+
+    // All remaining API endpoints require search API key when configured.
+    if !config.is_search_authorized(req) {
+        return HttpResponse::error(401, "Unauthorized", "invalid or missing API key");
+    }
+
     if req.method == "GET" && req.path == "/indexes" {
+        if config.disable_introspection {
+            return HttpResponse::error(404, "Not Found", "index introspection is disabled");
+        }
         return match registry.list_summaries() {
             Ok(indexes) => HttpResponse::json(200, "OK", &json!({ "indexes": indexes })),
             Err(msg) => HttpResponse::error(500, "Internal Server Error", &msg),
         };
     }
 
-    let segments: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
     if let ["indexes", alias, action] = segments.as_slice() {
         return match (req.method.as_str(), *action) {
-            ("GET", "info") => handle_info(alias, registry),
-            ("POST", "search") => handle_post_search(alias, &req.body, registry),
-            ("GET", "search") => handle_get_search(alias, &req.query_string, registry),
-            ("POST", "reload") => handle_reload(alias, &req.body, registry),
-            ("POST", "queries") => handle_algolia_multi_queries(&req.body, registry),
+            ("GET", "info") => {
+                if config.disable_introspection {
+                    HttpResponse::error(404, "Not Found", "index introspection is disabled")
+                } else {
+                    handle_info(alias, registry)
+                }
+            }
+            ("POST", "search") => {
+                handle_post_search(alias, &req.body, registry, &config.search_policy)
+            }
+            ("GET", "search") => {
+                handle_get_search(alias, &req.query_string, registry, &config.search_policy)
+            }
+            ("POST", "queries") => {
+                handle_algolia_multi_queries(&req.body, registry, &config.search_policy)
+            }
             _ => HttpResponse::error(404, "Not Found", "unsupported endpoint or HTTP method"),
         };
     }
     if req.method == "POST" {
         if let ["1", "indexes", "*", "queries"] = segments.as_slice() {
-            return handle_algolia_multi_queries(&req.body, registry);
+            return handle_algolia_multi_queries(&req.body, registry, &config.search_policy);
         }
         if let ["1", "indexes", index_name, "facets", facet_name, "query"] = segments.as_slice() {
-            return handle_algolia_facet_values_query(index_name, facet_name, &req.body, registry);
+            return handle_algolia_facet_values_query(
+                index_name,
+                facet_name,
+                &req.body,
+                registry,
+                &config.search_policy,
+            );
         }
     }
 
@@ -393,7 +758,12 @@ fn handle_info(alias: &str, registry: &ServeRegistry) -> HttpResponse {
     }
 }
 
-fn handle_post_search(alias: &str, body: &[u8], registry: &ServeRegistry) -> HttpResponse {
+fn handle_post_search(
+    alias: &str,
+    body: &[u8],
+    registry: &ServeRegistry,
+    policy: &SearchPolicy,
+) -> HttpResponse {
     let body_str = match std::str::from_utf8(body) {
         Ok(s) if s.trim().is_empty() => "{}",
         Ok(s) => s,
@@ -405,25 +775,35 @@ fn handle_post_search(alias: &str, body: &[u8], registry: &ServeRegistry) -> Htt
         Ok(q) => q,
         Err(err) => return HttpResponse::error(400, "Bad Request", &err.to_string()),
     };
-    execute_search(alias, &query, registry)
+    execute_search(alias, &query, registry, policy)
 }
 
-fn handle_get_search(alias: &str, query_string: &str, registry: &ServeRegistry) -> HttpResponse {
+fn handle_get_search(
+    alias: &str,
+    query_string: &str,
+    registry: &ServeRegistry,
+    policy: &SearchPolicy,
+) -> HttpResponse {
     let query = match parse_get_query_params(query_string) {
         Ok(q) => q,
         Err(msg) => return HttpResponse::error(400, "Bad Request", &msg),
     };
-    execute_search(alias, &query, registry)
+    execute_search(alias, &query, registry, policy)
 }
 
-fn execute_search(alias: &str, query: &Query, registry: &ServeRegistry) -> HttpResponse {
+fn execute_search(
+    alias: &str,
+    query: &Query,
+    registry: &ServeRegistry,
+    policy: &SearchPolicy,
+) -> HttpResponse {
     let idx = match registry.get(alias) {
         Ok(i) => i,
         Err(msg) => return HttpResponse::error(404, "Not Found", &msg),
     };
     let start = Instant::now();
     let mut scratch = SearchScratch::new();
-    match idx.search_with_scratch(query, &mut scratch) {
+    match idx.search_with_policy_and_scratch(query, policy, &mut scratch) {
         Ok(res) => {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
             HttpResponse::json(
@@ -441,7 +821,12 @@ fn execute_search(alias: &str, query: &Query, registry: &ServeRegistry) -> HttpR
     }
 }
 
-fn handle_reload(alias: &str, body: &[u8], registry: &ServeRegistry) -> HttpResponse {
+fn handle_reload(
+    alias: &str,
+    body: &[u8],
+    registry: &ServeRegistry,
+    reload_dir: Option<&Path>,
+) -> HttpResponse {
     let parsed: serde_json::Value = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(err) => {
@@ -455,9 +840,9 @@ fn handle_reload(alias: &str, body: &[u8], registry: &ServeRegistry) -> HttpResp
     let Some(path) = parsed.get("path").and_then(serde_json::Value::as_str) else {
         return HttpResponse::error(400, "Bad Request", "expected JSON field `path` (string)");
     };
-    match registry.reload(alias, path) {
+    match registry.reload(alias, path, reload_dir) {
         Ok(val) => HttpResponse::json(200, "OK", &val),
-        Err(msg) => HttpResponse::error(400, "Bad Request", &msg),
+        Err((status, reason, msg)) => HttpResponse::error(status, reason, &msg),
     }
 }
 
@@ -565,6 +950,8 @@ mod tests {
             method: method.to_owned(),
             path: path.to_owned(),
             query_string: query_string.to_owned(),
+            authorization: None,
+            api_key_header: None,
             body,
         }
     }
@@ -579,15 +966,16 @@ mod tests {
             true,
         )?;
         let reg = ServeRegistry::open_initial("default", &silt_path)?;
+        let cfg = ServeConfig::default();
 
-        let home = dispatch_request(&test_req("GET", "/", "", Vec::new()), &reg);
+        let home = dispatch_request(&test_req("GET", "/", "", Vec::new()), &reg, &cfg);
         assert_eq!(home.status, 200);
         assert!(String::from_utf8_lossy(&home.body).contains("Silt Search Playground"));
 
-        let health = dispatch_request(&test_req("GET", "/health", "", Vec::new()), &reg);
+        let health = dispatch_request(&test_req("GET", "/health", "", Vec::new()), &reg, &cfg);
         assert_eq!(health.status, 200);
 
-        let indexes = dispatch_request(&test_req("GET", "/indexes", "", Vec::new()), &reg);
+        let indexes = dispatch_request(&test_req("GET", "/indexes", "", Vec::new()), &reg, &cfg);
         assert_eq!(indexes.status, 200);
         let indexes_json: serde_json::Value = serde_json::from_slice(&indexes.body)?;
         let price_range = indexes_json
@@ -604,6 +992,7 @@ mod tests {
         let search_resp = dispatch_request(
             &test_req("POST", "/indexes/default/search", "", search_body.to_vec()),
             &reg,
+            &cfg,
         );
         assert_eq!(search_resp.status, 200);
         let parsed: serde_json::Value = serde_json::from_slice(&search_resp.body)?;
@@ -630,21 +1019,55 @@ mod tests {
                 Vec::new(),
             ),
             &reg,
+            &cfg,
         );
         assert_eq!(get_search.status, 200);
 
+        // Reload MUST be blocked by default unless `--allow-reload` is set.
         let reload_body = serde_json::to_vec(&json!({ "path": silt_path.display().to_string() }))?;
+        let reload_blocked = dispatch_request(
+            &test_req("POST", "/indexes/default/reload", "", reload_body.clone()),
+            &reg,
+            &cfg,
+        );
+        assert_eq!(reload_blocked.status, 403);
+
+        // Reload succeeds when explicitly enabled within `--reload-dir`.
+        let reload_cfg = ServeConfig {
+            allow_reload: true,
+            reload_dir: Some(std::env::temp_dir()),
+            ..ServeConfig::default()
+        }
+        .validate()?;
         let reload_resp = dispatch_request(
             &test_req("POST", "/indexes/default/reload", "", reload_body),
             &reg,
+            &reload_cfg,
         );
         assert_eq!(reload_resp.status, 200);
 
         let not_found = dispatch_request(
             &test_req("GET", "/indexes/missing/info", "", Vec::new()),
             &reg,
+            &cfg,
         );
         assert_eq!(not_found.status, 404);
+
+        let _ = std::fs::remove_file(&silt_path);
+        Ok(())
+    }
+
+    #[test]
+    fn dispatches_algolia_instantsearch_queries_and_facet_values() -> Result<()> {
+        let silt_path = std::env::temp_dir().join("silt_serve_algolia_unit_test.silt");
+        let _ = export_synthetic_dataset_with_options(
+            CatalogPreset::Custom(30),
+            None,
+            &silt_path,
+            true,
+        )?;
+        let reg = ServeRegistry::open_initial("default", &silt_path)?;
+        let cfg = ServeConfig::default();
 
         // Algolia InstantSearch multi-search batch (URL-encoded params + virtual replica sort + disjunctive facets)
         let algolia_body = serde_json::to_vec(&json!({
@@ -666,6 +1089,7 @@ mod tests {
         let algolia_resp = dispatch_request(
             &test_req("POST", "/1/indexes/*/queries", "", algolia_body),
             &reg,
+            &cfg,
         );
         assert_eq!(algolia_resp.status, 200);
         let algolia_json: serde_json::Value = serde_json::from_slice(&algolia_resp.body)?;
@@ -721,6 +1145,7 @@ mod tests {
                 sffv_body,
             ),
             &reg,
+            &cfg,
         );
         assert_eq!(sffv_resp.status, 200);
         let sffv_json: serde_json::Value = serde_json::from_slice(&sffv_resp.body)?;
@@ -732,6 +1157,120 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&silt_path);
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_api_keys_reload_confinement_and_anti_scraping_policy() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("silt_serve_sec_{}", std::process::id()));
+        let allowed_dir = base.join("allowed");
+        std::fs::create_dir_all(&allowed_dir)?;
+        let inside_silt = allowed_dir.join("ok.silt");
+        let outside_silt = base.join("outside.silt");
+        let _ = export_synthetic_dataset_with_options(
+            CatalogPreset::Custom(20),
+            None,
+            &inside_silt,
+            true,
+        )?;
+        std::fs::copy(&inside_silt, &outside_silt)?;
+
+        let reg = ServeRegistry::open_initial("default", &inside_silt)?;
+        let cfg = ServeConfig {
+            api_key: Some("search-secret-123".to_owned()),
+            admin_key: Some("admin-secret-999".to_owned()),
+            allow_reload: true,
+            reload_dir: Some(allowed_dir),
+            disable_playground: true,
+            disable_introspection: true,
+            search_policy: SearchPolicy::strict_public()
+                .with_allowed_attributes(vec!["title".to_owned()]),
+            ..ServeConfig::default()
+        }
+        .validate()?;
+
+        // Playground and introspection disabled
+        assert_eq!(
+            dispatch_request(&test_req("GET", "/", "", Vec::new()), &reg, &cfg).status,
+            404
+        );
+        let mut authed_indexes = test_req("GET", "/indexes", "", Vec::new());
+        authed_indexes.api_key_header = Some("search-secret-123".to_owned());
+        assert_eq!(dispatch_request(&authed_indexes, &reg, &cfg).status, 404);
+
+        // Unauthenticated search rejected
+        let unauth = test_req(
+            "POST",
+            "/indexes/default/search",
+            "",
+            r#"{"q":"まぐかっぷ"}"#.as_bytes().to_vec(),
+        );
+        assert_eq!(dispatch_request(&unauth, &reg, &cfg).status, 401);
+
+        // Authenticated search succeeds and respects allowed_attributes
+        let mut authed = test_req(
+            "POST",
+            "/indexes/default/search",
+            "",
+            r#"{"q":"まぐかっぷ","attributes_to_retrieve":["*"],"limit":5}"#
+                .as_bytes()
+                .to_vec(),
+        );
+        authed.authorization = Some("Bearer search-secret-123".to_owned());
+        let ok_resp = dispatch_request(&authed, &reg, &cfg);
+        assert_eq!(ok_resp.status, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&ok_resp.body)?;
+        let first_fields = parsed
+            .get("hits")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|h| h.get("fields"))
+            .and_then(serde_json::Value::as_object)
+            .context("missing fields")?;
+        assert!(first_fields.contains_key("title"));
+        assert!(!first_fields.contains_key("description"));
+
+        // Bulk scraping (limit=500) blocked by strict_public policy
+        let mut dump_req = test_req(
+            "POST",
+            "/indexes/default/search",
+            "",
+            r#"{"q":"まぐかっぷ","limit":500}"#.as_bytes().to_vec(),
+        );
+        dump_req.api_key_header = Some("search-secret-123".to_owned());
+        assert_eq!(dispatch_request(&dump_req, &reg, &cfg).status, 400);
+
+        // Reload with search key (not admin key) rejected
+        let mut reload_wrong_key = test_req(
+            "POST",
+            "/indexes/default/reload",
+            "",
+            serde_json::to_vec(&json!({ "path": inside_silt.display().to_string() }))?,
+        );
+        reload_wrong_key.api_key_header = Some("search-secret-123".to_owned());
+        assert_eq!(dispatch_request(&reload_wrong_key, &reg, &cfg).status, 401);
+
+        // Reload with admin key outside allowed_dir rejected (path traversal blocked)
+        let mut reload_escape = test_req(
+            "POST",
+            "/indexes/default/reload",
+            "",
+            serde_json::to_vec(&json!({ "path": outside_silt.display().to_string() }))?,
+        );
+        reload_escape.api_key_header = Some("admin-secret-999".to_owned());
+        assert_eq!(dispatch_request(&reload_escape, &reg, &cfg).status, 403);
+
+        // Reload with admin key inside allowed_dir succeeds
+        let mut reload_ok = test_req(
+            "POST",
+            "/indexes/default/reload",
+            "",
+            serde_json::to_vec(&json!({ "path": inside_silt.display().to_string() }))?,
+        );
+        reload_ok.api_key_header = Some("admin-secret-999".to_owned());
+        assert_eq!(dispatch_request(&reload_ok, &reg, &cfg).status, 200);
+
+        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
 }

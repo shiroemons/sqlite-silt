@@ -20,6 +20,7 @@ use crate::serve::{HttpResponse, ServeRegistry, percent_decode};
 
 const DEFAULT_HITS_PER_PAGE: usize = 20;
 const DEFAULT_MAX_VALUES_PER_FACET: usize = 20;
+const MAX_ALGOLIA_BATCH_REQUESTS: usize = 16;
 
 /// Handles `POST /1/indexes/*/queries` (Algolia `InstantSearch` multi-search batch).
 #[must_use]
@@ -27,7 +28,11 @@ const DEFAULT_MAX_VALUES_PER_FACET: usize = 20;
     clippy::redundant_pub_crate,
     reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
 )]
-pub(crate) fn handle_algolia_multi_queries(body: &[u8], registry: &ServeRegistry) -> HttpResponse {
+pub(crate) fn handle_algolia_multi_queries(
+    body: &[u8],
+    registry: &ServeRegistry,
+    policy: &silt_engine::SearchPolicy,
+) -> HttpResponse {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(err) => {
@@ -43,11 +48,22 @@ pub(crate) fn handle_algolia_multi_queries(body: &[u8], registry: &ServeRegistry
         );
     };
 
+    if requests.len() > MAX_ALGOLIA_BATCH_REQUESTS {
+        return HttpResponse::error(
+            400,
+            "Bad Request",
+            &format!(
+                "batch request count {} exceeds maximum {MAX_ALGOLIA_BATCH_REQUESTS}",
+                requests.len()
+            ),
+        );
+    }
+
     let mut results = Vec::with_capacity(requests.len());
     let mut scratch = SearchScratch::new();
 
     for req_val in requests {
-        match execute_single_algolia_request(req_val, registry, &mut scratch) {
+        match execute_single_algolia_request(req_val, registry, policy, &mut scratch) {
             Ok(result_json) => results.push(result_json),
             Err((status, reason, msg)) => return HttpResponse::error(status, reason, &msg),
         }
@@ -67,6 +83,7 @@ pub(crate) fn handle_algolia_facet_values_query(
     facet_name: &str,
     body: &[u8],
     registry: &ServeRegistry,
+    policy: &silt_engine::SearchPolicy,
 ) -> HttpResponse {
     let body_val: Value = if body.is_empty() {
         Value::Object(Map::new())
@@ -91,9 +108,19 @@ pub(crate) fn handle_algolia_facet_values_query(
 
     let params = extract_merged_params(&body_val);
     let facet_query = get_str_param(&params, "facetQuery").unwrap_or_default();
-    let max_facet_hits = get_usize_param(&params, "maxFacetHits").unwrap_or(10);
-    let pre_tag = get_str_param(&params, "highlightPreTag").unwrap_or_else(|| "<em>".to_owned());
-    let post_tag = get_str_param(&params, "highlightPostTag").unwrap_or_else(|| "</em>".to_owned());
+    let max_facet_hits = get_usize_param(&params, "maxFacetHits")
+        .unwrap_or(10)
+        .min(policy.max_facet_limit);
+    let pre_tag = if policy.allow_custom_highlight_tags {
+        get_str_param(&params, "highlightPreTag").unwrap_or_else(|| "<em>".to_owned())
+    } else {
+        "<em>".to_owned()
+    };
+    let post_tag = if policy.allow_custom_highlight_tags {
+        get_str_param(&params, "highlightPostTag").unwrap_or_else(|| "</em>".to_owned())
+    } else {
+        "</em>".to_owned()
+    };
 
     let info = idx.info();
     let mut silt_query = match build_silt_query(&params, &info, None) {
@@ -103,13 +130,18 @@ pub(crate) fn handle_algolia_facet_values_query(
     silt_query.limit = 0;
     silt_query.offset = 0;
     silt_query.facets = vec![facet_name.to_owned()];
-    silt_query.facet_limit = 1_000;
+    silt_query.facet_limit = policy.max_facet_limit;
     silt_query.attributes_to_retrieve = None;
     silt_query.highlight = false;
+    silt_query.highlight_pre_tag = None;
+    silt_query.highlight_post_tag = None;
+
+    let mut facet_policy = policy.clone();
+    facet_policy.allow_empty_query = true;
 
     let start = Instant::now();
     let mut scratch = SearchScratch::new();
-    let resp = match idx.search_with_scratch(&silt_query, &mut scratch) {
+    let resp = match idx.search_with_policy_and_scratch(&silt_query, &facet_policy, &mut scratch) {
         Ok(r) => r,
         Err(err) => return HttpResponse::error(400, "Bad Request", &err.to_string()),
     };
@@ -152,6 +184,7 @@ pub(crate) fn handle_algolia_facet_values_query(
 fn execute_single_algolia_request(
     req_val: &Value,
     registry: &ServeRegistry,
+    policy: &silt_engine::SearchPolicy,
     scratch: &mut SearchScratch,
 ) -> Result<Value, (u16, &'static str, String)> {
     let raw_index_name = req_val
@@ -173,18 +206,30 @@ fn execute_single_algolia_request(
 
     let page = get_usize_param(&params, "page").unwrap_or(0);
     let hits_per_page = get_usize_param(&params, "hitsPerPage").unwrap_or(DEFAULT_HITS_PER_PAGE);
-    let pre_tag = get_str_param(&params, "highlightPreTag").unwrap_or_else(|| "<em>".to_owned());
-    let post_tag = get_str_param(&params, "highlightPostTag").unwrap_or_else(|| "</em>".to_owned());
+    let pre_tag = if policy.allow_custom_highlight_tags {
+        get_str_param(&params, "highlightPreTag").unwrap_or_else(|| "<em>".to_owned())
+    } else {
+        "<em>".to_owned()
+    };
+    let post_tag = if policy.allow_custom_highlight_tags {
+        get_str_param(&params, "highlightPostTag").unwrap_or_else(|| "</em>".to_owned())
+    } else {
+        "</em>".to_owned()
+    };
 
     let info = idx.info();
     let mut silt_query =
         build_silt_query(&params, &info, replica_sort).map_err(|msg| (400, "Bad Request", msg))?;
     silt_query.offset = page.saturating_mul(hits_per_page);
     silt_query.limit = hits_per_page;
+    if !policy.allow_custom_highlight_tags {
+        silt_query.highlight_pre_tag = None;
+        silt_query.highlight_post_tag = None;
+    }
 
     let start = Instant::now();
     let search_resp = idx
-        .search_with_scratch(&silt_query, scratch)
+        .search_with_policy_and_scratch(&silt_query, policy, scratch)
         .map_err(|err| (400, "Bad Request", err.to_string()))?;
     let processing_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
