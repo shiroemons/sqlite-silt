@@ -44,3 +44,7 @@ Silt is designed to run embedded inside lightweight application containers witho
 - Read `docs/architecture.md`, `docs/format-spec.md`, `docs/query-spec.md`, and `docs/milestones.md` before modifying core structures.
 - Any optimization (block compression, WAND pruning, DFA, Roaring) MUST pass differential tests against the brute-force reference engine with 100% agreement on hits, scores (within `1e-5`), and facet counts.
 - Run `just check` after every change. A task is NOT complete until `just check` passes with zero warnings.
+
+## Release Protocol
+- **English GitHub Release Notes**: Every `v*.*.*` release published on GitHub Releases MUST include clear, structured release notes in **English** (covering a brief summary, breaking/notable changes if any, categorized highlights/fixes based on the commits since the previous tag, and keeping the `**Full Changelog**` comparison link).
+- Because `.github/workflows/release.yml` creates the initial release with auto-generated notes (which may only contain the `Full Changelog` link when commits are pushed directly to `main`), update the release body via `gh release edit <tag> --notes-file <file>` immediately after the release workflow finishes.
