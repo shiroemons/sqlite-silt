@@ -5,7 +5,7 @@ This example demonstrates three Silt capabilities working together:
 1. **Direct `.tsv` / `.csv` (and `.xlsx`) import** via `silt build`
 2. **Real publicly available Japanese + English open data** from the Web:
    - **GeoNames Japan** ([`JP.zip`](https://download.geonames.org/export/dump/JP.zip), ~95,000+ places, UTF-8 TSV, CC BY 4.0)
-   - **Japan Post UTF-8 Postal Codes** ([`utf_ken_all.zip`](https://www.post.japanpost.jp/zipcode/dl/utf/zip/utf_ken_all.zip), ~124,000+ Japanese addresses, UTF-8 CSV)
+   - **Japan Post UTF-8 Postal Codes** ([`utf_ken_all.zip`](https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip), ~124,000+ Japanese addresses, UTF-8 CSV)
 3. **[Algolia InstantSearch.js](https://github.com/algolia/instantsearch) UI** powered by [`@shiroemons/silt-instantsearch`](../../sdks/instantsearch/README.md) — supporting **both HTTP (`silt serve`) and 100% client-side Browser WebAssembly (`silt-wasm`)**!
 
 ---
@@ -32,7 +32,7 @@ just example-open-data-full
 
 ### 3. Full Live Japan Post UTF-8 Postal Codes (~124,000+ Addresses, CSV)
 
-Downloads [`https://www.post.japanpost.jp/zipcode/dl/utf/zip/utf_ken_all.zip`](https://www.post.japanpost.jp/zipcode/dl/utf/zip/utf_ken_all.zip), builds `target/open-data/japan_post.silt` via `silt build`, and launches the InstantSearch UI:
+Downloads [`https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip`](https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip), builds `target/open-data/japan_post.silt` via `silt build`, and launches the InstantSearch UI:
 
 ```bash
 just example-japan-post
@@ -50,7 +50,8 @@ silt build --source my_data.tsv --store --out my_data.silt
 silt build --source my_workbook.xlsx --sheet Sheet1 --store --out my_data.silt
 
 # Serve with both built-in Playground UI and Algolia InstantSearch API (/1/indexes/*/queries)
-silt serve my_data.silt --alias my_data --port 7700
+# (`silt build` encrypts by default and writes `my_data.silt.key`)
+silt serve my_data.silt --key-file my_data.silt.key --alias my_data --port 7700
 ```
 
 ---
@@ -58,4 +59,4 @@ silt serve my_data.silt --alias my_data --port 7700
 ## Data Sources & Attribution
 
 - **GeoNames Japan** (`JP.zip`, `data/sample_jp_places.tsv`): Creative Commons Attribution 4.0 International (**CC BY 4.0**) — [GeoNames](https://www.geonames.org/).
-- **Japan Post Postal Code Data** (`utf_ken_all.zip`): Public UTF-8 postal code data published by [Japan Post (日本郵便)](https://www.post.japanpost.jp/zipcode/dl/utf-zip.html).
+- **Japan Post Postal Code Data** (`utf_ken_all.zip`): Public UTF-8 postal code data published by [Japan Post (日本郵便)](https://www.post.japanpost.jp/service/search/zipcode/download/utf-zip.html).

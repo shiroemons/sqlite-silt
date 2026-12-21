@@ -6,7 +6,7 @@
  * - `geonames-jp`: Downloads the live ~95,000-row GeoNames Japan TSV (`JP.zip`, CC BY 4.0)
  *                  from https://download.geonames.org/export/dump/JP.zip and compiles `places_jp.silt`.
  * - `japan-post`:  Downloads the live ~124,000-row Japan Post UTF-8 Postal Code CSV (`utf_ken_all.zip`)
- *                  from https://www.post.japanpost.jp/zipcode/dl/utf/zip/utf_ken_all.zip and compiles `japan_post.silt`.
+ *                  from https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip and compiles `japan_post.silt`.
  *
  * Usage:
  *   node examples/open-data/prepare.mjs                     # sample (offline instant)
@@ -24,7 +24,7 @@ export const repoRoot = path.resolve(__dirname, "..", "..");
 export const workDir = path.join(repoRoot, "target", "open-data");
 
 const GEONAMES_JP_URL = "https://download.geonames.org/export/dump/JP.zip";
-const JAPAN_POST_URL = "https://www.post.japanpost.jp/zipcode/dl/utf/zip/utf_ken_all.zip";
+const JAPAN_POST_URL = "https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip";
 
 /** GeoNames Japan admin1 code -> Japanese prefecture name */
 const JP_ADMIN1_PREFECTURES = {
@@ -90,15 +90,13 @@ const FEATURE_CLASS_LABELS = {
 };
 
 export function findSiltCli() {
-  const candidates = ["release", "debug"]
-    .map((profile) => path.join(repoRoot, "target", profile, "silt"))
-    .filter((bin) => fs.existsSync(bin))
-    .map((bin) => ({ bin, mtimeMs: fs.statSync(bin).mtimeMs }))
-    .sort((a, b) => b.mtimeMs - a.mtimeMs);
-  if (candidates.length === 0) {
-    throw new Error("Could not find `silt` CLI binary. Run `cargo build --release -p silt-cli` first.");
+  for (const profile of ["release", "debug"]) {
+    const bin = path.join(repoRoot, "target", profile, "silt");
+    if (fs.existsSync(bin)) {
+      return bin;
+    }
   }
-  return candidates[0].bin;
+  throw new Error("Could not find `silt` CLI binary. Run `cargo build --release -p silt-cli` first.");
 }
 
 async function downloadFile(url, destPath) {
