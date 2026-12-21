@@ -51,17 +51,19 @@ This repository has completed **all v1 milestones (M0–M4)** and shipped **`v0.
     - Facet ordering (`sort_facet_values_by`: `"count"` / `"alpha"` with insertion-order-preserving HTTP JSON serialization), cumulative `>= N` `rating_facets` (+ synthesized per-star buckets for InstantSearch `ratingMenu`), and `rendering_content.facetOrdering` for `dynamicWidgets`
     - Rules & diagnostics: `rule_contexts` / `enable_rules`, `MerchandisingRule::{id, contexts, user_data}` + `RuleAction::None`, response `user_data` (`userData`) & `applied_rules` (`appliedRules`), `get_ranking_info` (`_rankingInfo`), CSPRNG `click_analytics` (`query_id` / `queryID`), and single-index `POST /1/indexes/:indexName/query` in `silt serve`
     - All `.silt` v1 metadata additions are 100% backward-compatible; verified via `ReferenceEngine` differential tests (`crates/silt-builder/tests/differential_phase2.rs`) and tri-mode HTTP / Wasm / Local parity tests (`sdks/instantsearch/test/instantsearch.test.mjs`)
+  - **InstantSearch Parity — Phase 3 (Engine & `.silt` Format Extensions)**:
+    - **`geoSearch` & spatial filtering (`crates/silt-engine/src/geo.rs`)**: Columnar `__geo_lat` / `__geo_lng` `F64` Fast Fields (`[fields.geo]` in `schema.toml`, `f64::NAN` when absent), `aroundLatLng`, `aroundRadius` (meters / `"all"`), `aroundPrecision` (fixed / step ranges), `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`, explicit `_geo:asc`/`_geo:desc` + implicit distance ranking, and `_rankingInfo.geoDistance` / `geoPrecision` / `matchedGeoLocation`
+    - **`advancedSyntax` & positional postings (`crates/silt-engine/src/positions.rs`)**: `-term` & `-"phrase"` exclusions (preserving hyphenated model numbers like `WH-1000XM5`), optional bitpacked `SectionKind::Positions = 8` (8-byte aligned, Little-Endian, CRC32C protected; enabled via `store_positions = true` or `silt build --positions`) for exact `"phrase"` search, with automatic safe fallback (`StoredDocs` verification or exact co-occurrence) on legacy `.silt` v1 files
+    - **`relevantSort`**: `relevancyStrictness` (`0..=100`) relevance-threshold pruning on virtual-replica sorted queries with `appliedRelevancyStrictness` on responses and full consistency across `nbHits`, `facets`, `facets_stats`, and `distinct`
+    - **Language-aware query processing (`crates/silt-engine/src/language.rs`)**: Per-query / per-locale `removeStopWords` and `ignorePlurals` (`queryLanguages`) for English (`en`) and Japanese (`ja`) stop-word removal, singular/plural forms, and Japanese kana/kanji orthographic variants (`ー`長音, ヴァ行, `々`, `達`/`たち`/`ども`)
+    - Verified via `ReferenceEngine` differential & v1 backward-compatibility tests (`crates/silt-builder/tests/differential_phase3.rs`) and HTTP / Wasm / Local tri-mode parity tests (`sdks/instantsearch/test/instantsearch.test.mjs`)
 
-## Next Planned Work (`docs/roadmap.md`)
+## Roadmap Status (`docs/roadmap.md`)
 
-Full search-side parity roadmap for **Algolia InstantSearch.js** (read-only search capabilities only; no real-time write APIs) is tracked in [`docs/roadmap.md`](docs/roadmap.md):
-- **Phase 1 (Completed)**: Filter, Facet & Protocol Correctness — all 7 items implemented and verified across `silt-engine`, `silt serve`, and `@shiroemons/silt-instantsearch` (HTTP / Wasm / Local)
-- **Phase 2 (Completed)**: Core Missing Widgets & Query Controls — all 6 groups (`snippet`, `distinct`, `restrictSearchableAttributes`, typo/prefix/`AND`/`removeWords`/`optionalWords`/`enableSynonyms`, `sortFacetValuesBy`/`ratingMenu`/`dynamicWidgets`, `ruleContexts`/`userData`/`appliedRules`/`_rankingInfo`/`queryID`/`POST /1/indexes/:indexName/query`) implemented and verified across HTTP / Wasm / Local
-- **Phase 3 (Next — Engine & `.silt` Format Extensions)**:
-  - `geoSearch` (`_geoloc`, `aroundLatLng`, `aroundRadius`, `aroundPrecision`, `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`, distance sort, `_rankingInfo.geoDistance`)
-  - `advancedSyntax` (`-term` query exclusions and optional positional postings for exact `"phrase search"`)
-  - `relevantSort` (`relevancyStrictness` / `appliedRelevancyStrictness` on virtual replica sorted queries)
-  - Language-aware query processing (`removeStopWords` and `ignorePlurals`)
+All three InstantSearch.js read-only search parity phases in [`docs/roadmap.md`](docs/roadmap.md) are complete:
+- **Phase 1 (Completed)**: Filter, Facet & Protocol Correctness — all 7 items verified across HTTP / Wasm / Local
+- **Phase 2 (Completed)**: Core Missing Widgets & Query Controls — all 6 groups verified across HTTP / Wasm / Local
+- **Phase 3 (Completed)**: Engine & `.silt` Format Extensions — `geoSearch`, `advancedSyntax` (+ optional `Positions` section), `relevantSort`, and EN/JA `removeStopWords` / `ignorePlurals` verified across `ReferenceEngine` differential tests, `.silt` v1 backward-compatibility tests, and HTTP / Wasm / Local tri-mode parity tests
 
 ## Verify Toolchain, Guardrails & Containers
 
@@ -86,28 +88,3 @@ just bench-5m     # 5M stretch benchmark
   - Query-only peak memory footprint: **`25.5 MB`** (`<= 256MB`)
 - **Fuzzing Harness (`fuzz/` & `crates/silt-builder/tests/fuzz_regression.rs`)**:
   - `cargo-fuzz` targets `silt_binary_open` and `query_json_decode` (`just fuzz-binary`, `just fuzz-query`) plus stable-Rust deterministic mutation & `proptest` regression suite running under `just check`.
-
-## Suggested Next Prompt for Antigravity (InstantSearch Parity — Phase 3)
-
-> `AGENTS.md` と `docs/` 配下の仕様書・ロードマップ（`roadmap.md`, `query-spec.md`, `architecture.md`, `format-spec.md`）を読んでから作業を開始してください。
->
-> まず現在のワークスペースで `just check` と `just test-sdks` が通ることを確認し、続けて **`docs/roadmap.md` の Phase 3（Engine & `.silt` Format Extensions）** を既存の `.silt` v1 ファイルとの後方互換性（新セクションはオプショナル、Little-Endian・8 バイトアラインメント・CRC32C 保護維持）を保ちつつ、`silt-engine`・`silt-builder`・`crates/silt-cli/src/instantsearch.rs`・`sdks/instantsearch/src/index.mjs`（HTTP / Wasm / Local 三環境）で一貫実装してください：
-> - **`geoSearch` ウィジェットと空間フィルタ・距離ソート**:
->   - `_geoloc`（`lat` / `lng`）を Fast Field（またはコンパクトな空間列）として格納し、既存インデックスとの互換性を保つこと
->   - `aroundLatLng`、`aroundRadius`（数値 / `"all"`）、`aroundPrecision`、`minimumAroundRadius`、`insideBoundingBox`、`insidePolygon`、距離ソート、および `_rankingInfo.geoDistance` / `_rankingInfo.matchedGeoLocation` を実装すること
-> - **`advancedSyntax`（フレーズ検索・除外語 `-term`）**:
->   - `silt-engine` で `-term` 除外クエリをサポートすること
->   - オプショナルな位置情報（positional postings）セクションまたは既存フォーマット拡張により `"exact phrase"` 検索を実現し、位置情報を持たない既存 `.silt` インデックスでも安全にフォールバック・動作すること
-> - **`relevantSort`（`relevancyStrictness`）**:
->   - 仮想レプリカのソート付きクエリで `relevancyStrictness`（0–100）による関連度しきい値フィルタとレスポンスの `appliedRelevancyStrictness` を実装すること
-> - **言語依存クエリ処理（`removeStopWords` / `ignorePlurals`）**:
->   - クエリ／ロケール単位で設定可能なストップワード除去と英語・日本語向けの単複形・表記揺れ正規化（`removeStopWords`, `ignorePlurals`）を実装すること
-> - **検証とドキュメント同期**:
->   - `ReferenceEngine` との Differential Test で hits / scores（`1e-5` 許容）/ facets / `facets_stats` / `_rankingInfo` が 100% 一致すること
->   - 既存の `.silt` v1 インデックスがそのまま開けて検索できる後方互換テストを含めること
->   - HTTP (`silt serve`)・Wasm (`createSiltWasmSearchClient`)・Local (`createSiltLocalSearchClient`) の三環境テストを追加すること
->   - 完了した項目を `docs/roadmap.md`（チェックボックス）・`docs/format-spec.md`・`docs/query-spec.md`・`HANDOFF.md` へ反映すること
->
-> すべての変更で `AGENTS.md` の Rust ガードレール（`unwrap`/`expect`/`panic`/unchecked indexing 禁止、`unsafe` 隔離、Newtype 徹底）を厳守し、完了時に `just check` と `just test-sdks` が警告ゼロで通ることを検証してください。
->
-> 機能ごとに英語でコミットしてください。

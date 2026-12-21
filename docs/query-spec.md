@@ -85,7 +85,18 @@ LIMIT 20;
   "enable_rules": true,
   "rule_contexts": ["homepage"],
   "get_ranking_info": false,
-  "click_analytics": false
+  "click_analytics": false,
+  "around_lat_lng": "35.6812, 139.7671",
+  "around_radius": 10000,
+  "around_precision": 500,
+  "minimum_around_radius": null,
+  "inside_bounding_box": [[35.75, 139.85, 35.60, 139.65]],
+  "inside_polygon": [[34.5, 135.3, 34.5, 136.0, 35.2, 136.0, 35.2, 135.3]],
+  "advanced_syntax": false,
+  "relevancy_strictness": null,
+  "remove_stop_words": false,
+  "ignore_plurals": false,
+  "query_languages": ["en", "ja"]
 }
 ```
 
@@ -118,12 +129,34 @@ LIMIT 20;
 ### Rules Response, Ranking Diagnostics & Click Analytics
 - **`enable_rules` & `rule_contexts`**: Index rules (`[[rules]]` in `schema.toml`) support optional `id`, `contexts`, `action` (`boost` / `demote` / `exclude` / `none`), and arbitrary JSON `user_data`. Rules declaring `contexts` fire only when at least one context matches `query.rule_contexts`. Setting `enable_rules: false` skips all index rules (still respecting `query.exclude`).
 - **Response `user_data` & `applied_rules`**: Matching rules return their `user_data` payloads in `response.user_data` (Algolia `userData` for `queryRuleCustomData`) and rule identifiers in `response.applied_rules` (Algolia `appliedRules: [{ objectID }]`).
-- **`get_ranking_info` (`_rankingInfo`)**: When `true` (requires `SearchPolicy::allow_explain`), populates `hit.ranking_info` (`nbTypos`, `firstMatchedWord`, `nbExactWords`, `words`, `filters`, `promoted`, `score`).
+- **`get_ranking_info` (`_rankingInfo`)**: When `true` (requires `SearchPolicy::allow_explain`), populates `hit.ranking_info` (`nbTypos`, `firstMatchedWord`, `nbExactWords`, `words`, `filters`, `promoted`, `score`, plus `geoDistance`, `geoPrecision`, and `matchedGeoLocation` when geographic query parameters are active).
 - **`click_analytics` (`query_id` / `queryID`)**: When `true`, generates a unique 32-character lowercase hexadecimal CSPRNG `query_id` on `SearchResponse`.
+
+### Geographic Search (`geoSearch`), Spatial Filtering & Distance Sorting
+- **Schema configuration**: Add `[fields.geo]` (`source = "_geoloc"` or `lat_column` / `lng_column`, optional `store = true`) in `schema.toml` to persist coordinates in `__geo_lat` / `__geo_lng` `F64` Fast Fields.
+- **Radius & precision**:
+  - `around_lat_lng`: Center point (`"lat, lng"` string or `{ "lat": ..., "lng": ... }` object). When `sort` is omitted, hits rank by quantized Haversine distance ascending (ties broken by `_score DESC, doc_id ASC`).
+  - `around_radius`: Non-negative integer distance in meters, or `"all"` (keeps all documents, sorting missing-coordinate documents last).
+  - `around_precision`: Quantization step in meters (integer >= 1) or ordered `[{ "from": <m>, "value": <step> }]` step ranges (defaults to `1` meter).
+  - `minimum_around_radius`: Minimum search radius floor in meters when `around_lat_lng` is set and `around_radius` is omitted (expands dynamically to cover at least `limit` nearby hits when needed).
+- **Bounding boxes & polygons**:
+  - `inside_bounding_box`: One or more `[lat1, lng1, lat2, lng2]` boxes combined with logical `OR` (overrides `around_radius` / `minimum_around_radius` filtering when present).
+  - `inside_polygon`: One or more `[lat1, lng1, lat2, lng2, lat3, lng3, ...]` polygons (>= 3 vertices, ray-casting + boundary-inclusive) combined with logical `OR`.
+- **Explicit distance sorting**: Pass `"_geo:asc"` or `"_geo:desc"` in `sort` (or virtual replica `<alias>:_geo:asc|desc` in InstantSearch).
+
+### Advanced Query Syntax (`advanced_syntax`), Relevant Sort (`relevancy_strictness`) & Language Processing
+- **`advanced_syntax`**:
+  - `-term`: Excludes documents matching the normalized term in allowed text fields while preserving internal hyphens in model numbers (e.g. `WH-1000XM5`).
+  - `"exact phrase"` & `-"excluded phrase"`: Matches consecutive token positions within the same text field using the optional `Positions` section (`SectionKind::Positions = 8`, built with `store_positions = true` or `silt build --positions`). Single quoted tokens disable prefix, typo, synonym, and plural expansion. On legacy `.silt` v1 files without `Positions`, phrase queries safely fall back to `StoredDocs` verification (when all allowed text fields are stored) or exact token co-occurrence.
+- **`relevancy_strictness` & `applied_relevancy_strictness`**:
+  - Integer `0..=100` applied on virtual-replica sorted queries (non-empty `sort` whose primary clause is not `_score` or `_geo`). Filters candidates to `text_score >= max_text_score * (strictness / 100.0)` before sorting and facet/stat/distinct aggregation, returning `applied_relevancy_strictness` (`appliedRelevancyStrictness`) on the response (`Some(0)` on browse-all queries, `None` when no virtual-replica sort is active).
+- **`remove_stop_words`, `ignore_plurals` & `query_languages`**:
+  - `remove_stop_words`: `false` (default), `true` (applies `query_languages` or `["en", "ja"]`), `["en"]`, `["ja"]`, or comma-separated string. Strips unquoted stop words while preserving quoted phrase terms and never turning a pure stop-word query into browse-all.
+  - `ignore_plurals`: `false` (default), `true`, or language list (`["en", "ja"]`). Expands English regular/irregular singular-plural forms (`mug`/`mugs`, `box`/`boxes`, `knife`/`knives`, `child`/`children`, etc.) and Japanese orthographic/plural variants (trailing `ー`長音 `サーバー`/`サーバ`, ヴァ行 `ヴァイオリン`/`バイオリン`, `々` `人々`/`人人`, `達`/`たち`/`ども`) at exact-match decay (`1.00`).
 
 ### Explicit Sorting (`sort`)
 - Accepts an ordered list of compact `"<field>:asc"` / `"<field>:desc"` strings or `{ "field": "price_yen", "order": "asc" }` objects.
-- Supported sort targets: any numeric Fast Field (e.g. `price_yen`, `sales_30d`) or `"_score"` (relevance + merchandising score).
+- Supported sort targets: any numeric Fast Field (e.g. `price_yen`, `sales_30d`), `"_geo"` (when `around_lat_lng` is set), or `"_score"` (relevance + merchandising score).
 - When `sort` is specified, matched documents are ordered by the declared clauses with deterministic `DocId` tie-breaking, while still applying `exclude`, `diversity`, and `pin`.
 
 ### Stored Attributes, Match Highlighting & Snippets
@@ -140,7 +173,7 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
 - `POST /indexes/:alias/search` — Accepts the Query JSON body above and returns `SearchResponse` + `processing_time_ms`
 - `GET /indexes/:alias/search?q=...&limit=...&sort=...` — Convenience query-string search endpoint
 - `POST /indexes/:alias/reload` — Zero-downtime hot reload (`{ "path": "/data/catalog_v2.silt" }`); **disabled by default** — requires `--allow-reload` (and optionally `--reload-dir <DIR>` and `--admin-key`)
-- `POST /1/indexes/*/queries` — Algolia InstantSearch multi-search batch endpoint (max 32 requests per batch; supports URL-encoded `params` strings, JSON params objects, Algolia v5 `type: "facet"` batch requests, `hierarchicalMenu` & `breadcrumb`, `facetFilters` / `tagFilters` / `filters` / `numericFilters` / `optionalFilters` / `sumOrFiltersScores`, `distinct` & `attributeForDistinct`, `restrictSearchableAttributes`, `typoTolerance` / `minWordSizefor1Typo` / `minWordSizefor2Typos` / `disableTypoToleranceOnAttributes`, `queryType` / `removeWordsIfNoResults` / `optionalWords` / `enableSynonyms`, `sortFacetValuesBy`, `ratingFacets`, `renderingContent.facetOrdering`, `ruleContexts` / `enableRules` / `userData` / `appliedRules`, `getRankingInfo` (`_rankingInfo`), `clickAnalytics` (`queryID`), `attributesToHighlight` / `attributesToSnippet` (`_highlightResult` / `_snippetResult`), `-field` exclusions, query-scoped `facets_stats`, policy-capped `nbPages` + `offset`/`length`, and virtual replica sort `<alias>:<field>:asc|desc`)
+- `POST /1/indexes/*/queries` — Algolia InstantSearch multi-search batch endpoint (max 32 requests per batch; supports URL-encoded `params` strings, JSON params objects, Algolia v5 `type: "facet"` batch requests, `hierarchicalMenu` & `breadcrumb`, `facetFilters` / `tagFilters` / `filters` / `numericFilters` / `optionalFilters` / `sumOrFiltersScores`, `distinct` & `attributeForDistinct`, `restrictSearchableAttributes`, `typoTolerance` / `minWordSizefor1Typo` / `minWordSizefor2Typos` / `disableTypoToleranceOnAttributes`, `queryType` / `removeWordsIfNoResults` / `optionalWords` / `enableSynonyms`, `advancedSyntax` (`"phrase"`, `-term`, `-"phrase"`), `removeStopWords` / `ignorePlurals` / `queryLanguages`, `aroundLatLng` / `aroundRadius` / `aroundPrecision` / `minimumAroundRadius` / `insideBoundingBox` / `insidePolygon`, `relevancyStrictness` (`appliedRelevancyStrictness`), `sortFacetValuesBy`, `ratingFacets`, `renderingContent.facetOrdering`, `ruleContexts` / `enableRules` / `userData` / `appliedRules`, `getRankingInfo` (`_rankingInfo` including `geoDistance`/`geoPrecision`/`matchedGeoLocation`), `clickAnalytics` (`queryID`), `attributesToHighlight` / `attributesToSnippet` (`_highlightResult` / `_snippetResult`), `-field` exclusions, query-scoped `facets_stats`, policy-capped `nbPages` + `offset`/`length`, and virtual replica sort `<alias>:<field>:asc|desc` including `_geo`)
 - `POST /1/indexes/:indexName/query` — Algolia single-index search endpoint accepting the same parameters and returning a single result payload directly
 - `POST /1/indexes/:indexName/facets/:facetName/query` — Algolia InstantSearch `searchForFacetValues` endpoint scanning all facet buckets before truncating to `maxFacetHits` (for `refinementList({ searchable: true })`)
 - Security & anti-scraping flags: `--key-file`, `--key-hex` (`SILT_KEY`), `--passphrase` (`SILT_PASSPHRASE`), `--strict-public`, `--api-key` (`SILT_API_KEY`), `--admin-key` (`SILT_ADMIN_KEY`), `--max-limit`, `--max-offset`, `--allowed-attributes`, `--disable-explain`, `--disable-empty-query`, `--disable-playground`, `--disable-introspection`, `--cors-origin` (see [`docs/security.md`](security.md))

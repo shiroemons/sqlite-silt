@@ -12,13 +12,14 @@ This document tracks planned search capabilities for **Silt** (`silt-engine`, `s
 
 | Category | Supported Widgets / Parameters | Notes |
 | :--- | :--- | :--- |
-| **Full-text search** | `searchBox` (`query`) | NFKC, full/half-width & katakana-to-hiragana folding, per-query `restrictSearchableAttributes`, `typoTolerance` (`true`/`false`/`"min"`/`"strict"`), `minWordSizefor1Typo`/`2Typos`, `disableTypoToleranceOnAttributes`, `queryType` (`prefixLast`/`prefixAll`/`prefixNone`), multi-term `AND` + `removeWordsIfNoResults` + `optionalWords`, `enableSynonyms` |
+| **Full-text search** | `searchBox` (`query`) | NFKC, full/half-width & katakana-to-hiragana folding, per-query `restrictSearchableAttributes`, `typoTolerance` (`true`/`false`/`"min"`/`"strict"`), `minWordSizefor1Typo`/`2Typos`, `disableTypoToleranceOnAttributes`, `queryType` (`prefixLast`/`prefixAll`/`prefixNone`), multi-term `AND` + `removeWordsIfNoResults` + `optionalWords`, `enableSynonyms`, `advancedSyntax` (`"exact phrase"`, `-term`, `-"phrase"`), `removeStopWords` & `ignorePlurals` (`queryLanguages` EN/JA) |
 | **Results & paging** | `hits`, `infiniteHits`, `pagination`, `hitsPerPage`, `stats` | `page`, `hitsPerPage`, policy-capped `nbPages` (`paginationLimitedTo`), direct `offset` + `length`, `nbHits`, `processingTimeMS`, `attributesToRetrieve` (including `-field` exclusions), `distinct` (`true`\|`1`\|`N` + `attributeForDistinct`) |
 | **Highlighting & snippets** | `highlight` (`_highlightResult`), `snippet` (`_snippetResult`) | `attributesToHighlight`, `attributesToSnippet` (`field:N`) + `snippetEllipsisText`, top-level strings, `string[]`, nested objects, per-field `matchedWords` / `matchLevel` (`full`/`partial`/`none`) / `fullyHighlighted`, HTML escaping safety, `highlightPreTag`, `highlightPostTag` |
 | **Facets & trees** | `refinementList` (`or` & `and` + `searchable`), `menu`, `menuSelect`, `toggleRefinement`, `hierarchicalMenu`, `breadcrumb`, `currentRefinements`, `clearRefinements`, `ratingMenu`, `dynamicWidgets` | Roaring Bitmap integer/string/array facets, `[[fields.hierarchical]]` (`*.lvl0`, `*.lvl1`, ...), negated `-field:value`, `tagFilters`, `filters` boolean AST, `optionalFilters` / `sumOrFiltersScores`, `sortFacetValuesBy` (`count`/`alpha`), `ratingFacets` cumulative `>= N`, `renderingContent.facetOrdering`, full-bucket `searchForFacetValues` + v5 `type: "facet"` batch |
 | **Numeric ranges** | `rangeInput`, `rangeSlider`, `numericMenu` | `numericFilters` (`>=`, `<=`, `>`, `<`, `=`, `!=`, `min to max`, nested `OR`) and query-scoped dynamic `facets_stats` (`min`/`max`/`avg`/`sum`) |
+| **Geo search** | `geoSearch` | Columnar `__geo_lat` / `__geo_lng` `F64` Fast Fields (`_geoloc`), `aroundLatLng`, `aroundRadius` (meters / `"all"`), `aroundPrecision` (fixed / step ranges), `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`, `_geo:asc` / `_geo:desc` + implicit distance ranking, `_rankingInfo.geoDistance` / `geoPrecision` / `matchedGeoLocation` |
 | **Rules & diagnostics** | `queryRuleCustomData`, `queryRuleContext` | `ruleContexts`, `enableRules`, `userData`, `appliedRules`, `getRankingInfo` (`_rankingInfo`), `clickAnalytics` (`queryID`) |
-| **Sorting** | `sortBy` | Virtual replica syntax `<alias>:<field>:asc\|desc` mapped to `Query.sort` |
+| **Sorting** | `sortBy`, `relevantSort` | Virtual replica syntax `<alias>:<field>:asc\|desc` (including `_geo`) mapped to `Query.sort`, plus `relevancyStrictness` (`0..=100`) & `appliedRelevancyStrictness` |
 | **Multi- & single-index** | `index` widget, direct HTTP | `POST /1/indexes/*/queries` batch endpoint (up to 32 requests) and `POST /1/indexes/:indexName/query` |
 
 ---
@@ -76,20 +77,20 @@ Add widely used InstantSearch widgets and `configure` search parameters without 
 
 ---
 
-### Phase 3: Engine & `.silt` Format Extensions (Future)
+### Phase 3: Engine & `.silt` Format Extensions — Completed
 
-Features requiring new index sections or binary format additions (`.silt` v1.x / v2):
+Backward-compatible `.silt` v1 format additions (optional sections and reserved `F64` Fast Field columns; Little-Endian, 8-byte aligned, CRC32C protected):
 
-- [ ] **`geoSearch` widget & spatial filtering**
-  - Store `_geoloc` coordinates in columnar Fast Fields (or compact spatial cells).
-  - Implement `aroundLatLng`, `aroundRadius`, `aroundPrecision`, `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`, distance sorting, and `_rankingInfo.geoDistance`.
-- [ ] **`advancedSyntax` (phrase search & query exclusions)**
-  - Add `-term` exclusion queries in `silt-engine`.
-  - Evaluate optional positional postings section for exact `"phrase search"` without penalizing indexes that omit positions.
-- [ ] **`relevantSort`**
-  - Support `relevancyStrictness` / `appliedRelevancyStrictness` on virtual replica sorted queries.
-- [ ] **Language-aware query processing**
-  - Configurable `removeStopWords` and `ignorePlurals` per query/locale.
+- [x] **`geoSearch` widget & spatial filtering**
+  - Store `_geoloc` coordinates in columnar `__geo_lat` / `__geo_lng` `F64` Fast Fields (`f64::NAN` for missing coordinates), fully compatible with existing `.silt` v1 indexes.
+  - Implement `aroundLatLng`, `aroundRadius` (meters / `"all"`), `aroundPrecision` (fixed / step ranges), `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`, distance sorting (`_geo:asc`/`_geo:desc` and implicit `aroundLatLng` ranking), and `_rankingInfo.geoDistance` / `geoPrecision` / `matchedGeoLocation`.
+- [x] **`advancedSyntax` (phrase search & query exclusions)**
+  - Add `-term` and `-"exact phrase"` exclusion queries in `silt-engine` (preserving hyphenated model numbers such as `WH-1000XM5`).
+  - Add optional positional postings section (`SectionKind::Positions = 8`, enabled via `store_positions = true` or `silt build --positions`) for exact `"phrase search"`, with automatic safe fallback (`StoredDocs` verification or exact co-occurrence) on existing `.silt` v1 indexes without positions.
+- [x] **`relevantSort`**
+  - Support `relevancyStrictness` (`0..=100`) relevance-threshold pruning and response `appliedRelevancyStrictness` on virtual replica sorted queries (consistent across `nbHits`, `facets`, `facets_stats`, and `distinct`).
+- [x] **Language-aware query processing**
+  - Configurable `removeStopWords` and `ignorePlurals` (plus `queryLanguages`) per query/locale for English (`en`) and Japanese (`ja`) stop-word removal, singular/plural forms, and Japanese kana/kanji orthographic variants.
 
 ---
 
