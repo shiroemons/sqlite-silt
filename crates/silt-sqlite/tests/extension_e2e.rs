@@ -64,6 +64,7 @@ fn write_minimal_silt(path: &Path, docs: &[(i64, &str)]) -> silt_engine::Result<
             avg_length: avg_len,
         }],
         facet_fields: Vec::new(),
+        facet_dictionaries: BTreeMap::new(),
         fast_fields: vec![
             FastFieldMeta {
                 name: EXTERNAL_ID_COLUMN.to_owned(),

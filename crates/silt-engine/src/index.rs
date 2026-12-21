@@ -188,6 +188,9 @@ pub struct IndexInfo {
     pub text_fields: Vec<TextFieldMeta>,
     /// Categorical facet fields backed by Roaring Bitmaps.
     pub facet_fields: Vec<FacetFieldMeta>,
+    /// Optional string dictionaries for string / `string[]` facet fields.
+    #[serde(default)]
+    pub facet_dictionaries: BTreeMap<String, Vec<String>>,
     /// TOC entries recorded in the file.
     pub sections: Vec<TocEntry>,
 }
@@ -226,6 +229,7 @@ pub struct Index {
     facets_range: Option<ByteRange>,
     facet_store: FacetStore,
     facet_name_to_id: HashMap<String, FieldId>,
+    facet_label_to_id: HashMap<String, HashMap<String, i64>>,
     external_id_range: ByteRange,
     external_id_fallback: OnceLock<HashMap<i64, DocId>>,
     fast_columns: HashMap<String, RuntimeFastColumn>,
@@ -333,6 +337,7 @@ impl Index {
                 )));
             }
         }
+        let facet_label_to_id = build_facet_label_index(&metadata.facet_dictionaries)?;
 
         let (external_id_range, fast_columns, text_fields) =
             validate_fast_fields(&header, &metadata, fast_fields_range)?;
@@ -349,6 +354,7 @@ impl Index {
             facets_range,
             facet_store,
             facet_name_to_id,
+            facet_label_to_id,
             external_id_range,
             external_id_fallback: OnceLock::new(),
             fast_columns,
@@ -409,6 +415,7 @@ impl Index {
             bm25_b: self.metadata.bm25_b,
             text_fields: self.metadata.text_fields.clone(),
             facet_fields: self.metadata.facet_fields.clone(),
+            facet_dictionaries: self.metadata.facet_dictionaries.clone(),
             sections: self.toc.clone(),
         }
     }
@@ -1034,6 +1041,38 @@ impl Index {
                         None => facet_allowed = Some(field_union),
                     }
                 }
+                FilterPredicate::InStrings(labels) => {
+                    if labels.is_empty() {
+                        return Ok(None);
+                    }
+                    let Some(&field_id) = self.facet_name_to_id.get(field) else {
+                        return Ok(None);
+                    };
+                    let Some(label_map) = self.facet_label_to_id.get(field) else {
+                        return Ok(None);
+                    };
+                    let mut field_union = RoaringBitmap::new();
+                    for label in labels {
+                        if let Some(&val_id) = label_map.get(label)
+                            && let Some(bm) =
+                                self.facet_store.get_bitmap(facets_sec, field_id, val_id)?
+                        {
+                            field_union |= bm;
+                        }
+                    }
+                    if field_union.is_empty() {
+                        return Ok(None);
+                    }
+                    match facet_allowed.as_mut() {
+                        Some(existing) => {
+                            *existing &= &field_union;
+                            if existing.is_empty() {
+                                return Ok(None);
+                            }
+                        }
+                        None => facet_allowed = Some(field_union),
+                    }
+                }
                 FilterPredicate::Range(range) => {
                     let Some(&col) = self.fast_columns.get(field) else {
                         return Ok(None);
@@ -1288,13 +1327,21 @@ impl Index {
 
         for field_name in requested {
             let mut buckets = Vec::new();
+            let dict = self.metadata.facet_dictionaries.get(field_name);
             if let Some(&field_id) = self.facet_name_to_id.get(field_name) {
                 for entry in self.facet_store.entries_for_field(field_id) {
                     let bm = entry.bitmap(facets_sec)?;
                     let count = matched.intersection_len(bm);
                     if count > 0 {
+                        let label = dict.and_then(|labels| {
+                            usize::try_from(entry.value_key)
+                                .ok()
+                                .and_then(|idx| labels.get(idx))
+                                .cloned()
+                        });
                         buckets.push(FacetBucket {
                             value: entry.value_key,
+                            label,
                             count,
                         });
                     }
@@ -1528,6 +1575,23 @@ impl PostingScorer for Index {
         }
         Ok(idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1))
     }
+}
+
+fn build_facet_label_index(
+    facet_dictionaries: &BTreeMap<String, Vec<String>>,
+) -> Result<HashMap<String, HashMap<String, i64>>> {
+    let mut facet_label_to_id = HashMap::with_capacity(facet_dictionaries.len());
+    for (field_name, dict) in facet_dictionaries {
+        let mut label_map = HashMap::with_capacity(dict.len());
+        for (idx, label) in dict.iter().enumerate() {
+            let id_i64 = i64::try_from(idx).map_err(|_| {
+                SiltError::InvalidFormat("facet dictionary size exceeds i64".to_owned())
+            })?;
+            label_map.insert(label.clone(), id_i64);
+        }
+        facet_label_to_id.insert(field_name.clone(), label_map);
+    }
+    Ok(facet_label_to_id)
 }
 
 fn compare_sort_key_slices(

@@ -770,6 +770,9 @@ fn matches_filters(doc: &IndexedDoc, filters: &BTreeMap<String, FilterPredicate>
                     return false;
                 }
             }
+            FilterPredicate::InStrings(_) => {
+                return false;
+            }
             FilterPredicate::Range(range) => {
                 let Some(&val) = doc.fast_fields.get(field) else {
                     return false;
@@ -800,7 +803,11 @@ fn finalize_facets(
     for (field, map) in counts {
         let mut buckets: Vec<FacetBucket> = map
             .into_iter()
-            .map(|(value, count)| FacetBucket { value, count })
+            .map(|(value, count)| FacetBucket {
+                value,
+                label: None,
+                count,
+            })
             .collect();
         buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
         buckets.truncate(facet_limit);

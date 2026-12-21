@@ -207,8 +207,10 @@ impl<'de> Deserialize<'de> for SortSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum FilterPredicate {
-    /// Categorical set membership (`field IN [...]`).
+    /// Categorical integer set membership (`field IN [...]`).
     In(Vec<i64>),
+    /// Categorical string label set membership (`field IN ["kitchen", "sale"]`).
+    InStrings(Vec<String>),
     /// Numeric range predicate (`gte`/`gt`/`lte`/`lt`).
     Range(NumericRange),
 }
@@ -456,10 +458,13 @@ pub struct SearchHit {
 }
 
 /// Single facet value count bucket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FacetBucket {
-    /// Facet category integer key.
+    /// Facet category integer key (dictionary index for string facets).
     pub value: i64,
+    /// Human-readable label for string / `string[]` facets (`None` for integer facets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Number of matching documents with this facet value.
     pub count: u64,
 }

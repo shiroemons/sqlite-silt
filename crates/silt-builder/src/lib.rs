@@ -19,7 +19,8 @@ pub mod writer;
 pub use init::{InferredSchema, SchemaTemplate, infer_schema_from_jsonl, infer_schema_from_sqlite};
 pub use writer::{
     BuildDocument, BuildFacetField, BuildFastField, BuildSchema, BuildStats, BuildTextField,
-    FastFieldValue, build_iter_to_bytes, build_iter_to_file, build_to_bytes, build_to_file,
+    FacetFieldKind, FacetInput, FastFieldValue, build_iter_to_bytes, build_iter_to_file,
+    build_to_bytes, build_to_file,
 };
 
 /// Convenience result alias for `silt-builder`.
@@ -203,7 +204,7 @@ pub fn build_from_sqlite(
                 ff.name
             ))
         })?;
-        facet_col_indices.push(idx);
+        facet_col_indices.push((idx, ff.kind));
     }
 
     let mut fast_col_indices = Vec::with_capacity(schema.fast_fields.len());
@@ -228,9 +229,8 @@ pub fn build_from_sqlite(
             text_fields.push(val.unwrap_or_default());
         }
         let mut facet_values = Vec::with_capacity(facet_col_indices.len());
-        for &col_idx in &facet_col_indices {
-            let val: Option<i64> = row.get(col_idx)?;
-            facet_values.push(val);
+        for &(col_idx, kind) in &facet_col_indices {
+            facet_values.push(read_sqlite_facet_input(row, col_idx, kind)?);
         }
         let mut fast_values = Vec::with_capacity(fast_col_indices.len());
         for &(col_idx, kind) in &fast_col_indices {
@@ -309,8 +309,7 @@ pub fn build_from_jsonl(
 
         let mut facet_values = Vec::with_capacity(schema.facet_fields.len());
         for ff in &schema.facet_fields {
-            let val = obj.get(&ff.name).and_then(serde_json::Value::as_i64);
-            facet_values.push(val);
+            facet_values.push(extract_json_facet_input(obj.get(&ff.name), ff.kind));
         }
 
         let mut fast_values = Vec::with_capacity(schema.fast_fields.len());
@@ -340,6 +339,97 @@ pub fn build_from_jsonl(
     }
 
     build_to_file(&schema, &docs, out_path)
+}
+
+fn read_sqlite_facet_input(
+    row: &rusqlite::Row<'_>,
+    col_idx: usize,
+    kind: FacetFieldKind,
+) -> Result<FacetInput> {
+    match kind {
+        FacetFieldKind::Integer => Ok(FacetInput::from(row.get::<_, Option<i64>>(col_idx)?)),
+        FacetFieldKind::IntegerArray => match row.get_ref(col_idx)? {
+            rusqlite::types::ValueRef::Integer(v) => Ok(FacetInput::Int(v)),
+            rusqlite::types::ValueRef::Text(bytes) => {
+                let raw = std::str::from_utf8(bytes).unwrap_or("");
+                Ok(FacetInput::Ints(parse_int_list_str(raw)))
+            }
+            _ => Ok(FacetInput::None),
+        },
+        FacetFieldKind::String => {
+            let val: Option<String> = row.get(col_idx)?;
+            Ok(val.map_or(FacetInput::None, FacetInput::Str))
+        }
+        FacetFieldKind::StringArray => {
+            let val: Option<String> = row.get(col_idx)?;
+            Ok(val.map_or(FacetInput::None, |raw| {
+                FacetInput::Strs(parse_string_list_str(&raw))
+            }))
+        }
+    }
+}
+
+fn extract_json_facet_input(val: Option<&serde_json::Value>, kind: FacetFieldKind) -> FacetInput {
+    let Some(v) = val else {
+        return FacetInput::None;
+    };
+    match kind {
+        FacetFieldKind::Integer => FacetInput::from(v.as_i64()),
+        FacetFieldKind::IntegerArray => match v {
+            serde_json::Value::Number(n) => FacetInput::from(n.as_i64()),
+            serde_json::Value::Array(arr) => {
+                FacetInput::Ints(arr.iter().filter_map(serde_json::Value::as_i64).collect())
+            }
+            serde_json::Value::String(s) => FacetInput::Ints(parse_int_list_str(s)),
+            _ => FacetInput::None,
+        },
+        FacetFieldKind::String => v
+            .as_str()
+            .map_or(FacetInput::None, |s| FacetInput::Str(s.to_owned())),
+        FacetFieldKind::StringArray => match v {
+            serde_json::Value::Array(arr) => FacetInput::Strs(
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            serde_json::Value::String(s) => FacetInput::Strs(parse_string_list_str(s)),
+            _ => FacetInput::None,
+        },
+    }
+}
+
+fn parse_string_list_str(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        return parsed;
+    }
+    trimmed
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn parse_int_list_str(raw: &str) -> Vec<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(parsed) = serde_json::from_str::<Vec<i64>>(trimmed)
+    {
+        return parsed;
+    }
+    trimmed
+        .split(',')
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .collect()
 }
 
 /// Exports a deterministic Japanese + ASCII synthetic e-commerce dataset of size `preset`.

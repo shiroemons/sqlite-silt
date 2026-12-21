@@ -292,7 +292,9 @@ fn validate_alias(alias: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use silt_builder::{BuildDocument, BuildSchema, FastFieldValue, SchemaConfig, build_to_bytes};
+    use silt_builder::{
+        BuildDocument, BuildSchema, FacetInput, FastFieldValue, SchemaConfig, build_to_bytes,
+    };
 
     fn sample_silt_bytes() -> Result<Vec<u8>, String> {
         let toml_cfg = r#"
@@ -323,13 +325,13 @@ type = "i64"
             BuildDocument {
                 external_id: 101,
                 text_fields: vec!["有田焼 マグカップ 陶器".to_owned()],
-                facet_values: vec![Some(10)],
+                facet_values: vec![FacetInput::Int(10)],
                 fast_values: vec![FastFieldValue::I64(1800)],
             },
             BuildDocument {
                 external_id: 102,
                 text_fields: vec!["ステンレス タンブラー 保温".to_owned()],
-                facet_values: vec![Some(20)],
+                facet_values: vec![FacetInput::Int(20)],
                 fast_values: vec![FastFieldValue::I64(2500)],
             },
         ];

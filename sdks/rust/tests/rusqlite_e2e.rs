@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
-use silt_builder::{BuildDocument, BuildSchema, FastFieldValue, build_to_file};
+use silt_builder::{BuildDocument, BuildSchema, FacetInput, FastFieldValue, build_to_file};
 use silt_engine::Query;
 use silt_rusqlite::{SiltConnectionExt, resolve_library_path};
 
@@ -22,7 +22,12 @@ fn sample_doc(ext_id: i64, title: &str, desc: &str, price: i64) -> BuildDocument
     BuildDocument {
         external_id: ext_id,
         text_fields: vec![title.to_owned(), "ハリオ".to_owned(), desc.to_owned()],
-        facet_values: vec![Some(10), Some(1), Some(1), Some(1)],
+        facet_values: vec![
+            FacetInput::Int(10),
+            FacetInput::Int(1),
+            FacetInput::Int(1),
+            FacetInput::Int(1),
+        ],
         fast_values: vec![
             FastFieldValue::I64(price),
             FastFieldValue::F32(200.0),

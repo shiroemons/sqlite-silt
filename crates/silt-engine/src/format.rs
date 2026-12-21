@@ -551,6 +551,12 @@ pub struct IndexMetadata {
     /// Categorical facet fields backed by portable Roaring Bitmaps.
     #[serde(default)]
     pub facet_fields: Vec<FacetFieldMeta>,
+    /// Optional string label dictionaries for string / `string[]` facet fields.
+    ///
+    /// For a string facet field `name`, integer key `i` in [`SectionKind::RoaringFacets`]
+    /// corresponds to `facet_dictionaries[name][i]`.
+    #[serde(default)]
+    pub facet_dictionaries: BTreeMap<String, Vec<String>>,
     /// Columnar Fast Fields inside [`SectionKind::FastFields`].
     pub fast_fields: Vec<FastFieldMeta>,
     /// `true` when `__external_id` is strictly ascending (enables O(log N) mmap binary search).

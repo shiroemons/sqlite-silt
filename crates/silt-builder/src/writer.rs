@@ -39,13 +39,57 @@ pub struct BuildTextField {
     pub weight: f64,
 }
 
+/// Facet column value kind configured in `[[fields.facet]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FacetFieldKind {
+    /// Single integer category ID (`"u32"` or `"i64"`).
+    Integer,
+    /// Multi-value integer array (`"u32[]"` or `"i64[]"`).
+    IntegerArray,
+    /// Single string label dictionary-encoded to integer IDs (`"string"` / `"str"`).
+    String,
+    /// Multi-value string tag array dictionary-encoded to integer IDs (`"string[]"` / `"tags"`).
+    StringArray,
+}
+
+impl FacetFieldKind {
+    /// Returns `true` when this facet stores dictionary-encoded string labels.
+    #[must_use]
+    pub const fn is_string(self) -> bool {
+        matches!(self, Self::String | Self::StringArray)
+    }
+}
+
+/// Facet value(s) supplied for a single facet field of a [`BuildDocument`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FacetInput {
+    /// Missing / null value.
+    None,
+    /// Single integer category ID.
+    Int(i64),
+    /// Multiple integer category IDs (e.g., multi-category membership).
+    Ints(Vec<i64>),
+    /// Single string label (e.g., `"kitchen"`).
+    Str(String),
+    /// Multiple string labels (e.g., `["gift", "sale"]`).
+    Strs(Vec<String>),
+}
+
+impl From<Option<i64>> for FacetInput {
+    fn from(value: Option<i64>) -> Self {
+        value.map_or(Self::None, Self::Int)
+    }
+}
+
 /// Single categorical facet field definition backed by Roaring Bitmaps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildFacetField {
     /// Zero-based facet field identifier.
     pub id: FieldId,
-    /// Schema field name (e.g., `"category_id"`).
+    /// Schema field name (e.g., `"category_id"`, `"category"`, `"tags"`).
     pub name: String,
+    /// Value encoding kind (integer, integer array, string, or string array).
+    pub kind: FacetFieldKind,
 }
 
 /// Single numeric Fast Field definition stored as a dense Little-Endian column.
@@ -203,9 +247,11 @@ impl BuildSchema {
             let id_u16 = u16::try_from(idx).map_err(|_| {
                 BuildError::InvalidSchema("facet field index exceeds u16".to_owned())
             })?;
+            let kind = parse_facet_field_kind(&ff.kind, &ff.name)?;
             facet_fields.push(BuildFacetField {
                 id: FieldId(id_u16),
                 name: ff.name.clone(),
+                kind,
             });
         }
 
@@ -292,18 +338,22 @@ impl BuildSchema {
                 BuildFacetField {
                     id: FieldId(0),
                     name: "category_id".to_owned(),
+                    kind: FacetFieldKind::Integer,
                 },
                 BuildFacetField {
                     id: FieldId(1),
                     name: "brand_id".to_owned(),
+                    kind: FacetFieldKind::Integer,
                 },
                 BuildFacetField {
                     id: FieldId(2),
                     name: "color_id".to_owned(),
+                    kind: FacetFieldKind::Integer,
                 },
                 BuildFacetField {
                     id: FieldId(3),
                     name: "condition_id".to_owned(),
+                    kind: FacetFieldKind::Integer,
                 },
             ],
             fast_fields: vec![
@@ -338,8 +388,8 @@ pub struct BuildDocument {
     pub external_id: i64,
     /// Raw text values aligned positionally with [`BuildSchema::text_fields`].
     pub text_fields: Vec<String>,
-    /// Optional categorical facet values aligned positionally with [`BuildSchema::facet_fields`].
-    pub facet_values: Vec<Option<i64>>,
+    /// Categorical facet value(s) aligned positionally with [`BuildSchema::facet_fields`].
+    pub facet_values: Vec<FacetInput>,
     /// Numeric fast field values aligned positionally with [`BuildSchema::fast_fields`].
     pub fast_values: Vec<FastFieldValue>,
 }
@@ -357,10 +407,10 @@ impl BuildDocument {
                 item.description.clone(),
             ],
             facet_values: vec![
-                Some(i64::from(item.category_id)),
-                Some(i64::from(item.brand_id)),
-                Some(i64::from(item.color_id)),
-                Some(i64::from(item.condition_id)),
+                FacetInput::Int(i64::from(item.category_id)),
+                FacetInput::Int(i64::from(item.brand_id)),
+                FacetInput::Int(i64::from(item.color_id)),
+                FacetInput::Int(i64::from(item.condition_id)),
             ],
             fast_values: vec![
                 FastFieldValue::I64(item.price_yen),
@@ -404,6 +454,7 @@ struct BuildAccumulator {
     field_lengths: Vec<Vec<u32>>,
     field_len_totals: Vec<u64>,
     facet_bitmaps: BTreeMap<FieldId, BTreeMap<i64, RoaringBitmap>>,
+    string_facet_bitmaps: BTreeMap<FieldId, BTreeMap<String, RoaringBitmap>>,
     fast_buffers: Vec<Vec<u8>>,
     inverted: HashMap<String, TermPostingsAcc>,
 }
@@ -412,8 +463,12 @@ impl BuildAccumulator {
     fn new(schema: &BuildSchema) -> Self {
         let field_count = schema.text_fields.len();
         let mut facet_bitmaps = BTreeMap::new();
+        let mut string_facet_bitmaps = BTreeMap::new();
         for ff in &schema.facet_fields {
             facet_bitmaps.insert(ff.id, BTreeMap::new());
+            if ff.kind.is_string() {
+                string_facet_bitmaps.insert(ff.id, BTreeMap::new());
+            }
         }
         let fast_buffers = vec![Vec::new(); schema.fast_fields.len()];
         Self {
@@ -422,6 +477,7 @@ impl BuildAccumulator {
             field_lengths: vec![Vec::new(); field_count],
             field_len_totals: vec![0_u64; field_count],
             facet_bitmaps,
+            string_facet_bitmaps,
             fast_buffers,
             inverted: HashMap::new(),
         }
@@ -453,11 +509,47 @@ impl BuildAccumulator {
             }
 
             for (idx, ff) in schema.facet_fields.iter().enumerate() {
-                if let Some(Some(val)) = doc.facet_values.get(idx).copied()
-                    && let Some(val_map) = self.facet_bitmaps.get_mut(&ff.id)
-                {
-                    let bm = val_map.entry(val).or_default();
-                    let _ = bm.push(doc_id_u32);
+                let Some(input) = doc.facet_values.get(idx) else {
+                    continue;
+                };
+                match input {
+                    FacetInput::None => {}
+                    FacetInput::Int(val) => {
+                        if let Some(val_map) = self.facet_bitmaps.get_mut(&ff.id) {
+                            let _ = val_map.entry(*val).or_default().insert(doc_id_u32);
+                        }
+                    }
+                    FacetInput::Ints(vals) => {
+                        if let Some(val_map) = self.facet_bitmaps.get_mut(&ff.id) {
+                            for &val in vals {
+                                let _ = val_map.entry(val).or_default().insert(doc_id_u32);
+                            }
+                        }
+                    }
+                    FacetInput::Str(label) => {
+                        let trimmed = label.trim();
+                        if !trimmed.is_empty()
+                            && let Some(str_map) = self.string_facet_bitmaps.get_mut(&ff.id)
+                        {
+                            let _ = str_map
+                                .entry(trimmed.to_owned())
+                                .or_default()
+                                .insert(doc_id_u32);
+                        }
+                    }
+                    FacetInput::Strs(labels) => {
+                        if let Some(str_map) = self.string_facet_bitmaps.get_mut(&ff.id) {
+                            for label in labels {
+                                let trimmed = label.trim();
+                                if !trimmed.is_empty() {
+                                    let _ = str_map
+                                        .entry(trimmed.to_owned())
+                                        .or_default()
+                                        .insert(doc_id_u32);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -547,6 +639,7 @@ pub fn build_iter_to_bytes(
         })
         .collect();
 
+    let facet_dictionaries = finalize_string_facets(schema, &mut acc)?;
     let facets_bytes = encode_facet_store(&acc.facet_bitmaps)?;
     let (fast_fields_bytes, fast_field_metas) = encode_fast_fields(schema, &acc)?;
 
@@ -582,6 +675,7 @@ pub fn build_iter_to_bytes(
         bm25_b: schema.bm25_b,
         text_fields: text_field_metas,
         facet_fields: facet_field_metas,
+        facet_dictionaries,
         fast_fields: fast_field_metas,
         external_ids_sorted,
         fast_field_norms: schema.fast_field_norms.clone(),
@@ -638,6 +732,44 @@ pub fn build_iter_to_file(
     let (bytes, stats) = build_iter_to_bytes(schema, documents)?;
     write_file_atomically(out_path.as_ref(), &bytes)?;
     Ok(stats)
+}
+
+fn parse_facet_field_kind(raw: &str, name: &str) -> Result<FacetFieldKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "u32" | "i64" | "int" | "integer" => Ok(FacetFieldKind::Integer),
+        "u32[]" | "i64[]" | "int[]" | "integer[]" => Ok(FacetFieldKind::IntegerArray),
+        "string" | "str" | "text" => Ok(FacetFieldKind::String),
+        "string[]" | "str[]" | "tags" => Ok(FacetFieldKind::StringArray),
+        other => Err(BuildError::InvalidSchema(format!(
+            "unsupported facet field type `{other}` for `{name}` (expected u32, i64, u32[], i64[], string, or string[])"
+        ))),
+    }
+}
+
+fn finalize_string_facets(
+    schema: &BuildSchema,
+    acc: &mut BuildAccumulator,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut dictionaries = BTreeMap::new();
+    for ff in &schema.facet_fields {
+        if !ff.kind.is_string() {
+            continue;
+        }
+        let Some(str_map) = acc.string_facet_bitmaps.remove(&ff.id) else {
+            continue;
+        };
+        let mut dict = Vec::with_capacity(str_map.len());
+        let val_map = acc.facet_bitmaps.entry(ff.id).or_default();
+        for (idx, (label, bm)) in str_map.into_iter().enumerate() {
+            let id_i64 = i64::try_from(idx).map_err(|_| {
+                BuildError::InvalidSchema("string facet cardinality exceeds i64".to_owned())
+            })?;
+            dict.push(label);
+            val_map.insert(id_i64, bm);
+        }
+        dictionaries.insert(ff.name.clone(), dict);
+    }
+    Ok(dictionaries)
 }
 
 fn parse_fast_field_kind(raw: &str, name: &str) -> Result<FastFieldKind> {
