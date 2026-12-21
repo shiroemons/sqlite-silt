@@ -16,7 +16,7 @@ SQLite / JSONL / CSV / TSV / Excel (.xlsx) ──(schema.toml or auto)──▶ 
                                           Live SQLite `JOIN` (real-time stock)
 ```
 
-- **No SQL required for search**: Query via JSON (`silt.search({...})` or `silt serve` HTTP API) with Japanese kana folding, typo tolerance, integer/string/array facets, explicit sorting (`price_yen:asc`), stored attributes, match highlighting, merchandising, and score `explain`.
+- **No SQL required for search**: Query via JSON (`silt.search({...})` or `silt serve` HTTP API) with Japanese kana folding, typo tolerance, integer/string/array & hierarchical facets (`HierarchicalMenu`), explicit sorting (`price_yen:asc`), stored attributes, match highlighting, merchandising, and score `explain`.
 - **Optional live SQLite `JOIN`**: Keep volatile columns (like real-time `stock`) in SQLite and join them with top-K hits only when needed.
 - **New to Silt?** Read the step-by-step **[Schema & Getting Started Guide (`docs/schema-guide.md`)](docs/schema-guide.md)** first.
 
@@ -68,7 +68,7 @@ just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
 | **Go** | [`sdks/go/README.md`](sdks/go/README.md) | No (`:memory:` OK) | Typed `client.Search(...)` over `database/sql` (`mattn/go-sqlite3`, etc.) |
 | **Ruby** | [`sdks/ruby/README.md`](sdks/ruby/README.md) | No (`:memory:` OK) | `silt.search(...)` for `sqlite3` gem & ActiveRecord |
 | **Rust** | [`sdks/rust/README.md`](sdks/rust/README.md) | No (zero SQLite) | Direct `silt-engine` (zero SQLite) or `silt-rusqlite` optional `JOIN` |
-| **Algolia InstantSearch (`sdks/instantsearch`)** | [`sdks/instantsearch/README.md`](sdks/instantsearch/README.md) | No (zero SQLite) | `instantsearch.js` / React / Vue InstantSearch via `silt serve` HTTP or browser `silt-wasm` |
+| **Algolia InstantSearch (`sdks/instantsearch`)** | [`sdks/instantsearch/README.md`](sdks/instantsearch/README.md) | No (zero SQLite) | `instantsearch.js` / React / Vue InstantSearch (`HierarchicalMenu`, `Breadcrumb`, `RefinementList`, `RangeInput`, `SortBy`) via `silt serve` HTTP or browser `silt-wasm` |
 | **HTTP (`silt serve`)** | [`docs/query-spec.md`](docs/query-spec.md#embedded-http-api-silt-serve) | No (zero SQLite) | Any language via `POST /indexes/:alias/search`, `POST /1/indexes/*/queries` & Playground UI |
 
 ## Benchmarks (100K, 1M & 5M Docs — Plaintext `mmap` & XChaCha20-Poly1305 Encrypted)

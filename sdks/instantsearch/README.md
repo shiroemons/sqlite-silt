@@ -35,6 +35,8 @@ import instantsearch from "instantsearch.js";
 import {
   searchBox,
   hits,
+  hierarchicalMenu,
+  breadcrumb,
   refinementList,
   rangeInput,
   sortBy,
@@ -54,6 +56,16 @@ const search = instantsearch({
 
 search.addWidgets([
   searchBox({ container: "#searchbox" }),
+  hierarchicalMenu({
+    container: "#area-tree",
+    attributes: ["area.lvl0", "area.lvl1", "area.lvl2"],
+    separator: " > ",
+    showMore: true,
+  }),
+  breadcrumb({
+    container: "#breadcrumb",
+    attributes: ["area.lvl0", "area.lvl1", "area.lvl2"],
+  }),
   refinementList({ container: "#prefecture", attribute: "prefecture", searchable: true }),
   rangeInput({ container: "#elevation", attribute: "elevation_m" }),
   sortBy({
@@ -76,7 +88,15 @@ search.start();
 ## 2. React InstantSearch (`react-instantsearch`)
 
 ```jsx
-import { InstantSearch, SearchBox, Hits, RefinementList, Pagination } from "react-instantsearch";
+import {
+  InstantSearch,
+  SearchBox,
+  HierarchicalMenu,
+  Breadcrumb,
+  Hits,
+  RefinementList,
+  Pagination,
+} from "react-instantsearch";
 import { createSiltHttpSearchClient } from "@shiroemons/silt-instantsearch";
 
 const searchClient = createSiltHttpSearchClient({ url: "http://127.0.0.1:7700" });
@@ -85,6 +105,8 @@ export function App() {
   return (
     <InstantSearch indexName="places" searchClient={searchClient}>
       <SearchBox />
+      <Breadcrumb attributes={["area.lvl0", "area.lvl1", "area.lvl2"]} />
+      <HierarchicalMenu attributes={["area.lvl0", "area.lvl1", "area.lvl2"]} showMore />
       <RefinementList attribute="prefecture" searchable />
       <Hits />
       <Pagination />
@@ -128,11 +150,55 @@ const searchClient = createSiltLocalSearchClient(silt, { aliases: ["places"] });
 
 ---
 
+## 5. Indexing Data for `HierarchicalMenu` & `Breadcrumb`
+
+Silt supports three ways to build hierarchical facets (`<name>.lvl0`, `<name>.lvl1`, ...) in `.silt` snapshots:
+
+1. **Compose from ordered columns in `schema.toml`** (SQLite, CSV, TSV, Excel, JSONL):
+   ```toml
+   [[fields.hierarchical]]
+   name = "area"
+   columns = ["region", "prefecture", "category"]
+   separator = " > "
+   ```
+2. **Split a delimited path column (or JSON array of paths)**:
+   ```toml
+   [[fields.hierarchical]]
+   name = "categories"
+   source = "category_path"      # e.g. "家電 / キッチン / マグカップ" or ["家電 / キッチン", "ギフト / 食器"]
+   source_separator = "/"
+   separator = " > "
+   max_depth = 3
+   ```
+3. **Import Algolia-formatted nested JSONL directly** (`{"categories": {"lvl0": "...", "lvl1": "..."}}`):
+   `silt init` and `silt build` automatically detect nested `lvl0`/`lvl1`/`lvl2` objects and flat `*.lvl0`/`*.lvl1` columns.
+
+For custom UIs outside InstantSearch, this package also exports zero-dependency helpers:
+
+```js
+import {
+  getHierarchicalFacets,
+  buildHierarchicalTree,
+  getHierarchicalBreadcrumb,
+} from "@shiroemons/silt-instantsearch";
+
+const defs = getHierarchicalFacets(silt.info("places"));
+const tree = buildHierarchicalTree(result.facets, {
+  attributes: defs[0].attributes,
+  separator: defs[0].separator,
+  currentPath: "関東 > 東京都",
+});
+const crumbs = getHierarchicalBreadcrumb("関東 > 東京都 > 施設・駅・寺社");
+```
+
+---
+
 ## Supported InstantSearch Widgets & Silt Mapping
 
 | InstantSearch Widget / Feature | Algolia Parameter | Silt Mapping |
 | :--- | :--- | :--- |
 | `searchBox` | `query` | `q` (NFKC + kana folding + typo tolerance + prefix) |
+| `hierarchicalMenu` / `breadcrumb` | Multi-level `facets` (`*.lvl0`, `*.lvl1`, ...), `facetFilters`, `hitsPerPage: 0`, `rootPath`, `showParentLevel`, `showMore` | `[[fields.hierarchical]]` Roaring Bitmap string facets + `IndexInfo.hierarchical_facets` metadata |
 | `refinementList` / `menu` | `facets`, `facetFilters` (including disjunctive batches) | Roaring Bitmap `facets` & `filter` (`string` / `integer` / arrays) |
 | `refinementList({ searchable: true })` | `searchForFacetValues` (`facetQuery`) | `POST /1/indexes/:index/facets/:facet/query` (kana-folded substring match) |
 | `rangeSlider` / `rangeInput` / `numericMenu` | `numericFilters`, `facets_stats` | Fast Field `NumericRange` (`gte`/`gt`/`lte`/`lt`) + `fast_field_bounds()` |

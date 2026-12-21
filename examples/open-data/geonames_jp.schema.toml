@@ -9,6 +9,7 @@ preset = "ja_en_default"
 
 [fields]
 stored = [
+    "region",
     "prefecture",
     "category",
     "feature_code",
@@ -48,6 +49,13 @@ type = "string"
 [[fields.facet]]
 name = "feature_code"
 type = "string"
+
+# Hierarchical facet for Algolia InstantSearch `hierarchicalMenu` & `breadcrumb`
+# Generates `area.lvl0` (地方), `area.lvl1` (地方 > 都道府県), `area.lvl2` (地方 > 都道府県 > 種別)
+[[fields.hierarchical]]
+name = "area"
+columns = ["region", "prefecture", "category"]
+separator = " > "
 
 [[fields.fast]]
 name = "population"

@@ -47,6 +47,13 @@ type = "string"
 name = "city"
 type = "string"
 
+# Hierarchical facet for Algolia InstantSearch `hierarchicalMenu` & `breadcrumb`
+# Generates `address.lvl0` (都道府県), `address.lvl1` (都道府県 > 市区町村)
+[[fields.hierarchical]]
+name = "address"
+columns = ["prefecture", "city"]
+separator = " > "
+
 [[fields.fast]]
 name = "zipcode_num"
 type = "i64"

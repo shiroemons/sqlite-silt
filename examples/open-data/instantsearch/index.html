@@ -180,6 +180,17 @@
         margin-bottom: 0.85rem;
       }
 
+      .breadcrumb-wrap {
+        margin-bottom: 0.65rem;
+        font-size: 0.85rem;
+      }
+
+      .ais-HierarchicalMenu-list--child {
+        margin-left: 0.85rem;
+        padding-left: 0.65rem;
+        border-left: 2px solid var(--border);
+      }
+
       .ais-Hits-list {
         display: grid;
         grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
@@ -307,6 +318,10 @@
       <div class="layout">
         <aside class="sidebar" aria-label="Filters">
           <div class="facet-section">
+            <h2 id="hierarchical-title">エリア階層 (HierarchicalMenu)</h2>
+            <div id="hierarchical-menu"></div>
+          </div>
+          <div class="facet-section">
             <h2 id="facet1-title">都道府県 (Prefecture)</h2>
             <div id="facet-1"></div>
           </div>
@@ -322,6 +337,7 @@
         </aside>
 
         <section aria-label="Search results">
+          <div id="breadcrumb" class="breadcrumb-wrap"></div>
           <div class="toolbar">
             <div id="stats"></div>
             <div id="sort-by"></div>
@@ -459,11 +475,29 @@
         ];
 
         if (isJapanPost) {
+          document.getElementById("hierarchical-title").textContent =
+            "住所階層 (HierarchicalMenu: 都道府県 > 市区町村)";
           document.getElementById("facet1-title").textContent = "都道府県 (Prefecture)";
           document.getElementById("facet2-title").textContent = "市区町村 (City)";
           document.getElementById("range-section").style.display = "none";
 
           widgets.push(
+            window.instantsearch.widgets.hierarchicalMenu({
+              container: "#hierarchical-menu",
+              attributes: ["address.lvl0", "address.lvl1"],
+              separator: " > ",
+              limit: 8,
+              showMore: true,
+              showMoreLimit: 50,
+            }),
+            window.instantsearch.widgets.breadcrumb({
+              container: "#breadcrumb",
+              attributes: ["address.lvl0", "address.lvl1"],
+              separator: " > ",
+              templates: {
+                home: "全国",
+              },
+            }),
             window.instantsearch.widgets.refinementList({
               container: "#facet-1",
               attribute: "prefecture",
@@ -517,11 +551,29 @@
             }),
           );
         } else {
+          document.getElementById("hierarchical-title").textContent =
+            "エリア階層 (HierarchicalMenu: 地方 > 都道府県 > 種別)";
           document.getElementById("facet1-title").textContent = "都道府県 (Prefecture)";
           document.getElementById("facet2-title").textContent = "種別 (Category)";
           document.getElementById("range-section").style.display = "block";
 
           widgets.push(
+            window.instantsearch.widgets.hierarchicalMenu({
+              container: "#hierarchical-menu",
+              attributes: ["area.lvl0", "area.lvl1", "area.lvl2"],
+              separator: " > ",
+              limit: 8,
+              showMore: true,
+              showMoreLimit: 50,
+            }),
+            window.instantsearch.widgets.breadcrumb({
+              container: "#breadcrumb",
+              attributes: ["area.lvl0", "area.lvl1", "area.lvl2"],
+              separator: " > ",
+              templates: {
+                home: "全国",
+              },
+            }),
             window.instantsearch.widgets.refinementList({
               container: "#facet-1",
               attribute: "prefecture",
@@ -571,6 +623,7 @@
                       <h3 class="hit-title">${components.Highlight({ attribute: "name_ja", hit })}</h3>
                       <p class="hit-sub">${components.Highlight({ attribute: "name", hit })}</p>
                       <div class="hit-badges">
+                        ${hit.region ? html`<span class="badge">${hit.region}</span>` : ""}
                         ${hit.prefecture ? html`<span class="badge badge-primary">${components.Highlight({ attribute: "prefecture", hit })}</span>` : ""}
                         ${hit.category ? html`<span class="badge">${hit.category}</span>` : ""}
                         ${hit.feature_code ? html`<span class="badge">${hit.feature_code}</span>` : ""}

@@ -19,7 +19,7 @@ just example-open-data
 # Open http://127.0.0.1:4174/
 ```
 
-Try searching `ふじさん`, `shibyua` (typo tolerance!), `清水寺`, `空港`, `温泉`, or filtering by `都道府県` (searchable `refinementList`), `種別`, `標高`, and `sortBy` (`places:population:desc` / `places:elevation_m:desc`).
+Try searching `ふじさん`, `shibyua` (typo tolerance!), `清水寺`, `空港`, `温泉`, or drilling down through the **`HierarchicalMenu` & `Breadcrumb`** (`地方 > 都道府県 > 種別` for GeoNames Japan, `都道府県 > 市区町村` for Japan Post), searchable `refinementList`, `標高` range filter, and `sortBy` (`places:population:desc` / `places:elevation_m:desc`).
 
 ### 2. Full Live GeoNames Japan Dataset (~95,000+ Places, TSV)
 

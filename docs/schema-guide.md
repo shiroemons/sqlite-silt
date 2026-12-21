@@ -73,7 +73,7 @@ Map every column in your source table to one of five roles:
 | Role | `schema.toml` Section | Example Columns | What It Enables at Query Time |
 | :--- | :--- | :--- | :--- |
 | **1. Searchable text** | `[[fields.text]]` | `title`, `brand_name`, `description`, `body` | Full-text search, Japanese kana/width folding, typo tolerance, trailing prefix search. Higher `weight` ranks matches higher |
-| **2. Categorical filters & facets** | `[[fields.facet]]` | `category_id`, `brand_id`, `category`, `tags` | Instant exact filtering (`filter: {"category": ["kitchen"]}`) and facet counts (`facets: ["category", "tags"]`). Supports integers (`u32`, `i64`), string labels (`string`), and arrays (`u32[]`, `string[]`) |
+| **2. Categorical filters & facets** | `[[fields.facet]]` / `[[fields.hierarchical]]` | `category_id`, `brand_id`, `category`, `tags`, `area` (`region > prefecture > category`) | Instant exact filtering (`filter: {"category": ["kitchen"]}`), facet counts, and Algolia InstantSearch `hierarchicalMenu` / `breadcrumb` trees (`<name>.lvl0`, `<name>.lvl1`, ...) |
 | **3. Numeric ranges, sorting & boosts** | `[[fields.fast]]` | `price_yen`, `sales_30d`, `published_at`, `rating` | Range filters (`gte`/`lte`), explicit sorting (`sort: ["price_yen:asc"]`), and business score boosts (`boost: {"sales_30d": 0.3}`) |
 | **4. Optional stored display fields** | `store = true` / `fields.stored` | `title`, `description`, `price_yen` | Return fields directly in `hit.fields` (`attributes_to_retrieve`) and enable match highlighting (`highlight: true`) without a SQLite JOIN |
 | **5. Live / volatile columns** | **Omit** (keep in SQLite) | `stock`, `is_published`, `image_url`, `updated_at` | Joined live via `silt_hits()` in SQLite (`WHERE i.stock > 0`) without rebuilding `.silt` |
@@ -89,6 +89,7 @@ Map every column in your source table to one of five roles:
 | `[[fields.text]] name = "title", weight = 3.0, store = true` | `{"q": "まぐかっぷ", "attributes_to_retrieve": ["title"], "highlight": true}` |
 | `[[fields.facet]] name = "category_id", type = "u32"` | `{"filter": {"category_id": [10, 20]}, "facets": ["category_id"]}` |
 | `[[fields.facet]] name = "tags", type = "string[]"` | `{"filter": {"tags": ["gift", "sale"]}, "facets": ["tags"]}` |
+| `[[fields.hierarchical]] name = "area", columns = ["region", "prefecture", "category"]` | `{"filter": {"area.lvl1": ["関東 > 東京都"]}, "facets": ["area.lvl0", "area.lvl1", "area.lvl2"]}` (and InstantSearch `hierarchicalMenu`) |
 | `[[fields.facet]] name = "brand_id", type = "u32"` | `{"diversity": {"field": "brand_id", "max_per_window": 2, "window": 10}}` |
 | `[[fields.fast]] name = "price_yen", type = "i64"` | `{"filter": {"price_yen": {"gte": 500, "lte": 5000}}, "sort": ["price_yen:asc"]}` |
 | `[[fields.fast]] name = "sales_30d", type = "f32"` | `{"boost": {"sales_30d": 0.3}}` |
@@ -141,6 +142,23 @@ type = "u32"
 name = "tags"
 type = "string[]"
 
+# [Optional] Hierarchical facet trees compiled into `<name>.lvl0`, `<name>.lvl1`, ... Roaring string facets
+# Works with Algolia InstantSearch `hierarchicalMenu` & `breadcrumb` and the `silt serve` Playground UI.
+# Choose EITHER `columns` (ordered level columns) OR `source` (single delimited path or JSON array of paths):
+[[fields.hierarchical]]
+name = "area"
+columns = ["region", "prefecture", "category"]
+separator = " > "     # Output delimiter (default: " > ")
+# store = false       # Optional: store synthesized `{ "lvl0": ..., "lvl1": ... }` object in StoredDocs
+
+# Alternative path-splitting form:
+# [[fields.hierarchical]]
+# name = "categories"
+# source = "category_path"    # e.g. "家電 / キッチン / マグカップ" or ["家電 / キッチン", "ギフト / 食器"]
+# source_separator = "/"      # Input path delimiter (defaults to `separator`)
+# separator = " > "
+# max_depth = 4               # Maximum levels to generate (1..=16, default: 4)
+
 # [Optional] Dense numeric Fast Fields for range filters, sorting, and boosts
 # Supported types: "u32", "i64", "f32", "f64"
 [[fields.fast]]
@@ -176,6 +194,9 @@ weight = 0.5
   - Pass `--sheet <SheetName>` for Excel/ODS workbooks (or set `sheet = "..."` in `[source]`), and `--delimiter ";"` (or `"\t"`) for custom delimiters. UTF-8 BOM headers are stripped automatically.
 - **Can I use UUID strings as `id_column`?**
   - `id_column` must be a 64-bit integer (such as SQLite's `INTEGER PRIMARY KEY` or `rowid`). If your table uses UUIDs, index the integer `rowid` (or a surrogate integer ID) and join back to your UUID column in SQLite.
+- **How do I set up hierarchical category menus (`HierarchicalMenu` / `Breadcrumb`)?**
+  - Add a `[[fields.hierarchical]]` block in `schema.toml` using either `columns = ["region", "prefecture", "category"]` or `source = "category_path"` (with optional `source_separator = "/"` and `max_depth = 3`). Silt compiles `<name>.lvl0`, `<name>.lvl1`, ... into standard Roaring Bitmap string facets and records `hierarchical_facets` metadata in `.silt` so Algolia InstantSearch `hierarchicalMenu`/`breadcrumb` and the built-in `silt serve` Playground render nested category trees automatically.
+  - Already have Algolia-formatted JSONL (`{"categories": {"lvl0": "...", "lvl1": "..."}}`) or flat `categories.lvl0` / `categories.lvl1` CSV columns? `silt init` and `silt build` detect and index them automatically with dotted-path lookup.
 - **How do I pass `string[]` tag arrays from SQLite?**
   - Store them as a JSON array string (`'["gift","sale"]'`) or comma-separated text (`'gift, sale'`); `silt build` parses both formats automatically.
 - **Why did my query return 0 hits?**

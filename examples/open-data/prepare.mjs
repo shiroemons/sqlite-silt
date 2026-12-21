@@ -77,6 +77,56 @@ const JP_ADMIN1_PREFECTURES = {
   "47": "沖縄県",
 };
 
+const JP_PREFECTURE_REGIONS = {
+  北海道: "北海道",
+  青森県: "東北",
+  岩手県: "東北",
+  宮城県: "東北",
+  秋田県: "東北",
+  山形県: "東北",
+  福島県: "東北",
+  茨城県: "関東",
+  栃木県: "関東",
+  群馬県: "関東",
+  埼玉県: "関東",
+  千葉県: "関東",
+  東京都: "関東",
+  神奈川県: "関東",
+  新潟県: "中部",
+  富山県: "中部",
+  石川県: "中部",
+  福井県: "中部",
+  山梨県: "中部",
+  長野県: "中部",
+  岐阜県: "中部",
+  静岡県: "中部",
+  愛知県: "中部",
+  三重県: "近畿",
+  滋賀県: "近畿",
+  京都府: "近畿",
+  大阪府: "近畿",
+  兵庫県: "近畿",
+  奈良県: "近畿",
+  和歌山県: "近畿",
+  鳥取県: "中国",
+  島根県: "中国",
+  岡山県: "中国",
+  広島県: "中国",
+  山口県: "中国",
+  徳島県: "四国",
+  香川県: "四国",
+  愛媛県: "四国",
+  高知県: "四国",
+  福岡県: "九州・沖縄",
+  佐賀県: "九州・沖縄",
+  長崎県: "九州・沖縄",
+  熊本県: "九州・沖縄",
+  大分県: "九州・沖縄",
+  宮崎県: "九州・沖縄",
+  鹿児島県: "九州・沖縄",
+  沖縄県: "九州・沖縄",
+};
+
 const FEATURE_CLASS_LABELS = {
   P: "都市・集落",
   T: "山・島・地形",
@@ -335,7 +385,7 @@ export async function prepareGeoNamesJapan(opts = {}) {
     console.log("Converting GeoNames JP.txt -> structured UTF-8 TSV with Japanese prefecture & category labels...");
     const raw = fs.readFileSync(rawTxtPath, "utf8");
     const outLines = [
-      "geonameid\tname\tname_ja\talternatenames\tprefecture\tcategory\tfeature_code\tpopulation\televation_m\tlatitude\tlongitude",
+      "geonameid\tname\tname_ja\talternatenames\tregion\tprefecture\tcategory\tfeature_code\tpopulation\televation_m\tlatitude\tlongitude",
     ];
     for (const line of raw.split("\n")) {
       if (!line) continue;
@@ -352,6 +402,7 @@ export async function prepareGeoNamesJapan(opts = {}) {
       const altNames = sanitizeTsvCell(filterJaEnAlternateNames(rawAltNames));
       const admin1 = (cols[10] || "").padStart(2, "0");
       const prefecture = JP_ADMIN1_PREFECTURES[admin1] ?? "その他";
+      const region = JP_PREFECTURE_REGIONS[prefecture] ?? "その他";
       const category = FEATURE_CLASS_LABELS[featureClass] ?? "その他";
       const population = cols[14] || "0";
       const elevation = cols[15] || cols[16] || "0";
@@ -361,6 +412,7 @@ export async function prepareGeoNamesJapan(opts = {}) {
           name,
           nameJa,
           altNames,
+          region,
           prefecture,
           category,
           featureCode,
