@@ -4,6 +4,11 @@
 
 export interface AlgoliaMultipleQueryRequest {
   indexName: string;
+  type?: "default" | "facet";
+  facet?: string;
+  facetName?: string;
+  facetQuery?: string;
+  maxFacetHits?: number;
   params?: string | Record<string, unknown>;
   [key: string]: unknown;
 }
@@ -12,14 +17,20 @@ export interface AlgoliaHighlightField {
   value: string;
   matchLevel: "none" | "partial" | "full";
   matchedWords: string[];
+  fullyHighlighted?: boolean;
 }
+
+export type AlgoliaHighlightNode =
+  | AlgoliaHighlightField
+  | AlgoliaHighlightNode[]
+  | { [key: string]: AlgoliaHighlightNode };
 
 export interface AlgoliaHit {
   objectID: string;
   id: number;
   _score: number;
   _pinned: boolean;
-  _highlightResult?: Record<string, AlgoliaHighlightField>;
+  _highlightResult?: Record<string, AlgoliaHighlightNode>;
   [key: string]: unknown;
 }
 
@@ -37,6 +48,8 @@ export interface AlgoliaSearchResult {
   page: number;
   nbPages: number;
   hitsPerPage: number;
+  offset?: number;
+  length?: number;
   processingTimeMS: number;
   exhaustiveNbHits: boolean;
   exhaustiveFacetsCount: boolean;
@@ -61,7 +74,7 @@ export interface AlgoliaSearchForFacetValuesResult {
 export interface InstantSearchClient {
   search(
     requests: AlgoliaMultipleQueryRequest[] | { requests: AlgoliaMultipleQueryRequest[] },
-  ): Promise<{ results: AlgoliaSearchResult[] }>;
+  ): Promise<{ results: Array<AlgoliaSearchResult | AlgoliaSearchForFacetValuesResult> }>;
   searchForFacetValues(
     requests: AlgoliaMultipleQueryRequest[],
   ): Promise<AlgoliaSearchForFacetValuesResult[]>;
@@ -83,6 +96,8 @@ export interface SiltInProcessSearchClientOptions {
   defaultAlias?: string;
   /** Known alias list (optional hint for `createSiltLocalSearchClient`). */
   aliases?: string[];
+  /** Maximum pagination depth (`paginationLimitedTo` parity; defaults to `1000`). */
+  maxTotalWindow?: number;
   /** Optional post-processor to enrich or reshape each Algolia hit object. */
   transformHit?: (hit: AlgoliaHit, rawSiltHit: Record<string, unknown>) => AlgoliaHit;
 }
@@ -99,11 +114,13 @@ export function translateAlgoliaRequestToSiltQuery(
   context?: {
     indexInfo?: Record<string, unknown>;
     sort?: string[];
+    maxTotalWindow?: number;
   },
 ): {
   siltQuery: Record<string, unknown>;
   page: number;
   hitsPerPage: number;
+  offsetLength: { offset: number; length: number } | null;
   requestedFacets: string[];
   preTag: string;
   postTag: string;
@@ -118,6 +135,8 @@ export function formatSiltResponseForAlgolia(
     rawParams?: string;
     page: number;
     hitsPerPage: number;
+    offsetLength?: { offset: number; length: number } | null;
+    maxTotalWindow?: number;
     processingTimeMS: number;
     preTag: string;
     requestedFacets?: string[];

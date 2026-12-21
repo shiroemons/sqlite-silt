@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
 use crate::filter::{FilterExpr, OptionalFilterGroup, parse_algolia_filters};
+use crate::highlight::HighlightNode;
 use crate::text::tokenize_query;
 use crate::types::DocId;
 
@@ -483,23 +484,16 @@ impl SearchPolicy {
         self.check_output_capabilities(query)?;
 
         let mut constrained = query.clone();
-        if let Some(allowlist) = &self.allowed_attributes
-            && let Some(requested) = &query.attributes_to_retrieve
-        {
-            if requested.iter().any(|field| field == "*") {
-                constrained.attributes_to_retrieve = if allowlist.is_empty() {
-                    None
-                } else {
-                    Some(allowlist.clone())
-                };
-            } else {
-                for field in requested {
-                    if !allowlist.iter().any(|allowed| allowed == field) {
-                        return Err(SiltError::InvalidQuery(format!(
-                            "attribute `{field}` is not permitted by search policy"
-                        )));
-                    }
-                }
+        if let Some(allowlist) = &self.allowed_attributes {
+            if let Some(requested) = &query.attributes_to_retrieve {
+                constrained.attributes_to_retrieve =
+                    Some(constrain_attributes_with_allowlist(requested, allowlist)?);
+            }
+            if let Some(requested_hl) = &query.attributes_to_highlight {
+                constrained.attributes_to_highlight = Some(constrain_attributes_with_allowlist(
+                    requested_hl,
+                    allowlist,
+                )?);
             }
         }
         Ok(constrained)
@@ -774,10 +768,16 @@ pub struct Query {
     /// When `true`, populate per-hit [`ScoreExplain`] breakdowns.
     #[serde(default)]
     pub explain: bool,
-    /// Optional stored field names to include in each [`SearchHit::fields`] (`["*"]` returns all).
+    /// Optional stored field names to include in each [`SearchHit::fields`] (`["*"]` returns all;
+    /// prefix with `"-field"` to exclude specific attributes).
     #[serde(default)]
     pub attributes_to_retrieve: Option<Vec<String>>,
-    /// When `true`, highlight matched terms in stored string fields inside [`SearchHit::highlights`].
+    /// Optional stored field names (or dot paths such as `"author.name"`) to include in
+    /// highlighting (`["*"]` highlights all, `[]` highlights none, `"-field"` excludes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes_to_highlight: Option<Vec<String>>,
+    /// When `true`, highlight matched terms in stored fields inside [`SearchHit::highlights`] and
+    /// [`SearchHit::highlight_result`].
     #[serde(default)]
     pub highlight: bool,
     /// Opening tag inserted before highlighted terms (defaults to `"<em>"`).
@@ -813,6 +813,7 @@ impl Default for Query {
             candidate_limit: DEFAULT_CANDIDATE_LIMIT,
             explain: false,
             attributes_to_retrieve: None,
+            attributes_to_highlight: None,
             highlight: false,
             highlight_pre_tag: None,
             highlight_post_tag: None,
@@ -887,6 +888,52 @@ impl Query {
         }
         Ok(())
     }
+}
+
+/// Constrains an attribute list (`["*"]`, `["title"]`, `["*", "-secret"]`, `["author.name"]`)
+/// against a [`SearchPolicy::allowed_attributes`] allowlist.
+fn constrain_attributes_with_allowlist(
+    requested: &[String],
+    allowlist: &[String],
+) -> Result<Vec<String>> {
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut positives = Vec::new();
+    let mut exclusions = Vec::new();
+    let mut has_wildcard = false;
+
+    for raw in requested {
+        if raw == "*" {
+            has_wildcard = true;
+        } else if let Some(excluded) = raw.strip_prefix('-') {
+            if !excluded.is_empty() {
+                exclusions.push(excluded);
+            }
+        } else {
+            let root = raw.split('.').next().unwrap_or(raw.as_str());
+            if !allowlist
+                .iter()
+                .any(|allowed| allowed == root || allowed == raw)
+            {
+                return Err(SiltError::InvalidQuery(format!(
+                    "attribute `{raw}` is not permitted by search policy"
+                )));
+            }
+            positives.push(raw.clone());
+        }
+    }
+
+    let base: Vec<String> = if has_wildcard || positives.is_empty() {
+        allowlist.to_vec()
+    } else {
+        positives
+    };
+
+    Ok(base
+        .into_iter()
+        .filter(|field| !exclusions.iter().any(|ex| ex == field))
+        .collect())
 }
 
 /// Parses an affinity map key formatted as `"<field>:<integer_value>"`.
@@ -993,6 +1040,11 @@ pub struct SearchHit {
     /// Optional highlighted field snippets populated when `Query::highlight` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlights: Option<BTreeMap<String, String>>,
+    /// Optional structured Algolia-compatible highlight tree (`string`, `string[]`, nested
+    /// objects, `matchLevel`, `matchedWords`, `fullyHighlighted`) populated when
+    /// `Query::highlight` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_result: Option<BTreeMap<String, HighlightNode>>,
 }
 
 /// Single facet value count bucket.

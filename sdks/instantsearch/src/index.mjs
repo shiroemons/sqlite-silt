@@ -10,6 +10,50 @@
 
 const DEFAULT_HITS_PER_PAGE = 20;
 const DEFAULT_MAX_VALUES_PER_FACET = 20;
+const DEFAULT_MAX_TOTAL_WINDOW = 1000;
+
+/**
+ * Escapes HTML special characters to prevent XSS in highlighted strings.
+ * @param {string} input
+ * @returns {string}
+ */
+function escapeHtml(input) {
+  return String(input)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Parses a string list parameter (`string[]` or comma-separated string).
+ * @param {unknown} val
+ * @returns {string[] | null}
+ */
+function parseStringListParam(val) {
+  if (Array.isArray(val)) {
+    return val.map(String);
+  }
+  if (typeof val === "string" && val.trim()) {
+    return val
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return null;
+}
+
+/**
+ * Parses an optional non-negative integer parameter.
+ * @param {unknown} val
+ * @returns {number | null}
+ */
+function parseOptionalUint(val) {
+  if (val == null || val === "") return null;
+  const n = Number.parseInt(String(val), 10);
+  return Number.isNaN(n) || n < 0 ? null : n;
+}
 
 /**
  * Normalizes the input to `search(requests)` across InstantSearch v4 (`Array`) and v5 (`{ requests }`).
@@ -423,6 +467,35 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
   const page = Math.max(0, Number.parseInt(String(params.page ?? 0), 10) || 0);
   const parsedHpp = Number.parseInt(String(params.hitsPerPage ?? DEFAULT_HITS_PER_PAGE), 10);
   const hitsPerPage = Number.isNaN(parsedHpp) ? DEFAULT_HITS_PER_PAGE : Math.max(0, parsedHpp);
+  const explicitOffset = parseOptionalUint(params.offset);
+  const explicitLength = parseOptionalUint(params.length);
+  const useOffsetLength = explicitOffset !== null || explicitLength !== null;
+  const maxTotalWindow =
+    typeof context.maxTotalWindow === "number" && context.maxTotalWindow >= 0
+      ? context.maxTotalWindow
+      : DEFAULT_MAX_TOTAL_WINDOW;
+
+  let queryOffset;
+  let queryLimit;
+  let effectiveHpp;
+  let reportedPage;
+  if (useOffsetLength) {
+    queryOffset = explicitOffset ?? 0;
+    queryLimit = explicitLength ?? hitsPerPage;
+    effectiveHpp = queryLimit;
+    reportedPage = queryLimit > 0 ? Math.floor(queryOffset / queryLimit) : 0;
+  } else {
+    queryOffset = page * hitsPerPage;
+    queryLimit =
+      hitsPerPage > 0 &&
+      queryOffset < maxTotalWindow &&
+      queryOffset + hitsPerPage > maxTotalWindow
+        ? maxTotalWindow - queryOffset
+        : hitsPerPage;
+    effectiveHpp = hitsPerPage;
+    reportedPage = page;
+  }
+
   const maxValuesPerFacet =
     Number.parseInt(String(params.maxValuesPerFacet ?? DEFAULT_MAX_VALUES_PER_FACET), 10) ||
     DEFAULT_MAX_VALUES_PER_FACET;
@@ -604,8 +677,8 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
   /** @type {Record<string, any>} */
   const siltQuery = {
     q: queryText,
-    limit: hitsPerPage,
-    offset: page * hitsPerPage,
+    limit: queryLimit,
+    offset: queryOffset,
     facets: siltFacets,
     facet_limit: maxValuesPerFacet,
   };
@@ -645,14 +718,26 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     !Array.isArray(indexInfo.stored_fields) || indexInfo.stored_fields.length > 0;
   const explicitEmptyAttrs =
     Array.isArray(params.attributesToRetrieve) && params.attributesToRetrieve.length === 0;
-  if (hasStored && hitsPerPage > 0 && !explicitEmptyAttrs) {
-    if (Array.isArray(params.attributesToRetrieve) && params.attributesToRetrieve.length > 0) {
-      siltQuery.attributes_to_retrieve = params.attributesToRetrieve.map(String);
-    } else {
-      siltQuery.attributes_to_retrieve = ["*"];
+  const explicitEmptyHl =
+    Array.isArray(params.attributesToHighlight) && params.attributesToHighlight.length === 0;
+  const parsedRetrieveAttrs = parseStringListParam(params.attributesToRetrieve);
+  const parsedHlAttrs = parseStringListParam(params.attributesToHighlight);
+
+  if (hasStored && queryLimit > 0) {
+    if (!explicitEmptyAttrs) {
+      if (parsedRetrieveAttrs && parsedRetrieveAttrs.length > 0) {
+        siltQuery.attributes_to_retrieve = parsedRetrieveAttrs;
+      } else {
+        siltQuery.attributes_to_retrieve = ["*"];
+      }
     }
-    if (queryText.trim().length > 0) {
+    const shouldHighlight =
+      !explicitEmptyHl && (!explicitEmptyAttrs || (parsedHlAttrs && parsedHlAttrs.length > 0));
+    if (shouldHighlight) {
       siltQuery.highlight = true;
+      if (parsedHlAttrs && parsedHlAttrs.length > 0) {
+        siltQuery.attributes_to_highlight = parsedHlAttrs;
+      }
       siltQuery.highlight_pre_tag = preTag;
       siltQuery.highlight_post_tag = postTag;
     }
@@ -660,13 +745,61 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
 
   return {
     siltQuery,
-    page,
-    hitsPerPage,
+    page: reportedPage,
+    hitsPerPage: effectiveHpp,
+    offsetLength: useOffsetLength ? { offset: queryOffset, length: queryLimit } : null,
     requestedFacets,
     preTag,
     postTag,
     rawParams,
   };
+}
+
+/**
+ * Fallback recursive `_highlightResult` builder when a legacy mock driver returns flat
+ * `hit.highlights` instead of structured `hit.highlight_result`.
+ * @param {unknown} val
+ * @param {string | undefined} flatHl
+ * @param {string} preTag
+ * @param {string[]} queryWords
+ * @returns {any}
+ */
+function buildFallbackHighlightNode(val, flatHl, preTag, queryWords) {
+  if (typeof val === "string") {
+    const hlVal = typeof flatHl === "string" ? flatHl : escapeHtml(val);
+    const matched = Boolean(preTag) && hlVal.includes(preTag);
+    const normVal = normalizeJapaneseFacetText(val);
+    const matchedWords = matched
+      ? queryWords.filter((w) => normVal.includes(normalizeJapaneseFacetText(w)))
+      : [];
+    const effectiveMatched = matched && matchedWords.length === 0 ? queryWords : matchedWords;
+    let matchLevel = "none";
+    if (matched) {
+      matchLevel =
+        queryWords.length > 0 && effectiveMatched.length >= queryWords.length ? "full" : "partial";
+    }
+    return {
+      value: hlVal,
+      matchLevel,
+      matchedWords: effectiveMatched,
+    };
+  }
+  if (Array.isArray(val)) {
+    const items = val
+      .map((item) => buildFallbackHighlightNode(item, undefined, preTag, queryWords))
+      .filter((node) => node != null);
+    return items.length > 0 ? items : null;
+  }
+  if (val && typeof val === "object") {
+    /** @type {Record<string, any>} */
+    const obj = {};
+    for (const [k, v] of Object.entries(val)) {
+      const node = buildFallbackHighlightNode(v, undefined, preTag, queryWords);
+      if (node != null) obj[k] = node;
+    }
+    return Object.keys(obj).length > 0 ? obj : null;
+  }
+  return null;
 }
 
 /**
@@ -679,6 +812,8 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
  *   rawParams?: string;
  *   page: number;
  *   hitsPerPage: number;
+ *   offsetLength?: { offset: number; length: number } | null;
+ *   maxTotalWindow?: number;
  *   processingTimeMS: number;
  *   preTag: string;
  *   requestedFacets?: string[];
@@ -698,30 +833,35 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
       id: hit.external_id,
     };
 
-    /** @type {Record<string, any>} */
-    const highlightResult = {};
     const fields = hit.fields && typeof hit.fields === "object" ? hit.fields : null;
-    const highlights = hit.highlights && typeof hit.highlights === "object" ? hit.highlights : null;
-
     if (fields) {
       for (const [key, val] of Object.entries(fields)) {
         out[key] = val;
-        if (typeof val === "string") {
-          const hlVal = typeof highlights?.[key] === "string" ? highlights[key] : val;
-          const matched = Boolean(meta.preTag) && hlVal.includes(meta.preTag);
-          highlightResult[key] = {
-            value: hlVal,
-            matchLevel: matched ? "full" : "none",
-            matchedWords: matched ? queryWords : [],
-          };
-        }
       }
     }
 
     out._score = hit.score;
     out._pinned = Boolean(hit.pinned);
-    if (Object.keys(highlightResult).length > 0) {
-      out._highlightResult = highlightResult;
+
+    if (
+      hit.highlight_result &&
+      typeof hit.highlight_result === "object" &&
+      Object.keys(hit.highlight_result).length > 0
+    ) {
+      out._highlightResult = hit.highlight_result;
+    } else if (fields) {
+      const highlights = hit.highlights && typeof hit.highlights === "object" ? hit.highlights : null;
+      /** @type {Record<string, any>} */
+      const highlightResult = {};
+      for (const [key, val] of Object.entries(fields)) {
+        const node = buildFallbackHighlightNode(val, highlights?.[key], meta.preTag, queryWords);
+        if (node != null) {
+          highlightResult[key] = node;
+        }
+      }
+      if (Object.keys(highlightResult).length > 0) {
+        out._highlightResult = highlightResult;
+      }
     }
 
     return typeof meta.transformHit === "function" ? meta.transformHit(out, hit) : out;
@@ -743,7 +883,13 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
   }
 
   const nbHits = Number(siltResponse?.total_hits ?? 0);
-  const nbPages = meta.hitsPerPage > 0 ? Math.ceil(nbHits / meta.hitsPerPage) : 0;
+  const maxTotalWindow =
+    typeof meta.maxTotalWindow === "number" && meta.maxTotalWindow >= 0
+      ? meta.maxTotalWindow
+      : DEFAULT_MAX_TOTAL_WINDOW;
+  const cappedHits = Math.min(nbHits, maxTotalWindow);
+  const nbPages =
+    meta.hitsPerPage > 0 && maxTotalWindow > 0 ? Math.ceil(cappedHits / meta.hitsPerPage) : 0;
 
   /** @type {Record<string, any>} */
   const result = {
@@ -760,6 +906,11 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
     params: meta.rawParams ?? "",
     facets,
   };
+
+  if (meta.offsetLength) {
+    result.offset = meta.offsetLength.offset;
+    result.length = meta.offsetLength.length;
+  }
 
   const engineStats =
     siltResponse?.facets_stats && typeof siltResponse.facets_stats === "object"
@@ -986,7 +1137,7 @@ export function buildHierarchicalTree(facets, options) {
  */
 function highlightFacetValue(label, facetQuery, preTag, postTag) {
   const normQ = normalizeJapaneseFacetText(facetQuery.trim());
-  if (!label || !normQ) return label;
+  if (!label || !normQ) return escapeHtml(label);
 
   let normStr = "";
   /** @type {Array<[number, number]>} */
@@ -1029,7 +1180,7 @@ function highlightFacetValue(label, facetQuery, preTag, postTag) {
     searchFrom = idx + 1;
   }
 
-  if (spans.length === 0) return label;
+  if (spans.length === 0) return escapeHtml(label);
   spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   /** @type {Array<[number, number]>} */
   const merged = [];
@@ -1045,10 +1196,14 @@ function highlightFacetValue(label, facetQuery, preTag, postTag) {
   let out = "";
   let cursor = 0;
   for (const [start, end] of merged) {
-    out += label.slice(cursor, start) + preTag + label.slice(start, end) + postTag;
+    out +=
+      escapeHtml(label.slice(cursor, start)) +
+      preTag +
+      escapeHtml(label.slice(start, end)) +
+      postTag;
     cursor = end;
   }
-  out += label.slice(cursor);
+  out += escapeHtml(label.slice(cursor));
   return out;
 }
 
@@ -1245,7 +1400,11 @@ function createInProcessSearchClient(driver, options = {}) {
 
         const rawInfo = driver.info(alias);
         const indexInfo = rawInfo?.info && typeof rawInfo.info === "object" ? rawInfo.info : rawInfo;
-        const translated = translateAlgoliaRequestToSiltQuery(req, { indexInfo, sort });
+        const translated = translateAlgoliaRequestToSiltQuery(req, {
+          indexInfo,
+          sort,
+          maxTotalWindow: options.maxTotalWindow,
+        });
 
         const t0 = now();
         const siltResp = driver.search(alias, translated.siltQuery);
@@ -1266,6 +1425,8 @@ function createInProcessSearchClient(driver, options = {}) {
           rawParams: translated.rawParams,
           page: translated.page,
           hitsPerPage: translated.hitsPerPage,
+          offsetLength: translated.offsetLength,
+          maxTotalWindow: options.maxTotalWindow,
           processingTimeMS: elapsedMs,
           preTag: translated.preTag,
           requestedFacets: translated.requestedFacets,

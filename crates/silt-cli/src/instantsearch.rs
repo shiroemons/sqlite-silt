@@ -12,8 +12,9 @@ use std::time::Instant;
 use serde_json::{Map, Value, json};
 use silt_engine::{
     FilterExpr, FilterValue, IndexInfo, OptionalFilter, OptionalFilterGroup, Query, SearchHit,
-    SearchResponse, SearchScratch, SortSpec, highlight_text, parse_facet_filter_atom,
-    parse_numeric_filter_atom, parse_optional_filter_atom, parse_tag_filter_atom,
+    SearchResponse, SearchScratch, SortSpec, escape_html, highlight_text_escaped,
+    parse_facet_filter_atom, parse_numeric_filter_atom, parse_optional_filter_atom,
+    parse_tag_filter_atom,
 };
 
 use crate::serve::{HttpResponse, ServeRegistry, percent_decode};
@@ -241,25 +242,39 @@ fn execute_single_algolia_request(
 
     let page = get_usize_param(&params, "page").unwrap_or(0);
     let hits_per_page = get_usize_param(&params, "hitsPerPage").unwrap_or(DEFAULT_HITS_PER_PAGE);
-    let pre_tag = if policy.allow_custom_highlight_tags {
-        get_str_param(&params, "highlightPreTag").unwrap_or_else(|| "<em>".to_owned())
+    let explicit_offset = get_usize_param(&params, "offset");
+    let explicit_length = get_usize_param(&params, "length");
+    let use_offset_length = explicit_offset.is_some() || explicit_length.is_some();
+
+    let (query_offset, query_limit, effective_hpp, reported_page) = if use_offset_length {
+        let off = explicit_offset.unwrap_or(0);
+        let len = explicit_length.unwrap_or(hits_per_page);
+        let derived_page = off.checked_div(len).unwrap_or(0);
+        (off, len, len, derived_page)
     } else {
-        "<em>".to_owned()
-    };
-    let post_tag = if policy.allow_custom_highlight_tags {
-        get_str_param(&params, "highlightPostTag").unwrap_or_else(|| "</em>".to_owned())
-    } else {
-        "</em>".to_owned()
+        let off = page.saturating_mul(hits_per_page);
+        // Clamp only the final partial page inside `max_total_window` so `nbPages` links never
+        // 400; out-of-window offsets (`off >= max_total_window`) are still rejected by policy.
+        let lim = if hits_per_page > 0
+            && off < policy.max_total_window
+            && off.saturating_add(hits_per_page) > policy.max_total_window
+        {
+            policy.max_total_window.saturating_sub(off)
+        } else {
+            hits_per_page
+        };
+        (off, lim, hits_per_page, page)
     };
 
     let info = idx.info();
     let mut silt_query =
         build_silt_query(&params, &info, replica_sort).map_err(|msg| (400, "Bad Request", msg))?;
-    silt_query.offset = page.saturating_mul(hits_per_page);
-    silt_query.limit = hits_per_page;
+    silt_query.offset = query_offset;
+    silt_query.limit = query_limit;
     silt_query.facet_limit = silt_query.facet_limit.min(policy.max_facet_limit);
-    if hits_per_page == 0 {
+    if query_limit == 0 {
         silt_query.attributes_to_retrieve = None;
+        silt_query.attributes_to_highlight = None;
         silt_query.highlight = false;
         silt_query.highlight_pre_tag = None;
         silt_query.highlight_post_tag = None;
@@ -275,15 +290,16 @@ fn execute_single_algolia_request(
         .map_err(|err| (400, "Bad Request", err.to_string()))?;
     let processing_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let offset_length = use_offset_length.then_some((query_offset, query_limit));
     let algolia_resp = format_algolia_response(
         raw_index_name,
         &silt_query.q,
         &raw_params_str,
-        page,
-        hits_per_page,
+        reported_page,
+        effective_hpp,
+        offset_length,
+        policy.max_total_window,
         processing_ms,
-        &pre_tag,
-        &post_tag,
         &search_resp,
     );
 
@@ -446,13 +462,25 @@ fn build_silt_query(
             params.get("attributesToRetrieve"),
             Some(Value::Array(arr)) if arr.is_empty()
         );
+        let explicit_empty_hl = matches!(
+            params.get("attributesToHighlight"),
+            Some(Value::Array(arr)) if arr.is_empty()
+        );
+        let parsed_hl_attrs = parse_string_list_param(params.get("attributesToHighlight"));
+
         if !explicit_empty_attrs {
             query.attributes_to_retrieve =
                 match parse_string_list_param(params.get("attributesToRetrieve")) {
                     Some(list) if !list.is_empty() => Some(list),
                     _ => Some(vec!["*".to_owned()]),
                 };
-            query.highlight = !query.q.trim().is_empty();
+        }
+
+        let should_highlight =
+            !explicit_empty_hl && (!explicit_empty_attrs || parsed_hl_attrs.is_some());
+        if should_highlight {
+            query.highlight = true;
+            query.attributes_to_highlight = parsed_hl_attrs;
             query.highlight_pre_tag = get_str_param(params, "highlightPreTag");
             query.highlight_post_tag = get_str_param(params, "highlightPostTag");
         }
@@ -760,7 +788,7 @@ fn parse_optional_filters_groups(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Algolia response assembly collects request pagination, highlight tags, facets, and engine response"
+    reason = "Algolia response assembly collects request pagination, policy window, facets, and engine response"
 )]
 fn format_algolia_response(
     index_name: &str,
@@ -768,17 +796,12 @@ fn format_algolia_response(
     raw_params: &str,
     page: usize,
     hits_per_page: usize,
+    offset_length: Option<(usize, usize)>,
+    max_total_window: usize,
     processing_ms: u64,
-    pre_tag: &str,
-    post_tag: &str,
     resp: &SearchResponse,
 ) -> Value {
-    let query_words: Vec<&str> = query_text.split_whitespace().collect();
-    let hits: Vec<Value> = resp
-        .hits
-        .iter()
-        .map(|hit| format_algolia_hit(hit, pre_tag, &query_words))
-        .collect();
+    let hits: Vec<Value> = resp.hits.iter().map(format_algolia_hit).collect();
 
     let mut facets_obj = Map::new();
     for (facet_field, buckets) in &resp.facets {
@@ -803,11 +826,13 @@ fn format_algolia_response(
         );
     }
 
-    let nb_pages = if hits_per_page == 0 {
+    let max_window_u64 = u64::try_from(max_total_window).unwrap_or(u64::MAX);
+    let capped_hits = resp.total_hits.min(max_window_u64);
+    let nb_pages = if hits_per_page == 0 || max_window_u64 == 0 {
         0_u64
     } else {
         let hpp_u64 = u64::try_from(hits_per_page).unwrap_or(u64::MAX).max(1);
-        resp.total_hits.div_ceil(hpp_u64)
+        capped_hits.div_ceil(hpp_u64)
     };
 
     let mut out = json!({
@@ -825,16 +850,19 @@ fn format_algolia_response(
         "facets": facets_obj,
     });
 
-    if !facets_stats.is_empty()
-        && let Some(obj) = out.as_object_mut()
-    {
-        obj.insert("facets_stats".to_owned(), Value::Object(facets_stats));
+    if let Some(obj) = out.as_object_mut() {
+        if let Some((offset, length)) = offset_length {
+            obj.insert("offset".to_owned(), Value::from(offset));
+            obj.insert("length".to_owned(), Value::from(length));
+        }
+        if !facets_stats.is_empty() {
+            obj.insert("facets_stats".to_owned(), Value::Object(facets_stats));
+        }
     }
-    let _ = post_tag;
     out
 }
 
-fn format_algolia_hit(hit: &SearchHit, pre_tag: &str, query_words: &[&str]) -> Value {
+fn format_algolia_hit(hit: &SearchHit) -> Value {
     let mut obj = Map::new();
     obj.insert(
         "objectID".to_owned(),
@@ -842,47 +870,19 @@ fn format_algolia_hit(hit: &SearchHit, pre_tag: &str, query_words: &[&str]) -> V
     );
     obj.insert("id".to_owned(), Value::from(hit.external_id));
 
-    let mut highlight_result = Map::new();
-
     if let Some(fields) = &hit.fields {
         for (k, v) in fields {
             obj.insert(k.clone(), v.clone());
-            if let Value::String(raw_str) = v {
-                let highlighted = hit
-                    .highlights
-                    .as_ref()
-                    .and_then(|hl| hl.get(k))
-                    .cloned()
-                    .unwrap_or_else(|| raw_str.clone());
-                let matched = !pre_tag.is_empty() && highlighted.contains(pre_tag);
-                let match_level = if matched { "full" } else { "none" };
-                let matched_words: Vec<Value> = if matched {
-                    query_words
-                        .iter()
-                        .map(|w| Value::String((*w).to_owned()))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                highlight_result.insert(
-                    k.clone(),
-                    json!({
-                        "value": highlighted,
-                        "matchLevel": match_level,
-                        "matchedWords": matched_words,
-                    }),
-                );
-            }
         }
     }
 
     obj.insert("_score".to_owned(), json!(hit.score));
     obj.insert("_pinned".to_owned(), Value::Bool(hit.pinned));
-    if !highlight_result.is_empty() {
-        obj.insert(
-            "_highlightResult".to_owned(),
-            Value::Object(highlight_result),
-        );
+    if let Some(hl_map) = &hit.highlight_result
+        && !hl_map.is_empty()
+        && let Ok(hl_val) = serde_json::to_value(hl_map)
+    {
+        obj.insert("_highlightResult".to_owned(), hl_val);
     }
 
     Value::Object(obj)
@@ -891,10 +891,10 @@ fn format_algolia_hit(hit: &SearchHit, pre_tag: &str, query_words: &[&str]) -> V
 fn highlight_facet_label(label: &str, query: &str, pre_tag: &str, post_tag: &str) -> String {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return label.to_owned();
+        return escape_html(label);
     }
     let terms = [trimmed.to_owned()];
-    highlight_text(label, &terms, pre_tag, post_tag)
+    highlight_text_escaped(label, &terms, pre_tag, post_tag)
 }
 
 fn get_str_param(params: &Map<String, Value>, key: &str) -> Option<String> {

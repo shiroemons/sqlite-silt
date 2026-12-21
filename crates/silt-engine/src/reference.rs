@@ -763,6 +763,7 @@ impl ReferenceEngine {
                     explain: existing.explain.clone(),
                     fields: None,
                     highlights: None,
+                    highlight_result: None,
                 });
             } else {
                 let (text_score, term_explains) = self
@@ -811,6 +812,7 @@ impl ReferenceEngine {
                     explain,
                     fields: None,
                     highlights: None,
+                    highlight_result: None,
                 });
             }
         }
@@ -828,6 +830,7 @@ impl ReferenceEngine {
                 explain: cand.explain,
                 fields: None,
                 highlights: None,
+                highlight_result: None,
             });
         }
         final_hits

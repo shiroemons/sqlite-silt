@@ -39,7 +39,10 @@ pub use format::{
     FileHeader, HierarchicalFacetMeta, IndexMetadata, SectionKind, TermTableEntry, TextFieldMeta,
     TocEntry,
 };
-pub use highlight::{DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, highlight_text};
+pub use highlight::{
+    DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, HighlightField, HighlightMatchLevel,
+    HighlightNode, escape_html, highlight_text, highlight_text_escaped,
+};
 pub use index::{Index, IndexInfo, SearchScratch};
 pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
 pub use query::{
