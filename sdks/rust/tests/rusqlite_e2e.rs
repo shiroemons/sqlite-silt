@@ -134,32 +134,6 @@ fn rusqlite_load_silt_hybrid_join_and_reload_e2e() {
                 assert_eq!(reloaded.doc_count, 4);
             }
 
-            // Encrypted .silt via open_encrypted (HKDF-SHA256) and reload_with_passphrase (Argon2id).
-            let enc_path = unique_temp_path("enc");
-            let pass_path = unique_temp_path("pass");
-            let raw_key = silt_engine::SiltKey::generate_random();
-            let pass_key = silt_engine::SiltKey::from_passphrase("rusqlite-passphrase-2026");
-            if let (Ok(raw_key), Ok(pass_key)) = (raw_key, pass_key) {
-                let _ = silt_builder::build_to_file_encrypted(&schema, &v2_docs, &raw_key, &enc_path);
-                let _ = silt_builder::build_to_file_encrypted(&schema, &v2_docs, &pass_key, &pass_path);
-                let hex = raw_key.to_hex().map_or_else(String::new, |h| (*h).clone());
-                let enc_open = silt.open_encrypted("rusqlite_enc", &enc_path, &hex);
-                assert!(enc_open.is_ok(), "open_encrypted failed: {enc_open:?}");
-                if let Ok(o) = enc_open {
-                    assert!(o.encrypted);
-                    assert_eq!(o.doc_count, 4);
-                }
-                let pass_reload = silt.reload_with_passphrase(
-                    "rusqlite_enc",
-                    &pass_path,
-                    "rusqlite-passphrase-2026",
-                );
-                assert!(pass_reload.is_ok(), "reload_with_passphrase failed: {pass_reload:?}");
-                assert_eq!(silt.close("rusqlite_enc").ok(), Some(true));
-            }
-            let _ = fs::remove_file(&enc_path);
-            let _ = fs::remove_file(&pass_path);
-
             let hits_v2 = silt.hits(alias, &query);
             assert!(hits_v2.is_ok(), "hits failed: {hits_v2:?}");
             if let Ok(hits_v2) = hits_v2 {
@@ -173,4 +147,52 @@ fn rusqlite_load_silt_hybrid_join_and_reload_e2e() {
 
     let _ = fs::remove_file(&v1_path);
     let _ = fs::remove_file(&v2_path);
+}
+
+#[test]
+fn rusqlite_encrypted_hkdf_and_passphrase_e2e() {
+    let Ok(lib_path) = resolve_library_path(None) else {
+        return;
+    };
+
+    let enc_path = unique_temp_path("enc");
+    let pass_path = unique_temp_path("pass");
+    let schema = BuildSchema::default_ec_catalog();
+    let docs = vec![
+        sample_doc(101, "陶器 マグカップ 300ml", "定番マグカップ", 1800),
+        sample_doc(102, "耐熱 ガラス まぐかっぷ 350ml", "ホット対応", 2200),
+        sample_doc(103, "ソニー WH-1000XM5 ヘッドホン", "ノイキャン", 49800),
+        sample_doc(104, "軽量 チタン マグカップ 400ml", "アウトドア向け", 3900),
+    ];
+
+    let raw_key = silt_engine::SiltKey::generate_random();
+    let pass_key = silt_engine::SiltKey::from_passphrase("rusqlite-passphrase-2026");
+    if let (Ok(raw_key), Ok(pass_key), Ok(conn)) = (raw_key, pass_key, Connection::open_in_memory())
+    {
+        assert!(silt_builder::build_to_file_encrypted(&schema, &docs, &raw_key, &enc_path).is_ok());
+        assert!(
+            silt_builder::build_to_file_encrypted(&schema, &docs, &pass_key, &pass_path).is_ok()
+        );
+        let silt = conn.load_silt(Some(&lib_path));
+        assert!(silt.is_ok(), "load_silt failed: {silt:?}");
+        if let Ok(silt) = silt {
+            let hex = raw_key.to_hex().map_or_else(String::new, |h| (*h).clone());
+            let enc_open = silt.open_encrypted("rusqlite_enc", &enc_path, &hex);
+            assert!(enc_open.is_ok(), "open_encrypted failed: {enc_open:?}");
+            if let Ok(o) = enc_open {
+                assert!(o.encrypted);
+                assert_eq!(o.doc_count, 4);
+            }
+            let pass_reload =
+                silt.reload_with_passphrase("rusqlite_enc", &pass_path, "rusqlite-passphrase-2026");
+            assert!(
+                pass_reload.is_ok(),
+                "reload_with_passphrase failed: {pass_reload:?}"
+            );
+            assert_eq!(silt.close("rusqlite_enc").ok(), Some(true));
+        }
+    }
+
+    let _ = fs::remove_file(&enc_path);
+    let _ = fs::remove_file(&pass_path);
 }
