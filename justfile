@@ -142,3 +142,19 @@ fuzz-binary seconds="60":
 
 fuzz-query seconds="60":
 	cargo +nightly fuzz run query_json_decode -- -max_total_time={{seconds}}
+
+# Check 1Password items & GitHub Actions Secrets for crates.io / npm / RubyGems
+publish-status:
+	bash scripts/setup-publish-secrets.sh status
+
+# Save crates.io / npm / RubyGems tokens into 1Password (hidden prompt) and sync to GitHub Secrets
+publish-setup:
+	bash scripts/setup-publish-secrets.sh init
+
+# Sync existing 1Password publish tokens directly into GitHub Actions Secrets
+publish-sync:
+	bash scripts/setup-publish-secrets.sh sync
+
+# Trigger GitHub Actions release workflow to publish crates.io, npm, and RubyGems packages
+publish-trigger:
+	bash scripts/setup-publish-secrets.sh trigger

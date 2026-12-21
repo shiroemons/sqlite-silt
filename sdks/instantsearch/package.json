@@ -3,6 +3,9 @@
   "version": "0.3.1",
   "description": "Algolia InstantSearch adapter for Silt (HTTP `silt serve`, in-browser `silt-wasm`, and native Node/Bun `SiltClient`)",
   "license": "MIT OR Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./src/index.mjs",
   "types": "./src/index.d.ts",

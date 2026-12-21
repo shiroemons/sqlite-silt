@@ -3,6 +3,9 @@
   "version": "0.3.1",
   "description": "WebAssembly search engine and SQLite Wasm adapters for Silt (browsers, Node.js, Deno, Bun, Cloudflare Workers)",
   "license": "MIT OR Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./src/index.mjs",
   "types": "./src/index.d.ts",

@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*.*.*'
   workflow_dispatch:
+    inputs:
+      publish_packages:
+        description: 'Publish packages to crates.io, npm, and RubyGems'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -138,3 +143,190 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  publish-crates:
+    name: Publish Rust Crates to crates.io
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_packages == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Publish workspace crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret is not set. Run 'just publish-setup' to configure it via 1Password CLI." >&2
+            exit 1
+          fi
+
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF#refs/tags/v}"
+            if [ "${tag_version}" != "${version}" ]; then
+              echo "Tag version (${tag_version}) does not match Cargo.toml workspace version (${version})." >&2
+              exit 1
+            fi
+          fi
+
+          crates=(
+            silt-engine
+            silt-builder
+            silt-cli
+            silt-rusqlite
+            silt-sqlite
+            silt-ffi
+            silt-wasm
+          )
+
+          wait_for_crate() {
+            local crate="$1"
+            for _ in $(seq 1 24); do
+              if curl -sf -A "sqlite-silt-release/${version}" "https://crates.io/api/v1/crates/${crate}/${version}" >/dev/null; then
+                sleep 15
+                return 0
+              fi
+              sleep 5
+            done
+            echo "Timed out waiting for ${crate}@${version} to appear on crates.io" >&2
+            return 1
+          }
+
+          for crate in "${crates[@]}"; do
+            if curl -sf -A "sqlite-silt-release/${version}" "https://crates.io/api/v1/crates/${crate}/${version}" >/dev/null; then
+              echo "Skipping ${crate}@${version} (already published on crates.io)"
+              continue
+            fi
+
+            echo "Publishing ${crate}@${version} to crates.io..."
+            published=false
+            for attempt in 1 2 3; do
+              if cargo publish --locked -p "${crate}"; then
+                published=true
+                break
+              fi
+              echo "Publish attempt ${attempt} for ${crate} failed; retrying in 30s..." >&2
+              sleep 30
+            done
+
+            if [ "${published}" != "true" ]; then
+              echo "Failed to publish ${crate}@${version} after 3 attempts" >&2
+              exit 1
+            fi
+
+            if [ "${crate}" = "silt-engine" ] || [ "${crate}" = "silt-builder" ]; then
+              wait_for_crate "${crate}"
+            fi
+          done
+
+  publish-npm:
+    name: Publish JS/TS, Wasm & InstantSearch Packages to npm
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_packages == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Build and verify WebAssembly bundle
+        run: |
+          cargo build -p silt-wasm --target wasm32-unknown-unknown --profile release-wasm --locked
+          wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --out-dir sdks/wasm/pkg
+          cargo build -p silt-cli --locked
+          node --test sdks/wasm/test/silt_wasm.test.mjs
+
+      - name: Publish npm packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          for dir in sdks/js sdks/wasm sdks/instantsearch; do
+            name="$(node -p "require('./${dir}/package.json').name")"
+            version="$(node -p "require('./${dir}/package.json').version")"
+
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              tag_version="${GITHUB_REF#refs/tags/v}"
+              if [ "${tag_version}" != "${version}" ]; then
+                echo "Tag version (${tag_version}) does not match ${dir}/package.json (${version})." >&2
+                exit 1
+              fi
+            fi
+
+            if npm view "${name}@${version}" version >/dev/null 2>&1; then
+              echo "Skipping ${name}@${version} (already published on npm)"
+              continue
+            fi
+
+            echo "Publishing ${name}@${version} to npm..."
+            (cd "${dir}" && npm publish --access public --provenance)
+          done
+
+  publish-rubygems:
+    name: Publish silt-search Gem to RubyGems
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_packages == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+
+      - name: Build and publish RubyGem
+        env:
+          GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GEM_HOST_API_KEY:-}" ]; then
+            echo "RUBYGEMS_API_KEY secret is not set. Run 'just publish-setup' to configure it via 1Password CLI." >&2
+            exit 1
+          fi
+
+          version="$(ruby -r./sdks/ruby/lib/silt/version -e 'puts Silt::VERSION')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF#refs/tags/v}"
+            if [ "${tag_version}" != "${version}" ]; then
+              echo "Tag version (${tag_version}) does not match Silt::VERSION (${version})." >&2
+              exit 1
+            fi
+          fi
+
+          if curl -sf "https://rubygems.org/api/v1/versions/silt-search.json" \
+            | python3 -c "import json, sys; sys.exit(0 if any(v.get('number') == '${version}' for v in json.load(sys.stdin)) else 1)" 2>/dev/null; then
+            echo "Skipping silt-search@${version} (already published on RubyGems)"
+            exit 0
+          fi
+
+          cd sdks/ruby
+          gem build silt-search.gemspec
+          gem push "silt-search-${version}.gem"

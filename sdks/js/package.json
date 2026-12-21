@@ -3,6 +3,9 @@
   "version": "0.3.1",
   "description": "Thin JavaScript/TypeScript SQLite adapter SDK for the Silt read-only mmap search engine (Node.js, Bun, better-sqlite3)",
   "license": "MIT OR Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./src/index.mjs",
   "types": "./src/index.d.ts",
