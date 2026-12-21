@@ -1,10 +1,11 @@
-# Silt Node.js / TypeScript SDK (`@shiroemons/silt`)
+# Silt Node.js / Bun / TypeScript SDK (`@shiroemons/silt`)
 
-Zero-dependency thin SQLite adapter for [Silt](../../README.md). Works with both:
+Zero-dependency thin SQLite adapter for [Silt](../../README.md). Works with:
 - **Node.js 22, 24, and 26 built-in `node:sqlite`** (`DatabaseSync` with `{ allowExtension: true }`)
+- **Bun built-in `bun:sqlite`** (`Database`)
 - **`better-sqlite3`**
 
-## Usage (`node:sqlite`)
+## Usage (Node.js `node:sqlite`)
 
 ```ts
 import { DatabaseSync } from "node:sqlite";
@@ -37,6 +38,30 @@ const inStock = silt.queryJoin<{ id: number; title: string; stock: number; rank:
 
 // Zero-downtime hot reload
 silt.reload("catalog", "/data/catalog_v2.silt");
+```
+
+## Usage (Bun `bun:sqlite`)
+
+On Linux (Docker / Cloud Run / Fly.io), Bun's bundled SQLite supports dynamic extension loading out of the box. On macOS, call `Database.setCustomSQLite` once with Homebrew's `libsqlite3` before opening a database:
+
+```ts
+import { Database } from "bun:sqlite";
+import { loadSilt } from "@shiroemons/silt";
+
+if (process.platform === "darwin") {
+  Database.setCustomSQLite("/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib");
+}
+
+const db = new Database("/data/app.sqlite", { readonly: true });
+const silt = loadSilt(db);
+silt.open("catalog", "/data/catalog.silt");
+
+const res = silt.search("catalog", {
+  q: "まぐかっぷ",
+  filter: { category_id: [10], price_yen: { gte: 500, lte: 5000 } },
+  facets: ["brand_id", "color_id"],
+  limit: 20,
+});
 ```
 
 ## Usage (`better-sqlite3`)

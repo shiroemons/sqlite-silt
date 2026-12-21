@@ -4,6 +4,16 @@ Read-only, `mmap`-backed, typo-tolerant search engine and SQLite loadable extens
 
 Designed for **1M–10M short-to-medium documents** (Japanese + ASCII first), **p99 < 15ms**, and **RSS < 128MB** on low-cost VPS or lightweight containers (Docker / Cloud Run / Fly.io), without running a separate search daemon.
 
+## Key Features
+
+- **CQRS / Read-Only Architecture**: Offline CLI builds an immutable `.silt` snapshot; online queries `mmap` it with sub-millisecond startup and lock-free `Arc` hot reloads (`silt_reload`).
+- **Typo Tolerance & Prefix Search**: `fst` vocabulary + Damerau-Levenshtein DFA (adjacent swaps = distance 1) with staged thresholds (`1–3: 0`, `4–7: 1`, `8+: 2`) and trailing-token prefix expansion.
+- **Fast Filtering & Facets**: Portable Roaring Bitmaps (`and_cardinality`) instead of slow SQL `GROUP BY`, plus numeric Fast Field range filters.
+- **BM25F + Block-Max WAND**: 128-doc bitpacked posting blocks with early block pruning.
+- **Merchandising Built-In**: Synonyms, custom Fast Field boosts (`log1p` / `linear`), persisted rules (`boost` / `demote` / `exclude`), top-window diversity, query-time affinity, `pin` (`exclude > pin`), and full score `explain`.
+- **SQLite Hybrid Queries**: Fetch top-K hits via `silt_hits()` and `JOIN` live SQLite tables for real-time stock, pricing, and visibility. Version-safe SQLite 3.3.7+ C-ABI (`libsilt.so` / `libsilt.dylib`) loads cleanly from Debian 12 (`3.40.1`) through modern SQLite (`3.54+`).
+- **Container-First & Minimal**: Multi-arch `FROM scratch` GHCR artifact image (`ghcr.io/shiroemons/silt`) containing static musl `/usr/local/bin/silt` and glibc `/usr/local/lib/libsilt.so` ready for `gcr.io/distroless/cc-debian12:nonroot`.
+
 ## Benchmarks
 
 Measured on Apple Silicon (`--release`, deterministic JA + ASCII synthetic e-commerce catalog ~450–500B/doc, 3 text fields, 4 Roaring facets, 4 numeric Fast Fields, warm OS page cache):
@@ -24,52 +34,22 @@ just bench-1m   # 1,000,000 documents
 just bench-5m   # 5,000,000 documents
 ```
 
-## Key Features
+## Quick Start (CLI)
 
-- **CQRS / Read-Only Architecture**: Offline CLI builds an immutable `.silt` snapshot; online queries `mmap` it with sub-millisecond startup and lock-free `Arc` hot reloads (`silt_reload`).
-- **Typo Tolerance & Prefix Search**: `fst` vocabulary + Damerau-Levenshtein DFA (adjacent swaps = distance 1) with staged thresholds (`1–3: 0`, `4–7: 1`, `8+: 2`) and trailing-token prefix expansion.
-- **Fast Filtering & Facets**: Portable Roaring Bitmaps (`and_cardinality`) instead of slow SQL `GROUP BY`, plus numeric Fast Field range filters.
-- **BM25F + Block-Max WAND**: 128-doc bitpacked posting blocks with early block pruning.
-- **Merchandising Built-In**: Synonyms, custom Fast Field boosts (`log1p` / `linear`), persisted rules (`boost` / `demote` / `exclude`), top-window diversity, query-time affinity, `pin` (`exclude > pin`), and full score `explain`.
-- **SQLite Hybrid Queries**: Fetch top-K hits via `silt_hits()` and `JOIN` live SQLite tables for real-time stock, pricing, and visibility. Version-safe SQLite 3.3.7+ C-ABI (`libsilt.so` / `libsilt.dylib`) loads cleanly from Debian 12 (`3.40.1`) through modern SQLite (`3.54+`).
-- **Container-First & Minimal**: Multi-arch `FROM scratch` GHCR artifact image (`ghcr.io/shiroemons/silt`) containing static musl `/usr/local/bin/silt` and glibc `/usr/local/lib/libsilt.so` ready for `gcr.io/distroless/cc-debian12:nonroot`.
-
-## Workspace Structure
-
-```text
-silt/
-├── crates/
-│   ├── silt-engine/   # Pure Rust search core (zero SQLite dependency)
-│   ├── silt-builder/  # Offline .silt index builder (rayon parallel)
-│   ├── silt-cli/      # Standalone CLI (build / query / inspect / bench)
-│   └── silt-sqlite/   # Thin C-ABI SQLite loadable extension (cdylib)
-├── sdks/
-│   ├── node/          # Node.js / TypeScript thin SQLite adapter (`node:sqlite` & `better-sqlite3`)
-│   ├── go/            # Go `database/sql` thin adapter (`mattn/go-sqlite3`, etc.)
-│   ├── ruby/          # Ruby `sqlite3` / ActiveRecord thin adapter gem
-│   └── rust/          # Rust `rusqlite` adapter (`silt-rusqlite`)
-├── fuzz/              # `cargo-fuzz` targets (`silt_binary_open`, `query_json_decode`)
-├── docs/              # Architecture, binary format, query spec, milestones
-├── docker/            # Distroless Cloud Run / Fly.io example & locked-down E2E harness
-└── benchmarks/        # Golden query suite
-```
-
-## Usage
-
-### 1. CLI (`build`, `inspect`, `query`, `bench`)
+Build an immutable `.silt` snapshot from SQLite (or `.jsonl`), verify its CRC32C checksum, and run a query:
 
 ```bash
-# Build CLI and SQLite extension
+# 1) Build the standalone CLI and SQLite loadable extension
 cargo build --release -p silt-cli
 just build-ext
 
-# Compile a SQLite database (or .jsonl file) into an immutable .silt snapshot
+# 2) Compile a SQLite database (or .jsonl file) into an immutable .silt snapshot
 silt build --config docker/examples/schema.toml --source app.sqlite --out catalog.silt
 
-# Inspect header metadata and verify full CRC32C payload checksum
+# 3) Inspect metadata and verify full payload CRC32C checksum
 silt inspect --verify catalog.silt
 
-# Execute a JSON query directly against the snapshot
+# 4) Execute a JSON query directly against the snapshot
 silt query catalog.silt '{
   "q": "まぐかっぷ",
   "filter": { "category_id": [10], "price_yen": { "gte": 500, "lte": 5000 } },
@@ -80,7 +60,139 @@ silt query catalog.silt '{
 }'
 ```
 
-### 2. SQLite `.load` & Live-Stock Hybrid `JOIN`
+## Language SDKs (Thin SQLite Adapters)
+
+Rather than hand-writing `.load` and JSON SQL strings, use the thin adapter SDK for your language under [`sdks/`](sdks/). Each SDK auto-resolves `libsilt.{so,dylib}` (`SILT_LIB_PATH`, `/usr/local/lib`, or local `target/`), provides typed `open` / `search` / `hits` / `reload` / `close` APIs, and supports live SQLite hybrid `JOIN`s.
+
+### Node.js / TypeScript ([`sdks/node`](sdks/node/README.md))
+
+Zero runtime dependencies — supports **Node.js 22, 24, and 26** built-in `node:sqlite`, `better-sqlite3`, and **Bun (`bun:sqlite`)**:
+
+```ts
+import { DatabaseSync } from "node:sqlite";
+import { loadSilt } from "@shiroemons/silt";
+
+const db = new DatabaseSync("/data/app.sqlite", { allowExtension: true });
+const silt = loadSilt(db); // or { libraryPath: "/usr/local/lib/libsilt.so" }
+
+silt.open("catalog", "/data/catalog.silt");
+
+const res = silt.search("catalog", {
+  q: "まぐかっぷ",
+  filter: { category_id: [10], price_yen: { gte: 500, lte: 5000 } },
+  facets: ["brand_id", "color_id"],
+  limit: 20,
+});
+
+// Hybrid live-stock JOIN via silt_hits()
+const inStock = silt.queryJoin(
+  "catalog",
+  { q: "まぐかっぷ", limit: 50 },
+  `SELECT h.rank, i.id, i.title, i.stock
+   FROM silt_hits(?, ?) AS h
+   JOIN items AS i ON i.id = h.doc_id
+   WHERE i.stock > ? AND i.is_deleted = 0
+   ORDER BY h.rank ASC
+   LIMIT 20`,
+  [0],
+);
+```
+
+### Bun ([`sdks/node`](sdks/node/README.md))
+
+`@shiroemons/silt` works directly with Bun's built-in `bun:sqlite`. On Linux (Docker / Cloud Run / Fly.io), extension loading works out of the box; on macOS, point Bun at Homebrew's `libsqlite3` once before opening a database:
+
+```ts
+import { Database } from "bun:sqlite";
+import { loadSilt } from "@shiroemons/silt";
+
+// Required on macOS only (Apple's system libsqlite3 disables loadExtension); not needed on Linux.
+if (process.platform === "darwin") {
+  Database.setCustomSQLite("/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib");
+}
+
+const db = new Database("/data/app.sqlite", { readonly: true });
+const silt = loadSilt(db);
+silt.open("catalog", "/data/catalog.silt");
+
+const res = silt.search("catalog", {
+  q: "まぐかっぷ",
+  filter: { category_id: [10], price_yen: { gte: 500, lte: 5000 } },
+  facets: ["brand_id", "color_id"],
+  limit: 20,
+});
+```
+
+### Go ([`sdks/go`](sdks/go/README.md))
+
+Zero-dependency `database/sql` adapter (works with `mattn/go-sqlite3`, etc.):
+
+```go
+libPath, _ := silt.ResolveLibraryPath("")
+sql.Register("sqlite3_silt", &sqlite3.SQLiteDriver{
+	ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+		return conn.LoadExtension(libPath, silt.EntryPoint)
+	},
+})
+
+db, _ := sql.Open("sqlite3_silt", "file:/data/app.sqlite?mode=ro&immutable=1")
+client, _ := silt.NewClient(db)
+_, _ = client.Open(ctx, "catalog", "/data/catalog.silt")
+
+res, _ := client.Search(ctx, "catalog", silt.Query{
+	Q: "まぐかっぷ",
+	Filter: map[string]silt.FilterPredicate{
+		"category_id": silt.FilterIn(10),
+		"price_yen":   silt.FilterRange(silt.NumericRange{Gte: silt.Float64Ptr(500), Lte: silt.Float64Ptr(5000)}),
+	},
+	Facets: []string{"brand_id"},
+	Limit:  20,
+})
+```
+
+### Ruby ([`sdks/ruby`](sdks/ruby/README.md))
+
+Works with the `sqlite3` gem and Rails / ActiveRecord (`ActiveRecord::Base.connection.raw_connection`):
+
+```ruby
+require "sqlite3"
+require "silt"
+
+db = SQLite3::Database.new("/data/app.sqlite", readonly: true)
+silt = Silt.load(db)
+silt.open("catalog", "/data/catalog.silt")
+
+res = silt.search(
+  "catalog",
+  q: "まぐかっぷ",
+  filter: { category_id: [10], price_yen: { gte: 500, lte: 5000 } },
+  facets: %w[brand_id color_id],
+  limit: 20
+)
+```
+
+### Rust ([`sdks/rust`](sdks/rust/README.md) or direct `silt-engine`)
+
+Use `silt-engine` directly when you don't need SQLite, or `silt-rusqlite` for live hybrid `JOIN`s:
+
+```rust
+// Option A: Pure Rust (zero SQLite, zero C)
+use silt_engine::{Index, Query};
+let index = Index::open("/data/catalog.silt")?;
+let res = index.search(&Query { q: "まぐかっぷ".to_owned(), limit: 20, ..Query::default() })?;
+
+// Option B: SQLite hybrid JOIN via silt-rusqlite
+use rusqlite::Connection;
+use silt_rusqlite::SiltConnectionExt;
+let conn = Connection::open("/data/app.sqlite")?;
+let silt = conn.load_silt(None)?;
+silt.open("catalog", "/data/catalog.silt")?;
+let hits = silt.hits("catalog", &Query { q: "まぐかっぷ".to_owned(), limit: 20, ..Query::default() })?;
+```
+
+## Direct SQLite SQL API
+
+You can also load `libsilt.so` / `libsilt.dylib` directly from the `sqlite3` CLI or any SQLite client:
 
 ```sql
 -- Load the extension (use target/release-ext/libsilt.dylib on macOS)
@@ -108,111 +220,7 @@ SELECT silt_info('catalog');
 SELECT silt_close('catalog');
 ```
 
-### 3. Language SDKs (Thin SQLite Adapters)
-
-Rather than writing raw `.load` and JSON SQL strings by hand, use the thin adapter SDK for your language under [`sdks/`](sdks/). Each SDK auto-resolves `libsilt.{so,dylib}` (`SILT_LIB_PATH`, `/usr/local/lib`, or local `target/`), exposes typed `open` / `search` / `hits` / `reload` / `close` methods, and supports live SQLite hybrid `JOIN`s.
-
-#### Node.js / TypeScript ([`sdks/node`](sdks/node/README.md))
-
-Zero runtime dependencies — works with Node.js 22, 24, and 26 built-in `node:sqlite` or `better-sqlite3`:
-
-```ts
-import { DatabaseSync } from "node:sqlite";
-import { loadSilt } from "@shiroemons/silt";
-
-const db = new DatabaseSync("/data/app.sqlite", { allowExtension: true });
-const silt = loadSilt(db); // or { libraryPath: "/usr/local/lib/libsilt.so" }
-
-silt.open("catalog", "/data/catalog.silt");
-
-const res = silt.search("catalog", {
-  q: "まぐかっぷ",
-  filter: { category_id: [10], price_yen: { gte: 500, lte: 5000 } },
-  facets: ["brand_id", "color_id"],
-  limit: 20,
-});
-
-const inStock = silt.queryJoin(
-  "catalog",
-  { q: "まぐかっぷ", limit: 50 },
-  `SELECT h.rank, i.id, i.title, i.stock
-   FROM silt_hits(?, ?) AS h
-   JOIN items AS i ON i.id = h.doc_id
-   WHERE i.stock > ? AND i.is_deleted = 0
-   ORDER BY h.rank ASC
-   LIMIT 20`,
-  [0],
-);
-```
-
-#### Go ([`sdks/go`](sdks/go/README.md))
-
-Zero-dependency `database/sql` adapter (works with `mattn/go-sqlite3`, etc.):
-
-```go
-libPath, _ := silt.ResolveLibraryPath("")
-sql.Register("sqlite3_silt", &sqlite3.SQLiteDriver{
-	ConnectHook: func(conn *sqlite3.SQLiteConn) error {
-		return conn.LoadExtension(libPath, silt.EntryPoint)
-	},
-})
-
-db, _ := sql.Open("sqlite3_silt", "file:/data/app.sqlite?mode=ro&immutable=1")
-client, _ := silt.NewClient(db)
-_, _ = client.Open(ctx, "catalog", "/data/catalog.silt")
-
-res, _ := client.Search(ctx, "catalog", silt.Query{
-	Q: "まぐかっぷ",
-	Filter: map[string]silt.FilterPredicate{
-		"category_id": silt.FilterIn(10),
-		"price_yen":   silt.FilterRange(silt.NumericRange{Gte: silt.Float64Ptr(500), Lte: silt.Float64Ptr(5000)}),
-	},
-	Facets: []string{"brand_id"},
-	Limit:  20,
-})
-```
-
-#### Ruby ([`sdks/ruby`](sdks/ruby/README.md))
-
-Works with the `sqlite3` gem and Rails / ActiveRecord (`ActiveRecord::Base.connection.raw_connection`):
-
-```ruby
-require "sqlite3"
-require "silt"
-
-db = SQLite3::Database.new("/data/app.sqlite", readonly: true)
-silt = Silt.load(db)
-silt.open("catalog", "/data/catalog.silt")
-
-res = silt.search(
-  "catalog",
-  q: "まぐかっぷ",
-  filter: { category_id: [10], price_yen: { gte: 500, lte: 5000 } },
-  facets: %w[brand_id color_id],
-  limit: 20
-)
-```
-
-#### Rust ([`sdks/rust`](sdks/rust/README.md) or direct `silt-engine`)
-
-Use `silt-engine` directly when you don't need SQLite, or `silt-rusqlite` for live hybrid `JOIN`s:
-
-```rust
-// Option A: Pure Rust (zero SQLite, zero C)
-use silt_engine::{Index, Query};
-let index = Index::open("/data/catalog.silt")?;
-let res = index.search(&Query { q: "まぐかっぷ".to_owned(), limit: 20, ..Query::default() })?;
-
-// Option B: SQLite hybrid JOIN via silt-rusqlite
-use rusqlite::Connection;
-use silt_rusqlite::SiltConnectionExt;
-let conn = Connection::open("/data/app.sqlite")?;
-let silt = conn.load_silt(None)?;
-silt.open("catalog", "/data/catalog.silt")?;
-let hits = silt.hits("catalog", &Query { q: "まぐかっぷ".to_owned(), limit: 20, ..Query::default() })?;
-```
-
-### 4. Docker Distroless Deployment
+## Docker / Distroless Deployment
 
 Copy `silt` and `libsilt.so` from the multi-arch `FROM scratch` artifact image (`ghcr.io/shiroemons/silt:v0.1`) into a locked-down `gcr.io/distroless/cc-debian12:nonroot` container — see [docker/examples/Dockerfile.distroless](docker/examples/Dockerfile.distroless):
 
@@ -238,13 +246,7 @@ USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/my-app"]
 ```
 
-Run the locked-down container E2E test locally (`--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65532:65532 --memory=128m`):
-
-```bash
-just test-docker
-```
-
-## Verification & Quality Gates
+## Development & Verification
 
 ```bash
 # Full Rust guardrail suite (fmt, clippy -D warnings, nextest, cargo-deny, rustdoc -D warnings)
@@ -253,9 +255,32 @@ just check
 # Run all language SDK test suites (Node.js, Go, Ruby, Rust)
 just test-sdks
 
+# Build & run locked-down distroless/cc container E2E test (--read-only --cap-drop=ALL --memory=128m)
+just test-docker
+
 # Run cargo-fuzz targets (requires Rust nightly + `cargo install cargo-fuzz`)
 just fuzz-binary 60
 just fuzz-query 60
+```
+
+## Workspace Structure
+
+```text
+silt/
+├── crates/
+│   ├── silt-engine/   # Pure Rust search core (zero SQLite dependency)
+│   ├── silt-builder/  # Offline .silt index builder (rayon parallel)
+│   ├── silt-cli/      # Standalone CLI (build / query / inspect / bench)
+│   └── silt-sqlite/   # Thin C-ABI SQLite loadable extension (cdylib)
+├── sdks/
+│   ├── node/          # Node.js / Bun / TypeScript thin SQLite adapter
+│   ├── go/            # Go `database/sql` thin adapter (`mattn/go-sqlite3`, etc.)
+│   ├── ruby/          # Ruby `sqlite3` / ActiveRecord thin adapter gem
+│   └── rust/          # Rust `rusqlite` adapter (`silt-rusqlite`)
+├── fuzz/              # `cargo-fuzz` targets (`silt_binary_open`, `query_json_decode`)
+├── docs/              # Architecture, binary format, query spec, milestones
+├── docker/            # Distroless Cloud Run / Fly.io example & locked-down E2E harness
+└── benchmarks/        # Golden query suite
 ```
 
 ## Documentation

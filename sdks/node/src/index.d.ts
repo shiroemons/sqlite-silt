@@ -2,7 +2,7 @@
  * TypeScript definitions for `@shiroemons/silt`, the thin Node.js SQLite adapter for Silt.
  *
  * Compatible with Node.js 22, 24, and 26 built-in `node:sqlite` (`DatabaseSync` with
- * `{ allowExtension: true }`) as well as `better-sqlite3`.
+ * `{ allowExtension: true }`), Bun's `bun:sqlite`, and `better-sqlite3`.
  */
 
 export interface NumericRange {
