@@ -1,4 +1,4 @@
-# Silt Go SDK (`github.com/shiroemons/silt/sdks/go`)
+# Silt Go SDK (`github.com/shiroemons/sqlite-silt/sdks/go`)
 
 Zero-dependency `database/sql` adapter for [Silt](../../README.md). Works with any SQLite driver that supports loadable extensions (such as `github.com/mattn/go-sqlite3`).
 
@@ -16,7 +16,7 @@ import (
 	"log"
 
 	sqlite3 "github.com/mattn/go-sqlite3"
-	silt "github.com/shiroemons/silt/sdks/go"
+	silt "github.com/shiroemons/sqlite-silt/sdks/go"
 )
 
 func main() {

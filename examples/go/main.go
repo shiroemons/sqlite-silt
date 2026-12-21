@@ -18,7 +18,7 @@ import (
 	"path/filepath"
 
 	sqlite3 "github.com/mattn/go-sqlite3"
-	silt "github.com/shiroemons/silt/sdks/go"
+	silt "github.com/shiroemons/sqlite-silt/sdks/go"
 )
 
 type sampleItem struct {

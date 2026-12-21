@@ -33,7 +33,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/shiroemons/silt.git",
+    "url": "https://github.com/shiroemons/sqlite-silt.git",
     "directory": "sdks/js"
   }
 }

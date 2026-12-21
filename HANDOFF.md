@@ -42,7 +42,7 @@ just bench-5m     # 5M stretch benchmark
 
 ## Release & Post-v1 Verification
 
-- **`v0.1.0` Released**: Annotated tag `v0.1.0` pushed to `origin`, triggering `.github/workflows/release.yml` (GitHub Releases `linux-amd64` / `linux-arm64` tarballs + SHA256 and multi-arch `FROM scratch` image `ghcr.io/shiroemons/silt`).
+- **`v0.1.0` Released**: Annotated tag `v0.1.0` pushed to `origin`, triggering `.github/workflows/release.yml` (GitHub Releases `linux-amd64` / `linux-arm64` tarballs + SHA256 and multi-arch `FROM scratch` image `ghcr.io/shiroemons/sqlite-silt`).
 - **5M-Document Stretch Benchmark (All Targets Passed)**:
   - `silt build` (5M docs): **`19.89s`** (`<= 3m`)
   - `.silt` file size: **`473.6 MB`** vs raw `2.26 GB` (**`0.209x`** `<= 1.5x`)

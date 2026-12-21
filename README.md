@@ -1,4 +1,4 @@
-# Silt
+# sqlite-silt
 
 Read-only, `mmap`-backed, typo-tolerant search engine and SQLite extension written in Pure Rust — built for **Japanese + English** catalogs (10K–5M docs), **sub-15ms p99**, and **low-memory containers / WebAssembly** without a separate search daemon.
 

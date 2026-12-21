@@ -12,7 +12,7 @@ Silt is designed to run embedded inside lightweight application containers witho
   - `libsilt.so`: glibc 2.28 compatible `cdylib` (`panic = "unwind"` for FFI `catch_unwind`), requiring only `libc`, `libgcc_s`, `libm`, `libdl`, `libpthread`.
 - **Format Portability**: `.silt` files MUST be strictly architecture-independent (Little-Endian, fixed widths, 8-byte aligned sections) so indexes built on macOS ARM64 run identically on Linux x86_64 containers.
 - **Cold-Start Friendly**: `silt_open` MUST perform O(1) header/TOC validation + `mmap` only (target < 10ms) to work seamlessly with scale-to-zero platforms like Cloud Run.
-- **Distribution**: Publish a multi-arch `FROM scratch` GHCR artifact image (`ghcr.io/<your-org>/silt`) containing `/usr/local/bin/silt` and `/usr/local/lib/libsilt.so`.
+- **Distribution**: Publish a multi-arch `FROM scratch` GHCR artifact image (`ghcr.io/<your-org>/sqlite-silt`) containing `/usr/local/bin/silt` and `/usr/local/lib/libsilt.so`.
 
 ## Non-Goals (DO NOT IMPLEMENT in v1)
 - Real-time SQLite `INSERT`/`UPDATE`/`DELETE` transactional sync or WAL integration.

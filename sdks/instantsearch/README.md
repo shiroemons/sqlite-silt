@@ -15,7 +15,7 @@ Works in three modes using the exact same InstantSearch widgets:
 > **Note (`v0.2.0`)**: Not yet published to npm. Install from a local clone or import `src/index.mjs` directly (zero runtime dependencies):
 >
 > ```bash
-> npm install /path/to/silt/sdks/instantsearch
+> npm install /path/to/sqlite-silt/sdks/instantsearch
 > ```
 
 ---

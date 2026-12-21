@@ -1,3 +1,3 @@
-module github.com/shiroemons/silt/sdks/go
+module github.com/shiroemons/sqlite-silt/sdks/go
 
 go 1.22

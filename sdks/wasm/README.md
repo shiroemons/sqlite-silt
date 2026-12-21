@@ -43,7 +43,7 @@ cargo run --release -p silt-cli -- build \
 
 ```bash
 # Local path install (or use `npm pack` inside sdks/wasm after `just build-wasm`)
-npm install /path/to/silt/sdks/wasm
+npm install /path/to/sqlite-silt/sdks/wasm
 ```
 
 > **No SQL or SQLite required**: You can run `@shiroemons/silt-wasm` completely standalone (`silt.search({...})`) in browsers, Node.js, Deno, Bun, and Cloudflare Workers. The SQLite Wasm bridge below is completely optional (only needed for live-table `JOIN`s).

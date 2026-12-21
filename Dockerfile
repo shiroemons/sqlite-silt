@@ -55,7 +55,7 @@ FROM scratch AS artifact
 LABEL org.opencontainers.image.title="silt" \
       org.opencontainers.image.description="Read-only mmap search engine & SQLite extension" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/shiroemons/silt"
+      org.opencontainers.image.source="https://github.com/shiroemons/sqlite-silt"
 
 COPY --from=builder --chown=0:0 --chmod=0555 /out/usr/local/bin/silt /usr/local/bin/silt
 COPY --from=builder --chown=0:0 --chmod=0555 /out/usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
