@@ -317,6 +317,29 @@
 
       <div class="layout">
         <aside class="sidebar" aria-label="Filters">
+          <div class="facet-section" id="geo-section">
+            <h2>周辺検索 (geoSearch)</h2>
+            <label style="display: block; font-size: 0.8rem; margin-bottom: 0.35rem; color: var(--muted)">
+              基準地点:
+              <select id="geo-hub" style="width: 100%; margin-top: 0.2rem; padding: 0.35rem; border: 1px solid var(--border); border-radius: 6px;">
+                <option value="">全国（指定なし）</option>
+                <option value="35.6812,139.7671">東京駅周辺</option>
+                <option value="34.7025,135.4959">大阪駅周辺</option>
+                <option value="35.0116,135.7681">京都市中心</option>
+                <option value="43.0687,141.3508">札幌駅周辺</option>
+                <option value="33.5902,130.4017">博多駅周辺</option>
+              </select>
+            </label>
+            <label style="display: block; font-size: 0.8rem; color: var(--muted)">
+              検索半径:
+              <select id="geo-radius" style="width: 100%; margin-top: 0.2rem; padding: 0.35rem; border: 1px solid var(--border); border-radius: 6px;">
+                <option value="20000">20 km 以内</option>
+                <option value="50000" selected>50 km 以内</option>
+                <option value="150000">150 km 以内</option>
+                <option value="all">全国（距離順のみ）</option>
+              </select>
+            </label>
+          </div>
           <div class="facet-section">
             <h2 id="hierarchical-title">エリア階層 (HierarchicalMenu)</h2>
             <div id="hierarchical-menu"></div>
@@ -397,7 +420,11 @@
       const isJapanPost = meta.dataset === "japan-post";
       const sampleQueries = isJapanPost
         ? ["1000001", "しぶや", "銀座", "京都", "札幌"]
-        : ["ふじさん", "shibyua", "清水寺", "空港", "温泉", "東京駅"];
+        : ["ふじさん", "shibyua", "温泉 -北海道", "東京 の 駅 を", "清水寺", "空港"];
+
+      const geoHubEl = document.getElementById("geo-hub");
+      const geoRadiusEl = document.getElementById("geo-radius");
+      const geoSectionEl = document.getElementById("geo-section");
 
       let activeSearch = null;
       let cachedWasmClient = null;
@@ -503,6 +530,7 @@
         };
 
         if (isJapanPost) {
+          if (geoSectionEl) geoSectionEl.style.display = "none";
           document.getElementById("hierarchical-title").textContent =
             "住所階層 (HierarchicalMenu: 都道府県 > 市区町村)";
           document.getElementById("facet1-title").textContent = "都道府県 (Prefecture)";
@@ -582,13 +610,33 @@
             }),
           );
         } else {
+          if (geoSectionEl) geoSectionEl.style.display = "block";
           document.getElementById("hierarchical-title").textContent =
             "エリア階層 (HierarchicalMenu: 地方 > 都道府県 > 種別)";
           document.getElementById("facet1-title").textContent = "都道府県 (Prefecture)";
           document.getElementById("facet2-title").textContent = "種別 (Category)";
           document.getElementById("range-section").style.display = "block";
 
+          const buildGeoParams = () => {
+            const hub = geoHubEl?.value ?? "";
+            const rad = geoRadiusEl?.value ?? "50000";
+            return {
+              advancedSyntax: true,
+              removeStopWords: true,
+              ignorePlurals: true,
+              getRankingInfo: true,
+              relevancyStrictness: 75,
+              ...(hub
+                ? {
+                    aroundLatLng: hub,
+                    aroundRadius: rad === "all" ? "all" : Number(rad),
+                  }
+                : { aroundLatLng: undefined, aroundRadius: undefined }),
+            };
+          };
+
           widgets.push(
+            window.instantsearch.widgets.configure(buildGeoParams()),
             window.instantsearch.widgets.hierarchicalMenu({
               container: "#hierarchical-menu",
               attributes: ["area.lvl0", "area.lvl1", "area.lvl2"],
@@ -633,6 +681,7 @@
               container: "#sort-by",
               items: [
                 { label: "関連度順 (Relevance)", value: meta.alias },
+                { label: "距離の近い順 (_geo:asc)", value: `${meta.alias}:_geo:asc` },
                 { label: "人口の多い順 (Population)", value: `${meta.alias}:population:desc` },
                 { label: "標高の高い順 (Elevation ↓)", value: `${meta.alias}:elevation_m:desc` },
                 { label: "標高の低い順 (Elevation ↑)", value: `${meta.alias}:elevation_m:asc` },
@@ -648,6 +697,13 @@
                       : null;
                   const elev =
                     typeof hit.elevation_m === "number" ? `標高 ${hit.elevation_m.toLocaleString()}m` : null;
+                  const distM = hit._rankingInfo?.matchedGeoLocation?.distance;
+                  const distLabel =
+                    typeof distM === "number" && geoHubEl?.value
+                      ? distM >= 1000
+                        ? `📍 ${(distM / 1000).toFixed(1)} km`
+                        : `📍 ${distM} m`
+                      : null;
                   const coords =
                     typeof hit.latitude === "number" && typeof hit.longitude === "number"
                       ? `${hit.latitude.toFixed(3)}, ${hit.longitude.toFixed(3)}`
@@ -657,6 +713,7 @@
                       <h3 class="hit-title">${components.Highlight({ attribute: "name_ja", hit })}</h3>
                       <p class="hit-sub">${components.Highlight({ attribute: "name", hit })}</p>
                       <div class="hit-badges">
+                        ${distLabel ? html`<span class="badge badge-primary">${distLabel}</span>` : ""}
                         ${hit.region ? html`<span class="badge">${hit.region}</span>` : ""}
                         ${hit.prefecture ? html`<span class="badge badge-primary">${components.Highlight({ attribute: "prefecture", hit })}</span>` : ""}
                         ${hit.category ? html`<span class="badge">${hit.category}</span>` : ""}
@@ -690,6 +747,17 @@
       modeSelect.addEventListener("change", () => {
         mountInstantSearch(modeSelect.value).catch((err) => showError(String(err)));
       });
+      const reapplyGeo = () => {
+        if (!activeSearch?.helper || isJapanPost) return;
+        const hub = geoHubEl?.value ?? "";
+        const rad = geoRadiusEl?.value ?? "50000";
+        activeSearch.helper
+          .setQueryParameter("aroundLatLng", hub || undefined)
+          .setQueryParameter("aroundRadius", hub ? (rad === "all" ? "all" : Number(rad)) : undefined)
+          .search();
+      };
+      geoHubEl?.addEventListener("change", reapplyGeo);
+      geoRadiusEl?.addEventListener("change", reapplyGeo);
 
       await mountInstantSearch("http");
     </script>

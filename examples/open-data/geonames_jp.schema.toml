@@ -1,6 +1,8 @@
 # Silt schema for GeoNames Japan Open Data (TSV)
 # Source: https://download.geonames.org/export/dump/JP.zip (CC BY 4.0 — GeoNames)
 
+store_positions = true
+
 [source]
 id_column = "geonameid"
 
@@ -73,6 +75,12 @@ type = "f64"
 [[fields.fast]]
 name = "longitude"
 type = "f64"
+
+# Geographic coordinates for geoSearch (`aroundLatLng`, `aroundRadius`, `_geo:asc`, `_rankingInfo.geoDistance`)
+[fields.geo]
+lat = "latitude"
+lng = "longitude"
+store = true
 
 [synonyms]
 "富士山" = ["ふじさん", "fuji", "mt fuji"]

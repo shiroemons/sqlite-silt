@@ -19,7 +19,7 @@ just example-open-data
 # Open http://127.0.0.1:4174/
 ```
 
-Try searching `ふじさん`, `shibyua` (typo tolerance!), `清水寺`, `空港`, `温泉`, or drilling down through the **`HierarchicalMenu` & `Breadcrumb`** (`地方 > 都道府県 > 種別` for GeoNames Japan, `都道府県 > 市区町村` for Japan Post), searchable `refinementList`, `標高` range filter, and `sortBy` (`places:population:desc` / `places:elevation_m:desc`).
+Try searching `ふじさん`, `shibyua` (typo tolerance!), `温泉 -北海道` (`advancedSyntax` exclusion!), `"Mount Fuji"` (exact phrase via `SectionKind::Positions`), `東京 の 駅 を` (`removeStopWords`), or drilling down through **`geoSearch` nearby hubs** (Tokyo / Osaka / Sapporo / Fukuoka with live distance badges), **`HierarchicalMenu` & `Breadcrumb`** (`地方 > 都道府県 > 種別` for GeoNames Japan, `都道府県 > 市区町村` for Japan Post), searchable `refinementList`, `標高` range filter, and `sortBy` + `relevantSort` (`places:population:desc` / `places:elevation_m:desc` / `places:_geo:asc`).
 
 ### 2. Full Live GeoNames Japan Dataset (~95,000+ Places, TSV)
 

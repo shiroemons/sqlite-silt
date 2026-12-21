@@ -672,7 +672,7 @@
         <div class="info-banner">
           <div>
             <strong>Algolia InstantSearch.js × <code>@shiroemons/silt-instantsearch</code></strong> —
-            全国 47 都道府県の <strong>15,000 件</strong>（<code>places_jp.silt</code>）をブラウザだけでタイポ許容検索・階層ファセット（<code>HierarchicalMenu</code>）・ソートします。
+            全国 47 都道府県の <strong>50,000 件</strong>（<code>places_jp.silt</code>）をブラウザだけでタイポ許容・<strong>周辺距離検索 (<code>geoSearch</code>)</strong>・<strong>フレーズ / <code>-除外</code> (<code>advancedSyntax</code>)</strong>・<strong><code>relevantSort</code></strong>・階層ファセット検索します。
           </div>
           <span id="is-status-badge" class="status-badge">読込中...</span>
         </div>
@@ -683,10 +683,48 @@
             <span>試してみる:</span>
             <button type="button" class="chip" data-is-query="ふじさん">ふじさん（同義語・かな）</button>
             <button type="button" class="chip" data-is-query="shibyua">shibyua（タイポ許容）</button>
+            <button type="button" class="chip" data-is-query="温泉 -北海道">温泉 -北海道（除外検索）</button>
+            <button type="button" class="chip" data-is-query="東京 の 駅 を">東京 の 駅 を（ストップワード除去）</button>
+            <button type="button" class="chip" data-is-query='"Mount Fuji"'>"Mount Fuji"（フレーズ）</button>
             <button type="button" class="chip" data-is-query="清水寺">清水寺</button>
-            <button type="button" class="chip" data-is-query="空港">空港</button>
-            <button type="button" class="chip" data-is-query="温泉">温泉</button>
-            <button type="button" class="chip" data-is-query="北海道">北海道</button>
+          </div>
+          <div class="controls-row">
+            <label>
+              周辺検索 (<code>geoSearch</code>):
+              <select id="is-geo-hub" class="ctrl-select">
+                <option value="">全国（指定なし）</option>
+                <option value="35.6812,139.7671">東京駅周辺</option>
+                <option value="34.7025,135.4959">大阪駅周辺</option>
+                <option value="35.0116,135.7681">京都市中心</option>
+                <option value="43.0687,141.3508">札幌駅周辺</option>
+                <option value="33.5902,130.4017">博多駅周辺</option>
+              </select>
+            </label>
+            <label>
+              半径:
+              <select id="is-geo-radius" class="ctrl-select">
+                <option value="20000">20 km</option>
+                <option value="50000" selected>50 km</option>
+                <option value="150000">150 km</option>
+                <option value="all">全国（距離順）</option>
+              </select>
+            </label>
+            <label>
+              関連度しきい値 (<code>relevantSort</code>):
+              <select id="is-rel-strictness" class="ctrl-select">
+                <option value="80" selected>厳しめ (80)</option>
+                <option value="50">標準 (50)</option>
+                <option value="0">全件 (0)</option>
+              </select>
+            </label>
+            <label>
+              <input id="is-adv-syntax" type="checkbox" checked />
+              <code>advancedSyntax</code>
+            </label>
+            <label>
+              <input id="is-lang-norm" type="checkbox" checked />
+              ストップワード・表記揺れ
+            </label>
           </div>
         </div>
 
@@ -722,7 +760,7 @@
             </div>
             <div id="is-hits">
               <div class="panel loading-box">
-                <code>places_jp.silt</code> (15,000 件) を読み込んでいます...
+                <code>places_jp.silt.gz</code> (50,000 件) を読み込んでいます...
               </div>
             </div>
             <div id="is-pagination"></div>
@@ -825,7 +863,7 @@
             </div>
             <div id="sq-results">
               <div class="panel loading-box">
-                <code>catalog.silt</code> (10,000 件) と <code>app.sqlite</code> を読み込んでいます...
+                <code>catalog.silt.gz</code> (50,000 件) と <code>app.sqlite.gz</code> を読み込んでいます...
               </div>
             </div>
           </div>
@@ -987,16 +1025,43 @@
             hierCard.hidden = true;
           }
 
+          const geoHubEl = document.getElementById("is-geo-hub");
+          const geoRadiusEl = document.getElementById("is-geo-radius");
+          const relStrictEl = document.getElementById("is-rel-strictness");
+          const advSyntaxEl = document.getElementById("is-adv-syntax");
+          const langNormEl = document.getElementById("is-lang-norm");
+
+          const buildPhase3Configure = () => {
+            const hub = geoHubEl?.value ?? "";
+            const rad = geoRadiusEl?.value ?? "50000";
+            const langOn = Boolean(langNormEl?.checked);
+            return {
+              advancedSyntax: Boolean(advSyntaxEl?.checked),
+              removeStopWords: langOn,
+              ignorePlurals: langOn,
+              getRankingInfo: true,
+              relevancyStrictness: Number(relStrictEl?.value ?? 80),
+              aroundLatLng: hub || undefined,
+              aroundRadius: hub ? (rad === "all" ? "all" : Number(rad)) : undefined,
+            };
+          };
+
           const widgets = [
+            window.instantsearch.widgets.configure(buildPhase3Configure()),
             window.instantsearch.widgets.searchBox({
               container: "#is-searchbox",
-              placeholder: "地名・山・駅・空港・温泉を検索（例: ふじさん, shibyua, 清水寺, 空港）",
+              placeholder: '地名・山・駅・温泉を検索（例: ふじさん, shibyua, 温泉 -北海道, "Mount Fuji"）',
             }),
             window.instantsearch.widgets.stats({
               container: "#is-stats",
               templates: {
                 text(data, { html }) {
-                  return html`<strong>${data.nbHits.toLocaleString("ja-JP")}</strong> 件ヒット（<strong>${data.processingTimeMS} ms</strong>・ブラウザ内 Wasm）`;
+                  const strictNote =
+                    typeof data.appliedRelevancyStrictness === "number" &&
+                    data.appliedRelevancyStrictness > 0
+                      ? ` • relevancyStrictness=${data.appliedRelevancyStrictness}`
+                      : "";
+                  return html`<strong>${data.nbHits.toLocaleString("ja-JP")}</strong> 件ヒット（<strong>${data.processingTimeMS} ms</strong>・ブラウザ内 Wasm${strictNote}）`;
                 },
               },
             }),
@@ -1087,6 +1152,7 @@
               container: "#is-sort-by",
               items: [
                 { label: "関連度順", value: "places" },
+                { label: "距離の近い順 (_geo)", value: "places:_geo:asc" },
                 { label: "人口の多い順", value: "places:population:desc" },
                 { label: "標高の高い順", value: "places:elevation_m:desc" },
                 { label: "標高の低い順", value: "places:elevation_m:asc" },
@@ -1104,6 +1170,13 @@
                     typeof hit.elevation_m === "number"
                       ? `標高 ${hit.elevation_m.toLocaleString("ja-JP")}m`
                       : null;
+                  const distM = hit._rankingInfo?.matchedGeoLocation?.distance;
+                  const distLabel =
+                    typeof distM === "number" && geoHubEl?.value
+                      ? distM >= 1000
+                        ? `📍 ${(distM / 1000).toFixed(1)} km`
+                        : `📍 ${distM} m`
+                      : null;
                   const coords =
                     typeof hit.latitude === "number" && typeof hit.longitude === "number"
                       ? `${hit.latitude.toFixed(3)}, ${hit.longitude.toFixed(3)}`
@@ -1113,6 +1186,7 @@
                       <h3 class="hit-title">${components.Highlight({ attribute: "name_ja", hit })}</h3>
                       <p class="hit-sub">${components.Highlight({ attribute: "name", hit })}</p>
                       <div class="hit-badges">
+                        ${distLabel ? html`<span class="mini-badge primary">${distLabel}</span>` : ""}
                         ${hit.region ? html`<span class="mini-badge">${hit.region}</span>` : ""}
                         ${hit.prefecture
                           ? html`<span class="mini-badge primary">${components.Highlight({ attribute: "prefecture", hit })}</span>`
@@ -1148,6 +1222,22 @@
               const q = btn.getAttribute("data-is-query") ?? "";
               search.helper?.setQuery(q).search();
             });
+          }
+
+          const syncPhase3Params = () => {
+            if (!search.helper) return;
+            const cfg = buildPhase3Configure();
+            search.helper
+              .setQueryParameter("advancedSyntax", cfg.advancedSyntax)
+              .setQueryParameter("removeStopWords", cfg.removeStopWords)
+              .setQueryParameter("ignorePlurals", cfg.ignorePlurals)
+              .setQueryParameter("relevancyStrictness", cfg.relevancyStrictness)
+              .setQueryParameter("aroundLatLng", cfg.aroundLatLng)
+              .setQueryParameter("aroundRadius", cfg.aroundRadius)
+              .search();
+          };
+          for (const el of [geoHubEl, geoRadiusEl, relStrictEl, advSyntaxEl, langNormEl]) {
+            el?.addEventListener("change", syncPhase3Params);
           }
         })();
         return isBootPromise;
@@ -1206,6 +1296,9 @@
           facets: ["category_id", "brand_id"],
           facet_limit: 8,
           boost: { sales_30d: 0.05 },
+          advanced_syntax: true,
+          remove_stop_words: true,
+          ignore_plurals: true,
           limit: 60,
           explain: sqEl.explain.checked,
         };

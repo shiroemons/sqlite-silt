@@ -30,7 +30,8 @@ export const demoDir = __dirname;
 export const dataDir = path.join(demoDir, "data");
 export const sdkDir = path.join(demoDir, "sdk");
 
-const MAX_PLACES_DOCS = 15_000;
+const MAX_PLACES_DOCS = 50_000;
+const CLOUDFLARE_MAX_ASSET_BYTES = 24 * 1024 * 1024;
 const NOTABLE_FEATURE_CODES = new Set([
   "AIRP",
   "CSTL",
@@ -73,6 +74,10 @@ function copyFileEnsuringDir(src, dest) {
  */
 function ensureGzipAsset(srcPath, force = false) {
   const gzPath = `${srcPath}.gz`;
+  if (!fs.existsSync(srcPath)) {
+    if (fs.existsSync(gzPath)) return gzPath;
+    throw new Error(`Missing source asset for gzip: ${srcPath}`);
+  }
   const srcStat = fs.statSync(srcPath);
   if (!force && fs.existsSync(gzPath) && fs.statSync(gzPath).mtimeMs >= srcStat.mtimeMs) {
     return gzPath;
@@ -81,6 +86,11 @@ function ensureGzipAsset(srcPath, force = false) {
     level: zlib.constants.Z_BEST_COMPRESSION,
   });
   fs.writeFileSync(gzPath, compressed);
+  // Remove uncompressed binary siblings so Cloudflare Workers Static Assets / Pages stays
+  // strictly under the 25 MiB per-file limit (the browser decompresses `.gz` via DecompressionStream).
+  if (srcStat.size >= CLOUDFLARE_MAX_ASSET_BYTES || srcPath.endsWith(".silt") || srcPath.endsWith(".sqlite")) {
+    fs.rmSync(srcPath, { force: true });
+  }
   return gzPath;
 }
 
@@ -162,14 +172,15 @@ function buildCuratedPlacesTsv(fullTsvPath, outTsvPath) {
  */
 export async function prepareDemo(opts = {}) {
   const siltBin = findSiltCli();
-  const preset = opts.preset ?? "10k";
+  const preset = opts.preset ?? "50k";
   fs.mkdirSync(dataDir, { recursive: true });
 
   syncSdkFiles();
 
-  // 1. Build `data/places_jp.silt` (using full GeoNames JP.txt if cached or `--download` set)
+  // 1. Build `data/places_jp.silt.gz` (using full GeoNames JP.txt if cached or `--download` set)
   const placesOut = path.join(dataDir, "places_jp.silt");
-  if (!fs.existsSync(placesOut) || opts.force) {
+  const placesGz = `${placesOut}.gz`;
+  if (!fs.existsSync(placesGz) || opts.force) {
     const schemaPath = path.join(repoRoot, "examples", "open-data", "geonames_jp.schema.toml");
     const cachedJpTxt = path.join(openDataWorkDir, "JP.txt");
     const cachedJpZip = path.join(openDataWorkDir, "JP.zip");
@@ -181,7 +192,7 @@ export async function prepareDemo(opts = {}) {
         download: true,
         force: opts.download && opts.force,
       });
-      const curatedTsv = path.join(openDataWorkDir, "places_jp_demo_15k.tsv");
+      const curatedTsv = path.join(openDataWorkDir, "places_jp_demo_50k.tsv");
       const count = buildCuratedPlacesTsv(prepared.sourcePath, curatedTsv);
       console.log(`Selected ${count.toLocaleString("en-US")} curated places -> ${curatedTsv}`);
       sourceTsv = curatedTsv;
@@ -197,13 +208,13 @@ export async function prepareDemo(opts = {}) {
   }
   ensureGzipAsset(placesOut, opts.force);
 
-  // 2. Build `data/catalog.silt`, `data/app.sqlite`, and `data/catalog_meta.json`
+  // 2. Build `data/catalog.silt.gz`, `data/app.sqlite.gz`, and `data/catalog_meta.json`
   const catalogSilt = path.join(dataDir, "catalog.silt");
   const catalogSqlite = path.join(dataDir, "app.sqlite");
   const catalogMeta = path.join(dataDir, "catalog_meta.json");
   if (
-    !fs.existsSync(catalogSilt) ||
-    !fs.existsSync(catalogSqlite) ||
+    !fs.existsSync(`${catalogSilt}.gz`) ||
+    !fs.existsSync(`${catalogSqlite}.gz`) ||
     !fs.existsSync(catalogMeta) ||
     opts.force
   ) {
