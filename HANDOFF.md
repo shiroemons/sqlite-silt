@@ -38,16 +38,17 @@ This repository has completed **all v1 milestones (M0–M4)** and shipped **`v0.
   - **StoredDocs, Highlighting, String/Array & Hierarchical Facets, Explicit Sort**: Optional `StoredDocs` (section kind `7`), kana/width-aware token highlighting (`crates/silt-engine/src/highlight.rs`), dictionary-encoded `string` / `string[]` facets, `[[fields.hierarchical]]` (`*.lvl0`, `*.lvl1`, ...), and explicit numeric / `_score` sorting
   - **Embedded HTTP Server & Algolia InstantSearch Adapter**: `silt serve` (`crates/silt-cli/src/serve.rs`, `crates/silt-cli/src/instantsearch.rs`) with `POST /1/indexes/*/queries`, `POST /1/indexes/:index/facets/:facet/query`, embedded playground UI, and `@shiroemons/silt-instantsearch` (`sdks/instantsearch`) supporting HTTP, in-browser Wasm, and Node/Bun SSR
   - **WebAssembly & Native Mobile/Desktop SDKs**: `silt-wasm` (`@shiroemons/silt-wasm`), `silt-ffi` (`include/silt.h` + JNI), SwiftPM (`sdks/swift`), Android (`sdks/android`), JS/TS (`sdks/js`), Go (`sdks/go`), Ruby (`sdks/ruby`), Rust (`sdks/rust`), plus static Wasm playground (`examples/sqlite-silt-demo`) and open-data InstantSearch demos (`examples/open-data`)
+  - **InstantSearch Parity — Phase 1 (Filter, Facet & Protocol Correctness)**:
+    - Composable boolean filter AST (`crates/silt-engine/src/filter.rs`), Algolia `filters` parser (`AND`/`OR`/`NOT`/parentheses/`TO`/bare `_tags`), nested `facetFilters` (`AND` + `-field:value` `andnot` difference), `tagFilters`, `numericFilters` (`!=` + nested `OR`), and `optionalFilters` / `sumOrFiltersScores` with `explain.optional_filter_boost`
+    - Query-scoped dynamic `facets_stats` (`min`/`max`/`avg`/`sum` over matched docs via `Query::facet_stats`) and `IndexInfo::fast_fields`
+    - Full-bucket `searchForFacetValues` (`Query::facet_query` filtering before `facet_limit`) and Algolia v5 unified batch `type: "facet"` requests across HTTP / Wasm / Local
+    - Policy-capped `nbPages` (`SearchPolicy::max_total_window`), direct `offset` + `length` paging, `-field` exclusions in `attributes_to_retrieve`, `attributes_to_highlight` (with dot paths), and structured `_highlightResult` (`string`, `string[]`, nested objects, accurate `matchedWords`, `matchLevel`, `fullyHighlighted`, HTML escaping)
+    - Verified via `ReferenceEngine` differential tests (`crates/silt-builder/tests/differential_phase1.rs`) and tri-mode HTTP / Wasm / Local E2E parity tests (`sdks/instantsearch/test/instantsearch.test.mjs`)
 
 ## Next Planned Work (`docs/roadmap.md`)
 
 Full search-side parity roadmap for **Algolia InstantSearch.js** (read-only search capabilities only; no real-time write APIs) is tracked in [`docs/roadmap.md`](docs/roadmap.md):
-- **Phase 1 (High Priority — Filter, Facet & Protocol Correctness)**:
-  - `facetFilters` conjunctive (`AND`, `refinementList({ operator: "and" })`) and negated (`NOT`, `-field:value`) semantics
-  - Algolia `filters` boolean syntax (`AND` / `OR` / `NOT` / parentheses), `tagFilters`, `optionalFilters` / `sumOrFiltersScores`, and `numericFilters` `!=` + nested `OR`
-  - Query-scoped dynamic `facets_stats` (`min`/`max`/`avg`/`sum` over matched docs instead of static index-wide `fast_field_bounds()`)
-  - `searchForFacetValues` scanning all facet buckets (not capped at `max_facet_limit`) + Algolia v5 unified batch `{ type: "facet" }` items
-  - Policy-aligned `nbPages` (`paginationLimitedTo` parity with `SearchPolicy.max_total_window`), `offset` + `length` paging, and `_highlightResult` improvements (`attributesToHighlight`, `string[]`/nested fields, accurate `matchedWords` / `"partial"` `matchLevel`, `-field` exclusions in `attributesToRetrieve`)
+- **Phase 1 (Completed)**: Filter, Facet & Protocol Correctness — all 7 items implemented and verified across `silt-engine`, `silt serve`, and `@shiroemons/silt-instantsearch` (HTTP / Wasm / Local)
 - **Phase 2 (Medium Priority — Core Missing Widgets & Query Controls)**:
   - `snippet` (`_snippetResult`, `attributesToSnippet`, `snippetEllipsisText`) over short-to-medium fields
   - `distinct` deduplication, `restrictSearchableAttributes`, per-query `typoTolerance` / `queryType` / `AND` + `removeWordsIfNoResults` / `optionalWords` / `enableSynonyms`
@@ -79,27 +80,28 @@ just bench-5m     # 5M stretch benchmark
 - **Fuzzing Harness (`fuzz/` & `crates/silt-builder/tests/fuzz_regression.rs`)**:
   - `cargo-fuzz` targets `silt_binary_open` and `query_json_decode` (`just fuzz-binary`, `just fuzz-query`) plus stable-Rust deterministic mutation & `proptest` regression suite running under `just check`.
 
-## Suggested Next Prompt for Antigravity (InstantSearch Parity — Phase 1)
+## Suggested Next Prompt for Antigravity (InstantSearch Parity — Phase 2)
 
 > `AGENTS.md` と `docs/` 配下の仕様書・ロードマップ（`roadmap.md`, `query-spec.md`, `architecture.md`, `format-spec.md`）を読んでから作業を開始してください。
 >
-> まず現在のワークスペースで `just check` と `just test-sdks` が通ることを確認し、続けて **`docs/roadmap.md` の Phase 1（Filter, Facet & Protocol Correctness）** を `silt-engine`・`crates/silt-cli/src/instantsearch.rs`・`sdks/instantsearch/src/index.mjs`（HTTP / Wasm / Local 三環境）で一貫実装してください：
-> - **複合フィルタ論理と否定フィルタ**:
->   - `facetFilters` のネスト配列による AND / OR 評価（`refinementList({ operator: "and" })` 対応）および `-field:value` の NOT 除外（Roaring Bitmap 差集合）
->   - `numericFilters` の `!=` 演算子とネスト OR 範囲
->   - Algolia `filters` ブール構文パーサ（`AND` / `OR` / `NOT` / 括弧）、`tagFilters`、`optionalFilters` / `sumOrFiltersScores`
-> - **検索結果連動の動的 `facets_stats`**:
->   - インデックス全体の固定 `fast_field_bounds()` ではなく、検索・フィルタ後のマッチ集合から `min` / `max` / `avg` / `sum` を計算して返すこと
-> - **`searchForFacetValues` の全件スキャン & v5 バッチ対応**:
->   - `policy.max_facet_limit` で事前切り捨てせず全バケットから部分一致検索し、上位 `maxFacetHits` 件を返すこと
->   - `POST /1/indexes/*/queries` および `search()` バッチ内の Algolia v5 `type: "facet"` リクエストに対応すること
-> - **ページネーションと `_highlightResult` の精度改善**:
->   - `nbPages` を `SearchPolicy.max_total_window` と連動させてキャップし、`offset` + `length` 直接指定にも対応すること
->   - `attributesToHighlight`、`attributesToRetrieve` の `-field` 除外、stored 配列（`string[]`）・ネストオブジェクトの `_highlightResult` 生成、およびフィールド単位の正確な `matchedWords` / `matchLevel`（`"full"` / `"partial"` / `"none"`）
+> まず現在のワークスペースで `just check` と `just test-sdks` が通ることを確認し、続けて **`docs/roadmap.md` の Phase 2（Core Missing Widgets & Query Controls）** を `.silt` v1 バイナリフォーマット互換を維持しつつ `silt-engine`・`crates/silt-cli/src/instantsearch.rs`・`sdks/instantsearch/src/index.mjs`（HTTP / Wasm / Local 三環境）で一貫実装してください：
+> - **`snippet` ウィジェット（`_snippetResult`）**:
+>   - `attributesToSnippet`（例: `["description:20"]`）と `snippetEllipsisText` を短〜中規模 stored フィールドに適用し、HTML エスケープ安全な `_snippetResult` を返すこと
+> - **`distinct`（属性ベースの重複排除・バリアント集約）**:
+>   - `silt-engine` に `distinct: true | 1 | N`（トップウィンドウ `diversity` とは別機能）を追加し、`nbHits`・ファセット集計との整合性を保つこと
+> - **クエリ単位の検索対象フィールド制限・タイポ・マッチング制御**:
+>   - `restrictSearchableAttributes` による BM25F マッチ対象フィールドのクエリ単位制限
+>   - `typoTolerance`（`true`/`false`/`"min"`/`"strict"`）、`minWordSizefor1Typo`、`minWordSizefor2Typos`、`disableTypoToleranceOnAttributes`
+>   - `queryType`（`"prefixLast"`/`"prefixAll"`/`"prefixNone"`）、複数トークン `AND` マッチ＋`removeWordsIfNoResults`（`"none"`/`"lastWords"`/`"firstWords"`/`"allOptional"`）、`optionalWords`、`enableSynonyms`
+> - **ファセット並び替え・`ratingMenu`・`dynamicWidgets`**:
+>   - `sortFacetValuesBy`（`"count"` | `"alpha"`）、`ratingMenu` 用の累積 `>= N` 集計、`dynamicWidgets` 向けの `renderingContent.facetOrdering`
+> - **ルール応答と診断・互換エンドポイント**:
+>   - `ruleContexts` / `enableRules` とレスポンスの `userData` / `appliedRules`（`queryRuleCustomData` / `queryRuleContext` 対応）
+>   - `getRankingInfo`（`_rankingInfo`）、`clickAnalytics`（`queryID` 生成）、および `silt serve` の単一インデックス `POST /1/indexes/:indexName/query` 対応
 > - **検証とドキュメント同期**:
 >   - `ReferenceEngine` との Differential Test で hits / scores（`1e-5` 許容）/ facets / `facets_stats` が 100% 一致すること
 >   - HTTP (`silt serve`)・Wasm (`createSiltWasmSearchClient`)・Local (`createSiltLocalSearchClient`) の三環境テストを追加すること
->   - 完了した項目を `docs/roadmap.md`（チェックボックス）・`docs/query-spec.md`・`HANDOFF.md`（次の Phase 2 プロンプト更新含む）へ反映すること
+>   - 完了した項目を `docs/roadmap.md`（チェックボックス）・`docs/query-spec.md`・`HANDOFF.md`（次の Phase 3 プロンプト更新含む）へ反映すること
 >
 > すべての変更で `AGENTS.md` の Rust ガードレール（`unwrap`/`expect`/`panic`/unchecked indexing 禁止、`unsafe` 隔離、Newtype 徹底）を厳守し、完了時に `just check` と `just test-sdks` が警告ゼロで通ることを検証してください。
 >

@@ -13,36 +13,36 @@ This document tracks planned search capabilities for **Silt** (`silt-engine`, `s
 | Category | Supported Widgets / Parameters | Notes |
 | :--- | :--- | :--- |
 | **Full-text search** | `searchBox` (`query`) | NFKC, full/half-width & katakana-to-hiragana folding, staged typo tolerance, trailing prefix, synonyms |
-| **Results & paging** | `hits`, `infiniteHits`, `pagination`, `hitsPerPage`, `stats` | `page`, `hitsPerPage`, `nbHits`, `nbPages`, `processingTimeMS`, `attributesToRetrieve` |
-| **Highlighting** | `highlight` (`_highlightResult`) | Top-level stored string fields, `highlightPreTag`, `highlightPostTag` |
-| **Facets & trees** | `refinementList` (OR + `searchable`), `menu`, `menuSelect`, `toggleRefinement`, `hierarchicalMenu`, `breadcrumb`, `currentRefinements`, `clearRefinements` | Roaring Bitmap integer/string/array facets, `[[fields.hierarchical]]` (`*.lvl0`, `*.lvl1`, ...), `POST /1/indexes/:index/facets/:facet/query` |
-| **Numeric ranges** | `rangeInput`, `rangeSlider`, `numericMenu` | `numericFilters` (`>=`, `<=`, `>`, `<`, `=`, `min to max`) and static index-wide `facets_stats` |
+| **Results & paging** | `hits`, `infiniteHits`, `pagination`, `hitsPerPage`, `stats` | `page`, `hitsPerPage`, policy-capped `nbPages` (`paginationLimitedTo`), direct `offset` + `length`, `nbHits`, `processingTimeMS`, `attributesToRetrieve` (including `-field` exclusions) |
+| **Highlighting** | `highlight` (`_highlightResult`) | `attributesToHighlight`, top-level strings, `string[]`, nested objects, per-field `matchedWords` / `matchLevel` (`full`/`partial`/`none`) / `fullyHighlighted`, HTML escaping safety, `highlightPreTag`, `highlightPostTag` |
+| **Facets & trees** | `refinementList` (`or` & `and` + `searchable`), `menu`, `menuSelect`, `toggleRefinement`, `hierarchicalMenu`, `breadcrumb`, `currentRefinements`, `clearRefinements` | Roaring Bitmap integer/string/array facets, `[[fields.hierarchical]]` (`*.lvl0`, `*.lvl1`, ...), negated `-field:value`, `tagFilters`, `filters` boolean AST, `optionalFilters` / `sumOrFiltersScores`, full-bucket `searchForFacetValues` + v5 `type: "facet"` batch |
+| **Numeric ranges** | `rangeInput`, `rangeSlider`, `numericMenu` | `numericFilters` (`>=`, `<=`, `>`, `<`, `=`, `!=`, `min to max`, nested `OR`) and query-scoped dynamic `facets_stats` (`min`/`max`/`avg`/`sum`) |
 | **Sorting** | `sortBy` | Virtual replica syntax `<alias>:<field>:asc\|desc` mapped to `Query.sort` |
 | **Multi-index** | `index` widget | `POST /1/indexes/*/queries` batch endpoint (up to 32 requests) |
 
 ---
 
-### Phase 1: Filter, Facet & Protocol Correctness (High Priority)
+### Phase 1: Filter, Facet & Protocol Correctness (High Priority) — Completed
 
 Eliminate behavioral gaps in widgets that already run against Silt today:
 
-- [ ] **Conjunctive (`AND`) and negated (`NOT`) `facetFilters`**
+- [x] **Conjunctive (`AND`) and negated (`NOT`) `facetFilters`**
   - Preserve nested array semantics (`[["a:1", "a:2"], "b:3"]` as `(a:1 OR a:2) AND b:3`, and `["tags:a", "tags:b"]` as `tags:a AND tags:b`) so `refinementList({ operator: "and" })` works accurately instead of collapsing into `OR`.
   - Support `-field:value` exclusions via Roaring Bitmap difference (`andnot`) rather than ignoring leading `-`.
-- [ ] **Algolia `filters` boolean expression parser, `tagFilters`, and `optionalFilters`**
+- [x] **Algolia `filters` boolean expression parser, `tagFilters`, and `optionalFilters`**
   - Parse `configure({ filters: "brand:Apple AND NOT status:sold AND (price < 5000 OR sale:true)" })` into an AST evaluated over Roaring Bitmaps and Fast Fields.
   - Support `tagFilters` (`_tags`) and `optionalFilters` / `sumOrFiltersScores` (mapped to score boosts in `silt-engine`).
-- [ ] **Complete `numericFilters` operators**
+- [x] **Complete `numericFilters` operators**
   - Support `!=` exclusion and nested `OR` numeric ranges (used by multi-interval `numericMenu` / custom filters).
-- [ ] **Query-scoped dynamic `facets_stats`**
+- [x] **Query-scoped dynamic `facets_stats`**
   - Compute `min`, `max`, `avg`, and `sum` over the **matched document set** (instead of static index-wide `fast_field_bounds()` with placeholder `avg`/`sum`) so `rangeSlider` bounds adapt dynamically to active queries and filters.
-- [ ] **`searchForFacetValues` completeness & Algolia v5 unified batch format**
+- [x] **`searchForFacetValues` completeness & Algolia v5 unified batch format**
   - Search across all non-zero facet buckets for the target facet rather than truncating at `policy.max_facet_limit` (default 100) before substring filtering.
   - Handle Algolia v5 / modern InstantSearch `search()` batch items with `type: "facet"` alongside `type: "default"`.
-- [ ] **Policy-aligned pagination (`paginationLimitedTo` & `offset`/`length`)**
+- [x] **Policy-aligned pagination (`paginationLimitedTo` & `offset`/`length`)**
   - Cap reported `nbPages` against `SearchPolicy.max_total_window` so `pagination` does not link to pages that return `400 Bad Request`.
   - Support direct `offset` + `length` pagination parameters in addition to `page` + `hitsPerPage`.
-- [ ] **`_highlightResult` & attribute retrieval parity**
+- [x] **`_highlightResult` & attribute retrieval parity**
   - Respect `attributesToHighlight` and `attributesToRetrieve` exclusions (`-field`).
   - Generate `_highlightResult` entries for stored string arrays (`string[]`) and nested objects (not only top-level strings).
   - Report accurate per-field `matchedWords` and distinguish `matchLevel: "partial"` vs `"full"` (plus `fullyHighlighted` and HTML escaping safety).
