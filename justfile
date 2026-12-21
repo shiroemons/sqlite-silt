@@ -26,6 +26,19 @@ build-wasm:
 	cargo build -p silt-wasm --target wasm32-unknown-unknown --profile release-wasm
 	wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --out-dir sdks/wasm/pkg
 
+# Build Apple XCFramework (iOS, iPadOS, macOS) into sdks/swift/Artifacts/SiltFFI.xcframework (requires macOS + Xcode)
+build-xcframework:
+	bash scripts/build-xcframework.sh
+
+# Build Android 16 KB page-aligned JNI libs into sdks/android/src/main/jniLibs (requires Android NDK + cargo-ndk)
+build-android:
+	bash scripts/build-android.sh
+
+# Run Swift SDK smoke test against locally compiled libsilt_ffi.a (macOS)
+test-swift:
+	cargo build -p silt-ffi -p silt-cli
+	cd sdks/swift && CLANG_MODULE_CACHE_PATH=/tmp/silt-clang-cache swift run --disable-sandbox --scratch-path /tmp/silt-swift-build -Xswiftc -module-cache-path -Xswiftc /tmp/silt-clang-cache -Xcc -fmodules-cache-path=/tmp/silt-clang-cache SiltSmokeTest
+
 # Run WebAssembly & SQLite Wasm adapter E2E tests
 test-wasm: build-wasm
 	cargo build -p silt-cli

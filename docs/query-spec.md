@@ -71,9 +71,10 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
 - `GET /indexes/:alias/info` — Index metadata and section inventory
 - `POST /indexes/:alias/search` — Accepts the Query JSON body above and returns `SearchResponse` + `processing_time_ms`
 - `GET /indexes/:alias/search?q=...&limit=...&sort=...` — Convenience query-string search endpoint
-- `POST /indexes/:alias/reload` — Zero-downtime hot reload (`{ "path": "/data/catalog_v2.silt" }`)
-- `POST /1/indexes/*/queries` — Algolia InstantSearch multi-search batch endpoint (supports URL-encoded `params` strings, JSON params objects, disjunctive faceting, `facetFilters`, `numericFilters`, `facets_stats`, `_highlightResult`, and virtual replica sort `<alias>:<field>:asc|desc`)
+- `POST /indexes/:alias/reload` — Zero-downtime hot reload (`{ "path": "/data/catalog_v2.silt" }`); **disabled by default** — requires `--allow-reload` (and optionally `--reload-dir <DIR>` and `--admin-key`)
+- `POST /1/indexes/*/queries` — Algolia InstantSearch multi-search batch endpoint (max 16 requests per batch; supports URL-encoded `params` strings, JSON params objects, disjunctive faceting, `facetFilters`, `numericFilters`, `facets_stats`, `_highlightResult`, and virtual replica sort `<alias>:<field>:asc|desc`)
 - `POST /1/indexes/:indexName/facets/:facetName/query` — Algolia InstantSearch `searchForFacetValues` endpoint (for `refinementList({ searchable: true })`)
+- Security & anti-scraping flags: `--strict-public`, `--api-key` (`SILT_API_KEY`), `--admin-key` (`SILT_ADMIN_KEY`), `--max-limit`, `--max-offset`, `--allowed-attributes`, `--disable-explain`, `--disable-empty-query`, `--disable-playground`, `--disable-introspection`, `--cors-origin` (see [`docs/security.md`](security.md))
 
 ## Staged Typo Tolerance Defaults (Damerau-Levenshtein)
 | Token Char Length | Max Edit Distance | Prefix Match |

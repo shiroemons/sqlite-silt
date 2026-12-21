@@ -61,6 +61,8 @@ just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
 
 | Runtime / Language | SDK Guide | SQL Needed? | Notes |
 | :--- | :--- | :--- | :--- |
+| **Swift (iOS / iPadOS / macOS)** | [`sdks/swift/README.md`](sdks/swift/README.md) | No (zero SQLite) | Native `SiltFFI.xcframework` via `silt-ffi` (`mmap` or in-memory `Data`) |
+| **Android (Kotlin / Java JNI)** | [`sdks/android/README.md`](sdks/android/README.md) | No (zero SQLite) | 16 KB page-aligned `libsilt_ffi.so` via zero-dep JNI (`mmap` or `ByteArray`) |
 | **JavaScript / TypeScript (Node.js & Bun)** | [`sdks/js/README.md`](sdks/js/README.md) | No (`:memory:` OK) | `silt.search({...})` over `node:sqlite`, `bun:sqlite`, `better-sqlite3` |
 | **WebAssembly & SQLite Wasm** | [`sdks/wasm/README.md`](sdks/wasm/README.md) | No (zero SQLite) | Standalone in Browser/Node/Deno/Bun/Workers; optional SQLite Wasm `JOIN` |
 | **Go** | [`sdks/go/README.md`](sdks/go/README.md) | No (`:memory:` OK) | Typed `client.Search(...)` over `database/sql` (`mattn/go-sqlite3`, etc.) |
@@ -87,6 +89,7 @@ Reproduce locally: `just bench-1m` / `just bench-5m` (or `just example-scale 100
 ## Documentation
 
 - **[`docs/schema-guide.md`](docs/schema-guide.md)** — Beginner guide: how Silt works, `silt init`, `schema.toml` reference & query mapping
+- **[`docs/security.md`](docs/security.md)** — Threat model, anti-scraping `SearchPolicy`, `silt serve` hardening, and mobile/macOS data protection
 - **[`docs/deployment.md`](docs/deployment.md)** — Direct SQLite SQL API, Docker / Distroless deployment, SDK install status
 - **[`examples/README.md`](examples/README.md)** — Runnable examples: public open data + Algolia InstantSearch, CLI, Rust, Node, Bun, Go, Ruby, and Wasm
 - **[`docs/query-spec.md`](docs/query-spec.md)** — Query JSON schema, typo thresholds, scoring & merchandising rules

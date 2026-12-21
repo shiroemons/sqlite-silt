@@ -21,18 +21,20 @@ Silt is designed to run embedded inside lightweight application containers witho
 - Distributed clustering, replication, or Web GUI.
 
 ## Architecture Boundaries
-- `silt-engine`: Pure Rust, zero SQLite dependency, zero C dependency. Read-only search, scoring, merchandising, explain.
+- `silt-engine`: Pure Rust, zero SQLite dependency, zero C dependency. Read-only search, scoring, merchandising, explain, and `SearchPolicy` guardrails.
 - `silt-builder`: Offline `.silt` file generator (may use `rayon` and `rusqlite` for source extraction).
-- `silt-cli`: Standalone CLI (`build`, `query`, `inspect`, `bench`). Only crate where `anyhow` is allowed.
+- `silt-cli`: Standalone CLI (`build`, `query`, `inspect`, `bench`, `serve`). Only crate where `anyhow` is allowed.
 - `silt-sqlite`: Thin C-ABI SQLite loadable extension wrapping `silt-engine`. Keep search/ranking logic out of this crate.
+- `silt-ffi`: Thin C-ABI (`silt.h`) + zero-dependency Android JNI crate wrapping `silt-engine` for embedding in iOS, iPadOS, macOS, and Android apps without SQLite.
+- `silt-wasm`: Pure-Rust WebAssembly (`wasm-bindgen`) bindings wrapping `silt-engine` (`#![forbid(unsafe_code)]`).
 
 ## Mandatory Rust Guardrails
 1. **No panics in library or FFI code**: Never use `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or unchecked `slice[i]`. Use `.get()`, checked/saturating arithmetic, and structured errors (`thiserror`).
 2. **Isolate `unsafe`**:
-   - `silt-builder` and `silt-cli` MUST keep `#![forbid(unsafe_code)]`.
+   - `silt-builder`, `silt-cli`, `silt-wasm`, and `silt-ffi/src/core.rs` MUST keep `#![forbid(unsafe_code)]`.
    - `silt-engine` MUST keep `#![forbid(unsafe_code)]` on every module EXCEPT `src/mmap.rs`.
-   - Only `silt-engine/src/mmap.rs` and `silt-sqlite` may contain `unsafe`, each with `#[expect(unsafe_code, reason = "...")]` and a `// SAFETY:` block documenting every invariant.
-3. **FFI panic boundary**: Every `extern "C"` or SQLite callback in `silt-sqlite` MUST wrap execution in `std::panic::catch_unwind` and convert panics into SQLite error codes.
+   - Only `silt-engine/src/mmap.rs`, `silt-sqlite`, and the thin FFI boundary modules `silt-ffi/src/{cabi,jni}.rs` may contain `unsafe`, each with `#[expect(unsafe_code, reason = "...")]` and a `// SAFETY:` block documenting every invariant.
+3. **FFI panic boundary**: Every `extern "C"` or SQLite/JNI callback in `silt-sqlite` and `silt-ffi` MUST wrap execution in `std::panic::catch_unwind` and convert panics into structured error codes or Java exceptions.
 4. **No silent lint bypasses**: Never add `#[allow(...)]`. If genuinely unavoidable, use `#[expect(lint_name, reason = "concrete justification")]`.
 5. **Strong Newtypes**: Use `DocId(u32)`, `TermId(u32)`, `FieldId(u16)`, `ByteOffset(u64)` instead of raw integers across module boundaries.
 6. **Zero-copy & low allocation**: Hot query paths (FST traversal, Block-Max WAND, Roaring intersection) must reuse `Scratch` buffers and avoid per-doc heap allocations.

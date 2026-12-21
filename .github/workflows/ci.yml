@@ -126,3 +126,22 @@ jobs:
           cargo build -p silt-cli
       - name: Run Wasm & SQLite Wasm adapter E2E tests
         run: node --test sdks/wasm/test/silt_wasm.test.mjs
+
+  swift-macos:
+    name: Swift SDK E2E (macOS / iOS-compatible C ABI)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build silt-ffi staticlib and silt CLI
+        run: cargo build -p silt-ffi -p silt-cli
+      - name: Verify C11 header syntax
+        run: clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/silt-ffi/include/silt.h
+      - name: Run Swift XCTest and smoke test
+        run: |
+          cd sdks/swift
+          swift test
+          swift run SiltSmokeTest
