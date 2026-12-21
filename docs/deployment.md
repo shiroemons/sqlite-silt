@@ -2,7 +2,7 @@
 
 ## SDK Distribution & Install Status
 
-> **Current status (`v0.3.0`)**: Official binary releases (`silt` CLI + `libsilt.so`) are published via GitHub Releases and GHCR, while language package registries (**npm / RubyGems / crates.io**) are **not published yet**. Use the install methods below until registry publishing is enabled.
+> **Current status (`v0.3.1`)**: Official binary releases (`silt` CLI + `libsilt.so`) are published via GitHub Releases and GHCR, while language package registries (**npm / RubyGems / crates.io**) are **not published yet**. Use the install methods below until registry publishing is enabled.
 
 | Target / SDK | Directory | Package Status | How to Use Today |
 | :--- | :--- | :--- | :--- |

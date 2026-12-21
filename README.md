@@ -57,7 +57,7 @@ just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
 
 **No SQL is required** to search, filter, sort, facet, or highlight in any SDK — SQL is only used if you opt in to a live-table `JOIN` (e.g. `WHERE stock > 0`).
 
-> **Note (`v0.3.0`)**: Binary releases (`silt` CLI & Linux `libsilt.so`) are published via GitHub Releases / GHCR; **npm, RubyGems, and crates.io packages are not published yet**. See [`docs/deployment.md`](docs/deployment.md#sdk-distribution--install-status) for current install methods and [`sdks/`](sdks/) for per-language guides.
+> **Note (`v0.3.1`)**: Binary releases (`silt` CLI & Linux `libsilt.so`) are published via GitHub Releases / GHCR; **npm, RubyGems, and crates.io packages are not published yet**. See [`docs/deployment.md`](docs/deployment.md#sdk-distribution--install-status) for current install methods and [`sdks/`](sdks/) for per-language guides.
 
 | Runtime / Language | SDK Guide | SQL Needed? | Notes |
 | :--- | :--- | :--- | :--- |
