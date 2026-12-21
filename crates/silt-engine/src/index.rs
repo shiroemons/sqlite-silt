@@ -40,6 +40,7 @@ use crate::merchandising::{
 };
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 use crate::mmap::MappedFile;
+use crate::positions::{filter_bitmap_by_phrase, validate_positions_section};
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids_masked};
 use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, NumericRange, Query,
@@ -48,8 +49,9 @@ use crate::query::{
     build_ranking_info, generate_query_id,
 };
 use crate::text::{
-    DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, max_typo_distance_with_thresholds,
-    normalize_text, tokenize_query,
+    DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
+    QueryTokenSpec, max_typo_distance_with_thresholds, normalize_text, parse_advanced_query,
+    text_contains_exact_phrase, tokenize_query,
 };
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
 use crate::wand::{
@@ -315,6 +317,9 @@ pub struct IndexInfo {
     /// `true` when this index stores geographic `_geoloc` coordinate Fast Fields (`__geo_lat`/`__geo_lng`).
     #[serde(default)]
     pub has_geo: bool,
+    /// `true` when this index includes optional positional postings (`SectionKind::Positions = 8`).
+    #[serde(default)]
+    pub has_positions: bool,
     /// `true` when this index was decrypted from a `SILTENC\0` encrypted envelope.
     #[serde(default)]
     pub encrypted: bool,
@@ -355,6 +360,7 @@ pub struct Index {
     postings_range: ByteRange,
     facets_range: Option<ByteRange>,
     stored_docs_range: Option<ByteRange>,
+    positions_range: Option<ByteRange>,
     facet_store: FacetStore,
     facet_name_to_id: HashMap<String, FieldId>,
     facet_label_to_id: HashMap<String, HashMap<String, i64>>,
@@ -472,6 +478,10 @@ impl Index {
         if let Some(range) = stored_docs_range {
             validate_stored_docs_header(bytes, range, header.doc_count)?;
         }
+        let positions_range = sections.get(&SectionKind::Positions).copied();
+        if let Some(range) = positions_range {
+            validate_positions_section(range.slice(bytes)?, header.term_count)?;
+        }
 
         let meta_bytes = meta_range.slice(bytes)?;
         if compute_schema_hash(meta_bytes) != header.schema_hash {
@@ -507,20 +517,8 @@ impl Index {
             )));
         }
 
-        let facet_store = match facets_range {
-            Some(range) => FacetStore::parse(range.slice(bytes)?)?,
-            None => FacetStore::default(),
-        };
-        let mut facet_name_to_id = HashMap::with_capacity(metadata.facet_fields.len());
-        for ff in &metadata.facet_fields {
-            if facet_name_to_id.insert(ff.name.clone(), ff.id).is_some() {
-                return Err(SiltError::InvalidFormat(format!(
-                    "duplicate facet field `{}`",
-                    ff.name
-                )));
-            }
-        }
-        let facet_label_to_id = build_facet_label_index(&metadata.facet_dictionaries)?;
+        let (facet_store, facet_name_to_id, facet_label_to_id) =
+            parse_facets_and_labels(bytes, facets_range, &metadata)?;
 
         let (external_id_range, fast_columns, text_fields) =
             validate_fast_fields(&header, &metadata, fast_fields_range)?;
@@ -537,6 +535,7 @@ impl Index {
             postings_range,
             facets_range,
             stored_docs_range,
+            positions_range,
             facet_store,
             facet_name_to_id,
             facet_label_to_id,
@@ -610,6 +609,7 @@ impl Index {
             rendering_content: self.metadata.rendering_content.clone(),
             sections: self.toc.clone(),
             has_geo: self.has_geo(),
+            has_positions: self.has_positions(),
             encrypted: self.backing.is_decrypted(),
         }
     }
@@ -618,6 +618,13 @@ impl Index {
     #[must_use]
     pub const fn has_geo(&self) -> bool {
         self.geo_lat_col.is_some() && self.geo_lng_col.is_some()
+    }
+
+    /// Returns `true` when this index contains the optional positional postings section
+    /// (`SectionKind::Positions = 8`).
+    #[must_use]
+    pub const fn has_positions(&self) -> bool {
+        self.positions_range.is_some()
     }
 
     /// Returns the total number of indexed documents.
@@ -815,17 +822,28 @@ impl Index {
             query.enable_rules,
             &query.rule_contexts,
         );
-        let excluded_bm = self.resolve_excluded_bitmap(&rules)?;
+        let mut excluded_bm = self.resolve_excluded_bitmap(&rules)?;
         let affinities = parse_affinity_entries(&query.affinity)?;
         let resolved_affinities = self.resolve_affinity_bitmaps(&affinities)?;
         let resolved_optional = self.resolve_optional_filter_groups(&query.optional_filters)?;
         let resolved_sorts = self.resolve_sort_specs(query)?;
         let prepared = self.prepare_filters(query)?;
 
-        let query_tokens = tokenize_query(&query.q);
+        let parsed_query = parse_query_tokens(query);
+        if !parsed_query.excluded_tokens.is_empty() || !parsed_query.excluded_phrases.is_empty() {
+            let (allowed_field_mask, _) = self.resolve_text_field_masks(query);
+            self.extend_excluded_with_query_exclusions(
+                &mut excluded_bm,
+                &parsed_query.excluded_tokens,
+                &parsed_query.excluded_phrases,
+                allowed_field_mask,
+                scratch,
+            )?;
+        }
+
         let text_plan = self.resolve_text_plan(
             query,
-            &query_tokens,
+            &parsed_query,
             prepared.as_ref(),
             &excluded_bm,
             scratch,
@@ -1275,12 +1293,13 @@ impl Index {
     fn resolve_text_plan(
         &self,
         query: &Query,
-        query_tokens: &[String],
+        parsed: &ParsedAdvancedQuery,
         prepared: Option<&PreparedFilters>,
         excluded_bm: &RoaringBitmap,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<ResolvedTextPlan> {
+        let query_tokens = &parsed.positive_tokens;
         if query_tokens.is_empty() {
             return Ok(ResolvedTextPlan {
                 active_tokens: Vec::new(),
@@ -1290,12 +1309,13 @@ impl Index {
                 uses_field_mask: false,
             });
         }
+        let active_strings: Vec<String> = query_tokens.iter().map(|t| t.text.clone()).collect();
         let (allowed_field_mask, disable_typo_field_mask) = self.resolve_text_field_masks(query);
         let uses_field_mask = allowed_field_mask != u16::MAX || disable_typo_field_mask != 0;
 
         if allowed_field_mask == 0 || prepared.is_none() {
             return Ok(ResolvedTextPlan {
-                active_tokens: query_tokens.to_vec(),
+                active_tokens: active_strings,
                 expanded_groups: Vec::new(),
                 total_expanded_terms: 0,
                 precomputed_eligible: None,
@@ -1305,7 +1325,9 @@ impl Index {
 
         let optional_set = build_optional_word_set(&query.optional_words);
         let use_and = query.uses_and_matching();
+        let has_phrases = !parsed.phrases.is_empty();
         let needs_precompute = use_and
+            || has_phrases
             || matches!(
                 query.typo_tolerance,
                 TypoToleranceMode::Min | TypoToleranceMode::Strict
@@ -1322,7 +1344,7 @@ impl Index {
                 true,
             )?;
             return Ok(ResolvedTextPlan {
-                active_tokens: query_tokens.to_vec(),
+                active_tokens: active_strings,
                 expanded_groups,
                 total_expanded_terms,
                 precomputed_eligible: None,
@@ -1332,7 +1354,7 @@ impl Index {
 
         let Some(filters) = prepared else {
             return Ok(ResolvedTextPlan {
-                active_tokens: query_tokens.to_vec(),
+                active_tokens: active_strings,
                 expanded_groups: Vec::new(),
                 total_expanded_terms: 0,
                 precomputed_eligible: None,
@@ -1353,6 +1375,7 @@ impl Index {
             if let Some(plan) = self.try_resolve_slice(
                 query,
                 active,
+                &parsed.phrases,
                 force_all_optional,
                 allowed_field_mask,
                 disable_typo_field_mask,
@@ -1368,7 +1391,7 @@ impl Index {
         }
 
         Ok(ResolvedTextPlan {
-            active_tokens: query_tokens.to_vec(),
+            active_tokens: active_strings,
             expanded_groups: Vec::new(),
             total_expanded_terms: 0,
             precomputed_eligible: Some(RoaringBitmap::new()),
@@ -1378,12 +1401,13 @@ impl Index {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "slice evaluation combines typo tiering, field masks, optional words, filters, and WAND stats"
+        reason = "slice evaluation combines typo tiering, phrases, field masks, optional words, filters, and WAND stats"
     )]
     fn try_resolve_slice(
         &self,
         query: &Query,
-        active: &[String],
+        active: &[QueryTokenSpec],
+        phrases: &[Vec<String>],
         force_all_optional: bool,
         allowed_field_mask: u16,
         disable_typo_field_mask: u16,
@@ -1424,6 +1448,13 @@ impl Index {
             if eligible.is_empty() {
                 continue;
             }
+            if !phrases.is_empty() {
+                eligible =
+                    self.apply_phrases_to_bitmap(eligible, phrases, allowed_field_mask, scratch)?;
+                if eligible.is_empty() {
+                    continue;
+                }
+            }
             if query.typo_tolerance == TypoToleranceMode::Strict && cap != Some(0) {
                 eligible = self.filter_strict_min_typos(&expanded_groups, &eligible, stats)?;
                 if eligible.is_empty() {
@@ -1431,7 +1462,7 @@ impl Index {
                 }
             }
             return Ok(Some(ResolvedTextPlan {
-                active_tokens: active.to_vec(),
+                active_tokens: active.iter().map(|t| t.text.clone()).collect(),
                 expanded_groups,
                 total_expanded_terms,
                 precomputed_eligible: Some(eligible),
@@ -1440,6 +1471,171 @@ impl Index {
         }
 
         Ok(None)
+    }
+
+    fn extend_excluded_with_query_exclusions(
+        &self,
+        excluded_bm: &mut RoaringBitmap,
+        excluded_tokens: &[String],
+        excluded_phrases: &[Vec<String>],
+        allowed_field_mask: u16,
+        scratch: &mut SearchScratch,
+    ) -> Result<()> {
+        if allowed_field_mask == 0 {
+            return Ok(());
+        }
+        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
+        for tok in excluded_tokens {
+            if let Some((term_id, entry)) = self.lookup_term(tok)?
+                && entry.df > 0
+                && entry.block_count > 0
+            {
+                let item = ExpandedTermItem {
+                    matched: ExpandedVocabMatch {
+                        term: tok.clone(),
+                        term_id,
+                        kind: MatchKind::Exact,
+                    },
+                    entry,
+                    field_mask: allowed_field_mask,
+                };
+                *excluded_bm |= Self::collect_group_doc_ids(
+                    std::slice::from_ref(&item),
+                    postings_sec,
+                    scratch,
+                )?;
+            }
+        }
+        for phrase in excluded_phrases {
+            let matched = self.match_phrase_bitmap(phrase, None, allowed_field_mask, scratch)?;
+            *excluded_bm |= matched;
+        }
+        Ok(())
+    }
+
+    fn apply_phrases_to_bitmap(
+        &self,
+        mut eligible: RoaringBitmap,
+        phrases: &[Vec<String>],
+        allowed_field_mask: u16,
+        scratch: &mut SearchScratch,
+    ) -> Result<RoaringBitmap> {
+        for phrase in phrases {
+            if eligible.is_empty() {
+                break;
+            }
+            eligible =
+                self.match_phrase_bitmap(phrase, Some(&eligible), allowed_field_mask, scratch)?;
+        }
+        Ok(eligible)
+    }
+
+    fn match_phrase_bitmap(
+        &self,
+        phrase: &[String],
+        scope: Option<&RoaringBitmap>,
+        allowed_field_mask: u16,
+        scratch: &mut SearchScratch,
+    ) -> Result<RoaringBitmap> {
+        if phrase.is_empty() || allowed_field_mask == 0 {
+            return Ok(RoaringBitmap::new());
+        }
+        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
+        let mut term_ids = Vec::with_capacity(phrase.len());
+        let mut candidate: Option<RoaringBitmap> = scope.cloned();
+
+        for tok in phrase {
+            let Some((term_id, entry)) = self.lookup_term(tok)? else {
+                return Ok(RoaringBitmap::new());
+            };
+            if entry.df == 0 || entry.block_count == 0 {
+                return Ok(RoaringBitmap::new());
+            }
+            term_ids.push(term_id);
+            let item = ExpandedTermItem {
+                matched: ExpandedVocabMatch {
+                    term: tok.clone(),
+                    term_id,
+                    kind: MatchKind::Exact,
+                },
+                entry,
+                field_mask: allowed_field_mask,
+            };
+            let bm =
+                Self::collect_group_doc_ids(std::slice::from_ref(&item), postings_sec, scratch)?;
+            if let Some(acc) = candidate.as_mut() {
+                *acc &= &bm;
+                if acc.is_empty() {
+                    return Ok(RoaringBitmap::new());
+                }
+            } else {
+                if bm.is_empty() {
+                    return Ok(RoaringBitmap::new());
+                }
+                candidate = Some(bm);
+            }
+        }
+
+        let Some(candidate_bm) = candidate else {
+            return Ok(RoaringBitmap::new());
+        };
+        if phrase.len() == 1 || candidate_bm.is_empty() {
+            return Ok(candidate_bm);
+        }
+
+        // Fast exact positional verification when `SectionKind::Positions` is present.
+        if let Some(pos_range) = self.positions_range {
+            let pos_sec = pos_range.slice(self.backing.as_bytes())?;
+            return filter_bitmap_by_phrase(
+                pos_sec,
+                self.header.term_count,
+                &term_ids,
+                &candidate_bm,
+                allowed_field_mask,
+            );
+        }
+
+        // Backward-compatible fallback for v1 indexes without `SectionKind::Positions`:
+        // verify exact adjacency on StoredDocs if all allowed text fields are stored,
+        // otherwise fall back safely to exact token co-occurrence.
+        if self.stored_docs_range.is_some()
+            && self.all_allowed_text_fields_stored(allowed_field_mask)
+        {
+            let allowed_names: Vec<&str> = self
+                .metadata
+                .text_fields
+                .iter()
+                .filter(|tf| (allowed_field_mask & (1_u16 << tf.id.as_u16())) != 0)
+                .map(|tf| tf.name.as_str())
+                .collect();
+            let mut kept = Vec::new();
+            for raw_id in &candidate_bm {
+                if let Some(doc_map) = self.read_stored_doc(DocId(raw_id))? {
+                    let matched = allowed_names.iter().any(|&name| {
+                        doc_map
+                            .get(name)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|text| text_contains_exact_phrase(text, phrase))
+                    });
+                    if matched {
+                        kept.push(raw_id);
+                    }
+                }
+            }
+            return RoaringBitmap::from_sorted_iter(kept).map_err(|_| {
+                SiltError::InvalidFormat("failed to build fallback phrase bitmap".to_owned())
+            });
+        }
+
+        Ok(candidate_bm)
+    }
+
+    fn all_allowed_text_fields_stored(&self, allowed_field_mask: u16) -> bool {
+        self.metadata
+            .text_fields
+            .iter()
+            .filter(|tf| (allowed_field_mask & (1_u16 << tf.id.as_u16())) != 0)
+            .all(|tf| self.metadata.stored_fields.iter().any(|s| s == &tf.name))
     }
 
     fn filter_strict_min_typos(
@@ -1478,7 +1674,7 @@ impl Index {
     fn expand_query_groups_configured(
         &self,
         query: &Query,
-        query_tokens: &[String],
+        query_tokens: &[QueryTokenSpec],
         typo_cap: Option<usize>,
         allowed_field_mask: u16,
         disable_typo_field_mask: u16,
@@ -1500,20 +1696,32 @@ impl Index {
         let mut per_group_required = Vec::with_capacity(query_tokens.len());
         let mut total_expanded_terms = 0_usize;
 
-        for (idx, token) in query_tokens.iter().enumerate() {
+        for (idx, token_spec) in query_tokens.iter().enumerate() {
+            let token = &token_spec.text;
             let is_trailing = idx.saturating_add(1) == query_tokens.len();
-            let allow_prefix = match query.query_type {
-                QueryType::PrefixLast => is_trailing,
-                QueryType::PrefixAll => true,
-                QueryType::PrefixNone => false,
+            let allow_prefix = if token_spec.exact_only {
+                false
+            } else {
+                match query.query_type {
+                    QueryType::PrefixLast => is_trailing,
+                    QueryType::PrefixAll => true,
+                    QueryType::PrefixNone => false,
+                }
             };
-            let base_typo = match query.typo_tolerance {
-                TypoToleranceMode::False => 0,
-                TypoToleranceMode::True | TypoToleranceMode::Min | TypoToleranceMode::Strict => {
-                    max_typo_distance_with_thresholds(token.chars().count(), min_1, min_2)
+            let base_typo = if token_spec.exact_only {
+                0
+            } else {
+                match query.typo_tolerance {
+                    TypoToleranceMode::False => 0,
+                    TypoToleranceMode::True
+                    | TypoToleranceMode::Min
+                    | TypoToleranceMode::Strict => {
+                        max_typo_distance_with_thresholds(token.chars().count(), min_1, min_2)
+                    }
                 }
             };
             let max_typo_dist = typo_cap.map_or(base_typo, |cap| base_typo.min(cap));
+            let enable_synonyms = query.enable_synonyms && !token_spec.exact_only;
 
             let matches = expand_fst_token_with_options(
                 &fst_map,
@@ -1521,7 +1729,7 @@ impl Index {
                 TokenExpandOptions {
                     allow_prefix,
                     max_typo_dist,
-                    enable_synonyms: query.enable_synonyms,
+                    enable_synonyms,
                 },
                 &self.metadata.synonyms,
                 self.header.term_count,
@@ -1544,7 +1752,8 @@ impl Index {
                 }
             }
 
-            let is_required = !force_all_optional && !optional_set.contains(token.as_str());
+            let is_required = !force_all_optional
+                && (token_spec.from_phrase || !optional_set.contains(token.as_str()));
             total_expanded_terms = total_expanded_terms.saturating_add(with_entries.len());
             if !with_entries.is_empty() || is_required {
                 expanded_groups.push((token.clone(), with_entries));
@@ -3934,6 +4143,25 @@ const fn effective_term_field_mask(
     }
 }
 
+fn parse_query_tokens(query: &Query) -> ParsedAdvancedQuery {
+    if query.advanced_syntax {
+        return parse_advanced_query(&query.q);
+    }
+    ParsedAdvancedQuery {
+        positive_tokens: tokenize_query(&query.q)
+            .into_iter()
+            .map(|text| QueryTokenSpec {
+                text,
+                exact_only: false,
+                from_phrase: false,
+            })
+            .collect(),
+        phrases: Vec::new(),
+        excluded_tokens: Vec::new(),
+        excluded_phrases: Vec::new(),
+    }
+}
+
 fn build_optional_word_set(optional_words: &[String]) -> HashSet<String> {
     let mut set = HashSet::new();
     for raw in optional_words {
@@ -3970,6 +4198,34 @@ fn build_fallback_slices(
         Some(RemoveWordsIfNoResults::None) | None => {}
     }
     slices
+}
+
+type ParsedFacetsIndex = (
+    FacetStore,
+    HashMap<String, FieldId>,
+    HashMap<String, HashMap<String, i64>>,
+);
+
+fn parse_facets_and_labels(
+    bytes: &[u8],
+    facets_range: Option<ByteRange>,
+    metadata: &IndexMetadata,
+) -> Result<ParsedFacetsIndex> {
+    let facet_store = match facets_range {
+        Some(range) => FacetStore::parse(range.slice(bytes)?)?,
+        None => FacetStore::default(),
+    };
+    let mut facet_name_to_id = HashMap::with_capacity(metadata.facet_fields.len());
+    for ff in &metadata.facet_fields {
+        if facet_name_to_id.insert(ff.name.clone(), ff.id).is_some() {
+            return Err(SiltError::InvalidFormat(format!(
+                "duplicate facet field `{}`",
+                ff.name
+            )));
+        }
+    }
+    let facet_label_to_id = build_facet_label_index(&metadata.facet_dictionaries)?;
+    Ok((facet_store, facet_name_to_id, facet_label_to_id))
 }
 
 fn build_facet_label_index(

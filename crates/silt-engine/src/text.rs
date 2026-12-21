@@ -229,6 +229,249 @@ pub(crate) fn tokenize_with_spans(input: &str) -> Vec<TokenRun> {
     runs
 }
 
+/// Tokenizes document text for indexing together with zero-based token run positions.
+///
+/// Each character-class run increments the position counter by `1`; Kanji 2-grams derived from
+/// 3+ character Kanji runs share their parent run's position so exact phrase search matches
+/// adjacent words seamlessly across both English and Japanese text.
+#[must_use]
+pub fn tokenize_document_with_positions(input: &str) -> Vec<(String, u32)> {
+    let normalized = normalize_text(input);
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0_usize;
+    let mut pos = 0_u32;
+
+    while let Some(&ch) = chars.get(i) {
+        let class = classify_char(ch);
+        if class == CharClass::Delimiter {
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        let start = i;
+        i = i.saturating_add(1);
+        while let Some(&next) = chars.get(i) {
+            let next_class = classify_char(next);
+            if next_class == class {
+                i = i.saturating_add(1);
+                continue;
+            }
+            if class == CharClass::AsciiAlnum
+                && is_ascii_connector(next)
+                && chars
+                    .get(i.saturating_add(1))
+                    .is_some_and(|&after| classify_char(after) == CharClass::AsciiAlnum)
+            {
+                i = i.saturating_add(1);
+                continue;
+            }
+            break;
+        }
+
+        if let Some(slice) = chars.get(start..i) {
+            let run: String = slice.iter().collect();
+            tokens.push((run, pos));
+
+            if class == CharClass::Kanji && slice.len() >= 3 {
+                for pair in slice.windows(2) {
+                    let bigram: String = pair.iter().collect();
+                    tokens.push((bigram, pos));
+                }
+            }
+            pos = pos.saturating_add(1);
+        }
+    }
+
+    tokens
+}
+
+/// Checks whether `text` contains the exact consecutive normalized token `phrase` when tokenized
+/// identically to [`tokenize_document_with_positions`].
+#[must_use]
+pub fn text_contains_exact_phrase(text: &str, phrase: &[String]) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    let positioned = tokenize_document_with_positions(text);
+    if positioned.is_empty() {
+        return false;
+    }
+    let Some(first_term) = phrase.first() else {
+        return false;
+    };
+    if phrase.len() == 1 {
+        return positioned.iter().any(|(t, _)| t == first_term);
+    }
+
+    for (tok, start_pos) in &positioned {
+        if tok != first_term {
+            continue;
+        }
+        let mut all_match = true;
+        for (offset, target_tok) in phrase.iter().enumerate().skip(1) {
+            let Ok(off_u32) = u32::try_from(offset) else {
+                all_match = false;
+                break;
+            };
+            let Some(need_pos) = start_pos.checked_add(off_u32) else {
+                all_match = false;
+                break;
+            };
+            if !positioned
+                .iter()
+                .any(|(t, p)| *p == need_pos && t == target_tok)
+            {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            return true;
+        }
+    }
+    false
+}
+
+/// Single positive token produced by [`parse_advanced_query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryTokenSpec {
+    /// Normalized query token string.
+    pub text: String,
+    /// When `true`, typo tolerance and prefix expansion are disabled for this token (quoted term/phrase).
+    pub exact_only: bool,
+    /// When `true`, this token originated inside a quoted phrase.
+    pub from_phrase: bool,
+}
+
+/// Parsed representation of a query string with Algolia `advancedSyntax` enabled (`"phrase"` and `-term`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedAdvancedQuery {
+    /// Positive query tokens (including tokens from positive quoted phrases for scoring & highlighting).
+    pub positive_tokens: Vec<QueryTokenSpec>,
+    /// Required exact multi-token phrases (`len >= 2`).
+    pub phrases: Vec<Vec<String>>,
+    /// Single-token `-term` exclusions.
+    pub excluded_tokens: Vec<String>,
+    /// Multi-token `-"exact phrase"` exclusions (`len >= 2`).
+    pub excluded_phrases: Vec<Vec<String>>,
+}
+
+/// Parses `input` according to Algolia `advancedSyntax`:
+/// - `"exact phrase"` requires exact consecutive token order within a single text field.
+/// - `"word"` requires exact matching (disabling typo & prefix expansion for that token).
+/// - `-term` excludes documents matching `term` (only when `-` starts a whitespace-delimited token,
+///   preserving hyphens inside model numbers such as `WH-1000XM5`).
+/// - `-"exact phrase"` excludes documents matching the exact phrase.
+#[must_use]
+pub fn parse_advanced_query(input: &str) -> ParsedAdvancedQuery {
+    let mut parsed = ParsedAdvancedQuery::default();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0_usize;
+
+    while let Some(&ch) = chars.get(i) {
+        if ch.is_whitespace() {
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        // Handle leading `-` exclusion (`-term` or `-"phrase"`).
+        if ch == '-' {
+            let next = chars.get(i.saturating_add(1)).copied();
+            if next == Some('"') {
+                i = i.saturating_add(2);
+                let inner = consume_quoted_segment(&chars, &mut i);
+                let toks = tokenize_query(&inner);
+                if toks.len() == 1 {
+                    if let Some(tok) = toks.into_iter().next() {
+                        parsed.excluded_tokens.push(tok);
+                    }
+                } else if toks.len() >= 2 {
+                    parsed.excluded_phrases.push(toks);
+                }
+                continue;
+            }
+            if next.is_some_and(|c| !c.is_whitespace() && c != '-') {
+                i = i.saturating_add(1);
+                let word = consume_unquoted_segment(&chars, &mut i);
+                let toks = tokenize_query(&word);
+                if toks.len() == 1 {
+                    if let Some(tok) = toks.into_iter().next() {
+                        parsed.excluded_tokens.push(tok);
+                    }
+                } else if toks.len() >= 2 {
+                    parsed.excluded_phrases.push(toks);
+                }
+                continue;
+            }
+            // Bare `-` or `--` delimiter: skip it.
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        // Handle quoted positive phrase (`"exact phrase"` or `"word"`).
+        if ch == '"' {
+            i = i.saturating_add(1);
+            let inner = consume_quoted_segment(&chars, &mut i);
+            let toks = tokenize_query(&inner);
+            if toks.len() >= 2 {
+                parsed.phrases.push(toks.clone());
+            }
+            for tok in toks {
+                parsed.positive_tokens.push(QueryTokenSpec {
+                    text: tok,
+                    exact_only: true,
+                    from_phrase: true,
+                });
+            }
+            continue;
+        }
+
+        let word = consume_unquoted_segment(&chars, &mut i);
+        for tok in tokenize_query(&word) {
+            parsed.positive_tokens.push(QueryTokenSpec {
+                text: tok,
+                exact_only: false,
+                from_phrase: false,
+            });
+        }
+    }
+
+    parsed
+}
+
+fn consume_quoted_segment(chars: &[char], idx: &mut usize) -> String {
+    let mut out = String::new();
+    while let Some(&c) = chars.get(*idx) {
+        if c == '\\'
+            && let Some(&escaped) = chars.get(idx.saturating_add(1))
+        {
+            out.push(escaped);
+            *idx = idx.saturating_add(2);
+            continue;
+        }
+        if c == '"' {
+            *idx = idx.saturating_add(1);
+            break;
+        }
+        out.push(c);
+        *idx = idx.saturating_add(1);
+    }
+    out
+}
+
+fn consume_unquoted_segment(chars: &[char], idx: &mut usize) -> String {
+    let mut out = String::new();
+    while let Some(&c) = chars.get(*idx) {
+        if c.is_whitespace() || c == '"' {
+            break;
+        }
+        out.push(c);
+        *idx = idx.saturating_add(1);
+    }
+    out
+}
+
 /// Tokenizes document text for indexing (character-class runs + 2-grams for 3+ char Kanji runs).
 #[must_use]
 pub fn tokenize_document(input: &str) -> Vec<String> {
@@ -403,5 +646,61 @@ mod tests {
         assert_eq!(max_typo_distance(7), 1);
         assert_eq!(max_typo_distance(8), 2);
         assert_eq!(max_typo_distance(12), 2);
+    }
+
+    #[test]
+    fn tokenize_with_positions_matches_tokenize_document_and_phrases() {
+        let sample = "手作り 陶器 カップ 本革長財布 WH-1000XM5";
+        let plain = tokenize_document(sample);
+        let positioned = tokenize_document_with_positions(sample);
+        let only_tokens: Vec<String> = positioned.iter().map(|(t, _)| t.clone()).collect();
+        assert_eq!(only_tokens, plain);
+
+        assert!(text_contains_exact_phrase(
+            "Ceramic Coffee Mug Blue",
+            &["ceramic".to_owned(), "coffee".to_owned()]
+        ));
+        assert!(!text_contains_exact_phrase(
+            "Ceramic Coffee Mug Blue",
+            &["ceramic".to_owned(), "mug".to_owned()]
+        ));
+        assert!(text_contains_exact_phrase(
+            "手作り 陶器 カップ 美濃焼",
+            &["陶器".to_owned(), "かっぷ".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn parses_advanced_syntax_phrases_and_exclusions() {
+        let parsed =
+            parse_advanced_query(r#"coffee "ceramic mug" -red -"travel steel" WH-1000XM5"#);
+        assert_eq!(
+            parsed.positive_tokens,
+            vec![
+                QueryTokenSpec {
+                    text: "coffee".to_owned(),
+                    exact_only: false,
+                    from_phrase: false,
+                },
+                QueryTokenSpec {
+                    text: "ceramic".to_owned(),
+                    exact_only: true,
+                    from_phrase: true,
+                },
+                QueryTokenSpec {
+                    text: "mug".to_owned(),
+                    exact_only: true,
+                    from_phrase: true,
+                },
+                QueryTokenSpec {
+                    text: "wh-1000xm5".to_owned(),
+                    exact_only: false,
+                    from_phrase: false,
+                },
+            ]
+        );
+        assert_eq!(parsed.phrases, vec![vec!["ceramic", "mug"]]);
+        assert_eq!(parsed.excluded_tokens, vec!["red"]);
+        assert_eq!(parsed.excluded_phrases, vec![vec!["travel", "steel"]]);
     }
 }

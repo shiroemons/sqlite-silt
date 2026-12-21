@@ -15,6 +15,7 @@ pub mod index;
 pub mod merchandising;
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 pub mod mmap;
+pub mod positions;
 pub mod postings;
 pub mod query;
 pub mod reference;
@@ -54,6 +55,7 @@ pub use highlight::{
 };
 pub use index::{Index, IndexInfo, SearchScratch};
 pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
+pub use positions::PositionEntryInput;
 pub use query::{
     DEFAULT_RATING_FACET_MAX, DistinctConfig, DiversityConfig, FacetBucket, FacetSortOrder,
     FacetStats, FilterPredicate, MAX_RATING_FACET_STARS, MatchKind, NumericRange, Query, QueryType,

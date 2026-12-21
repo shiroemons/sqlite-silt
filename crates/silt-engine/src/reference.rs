@@ -18,6 +18,7 @@ pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, Ru
 use crate::merchandising::{
     EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options, parse_affinity_entries,
 };
+use crate::positions::has_consecutive_phrase;
 use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, Query, QueryType,
     RankingInfo, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchResponse,
@@ -26,8 +27,9 @@ use crate::query::{
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
-    DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, damerau_levenshtein_within,
-    max_typo_distance_with_thresholds, normalize_text, tokenize_document, tokenize_query,
+    DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
+    QueryTokenSpec, damerau_levenshtein_within, max_typo_distance_with_thresholds, normalize_text,
+    parse_advanced_query, tokenize_document_with_positions, tokenize_query,
 };
 use crate::types::{DocId, FieldId};
 
@@ -170,6 +172,7 @@ struct IndexedDoc {
     doc_id: DocId,
     external_id: i64,
     field_term_freqs: BTreeMap<FieldId, HashMap<String, u32>>,
+    field_term_positions: BTreeMap<FieldId, HashMap<String, Vec<u32>>>,
     field_lengths: BTreeMap<FieldId, u32>,
     facet_fields: BTreeMap<String, i64>,
     string_facets: BTreeMap<String, Vec<String>>,
@@ -291,24 +294,31 @@ impl ReferenceEngine {
                 }
             }
             let mut field_term_freqs = BTreeMap::new();
+            let mut field_term_positions = BTreeMap::new();
             let mut field_lengths = BTreeMap::new();
             let mut doc_unique_terms = HashSet::new();
 
             for field in &schema.text_fields {
                 let raw = doc.text_fields.get(&field.id).map_or("", String::as_str);
-                let tokens = tokenize_document(raw);
+                let tokens = tokenize_document_with_positions(raw);
                 let len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
                 field_lengths.insert(field.id, len);
                 let total_entry = field_len_totals.entry(field.id).or_insert(0);
                 *total_entry = total_entry.saturating_add(u64::from(len));
 
                 let mut tf_map: HashMap<String, u32> = HashMap::new();
-                for token in tokens {
+                let mut pos_map: HashMap<String, Vec<u32>> = HashMap::new();
+                for (token, pos) in tokens {
                     let count = tf_map.entry(token.clone()).or_insert(0);
                     *count = count.saturating_add(1);
+                    let pos_list = pos_map.entry(token.clone()).or_default();
+                    if pos_list.last().copied() != Some(pos) {
+                        pos_list.push(pos);
+                    }
                     doc_unique_terms.insert(token);
                 }
                 field_term_freqs.insert(field.id, tf_map);
+                field_term_positions.insert(field.id, pos_map);
             }
 
             for term in doc_unique_terms {
@@ -322,6 +332,7 @@ impl ReferenceEngine {
                 doc_id: doc.doc_id,
                 external_id: doc.external_id,
                 field_term_freqs,
+                field_term_positions,
                 field_lengths,
                 facet_fields: doc.facet_fields,
                 string_facets: doc.string_facets,
@@ -394,7 +405,7 @@ impl ReferenceEngine {
         query.validate()?;
 
         let normalized_q = normalize_text(&query.q);
-        let query_tokens = tokenize_query(&query.q);
+        let parsed_query = parse_reference_query_tokens(query);
 
         let rules = evaluate_rules_with_options(
             &self.schema.rules,
@@ -410,7 +421,7 @@ impl ReferenceEngine {
 
         let (active_tokens, expanded_groups, text_candidates) = self.collect_reference_candidates(
             query,
-            &query_tokens,
+            &parsed_query,
             options,
             &rules,
             combined_expr.as_ref(),
@@ -752,16 +763,24 @@ impl ReferenceEngine {
     fn collect_reference_candidates(
         &self,
         query: &Query,
-        query_tokens: &[String],
+        parsed: &ParsedAdvancedQuery,
         options: ReferenceSearchOptions,
         rules: &EvaluatedRules,
         combined_expr: Option<&FilterExpr>,
     ) -> (Vec<String>, Vec<ReferenceTokenGroup>, Vec<TextCandidate>) {
+        let (allowed_field_mask, disable_typo_field_mask) = self.resolve_field_masks(query);
+        let query_tokens = &parsed.positive_tokens;
         if query_tokens.is_empty() {
             let mut candidates = Vec::new();
             for (doc_idx, doc) in self.docs.iter().enumerate() {
                 if rules.excluded_external_ids.contains(&doc.external_id)
                     || !matches_filters(doc, query, combined_expr)
+                    || doc_matches_query_exclusions(
+                        doc,
+                        &parsed.excluded_tokens,
+                        &parsed.excluded_phrases,
+                        allowed_field_mask,
+                    )
                 {
                     continue;
                 }
@@ -776,9 +795,9 @@ impl ReferenceEngine {
             return (Vec::new(), Vec::new(), candidates);
         }
 
-        let (allowed_field_mask, disable_typo_field_mask) = self.resolve_field_masks(query);
+        let all_active_strings: Vec<String> = query_tokens.iter().map(|t| t.text.clone()).collect();
         if allowed_field_mask == 0 {
-            return (query_tokens.to_vec(), Vec::new(), Vec::new());
+            return (all_active_strings, Vec::new(), Vec::new());
         }
 
         let mut optional_set = HashSet::new();
@@ -823,6 +842,8 @@ impl ReferenceEngine {
                 let mut candidates = self.scan_candidates_for_groups(
                     query,
                     &groups,
+                    parsed,
+                    allowed_field_mask,
                     rules,
                     combined_expr,
                     need_term_details,
@@ -834,18 +855,25 @@ impl ReferenceEngine {
                     retain_strict_min_typos(&mut candidates, want_term_details);
                 }
                 if !candidates.is_empty() {
-                    return (active.to_vec(), groups, candidates);
+                    let active_strings = active.iter().map(|t| t.text.clone()).collect();
+                    return (active_strings, groups, candidates);
                 }
             }
         }
 
-        (query_tokens.to_vec(), Vec::new(), Vec::new())
+        (all_active_strings, Vec::new(), Vec::new())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reference scan combines groups, advanced phrases/exclusions, field mask, rules, and filters"
+    )]
     fn scan_candidates_for_groups(
         &self,
         query: &Query,
         groups: &[ReferenceTokenGroup],
+        parsed: &ParsedAdvancedQuery,
+        allowed_field_mask: u16,
         rules: &EvaluatedRules,
         combined_expr: Option<&FilterExpr>,
         need_term_details: bool,
@@ -854,6 +882,20 @@ impl ReferenceEngine {
         for (doc_idx, doc) in self.docs.iter().enumerate() {
             if rules.excluded_external_ids.contains(&doc.external_id)
                 || !matches_filters(doc, query, combined_expr)
+                || doc_matches_query_exclusions(
+                    doc,
+                    &parsed.excluded_tokens,
+                    &parsed.excluded_phrases,
+                    allowed_field_mask,
+                )
+            {
+                continue;
+            }
+            if !parsed.phrases.is_empty()
+                && !parsed
+                    .phrases
+                    .iter()
+                    .all(|phrase| doc_matches_phrase(doc, phrase, allowed_field_mask))
             {
                 continue;
             }
@@ -910,7 +952,7 @@ impl ReferenceEngine {
     fn expand_query_groups_configured(
         &self,
         query: &Query,
-        query_tokens: &[String],
+        query_tokens: &[QueryTokenSpec],
         options: ReferenceSearchOptions,
         typo_cap: Option<usize>,
         allowed_field_mask: u16,
@@ -928,23 +970,29 @@ impl ReferenceEngine {
         query_tokens
             .iter()
             .enumerate()
-            .map(|(idx, token)| {
+            .map(|(idx, token_spec)| {
+                let token = &token_spec.text;
                 let is_trailing = idx.saturating_add(1) == query_tokens.len();
-                let allow_prefix = options.enable_prefix
+                let allow_prefix = !token_spec.exact_only
+                    && options.enable_prefix
                     && match query.query_type {
                         QueryType::PrefixLast => is_trailing,
                         QueryType::PrefixAll => true,
                         QueryType::PrefixNone => false,
                     };
-                let base_typo =
-                    if !options.enable_typo || query.typo_tolerance == TypoToleranceMode::False {
-                        0
-                    } else {
-                        max_typo_distance_with_thresholds(token.chars().count(), min_1, min_2)
-                    };
+                let base_typo = if token_spec.exact_only
+                    || !options.enable_typo
+                    || query.typo_tolerance == TypoToleranceMode::False
+                {
+                    0
+                } else {
+                    max_typo_distance_with_thresholds(token.chars().count(), min_1, min_2)
+                };
                 let max_dist = typo_cap.map_or(base_typo, |cap| base_typo.min(cap));
-                let enable_syns = options.enable_synonyms && query.enable_synonyms;
-                let required = !force_all_optional && !optional_set.contains(token.as_str());
+                let enable_syns =
+                    !token_spec.exact_only && options.enable_synonyms && query.enable_synonyms;
+                let required = !force_all_optional
+                    && (token_spec.from_phrase || !optional_set.contains(token.as_str()));
                 let candidates = self.expand_query_token(
                     token,
                     allow_prefix,
@@ -1351,6 +1399,77 @@ impl ReferenceEngine {
         }
         (total_text, explains)
     }
+}
+
+fn parse_reference_query_tokens(query: &Query) -> ParsedAdvancedQuery {
+    if query.advanced_syntax {
+        return parse_advanced_query(&query.q);
+    }
+    ParsedAdvancedQuery {
+        positive_tokens: tokenize_query(&query.q)
+            .into_iter()
+            .map(|text| QueryTokenSpec {
+                text,
+                exact_only: false,
+                from_phrase: false,
+            })
+            .collect(),
+        phrases: Vec::new(),
+        excluded_tokens: Vec::new(),
+        excluded_phrases: Vec::new(),
+    }
+}
+
+fn doc_matches_query_exclusions(
+    doc: &IndexedDoc,
+    excluded_tokens: &[String],
+    excluded_phrases: &[Vec<String>],
+    allowed_field_mask: u16,
+) -> bool {
+    if allowed_field_mask == 0 {
+        return false;
+    }
+    for tok in excluded_tokens {
+        for (field_id, tf_map) in &doc.field_term_freqs {
+            if (allowed_field_mask & (1_u16 << field_id.as_u16())) != 0
+                && tf_map.get(tok).copied().unwrap_or(0) > 0
+            {
+                return true;
+            }
+        }
+    }
+    for phrase in excluded_phrases {
+        if doc_matches_phrase(doc, phrase, allowed_field_mask) {
+            return true;
+        }
+    }
+    false
+}
+
+fn doc_matches_phrase(doc: &IndexedDoc, phrase: &[String], allowed_field_mask: u16) -> bool {
+    if phrase.is_empty() || allowed_field_mask == 0 {
+        return false;
+    }
+    let mut slices: Vec<&[u32]> = Vec::with_capacity(phrase.len());
+    for (field_id, pos_map) in &doc.field_term_positions {
+        if (allowed_field_mask & (1_u16 << field_id.as_u16())) == 0 {
+            continue;
+        }
+        slices.clear();
+        let mut all_present = true;
+        for tok in phrase {
+            if let Some(pos_list) = pos_map.get(tok) {
+                slices.push(pos_list.as_slice());
+            } else {
+                all_present = false;
+                break;
+            }
+        }
+        if all_present && has_consecutive_phrase(&slices) {
+            return true;
+        }
+    }
+    false
 }
 
 fn retain_strict_min_typos(candidates: &mut Vec<TextCandidate>, keep_explain: bool) {

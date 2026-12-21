@@ -98,6 +98,9 @@ pub struct SchemaConfig {
     /// Optional `renderingContent` metadata (`facetOrdering` for `InstantSearch` `dynamicWidgets`).
     #[serde(default)]
     pub rendering_content: Option<RenderingContent>,
+    /// When `true`, emit the optional `SectionKind::Positions` (`8`) section for fast exact `"phrase"` search.
+    #[serde(default)]
+    pub store_positions: bool,
 }
 
 /// Source database or tabular file extraction configuration.

@@ -1249,6 +1249,9 @@ pub struct Query {
     /// Optional polygon filters (`OR`-ed across polygons; Algolia `insidePolygon` parity).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inside_polygon: Vec<GeoPolygon>,
+    /// When `true`, parse Algolia `advancedSyntax` (`"exact phrase"` and `-term` exclusions).
+    #[serde(default)]
+    pub advanced_syntax: bool,
 }
 
 impl Default for Query {
@@ -1306,6 +1309,7 @@ impl Default for Query {
             minimum_around_radius: None,
             inside_bounding_box: Vec::new(),
             inside_polygon: Vec::new(),
+            advanced_syntax: false,
         }
     }
 }

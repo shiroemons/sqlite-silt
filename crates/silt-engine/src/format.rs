@@ -144,6 +144,8 @@ pub enum SectionKind {
     FastFields = 6,
     /// Optional stored document fields for attribute retrieval and highlighting.
     StoredDocs = 7,
+    /// Optional per-term positional postings for exact `"phrase"` search (`advancedSyntax`).
+    Positions = 8,
 }
 
 impl SectionKind {
@@ -160,6 +162,7 @@ impl SectionKind {
             5 => Ok(Self::RoaringFacets),
             6 => Ok(Self::FastFields),
             7 => Ok(Self::StoredDocs),
+            8 => Ok(Self::Positions),
             other => Err(SiltError::InvalidFormat(format!(
                 "unknown TOC section kind: {other}"
             ))),

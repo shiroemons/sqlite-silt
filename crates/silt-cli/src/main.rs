@@ -230,6 +230,9 @@ struct BuildArgs {
     /// When `--config` is omitted, embed stored display fields (`store = true` / `fields.stored`).
     #[arg(long)]
     store: bool,
+    /// Emit optional positional postings (`SectionKind::Positions = 8`) for exact `"phrase"` search.
+    #[arg(long)]
+    positions: bool,
     /// Disable default XChaCha20-Poly1305 encryption and write a plaintext `.silt` v1 file.
     #[arg(long)]
     no_encrypt: bool,
@@ -430,13 +433,16 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
         args.delimiter.as_deref(),
         args.store,
     )?;
-    let (config, auto_inferred) = if let Some(path) = args.config.as_deref() {
+    let (mut config, auto_inferred) = if let Some(path) = args.config.as_deref() {
         (SchemaConfig::from_toml_file(path)?, false)
     } else {
         let inferred = infer_schema_from_path(&args.source, &options)?;
         let cfg = SchemaConfig::from_toml_str(&inferred.render_toml())?;
         (cfg, true)
     };
+    if args.positions {
+        config.store_positions = true;
+    }
 
     let format = SourceFormat::from_path(&args.source);
     let mut stats = build_from_path(&config, &args.source, &options, &args.out)?;

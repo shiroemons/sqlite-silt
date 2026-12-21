@@ -920,6 +920,9 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
   if (params.clickAnalytics === true || params.clickAnalytics === "true") {
     siltQuery.click_analytics = true;
   }
+  if (params.advancedSyntax === true || params.advancedSyntax === "true") {
+    siltQuery.advanced_syntax = true;
+  }
 
   // GeoSearch parameters (`aroundLatLng`, `aroundRadius`, `aroundPrecision`,
   // `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`).

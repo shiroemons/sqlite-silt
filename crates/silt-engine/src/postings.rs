@@ -441,7 +441,7 @@ pub fn decode_block_doc_ids_masked(
 }
 
 /// Bitpacks `values` into `out`, prefixed by a 1-byte `bit_width` (`0..=32`).
-fn pack_u32_stream(values: &[u32], out: &mut Vec<u8>) {
+pub(crate) fn pack_u32_stream(values: &[u32], out: &mut Vec<u8>) {
     let max_val = values.iter().copied().max().unwrap_or(0);
     let bit_width_u32 = 32_u32.saturating_sub(max_val.leading_zeros());
     let bit_width = u8::try_from(bit_width_u32).unwrap_or(32);
@@ -470,7 +470,7 @@ fn pack_u32_stream(values: &[u32], out: &mut Vec<u8>) {
 }
 
 /// Unpacks `count` bitpacked `u32` values from `input` into `out`, returning bytes consumed.
-fn unpack_u32_stream(input: &[u8], count: usize, out: &mut Vec<u32>) -> Result<usize> {
+pub(crate) fn unpack_u32_stream(input: &[u8], count: usize, out: &mut Vec<u32>) -> Result<usize> {
     out.clear();
     let Some(&bit_width) = input.first() else {
         return Err(SiltError::InvalidFormat(

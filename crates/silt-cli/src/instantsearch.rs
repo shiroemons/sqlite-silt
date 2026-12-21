@@ -646,6 +646,9 @@ fn apply_matching_control_params(
     if let Some(click_analytics) = get_bool_param(params, "clickAnalytics") {
         query.click_analytics = click_analytics;
     }
+    if let Some(advanced_syntax) = get_bool_param(params, "advancedSyntax") {
+        query.advanced_syntax = advanced_syntax;
+    }
     apply_geo_params(params, query)?;
     Ok(())
 }
