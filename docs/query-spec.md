@@ -72,6 +72,8 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
 - `POST /indexes/:alias/search` — Accepts the Query JSON body above and returns `SearchResponse` + `processing_time_ms`
 - `GET /indexes/:alias/search?q=...&limit=...&sort=...` — Convenience query-string search endpoint
 - `POST /indexes/:alias/reload` — Zero-downtime hot reload (`{ "path": "/data/catalog_v2.silt" }`)
+- `POST /1/indexes/*/queries` — Algolia InstantSearch multi-search batch endpoint (supports URL-encoded `params` strings, JSON params objects, disjunctive faceting, `facetFilters`, `numericFilters`, `facets_stats`, `_highlightResult`, and virtual replica sort `<alias>:<field>:asc|desc`)
+- `POST /1/indexes/:indexName/facets/:facetName/query` — Algolia InstantSearch `searchForFacetValues` endpoint (for `refinementList({ searchable: true })`)
 
 ## Staged Typo Tolerance Defaults (Damerau-Levenshtein)
 | Token Char Length | Max Edit Distance | Prefix Match |

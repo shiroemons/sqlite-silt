@@ -81,6 +81,17 @@ impl SiltIndex {
         self.inner.info_json().map_err(|msg| JsError::new(&msg))
     }
 
+    /// Returns `{ field: { min, max } }` numeric Fast Field bounds serialized as JSON.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if reading bounds or JSON serialization fails.
+    #[wasm_bindgen(js_name = fastFieldBoundsJson)]
+    pub fn fast_field_bounds_json(&self) -> Result<String, JsError> {
+        self.inner
+            .fast_field_bounds_json()
+            .map_err(|msg| JsError::new(&msg))
+    }
+
     /// Executes `query_json` and returns the full `SearchResponse` serialized as JSON.
     ///
     /// # Errors
@@ -157,6 +168,17 @@ impl SiltRegistry {
     pub fn info_json(&self, alias: &str) -> Result<String, JsError> {
         self.inner
             .info_json(alias)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Returns `{ field: { min, max } }` numeric Fast Field bounds for `alias` as JSON.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is not open or reading bounds fails.
+    #[wasm_bindgen(js_name = fastFieldBoundsJson)]
+    pub fn fast_field_bounds_json(&self, alias: &str) -> Result<String, JsError> {
+        self.inner
+            .fast_field_bounds_json(alias)
             .map_err(|msg| JsError::new(&msg))
     }
 

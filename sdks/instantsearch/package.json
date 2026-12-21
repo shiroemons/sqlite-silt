@@ -1,0 +1,36 @@
+{
+  "name": "@shiroemons/silt-instantsearch",
+  "version": "0.1.0",
+  "description": "Algolia InstantSearch adapter for Silt (HTTP `silt serve`, in-browser `silt-wasm`, and native Node/Bun `SiltClient`)",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/instantsearch.test.mjs"
+  },
+  "keywords": [
+    "silt",
+    "instantsearch",
+    "algolia",
+    "search",
+    "wasm",
+    "japanese",
+    "facets"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shiroemons/silt.git",
+    "directory": "sdks/instantsearch"
+  }
+}

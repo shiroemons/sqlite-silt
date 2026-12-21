@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+mod instantsearch;
 mod serve;
 use serde_json::json;
 use silt_builder::{

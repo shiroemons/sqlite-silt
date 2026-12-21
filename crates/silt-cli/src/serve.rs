@@ -16,13 +16,19 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use silt_engine::{Index, Query, SearchScratch, SortSpec};
 
+use crate::instantsearch::{handle_algolia_facet_values_query, handle_algolia_multi_queries};
+
 const PLAYGROUND_HTML: &str = include_str!("playground.html");
 const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
 const MAX_HEADER_LINES: usize = 64;
 
 /// Thread-safe alias registry shared across HTTP worker threads.
 #[derive(Debug, Default)]
-struct ServeRegistry {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) struct ServeRegistry {
     indices: RwLock<HashMap<String, Arc<Index>>>,
 }
 
@@ -73,7 +79,7 @@ impl ServeRegistry {
         }))
     }
 
-    fn get(&self, alias: &str) -> std::result::Result<Arc<Index>, String> {
+    pub(crate) fn get(&self, alias: &str) -> std::result::Result<Arc<Index>, String> {
         let guard = self
             .indices
             .read()
@@ -141,7 +147,11 @@ struct HttpRequest {
 
 /// Serialized HTTP/1.1 response envelope.
 #[derive(Debug)]
-struct HttpResponse {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) struct HttpResponse {
     /// HTTP status code (e.g. `200`, `400`, `404`).
     status: u16,
     /// Reason phrase (e.g. `"OK"`).
@@ -153,7 +163,7 @@ struct HttpResponse {
 }
 
 impl HttpResponse {
-    fn json(status: u16, reason: &'static str, value: &serde_json::Value) -> Self {
+    pub(crate) fn json(status: u16, reason: &'static str, value: &serde_json::Value) -> Self {
         let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
         Self {
             status,
@@ -181,7 +191,7 @@ impl HttpResponse {
         }
     }
 
-    fn error(status: u16, reason: &'static str, message: &str) -> Self {
+    pub(crate) fn error(status: u16, reason: &'static str, message: &str) -> Self {
         Self::json(status, reason, &json!({ "error": message }))
     }
 }
@@ -212,6 +222,7 @@ pub(crate) fn run_server(
         out,
         "  Search API : POST http://{addr}/indexes/{alias}/search"
     )?;
+    writeln!(out, "  Algolia/IS : POST http://{addr}/1/indexes/*/queries")?;
     writeln!(
         out,
         "  Reload API : POST http://{addr}/indexes/{alias}/reload"
@@ -306,7 +317,7 @@ fn read_http_request(stream: &TcpStream) -> std::result::Result<Option<HttpReque
 fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, x-algolia-api-key, x-algolia-application-id, x-algolia-agent\r\nConnection: close\r\n\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
@@ -349,8 +360,17 @@ fn dispatch_request(req: &HttpRequest, registry: &ServeRegistry) -> HttpResponse
             ("POST", "search") => handle_post_search(alias, &req.body, registry),
             ("GET", "search") => handle_get_search(alias, &req.query_string, registry),
             ("POST", "reload") => handle_reload(alias, &req.body, registry),
+            ("POST", "queries") => handle_algolia_multi_queries(&req.body, registry),
             _ => HttpResponse::error(404, "Not Found", "unsupported endpoint or HTTP method"),
         };
+    }
+    if req.method == "POST" {
+        if let ["1", "indexes", "*", "queries"] = segments.as_slice() {
+            return handle_algolia_multi_queries(&req.body, registry);
+        }
+        if let ["1", "indexes", index_name, "facets", facet_name, "query"] = segments.as_slice() {
+            return handle_algolia_facet_values_query(index_name, facet_name, &req.body, registry);
+        }
     }
 
     HttpResponse::error(404, "Not Found", "endpoint not found")
@@ -496,7 +516,11 @@ fn parse_get_query_params(qs: &str) -> std::result::Result<Query, String> {
     Ok(query)
 }
 
-fn percent_decode(input: &str) -> String {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0_usize;
@@ -621,6 +645,91 @@ mod tests {
             &reg,
         );
         assert_eq!(not_found.status, 404);
+
+        // Algolia InstantSearch multi-search batch (URL-encoded params + virtual replica sort + disjunctive facets)
+        let algolia_body = serde_json::to_vec(&json!({
+            "requests": [
+                {
+                    "indexName": "default:price_yen:asc",
+                    "params": "query=%E3%81%BE%E3%81%90%E3%81%8B%E3%81%A3%E3%81%B7&facets=%5B%22category%22%2C%22price_yen%22%5D&hitsPerPage=5&page=0&highlightPreTag=__ais-highlight__&highlightPostTag=__%2Fais-highlight__&numericFilters=%5B%22price_yen%3E%3D100%22%5D"
+                },
+                {
+                    "indexName": "default",
+                    "params": {
+                        "query": "まぐかっぷ",
+                        "facets": ["category"],
+                        "hitsPerPage": 0
+                    }
+                }
+            ]
+        }))?;
+        let algolia_resp = dispatch_request(
+            &test_req("POST", "/1/indexes/*/queries", "", algolia_body),
+            &reg,
+        );
+        assert_eq!(algolia_resp.status, 200);
+        let algolia_json: serde_json::Value = serde_json::from_slice(&algolia_resp.body)?;
+        let results = algolia_json
+            .get("results")
+            .and_then(serde_json::Value::as_array)
+            .context("missing results array")?;
+        assert_eq!(results.len(), 2);
+        let first_res = results.first().context("missing first result")?;
+        assert!(
+            first_res
+                .get("nbHits")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                > 0
+        );
+        assert!(
+            first_res
+                .get("facets_stats")
+                .and_then(|fs| fs.get("price_yen"))
+                .is_some()
+        );
+        let first_hit = first_res
+            .get("hits")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.first())
+            .context("missing first algolia hit")?;
+        assert!(first_hit.get("objectID").is_some());
+        assert!(
+            first_hit
+                .get("_highlightResult")
+                .and_then(|hl| hl.get("title"))
+                .and_then(|t| t.get("value"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.contains("__ais-highlight__"))
+        );
+        let second_res = results.get(1).context("missing second result")?;
+        assert_eq!(
+            second_res
+                .get("hits")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+
+        // Algolia searchForFacetValues
+        let sffv_body = serde_json::to_vec(&json!({ "facetQuery": "", "maxFacetHits": 5 }))?;
+        let sffv_resp = dispatch_request(
+            &test_req(
+                "POST",
+                "/1/indexes/default/facets/category/query",
+                "",
+                sffv_body,
+            ),
+            &reg,
+        );
+        assert_eq!(sffv_resp.status, 200);
+        let sffv_json: serde_json::Value = serde_json::from_slice(&sffv_resp.body)?;
+        assert!(
+            sffv_json
+                .get("facetHits")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+        );
 
         let _ = std::fs::remove_file(&silt_path);
         Ok(())

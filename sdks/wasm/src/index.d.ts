@@ -174,6 +174,7 @@ export class SiltWasm {
   reloadUrl(alias: string, url: string | URL, fetchInit?: RequestInit): Promise<ReloadResponse>;
   infoRaw(alias: string): string;
   info(alias: string): InfoResponse;
+  fastFieldBounds(alias: string): Record<string, { min: number; max: number }>;
   verifyPayload(alias: string): void;
   close(alias: string): boolean;
   has(alias: string): boolean;
@@ -195,6 +196,7 @@ export class SiltSingleIndex {
 
   verifyPayload(): void;
   info(): Record<string, unknown>;
+  fastFieldBounds(): Record<string, { min: number; max: number }>;
   search(query?: SiltQuery): SearchResponse;
   hits(query?: SiltQuery): HitRow[];
   free(): void;

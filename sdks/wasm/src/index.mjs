@@ -217,6 +217,15 @@ export class SiltWasm {
   }
 
   /**
+   * Returns `{ [field]: { min, max } }` numeric Fast Field bounds for `alias`.
+   * @param {string} alias
+   * @returns {Record<string, { min: number; max: number }>}
+   */
+  fastFieldBounds(alias) {
+    return JSON.parse(this._raw.fastFieldBoundsJson(alias));
+  }
+
+  /**
    * Verifies full payload and section CRC32C checksums for `alias`.
    * @param {string} alias
    * @returns {void}
@@ -358,6 +367,11 @@ export class SiltSingleIndex {
   /** @returns {Record<string, unknown>} */
   info() {
     return JSON.parse(this._raw.infoJson());
+  }
+
+  /** @returns {Record<string, { min: number; max: number }>} */
+  fastFieldBounds() {
+    return JSON.parse(this._raw.fastFieldBoundsJson());
   }
 
   /**

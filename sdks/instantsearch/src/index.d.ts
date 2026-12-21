@@ -1,0 +1,139 @@
+/**
+ * TypeScript definitions for `@shiroemons/silt-instantsearch`.
+ */
+
+export interface AlgoliaMultipleQueryRequest {
+  indexName: string;
+  params?: string | Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface AlgoliaHighlightField {
+  value: string;
+  matchLevel: "none" | "partial" | "full";
+  matchedWords: string[];
+}
+
+export interface AlgoliaHit {
+  objectID: string;
+  id: number;
+  _score: number;
+  _pinned: boolean;
+  _highlightResult?: Record<string, AlgoliaHighlightField>;
+  [key: string]: unknown;
+}
+
+export interface AlgoliaFacetStats {
+  min: number;
+  max: number;
+  avg: number;
+  sum: number;
+}
+
+export interface AlgoliaSearchResult {
+  index: string;
+  hits: AlgoliaHit[];
+  nbHits: number;
+  page: number;
+  nbPages: number;
+  hitsPerPage: number;
+  processingTimeMS: number;
+  exhaustiveNbHits: boolean;
+  exhaustiveFacetsCount: boolean;
+  query: string;
+  params: string;
+  facets: Record<string, Record<string, number>>;
+  facets_stats?: Record<string, AlgoliaFacetStats>;
+}
+
+export interface AlgoliaFacetHit {
+  value: string;
+  highlighted: string;
+  count: number;
+}
+
+export interface AlgoliaSearchForFacetValuesResult {
+  facetHits: AlgoliaFacetHit[];
+  exhaustiveFacetsCount: boolean;
+  processingTimeMS: number;
+}
+
+export interface InstantSearchClient {
+  search(
+    requests: AlgoliaMultipleQueryRequest[] | { requests: AlgoliaMultipleQueryRequest[] },
+  ): Promise<{ results: AlgoliaSearchResult[] }>;
+  searchForFacetValues(
+    requests: AlgoliaMultipleQueryRequest[],
+  ): Promise<AlgoliaSearchForFacetValuesResult[]>;
+}
+
+export interface SiltHttpSearchClientOptions {
+  /** Base URL of the `silt serve` HTTP server (e.g., `"http://127.0.0.1:7700"`). */
+  url: string;
+  /** Optional custom HTTP headers sent with every request. */
+  headers?: Record<string, string>;
+  /** Optional custom `fetch` implementation. */
+  fetch?: typeof globalThis.fetch;
+}
+
+export interface SiltInProcessSearchClientOptions {
+  /** Fallback alias when `indexName` is omitted or not registered verbatim. */
+  defaultAlias?: string;
+  /** Known alias list (optional hint for `createSiltLocalSearchClient`). */
+  aliases?: string[];
+  /** Optional post-processor to enrich or reshape each Algolia hit object. */
+  transformHit?: (hit: AlgoliaHit, rawSiltHit: Record<string, unknown>) => AlgoliaHit;
+}
+
+export function parseIndexNameAndSort(
+  indexName: string,
+  knownAliases?: Set<string>,
+): { alias: string; sort: string[] };
+
+export function parseAlgoliaParams(request: AlgoliaMultipleQueryRequest): Record<string, unknown>;
+
+export function translateAlgoliaRequestToSiltQuery(
+  request: AlgoliaMultipleQueryRequest,
+  context?: {
+    indexInfo?: Record<string, unknown>;
+    sort?: string[];
+  },
+): {
+  siltQuery: Record<string, unknown>;
+  page: number;
+  hitsPerPage: number;
+  requestedFacets: string[];
+  preTag: string;
+  postTag: string;
+  rawParams: string;
+};
+
+export function formatSiltResponseForAlgolia(
+  siltResponse: Record<string, unknown>,
+  meta: {
+    indexName: string;
+    query: string;
+    rawParams?: string;
+    page: number;
+    hitsPerPage: number;
+    processingTimeMS: number;
+    preTag: string;
+    requestedFacets?: string[];
+    fastFieldBounds?: Record<string, { min: number; max: number }>;
+    transformHit?: (hit: AlgoliaHit, rawSiltHit: Record<string, unknown>) => AlgoliaHit;
+  },
+): AlgoliaSearchResult;
+
+export function createSiltHttpSearchClient(
+  options: SiltHttpSearchClientOptions,
+): InstantSearchClient;
+
+export function createSiltWasmSearchClient(
+  siltWasmOrSingleIndex: unknown,
+  options?: SiltInProcessSearchClientOptions,
+): InstantSearchClient;
+
+export function createSiltLocalSearchClient(
+  siltClient: unknown,
+  options?: SiltInProcessSearchClientOptions,
+): InstantSearchClient;

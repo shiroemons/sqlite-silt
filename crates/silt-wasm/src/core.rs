@@ -86,6 +86,14 @@ impl WasmIndex {
         serde_json::to_string(&self.index.info()).map_err(|err| format!("JSON encode error: {err}"))
     }
 
+    /// Returns `{ field: { min, max } }` numeric Fast Field bounds serialized as JSON.
+    ///
+    /// # Errors
+    /// Returns an error string if reading Fast Field bounds or JSON encoding fails.
+    pub fn fast_field_bounds_json(&self) -> Result<String, String> {
+        encode_fast_field_bounds_json(&self.index)
+    }
+
     /// Executes `query_json` reusing internal scratch buffers and returns [`SearchResponse`].
     ///
     /// # Errors
@@ -197,6 +205,15 @@ impl WasmRegistry {
         serde_json::to_string(&payload).map_err(|err| format!("JSON encode error: {err}"))
     }
 
+    /// Returns `{ field: { min, max } }` numeric Fast Field bounds for `alias` serialized as JSON.
+    ///
+    /// # Errors
+    /// Returns an error string if `alias` is not open or reading Fast Field bounds fails.
+    pub fn fast_field_bounds_json(&self, alias: &str) -> Result<String, String> {
+        let index = self.get_index(alias)?;
+        encode_fast_field_bounds_json(index)
+    }
+
     /// Verifies full payload and section CRC32C checksums for `alias`.
     ///
     /// # Errors
@@ -266,6 +283,18 @@ impl WasmRegistry {
             .get(alias)
             .ok_or_else(|| format!("silt index alias `{alias}` is not open"))
     }
+}
+
+fn encode_fast_field_bounds_json(index: &Index) -> Result<String, String> {
+    let bounds = index
+        .fast_field_bounds()
+        .map_err(|err| format!("silt fast_field_bounds failed: {err}"))?;
+    let map: serde_json::Map<String, serde_json::Value> = bounds
+        .into_iter()
+        .map(|(field, (min, max))| (field, json!({ "min": min, "max": max })))
+        .collect();
+    serde_json::to_string(&serde_json::Value::Object(map))
+        .map_err(|err| format!("JSON encode error: {err}"))
 }
 
 fn encode_hits_json(response: &SearchResponse) -> Result<String, String> {

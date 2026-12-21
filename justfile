@@ -40,10 +40,11 @@ test-docker:
 	docker build -f docker/Dockerfile.e2e -t silt-e2e:local .
 	docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65532:65532 --memory=128m silt-e2e:local
 
-# Run all language SDK test suites (JS/TS, Go, Ruby, Rust)
+# Run all language SDK test suites (JS/TS, InstantSearch, Go, Ruby, Rust)
 test-sdks:
 	cargo build -p silt-sqlite -p silt-cli
 	node --test sdks/js/test/silt.test.mjs
+	node --test sdks/instantsearch/test/instantsearch.test.mjs
 	cd sdks/go && go test -v ./...
 	ruby sdks/ruby/test/test_silt.rb
 	cargo nextest run -p silt-rusqlite
