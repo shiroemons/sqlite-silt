@@ -159,11 +159,11 @@ pub struct GeoFieldConfig {
     /// Single source column containing `{ "lat": ..., "lng": ... }` (defaults to `"_geoloc"`).
     #[serde(default)]
     pub source: Option<String>,
-    /// Separate latitude column name (used with `lng`).
-    #[serde(default)]
+    /// Separate latitude column name (used with `lng`; also accepts `lat_column`).
+    #[serde(default, alias = "lat_column")]
     pub lat: Option<String>,
-    /// Separate longitude column name (used with `lat`).
-    #[serde(default)]
+    /// Separate longitude column name (used with `lat`; also accepts `lng_column`).
+    #[serde(default, alias = "lng_column")]
     pub lng: Option<String>,
     /// When `true`, store synthesized `_geoloc: { "lat": ..., "lng": ... }` in `StoredDocs`.
     #[serde(default)]

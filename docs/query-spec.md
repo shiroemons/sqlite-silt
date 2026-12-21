@@ -133,7 +133,7 @@ LIMIT 20;
 - **`click_analytics` (`query_id` / `queryID`)**: When `true`, generates a unique 32-character lowercase hexadecimal CSPRNG `query_id` on `SearchResponse`.
 
 ### Geographic Search (`geoSearch`), Spatial Filtering & Distance Sorting
-- **Schema configuration**: Add `[fields.geo]` (`source = "_geoloc"` or `lat_column` / `lng_column`, optional `store = true`) in `schema.toml` to persist coordinates in `__geo_lat` / `__geo_lng` `F64` Fast Fields.
+- **Schema configuration**: Add `[fields.geo]` (`source = "_geoloc"` or `lat` / `lng` columns, optional `store = true`) in `schema.toml` to persist coordinates in `__geo_lat` / `__geo_lng` `F64` Fast Fields.
 - **Radius & precision**:
   - `around_lat_lng`: Center point (`"lat, lng"` string or `{ "lat": ..., "lng": ... }` object). When `sort` is omitted, hits rank by quantized Haversine distance ascending (ties broken by `_score DESC, doc_id ASC`).
   - `around_radius`: Non-negative integer distance in meters, or `"all"` (keeps all documents, sorting missing-coordinate documents last).
