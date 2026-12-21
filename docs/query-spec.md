@@ -28,10 +28,12 @@ LIMIT 20;
   "q": "まぐかっぷ 陶器",
   "filter": {
     "category_id": [10, 12],
+    "tags": ["gift", "sale"],
     "price_yen": { "gte": 500, "lte": 3000 }
   },
-  "facets": ["category_id", "brand_id"],
+  "facets": ["category_id", "brand_id", "tags"],
   "facet_limit": 20,
+  "sort": ["price_yen:asc", "_score:desc"],
   "boost": { "sales_30d": 0.3, "freshness": 0.1 },
   "affinity": { "brand_id:42": 1.25 },
   "diversity": { "field": "brand_id", "max_per_window": 2, "window": 10 },
@@ -40,9 +42,36 @@ LIMIT 20;
   "limit": 20,
   "offset": 0,
   "candidate_limit": 500,
-  "explain": false
+  "explain": false,
+  "attributes_to_retrieve": ["title", "price_yen"],
+  "highlight": true,
+  "highlight_pre_tag": "<mark>",
+  "highlight_post_tag": "</mark>"
 }
 ```
+
+### Filter Predicates & String/Array Facets
+- **Integer facets (`u32`, `i64`, `u32[]`, `i64[]`)**: Pass an integer array (e.g. `"category_id": [10, 12]`).
+- **String facets (`string`, `string[]`)**: Pass a string array (e.g. `"tags": ["gift", "sale"]`). Dictionary-encoded string buckets include `"label"` alongside `"value"` and `"count"` in `response.facets`.
+- **Numeric ranges**: Pass `{ "gte", "gt", "lte", "lt" }` against any Fast Field.
+
+### Explicit Sorting (`sort`)
+- Accepts an ordered list of compact `"<field>:asc"` / `"<field>:desc"` strings or `{ "field": "price_yen", "order": "asc" }` objects.
+- Supported sort targets: any numeric Fast Field (e.g. `price_yen`, `sales_30d`) or `"_score"` (relevance + merchandising score).
+- When `sort` is specified, matched documents are ordered by the declared clauses with deterministic `DocId` tie-breaking, while still applying `exclude`, `diversity`, and `pin`.
+
+### Stored Attributes & Match Highlighting
+- `attributes_to_retrieve`: Optional list of stored field names (or `["*"]` for all stored fields) returned in `hit.fields` when the `.silt` index was built with `store = true` or `fields.stored`.
+- `highlight`: When `true`, highlights matched query terms (exact, prefix, typo, synonym, and Japanese kana/width-folded matches) in stored string fields inside `hit.highlights`, wrapped with `highlight_pre_tag` (default `"<em>"`) and `highlight_post_tag` (default `"</em>"`).
+
+### Embedded HTTP API (`silt serve`)
+Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-dependency HTTP/1.1 API and embedded browser playground (`GET /`):
+- `GET /health` — Server liveness & loaded alias count
+- `GET /indexes` — List loaded aliases, doc/term counts, facets, fast fields, and stored fields
+- `GET /indexes/:alias/info` — Index metadata and section inventory
+- `POST /indexes/:alias/search` — Accepts the Query JSON body above and returns `SearchResponse` + `processing_time_ms`
+- `GET /indexes/:alias/search?q=...&limit=...&sort=...` — Convenience query-string search endpoint
+- `POST /indexes/:alias/reload` — Zero-downtime hot reload (`{ "path": "/data/catalog_v2.silt" }`)
 
 ## Staged Typo Tolerance Defaults (Damerau-Levenshtein)
 | Token Char Length | Max Edit Distance | Prefix Match |

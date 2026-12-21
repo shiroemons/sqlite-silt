@@ -12,8 +12,8 @@ SQLite / JSONL ──(schema.toml)──▶ `silt build` ──▶ catalog.silt 
                        `silt_hits()` JOIN live SQLite      `json_each()` JOIN SQLite Wasm
 ```
 
-- **Searchable text, categories, and prices** are compiled offline into a compact `.silt` file (Japanese kana folding, typo tolerance, Roaring Bitmap facets, BM25F + Block-Max WAND, merchandising, score `explain`).
-- **Frequently changing fields** (like live `stock` or visibility) stay in SQLite and are joined with top-K hits at query time.
+- **Searchable text, categories, and prices** are compiled offline into a compact `.silt` file (Japanese kana folding, typo tolerance, integer/string/array Roaring Bitmap facets, explicit Fast Field sorting, optional stored attributes & match highlighting, BM25F + Block-Max WAND, merchandising, score `explain`).
+- **Frequently changing fields** (like live `stock` or visibility) stay in SQLite and are joined with top-K hits at query time — or serve any `.silt` file directly over HTTP with `silt serve` and its built-in browser playground.
 - **New to Silt?** Read the step-by-step **[Schema & Getting Started Guide (`docs/schema-guide.md`)](docs/schema-guide.md)** first.
 
 ## Quick Start (3 Commands)
@@ -25,7 +25,7 @@ cargo run --release -p silt-cli -- init --source examples/data/catalog.jsonl --o
 # 2) Compile into a single immutable .silt snapshot
 cargo run --release -p silt-cli -- build --config schema.toml --source examples/data/catalog.jsonl --out catalog.silt
 
-# 3) Run a Japanese + typo-tolerant query with facet counts
+# 3) Run a Japanese + typo-tolerant query with facet counts (or start `silt serve catalog.silt`)
 cargo run --release -p silt-cli -- query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}'
 ```
 
@@ -34,6 +34,7 @@ cargo run --release -p silt-cli -- query catalog.silt '{"q":"まぐかっぷ","f
 Run any example in one command — including **10K–100K+ synthetic datasets** comparing SQLite `LIKE`, Native `libsilt`, and WebAssembly `silt-wasm`. See [`examples/README.md`](examples/README.md) for full details.
 
 ```bash
+just example-serve            # 10,000 docs: zero-dep HTTP API + embedded playground UI (http://127.0.0.1:7700)
 just example-scale            # 100,000 docs: SQLite LIKE vs Native mmap vs Wasm latency table
 just example-wasm-browser     # 10,000 docs: interactive browser UI + SQLite Wasm (http://127.0.0.1:4173)
 just example-wasm-node        # 50,000 docs: silt-wasm + node:sqlite hybrid JOIN

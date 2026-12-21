@@ -100,18 +100,28 @@ type NumericRange struct {
 // Float64Ptr is a convenience helper for constructing NumericRange bounds.
 func Float64Ptr(v float64) *float64 { return &v }
 
-// FilterPredicate encodes either a categorical IN-list (`[10, 20]`) or a numeric range object.
+// FilterPredicate encodes an integer IN-list (`[10, 20]`), a string label IN-list
+// (`["kitchen", "sale"]`), or a numeric range object.
 type FilterPredicate struct {
-	in    []uint32
-	rng   *NumericRange
-	isRng bool
+	in        []uint32
+	inStrings []string
+	rng       *NumericRange
+	isStrings bool
+	isRng     bool
 }
 
-// FilterIn matches any document whose facet field equals one of the given values.
+// FilterIn matches any document whose integer facet field equals one of the given values.
 func FilterIn(values ...uint32) FilterPredicate {
 	cp := make([]uint32, len(values))
 	copy(cp, values)
 	return FilterPredicate{in: cp}
+}
+
+// FilterInStrings matches any document whose string or string[] facet field contains one of the given labels.
+func FilterInStrings(values ...string) FilterPredicate {
+	cp := make([]string, len(values))
+	copy(cp, values)
+	return FilterPredicate{inStrings: cp, isStrings: true}
 }
 
 // FilterRange matches documents whose numeric Fast Field satisfies r.
@@ -127,6 +137,12 @@ func (f FilterPredicate) MarshalJSON() ([]byte, error) {
 			return []byte("{}"), nil
 		}
 		return json.Marshal(f.rng)
+	}
+	if f.isStrings {
+		if f.inStrings == nil {
+			return []byte("[]"), nil
+		}
+		return json.Marshal(f.inStrings)
 	}
 	if f.in == nil {
 		return []byte("[]"), nil
@@ -145,18 +161,23 @@ type DiversitySpec struct {
 type Query struct {
 	Q                string                     `json:"q,omitempty"`
 	Filter           map[string]FilterPredicate `json:"filter,omitempty"`
-	Facets           []string                   `json:"facets,omitempty"`
-	FacetLimit       int                        `json:"facet_limit,omitempty"`
-	Boost            map[string]float64         `json:"boost,omitempty"`
-	Affinity         map[string]float64         `json:"affinity,omitempty"`
-	Pin              []int64                    `json:"pin,omitempty"`
-	PinIgnoreFilters bool                       `json:"pin_ignore_filters,omitempty"`
-	Exclude          []int64                    `json:"exclude,omitempty"`
-	Diversity        *DiversitySpec             `json:"diversity,omitempty"`
-	Limit            int                        `json:"limit,omitempty"`
-	Offset           int                        `json:"offset,omitempty"`
-	CandidateLimit   int                        `json:"candidate_limit,omitempty"`
-	Explain          bool                       `json:"explain,omitempty"`
+	Facets               []string                   `json:"facets,omitempty"`
+	FacetLimit           int                        `json:"facet_limit,omitempty"`
+	Sort                 []string                   `json:"sort,omitempty"`
+	Boost                map[string]float64         `json:"boost,omitempty"`
+	Affinity             map[string]float64         `json:"affinity,omitempty"`
+	Pin                  []int64                    `json:"pin,omitempty"`
+	PinIgnoreFilters     bool                       `json:"pin_ignore_filters,omitempty"`
+	Exclude              []int64                    `json:"exclude,omitempty"`
+	Diversity            *DiversitySpec             `json:"diversity,omitempty"`
+	Limit                int                        `json:"limit,omitempty"`
+	Offset               int                        `json:"offset,omitempty"`
+	CandidateLimit       int                        `json:"candidate_limit,omitempty"`
+	Explain              bool                       `json:"explain,omitempty"`
+	AttributesToRetrieve []string                   `json:"attributes_to_retrieve,omitempty"`
+	Highlight            bool                       `json:"highlight,omitempty"`
+	HighlightPreTag      string                     `json:"highlight_pre_tag,omitempty"`
+	HighlightPostTag     string                     `json:"highlight_post_tag,omitempty"`
 }
 
 // TermExplain details a single query token's BM25F score contribution.
@@ -182,17 +203,21 @@ type ScoreExplain struct {
 
 // SearchHit represents a single ranked hit from `silt_search`.
 type SearchHit struct {
-	DocID      uint32        `json:"doc_id"`
-	ExternalID int64         `json:"external_id"`
-	Score      float64       `json:"score"`
-	Pinned     bool          `json:"pinned"`
-	Explain    *ScoreExplain `json:"explain,omitempty"`
+	DocID      uint32            `json:"doc_id"`
+	ExternalID int64             `json:"external_id"`
+	Score      float64           `json:"score"`
+	Pinned     bool              `json:"pinned"`
+	Explain    *ScoreExplain     `json:"explain,omitempty"`
+	Fields     map[string]any    `json:"fields,omitempty"`
+	Highlights map[string]string `json:"highlights,omitempty"`
 }
 
 // FacetBucket represents a `(value, count)` bucket returned by Roaring facet aggregation.
+// Label is populated for dictionary-encoded string / string[] facet fields.
 type FacetBucket struct {
 	Value uint32 `json:"value"`
 	Count uint64 `json:"count"`
+	Label string `json:"label,omitempty"`
 }
 
 // SearchResponse is returned by `silt_search`.

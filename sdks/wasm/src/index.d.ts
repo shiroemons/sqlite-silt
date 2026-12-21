@@ -31,7 +31,11 @@ export interface NumericRange {
   lt?: number;
 }
 
-export type FilterPredicate = number[] | NumericRange;
+export type FilterPredicate = number[] | string[] | NumericRange;
+
+export type SortOrder = "asc" | "desc";
+
+export type SortSpec = string | { field: string; order: SortOrder };
 
 export interface DiversitySpec {
   field: string;
@@ -44,6 +48,7 @@ export interface SiltQuery {
   filter?: Record<string, FilterPredicate>;
   facets?: string[];
   facet_limit?: number;
+  sort?: SortSpec[];
   boost?: Record<string, number>;
   affinity?: Record<string, number>;
   pin?: number[];
@@ -54,6 +59,10 @@ export interface SiltQuery {
   offset?: number;
   candidate_limit?: number;
   explain?: boolean;
+  attributes_to_retrieve?: string[];
+  highlight?: boolean;
+  highlight_pre_tag?: string;
+  highlight_post_tag?: string;
 }
 
 export type MatchKind = "exact" | "prefix" | "typo1" | "typo2" | "synonym";
@@ -83,11 +92,14 @@ export interface SearchHit {
   score: number;
   pinned: boolean;
   explain?: ScoreExplain;
+  fields?: Record<string, unknown>;
+  highlights?: Record<string, string>;
 }
 
 export interface FacetBucket {
   value: number;
   count: number;
+  label?: string;
 }
 
 export interface SearchResponse {

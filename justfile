@@ -89,6 +89,12 @@ example-scale preset="100k": build-wasm
 	cargo build -p silt-sqlite --profile release-ext
 	node examples/scale-benchmark.mjs {{preset}}
 
+example-serve preset="10k" port="7700":
+	cargo build --release -p silt-cli
+	mkdir -p target/demo
+	target/release/silt sample --preset {{preset}} --out target/demo/serve_{{preset}}.silt --store
+	target/release/silt serve target/demo/serve_{{preset}}.silt --alias catalog --port {{port}}
+
 # Run 1M benchmark preset
 bench-1m:
 	cargo run --release -p silt-cli -- bench --preset 1m

@@ -100,11 +100,17 @@ func TestQueryWireEncoding(t *testing.T) {
 		Q: "まぐかっぷ",
 		Filter: map[string]FilterPredicate{
 			"category_id": FilterIn(10, 20),
+			"tags":        FilterInStrings("gift", "sale"),
 			"price_yen":   FilterRange(NumericRange{Gte: Float64Ptr(500), Lte: Float64Ptr(5000)}),
 		},
-		Facets:  []string{"brand_id"},
-		Limit:   20,
-		Explain: true,
+		Facets:               []string{"brand_id", "tags"},
+		Sort:                 []string{"price_yen:asc", "_score:desc"},
+		Limit:                20,
+		Explain:              true,
+		AttributesToRetrieve: []string{"title", "price_yen"},
+		Highlight:            true,
+		HighlightPreTag:      "<mark>",
+		HighlightPostTag:     "</mark>",
 	}
 	raw, err := json.Marshal(q)
 	if err != nil {
@@ -114,8 +120,17 @@ func TestQueryWireEncoding(t *testing.T) {
 	if !strings.Contains(s, `"category_id":[10,20]`) {
 		t.Fatalf("expected untagged array filter, got: %s", s)
 	}
+	if !strings.Contains(s, `"tags":["gift","sale"]`) {
+		t.Fatalf("expected untagged string array filter, got: %s", s)
+	}
 	if !strings.Contains(s, `"price_yen":{"gte":500,"lte":5000}`) {
 		t.Fatalf("expected numeric range filter, got: %s", s)
+	}
+	if !strings.Contains(s, `"sort":["price_yen:asc","_score:desc"]`) {
+		t.Fatalf("expected sort clauses, got: %s", s)
+	}
+	if !strings.Contains(s, `"attributes_to_retrieve":["title","price_yen"]`) || !strings.Contains(s, `"highlight":true`) {
+		t.Fatalf("expected stored fields and highlight flags, got: %s", s)
 	}
 }
 

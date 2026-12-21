@@ -52,18 +52,19 @@ silt query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit"
 
 ---
 
-## 3. Classifying Your Columns (4 Buckets)
+## 3. Classifying Your Columns (5 Buckets)
 
-Map every column in your source table to one of four roles:
+Map every column in your source table to one of five roles:
 
 | Role | `schema.toml` Section | Example Columns | What It Enables at Query Time |
 | :--- | :--- | :--- | :--- |
 | **1. Searchable text** | `[[fields.text]]` | `title`, `brand_name`, `description`, `body` | Full-text search, Japanese kana/width folding, typo tolerance, trailing prefix search. Higher `weight` ranks matches higher |
 | **2. Categorical filters & facets** | `[[fields.facet]]` | `category_id`, `brand_id`, `category`, `tags` | Instant exact filtering (`filter: {"category": ["kitchen"]}`) and facet counts (`facets: ["category", "tags"]`). Supports integers (`u32`, `i64`), string labels (`string`), and arrays (`u32[]`, `string[]`) |
 | **3. Numeric ranges, sorting & boosts** | `[[fields.fast]]` | `price_yen`, `sales_30d`, `published_at`, `rating` | Range filters (`gte`/`lte`), explicit sorting (`sort: ["price_yen:asc"]`), and business score boosts (`boost: {"sales_30d": 0.3}`) |
-| **4. Live / display-only columns** | **Omit** (keep in SQLite) | `stock`, `is_published`, `image_url`, `updated_at` | Joined live via `silt_hits()` in SQLite (`WHERE i.stock > 0`) without rebuilding `.silt` |
+| **4. Optional stored display fields** | `store = true` / `fields.stored` | `title`, `description`, `price_yen` | Return fields directly in `hit.fields` (`attributes_to_retrieve`) and enable match highlighting (`highlight: true`) without a SQLite JOIN |
+| **5. Live / volatile columns** | **Omit** (keep in SQLite) | `stock`, `is_published`, `image_url`, `updated_at` | Joined live via `silt_hits()` in SQLite (`WHERE i.stock > 0`) without rebuilding `.silt` |
 
-> **Tip**: Keep display-only blobs, URLs, and volatile state out of `.silt` so the index stays compact and fast.
+> **Tip**: Stored fields are completely opt-in. Omit `store = true` / `fields.stored` when you already JOIN against SQLite so `.silt` stays minimal.
 
 ---
 
@@ -71,7 +72,7 @@ Map every column in your source table to one of four roles:
 
 | Definition in `schema.toml` | How You Use It in Query JSON |
 | :--- | :--- |
-| `[[fields.text]] name = "title", weight = 3.0` | `{"q": "まぐかっぷ 陶器"}` (weighted BM25F across all `text` fields) |
+| `[[fields.text]] name = "title", weight = 3.0, store = true` | `{"q": "まぐかっぷ", "attributes_to_retrieve": ["title"], "highlight": true}` |
 | `[[fields.facet]] name = "category_id", type = "u32"` | `{"filter": {"category_id": [10, 20]}, "facets": ["category_id"]}` |
 | `[[fields.facet]] name = "tags", type = "string[]"` | `{"filter": {"tags": ["gift", "sale"]}, "facets": ["tags"]}` |
 | `[[fields.facet]] name = "brand_id", type = "u32"` | `{"diversity": {"field": "brand_id", "max_per_window": 2, "window": 10}}` |
@@ -101,10 +102,16 @@ preset = "ja_en_default"
 [[fields.text]]
 name = "title"
 weight = 3.0
+store = true  # Optional: store raw value in .silt for attributes_to_retrieve & highlighting
 
 [[fields.text]]
 name = "description"
 weight = 1.0
+store = true
+
+# [Optional] Additional non-text columns to embed for attributes_to_retrieve
+[fields]
+stored = ["price_yen"]
 
 # [Optional] Categorical facet fields backed by Roaring Bitmaps
 # Supported types: "u32", "i64", "u32[]", "i64[]", "string", "string[]"
@@ -152,4 +159,6 @@ weight = 0.5
 - **Why did my query return 0 hits?**
   - Run `silt inspect --verify catalog.silt` to confirm `doc_count` and indexed fields, and add `"explain": true` to your query JSON to inspect exact token matches and score components.
 - **How do I update the index when catalog data changes?**
-  - Build to a new versioned filename (`catalog_v2.silt`) and call `SELECT silt_reload('catalog', '/data/catalog_v2.silt')` for a lock-free, zero-downtime swap.
+  - Build to a new versioned filename (`catalog_v2.silt`) and call `SELECT silt_reload('catalog', '/data/catalog_v2.silt')` (or `POST /indexes/catalog/reload` in `silt serve`) for a lock-free, zero-downtime swap.
+- **Can I test queries visually in a browser like Algolia / Meilisearch?**
+  - Yes! Run `silt serve catalog.silt --alias catalog --port 7700` (or `just example-serve` to launch a 10,000-doc demo) and open `http://127.0.0.1:7700/` for the built-in zero-dependency playground UI with facets, sorting, `<mark>` highlighting, and score `explain`.

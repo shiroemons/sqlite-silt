@@ -6,6 +6,7 @@ Every example below uses the same 12-item Japanese + English e-commerce catalog 
 
 | Example | Dataset Size | Runtime / Mode | Command |
 | :--- | :--- | :--- | :--- |
+| **HTTP Search Server & Playground (`silt serve`)** | **10,000 docs** (configurable: `50k` / `100k`) | Zero-dep HTTP API + browser playground (`http://127.0.0.1:7700`) with sort, facets & `<mark>` highlights | `just example-serve` (or `just example-serve 50k`) |
 | **Scale Comparison (SQLite LIKE vs Native vs Wasm)** | **100,000 docs** (configurable: `50k` / `500k` / `1m`) | Side-by-side latency & speedup table | `just example-scale` (or `just example-scale 500k`) |
 | **Wasm (Browser + SQLite Wasm)** | **10,000 docs** (configurable: `50k` / `100k`) | Interactive UI (`sql.js` + `silt-wasm` + LIKE bench) | `just example-wasm-browser` (or `just example-wasm-browser 50k`) |
 | **Wasm (Node.js + SQLite)** | **50,000 docs** (configurable: `100k`) | `silt-wasm` + `node:sqlite` (`allowExtension: false`) | `just example-wasm-node` (or `just example-wasm-node 100k`) |
