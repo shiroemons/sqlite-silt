@@ -25,8 +25,9 @@ Works in three modes using the exact same InstantSearch widgets:
 First build and serve any CSV, TSV, Excel, JSONL, or SQLite dataset with `--store`:
 
 ```bash
+# `silt build` encrypts by default (writes `places.silt.key`)
 silt build --source places.tsv --store --out places.silt
-silt serve places.silt --alias places --port 7700
+silt serve places.silt --key-file places.silt.key --alias places --port 7700 --api-key "$SILT_API_KEY" --strict-public
 ```
 
 Then connect InstantSearch.js:
@@ -45,6 +46,7 @@ import { createSiltHttpSearchClient } from "@shiroemons/silt-instantsearch";
 
 const searchClient = createSiltHttpSearchClient({
   url: "http://127.0.0.1:7700",
+  apiKey: process.env.SILT_API_KEY, // optional; sent as `x-algolia-api-key`
 });
 
 const search = instantsearch({
@@ -104,6 +106,7 @@ import { createSiltWasmSearchClient } from "@shiroemons/silt-instantsearch";
 await initSiltWasm();
 const silt = new SiltWasm();
 await silt.openUrl("places", "/data/places.silt");
+// Encrypted `.silt` snapshots are also supported via `openUrlWithKey` / `openUrlWithPassphrase`.
 
 const searchClient = createSiltWasmSearchClient(silt);
 // Pass `searchClient` straight into `instantsearch({ indexName: "places", searchClient })`!

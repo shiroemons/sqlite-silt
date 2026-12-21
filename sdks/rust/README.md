@@ -5,9 +5,14 @@ Rust applications have two ways to embed Silt:
 1. **Direct pure-Rust (`silt-engine`) — No SQL, zero SQLite dependency, zero C**:
 
 ```rust
-use silt_engine::{Index, Query, SortSpec};
+use silt_engine::{Index, Query, SiltKey, SortSpec};
 
-let index = Index::open("/data/catalog.silt")?;
+// Encrypted `.silt` (default `silt build` output — XChaCha20-Poly1305 + HKDF-SHA256 / Argon2id):
+let key = SiltKey::from_key_file("/data/catalog.silt.key")?;
+// Or: let key = SiltKey::from_passphrase("my-secret".to_owned())?;
+let index = Index::open_with_key("/data/catalog.silt", &key)?;
+// For plaintext (`--no-encrypt`) mmap snapshots: `Index::open("/data/catalog.silt")?`
+
 let res = index.search(&Query {
     q: "まぐかっぷ".to_owned(),
     sort: vec![SortSpec::parse("price_yen:asc")?],
@@ -29,6 +34,10 @@ let conn = Connection::open("/data/app.sqlite")?;
 let silt = conn.load_silt(None)?; // resolves SILT_LIB_PATH / /usr/local/lib/libsilt.so
 
 silt.open("catalog", "/data/catalog.silt")?;
+// Encrypted snapshots also support:
+//   silt.open_encrypted("catalog", "/data/catalog.silt", &key_hex)?;
+//   silt.open_with_passphrase("catalog", "/data/catalog.silt", &passphrase)?;
+//   silt.reload_encrypted / silt.reload_with_passphrase
 
 let query = Query {
     q: "まぐかっぷ".to_owned(),

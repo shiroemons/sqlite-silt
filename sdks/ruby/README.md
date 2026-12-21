@@ -15,7 +15,12 @@ db = SQLite3::Database.new(":memory:")
 db.results_as_hash = true
 
 silt = Silt.load(db) # auto-resolves SILT_LIB_PATH or /usr/local/lib/libsilt.so
+# Plaintext (`--no-encrypt`), or encrypted `.silt` when `SILT_KEY` / `SILT_PASSPHRASE` is set:
 silt.open("catalog", "/data/catalog.silt")
+
+# Or explicitly decrypt XChaCha20-Poly1305 `.silt` snapshots (default output of `silt build`):
+# silt.open_encrypted("catalog", "/data/catalog.silt", ENV.fetch("SILT_KEY"))
+# silt.open_with_passphrase("catalog", "/data/catalog.silt", ENV.fetch("SILT_PASSPHRASE"))
 
 res = silt.search(
   "catalog",
@@ -29,7 +34,7 @@ res = silt.search(
 )
 puts "total_hits=#{res[:total_hits]} first=#{res[:hits].first[:external_id]}"
 
-# Zero-downtime hot reload
+# Zero-downtime hot reload (also `reload_encrypted` / `reload_with_passphrase`)
 silt.reload("catalog", "/data/catalog_v2.silt")
 ```
 

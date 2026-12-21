@@ -44,9 +44,14 @@ func main() {
 	}
 
 	ctx := context.Background()
+	// Plaintext (`--no-encrypt`), or encrypted `.silt` when `SILT_KEY` / `SILT_PASSPHRASE` is set:
 	if _, err := client.Open(ctx, "catalog", "/data/catalog.silt"); err != nil {
 		log.Fatal(err)
 	}
+	// Or explicitly decrypt XChaCha20-Poly1305 `.silt` snapshots:
+	//   client.OpenEncrypted(ctx, "catalog", "/data/catalog.silt", os.Getenv("SILT_KEY"))
+	//   client.OpenWithPassphrase(ctx, "catalog", "/data/catalog.silt", os.Getenv("SILT_PASSPHRASE"))
+	// Hot-reload variants: `Reload`, `ReloadEncrypted`, `ReloadWithPassphrase`.
 
 	res, err := client.Search(ctx, "catalog", silt.Query{
 		Q: "まぐかっぷ",

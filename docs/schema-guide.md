@@ -47,17 +47,21 @@ silt init --template blog --out schema.toml
 silt init --template docs --out schema.toml
 ```
 
-Then build and query immediately (you can also omit `--config` to auto-infer on the fly):
+Then build and query immediately (you can also omit `--config` to auto-infer on the fly). By default, `silt build` encrypts the `.silt` snapshot with **XChaCha20-Poly1305** and writes a `0600` 256-bit key to `<out>.key`:
 
 ```bash
-# With explicit schema.toml
+# With explicit schema.toml (writes catalog.silt + catalog.silt.key)
 silt build --config schema.toml --source app.sqlite --out catalog.silt
 
 # Or one-command zero-config import from CSV / TSV / Excel
 silt build --source catalog.csv --store --out catalog.silt
 silt build --source catalog.xlsx --sheet Products --store --out catalog.silt
 
-silt query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}'
+# Passphrase mode (Argon2id, ideal for offline mobile apps) or plaintext opt-out (--no-encrypt)
+# silt build --source catalog.csv --passphrase "my-secret" --out catalog.silt
+# silt build --source catalog.csv --no-encrypt --out catalog.silt
+
+silt query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}' --key-file catalog.silt.key
 ```
 
 ---
@@ -175,9 +179,9 @@ weight = 0.5
 - **How do I pass `string[]` tag arrays from SQLite?**
   - Store them as a JSON array string (`'["gift","sale"]'`) or comma-separated text (`'gift, sale'`); `silt build` parses both formats automatically.
 - **Why did my query return 0 hits?**
-  - Run `silt inspect --verify catalog.silt` to confirm `doc_count` and indexed fields, and add `"explain": true` to your query JSON to inspect exact token matches and score components.
+  - Run `silt inspect --verify catalog.silt --key-file catalog.silt.key` (omit `--key-file` for `--no-encrypt` indexes) to confirm `doc_count` and indexed fields, and add `"explain": true` to your query JSON to inspect exact token matches and score components.
 - **How do I update the index when catalog data changes?**
-  - Build to a new versioned filename (`catalog_v2.silt`) and call `SELECT silt_reload('catalog', '/data/catalog_v2.silt')` (or `POST /indexes/catalog/reload` in `silt serve`) for a lock-free, zero-downtime swap.
+  - Build to a new versioned filename (`catalog_v2.silt`) and call `SELECT silt_reload_encrypted('catalog', '/data/catalog_v2.silt', '<64-char-hex-key>')` (or `silt_reload` with `SILT_KEY` / plaintext `--no-encrypt`) for a lock-free, zero-downtime swap.
 - **Can I test queries visually in a browser or connect Algolia InstantSearch?**
-  - Yes! Run `silt serve catalog.silt --alias catalog --port 7700` (or `just example-serve` to launch a 10,000-doc demo) and open `http://127.0.0.1:7700/` for the built-in zero-dependency playground UI with facets, sorting, `<mark>` highlighting, and score `explain`.
+  - Yes! Run `silt serve catalog.silt --key-file catalog.silt.key --alias catalog --port 7700` (or `just example-serve` to launch a 10,000-doc demo) and open `http://127.0.0.1:7700/` for the built-in zero-dependency playground UI with facets, sorting, `<mark>` highlighting, and score `explain`.
   - For **[Algolia InstantSearch](https://github.com/algolia/instantsearch)** (`instantsearch.js`, `react-instantsearch`, `vue-instantsearch`), `silt serve` natively exposes `POST /1/indexes/*/queries` and `POST /1/indexes/:index/facets/:facet/query`, and [`@shiroemons/silt-instantsearch`](../sdks/instantsearch/README.md) connects either to `silt serve` (HTTP) or directly to `silt-wasm` in the browser. Try `just example-open-data` to see it live!

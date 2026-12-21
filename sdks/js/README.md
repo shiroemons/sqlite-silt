@@ -19,7 +19,14 @@ import { loadSilt } from "@shiroemons/silt";
 const db = new DatabaseSync(":memory:", { allowExtension: true });
 const silt = loadSilt(db); // auto-resolves SILT_LIB_PATH or /usr/local/lib/libsilt.so
 
+// Open plaintext (`--no-encrypt`) or encrypted `.silt` via `SILT_KEY` / `SILT_PASSPHRASE` env var:
 silt.open("catalog", "/data/catalog.silt");
+
+// Or explicitly decrypt XChaCha20-Poly1305 `.silt` snapshots (default output of `silt build`):
+// Mode A (32-byte key / 64-char hex or Uint8Array, HKDF-SHA256):
+// silt.openEncrypted("catalog", "/data/catalog.silt", process.env.SILT_KEY!);
+// Mode B (passphrase, Argon2id):
+// silt.openWithPassphrase("catalog", "/data/catalog.silt", process.env.SILT_PASSPHRASE!);
 
 const res = silt.search("catalog", {
   q: "まぐかっぷ",
@@ -34,7 +41,7 @@ const res = silt.search("catalog", {
   limit: 20,
 });
 
-// Zero-downtime hot reload
+// Zero-downtime hot reload (also `reloadEncrypted` / `reloadWithPassphrase`)
 silt.reload("catalog", "/data/catalog_v2.silt");
 ```
 

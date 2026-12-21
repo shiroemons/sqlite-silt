@@ -60,6 +60,9 @@ await initSiltWasm();
 
 const silt = new SiltWasm();
 await silt.openUrl("catalog", "/indexes/catalog.silt");
+// For XChaCha20-Poly1305 encrypted `.silt` snapshots (decrypted inside Wasm linear memory):
+//   await silt.openUrlWithKey("catalog", "/indexes/catalog.silt", keyBytes32);
+//   await silt.openUrlWithPassphrase("catalog", "/indexes/catalog.silt", passphrase);
 
 const res = silt.search("catalog", {
   q: "まぐかっぷ",
@@ -87,6 +90,9 @@ await initSiltWasm(wasmBytes);
 
 const silt = new SiltWasm();
 silt.openBytes("catalog", fs.readFileSync("./catalog.silt"));
+// Or for encrypted snapshots:
+//   silt.openBytesWithKey("catalog", fs.readFileSync("./catalog.silt"), keyBytes32);
+//   silt.openBytesWithPassphrase("catalog", fs.readFileSync("./catalog.silt"), passphrase);
 
 const res = silt.search("catalog", {
   q: "まぐかっぷ",
@@ -112,6 +118,9 @@ const db = new sqlite3.oo1.DB("/app.sqlite", "r");
 
 const silt = new SiltWasm();
 await silt.openUrl("catalog", "/indexes/catalog.silt");
+// For XChaCha20-Poly1305 encrypted `.silt` snapshots (decrypted inside Wasm linear memory):
+//   await silt.openUrlWithKey("catalog", "/indexes/catalog.silt", keyBytes32);
+//   await silt.openUrlWithPassphrase("catalog", "/indexes/catalog.silt", passphrase);
 
 const adapter = registerWithSqliteWasm(db, silt);
 
@@ -192,6 +201,6 @@ const silt = new SiltWasm();
 ## API Summary
 
 - `initSiltWasm(moduleOrPath?, options?)` / `initSiltWasmSync(wasmModule, pkg)`
-- `SiltWasm`: `openBytes`, `openUrl`, `reloadBytes`, `reloadUrl`, `info`, `verifyPayload`, `close`, `has`, `aliases`, `search`, `hits`, `searchRaw`, `hitsRaw`, `free`
-- `SiltSingleIndex`: `fromBytes`, `fromUrl`, `docCount`, `termCount`, `info`, `verifyPayload`, `search`, `hits`, `free`
+- `SiltWasm`: `openBytes`, `openBytesWithKey`, `openBytesWithPassphrase`, `openUrl`, `openUrlWithKey`, `openUrlWithPassphrase`, `reloadBytes`, `reloadBytesWithKey`, `reloadBytesWithPassphrase`, `reloadUrl`, `reloadUrlWithKey`, `reloadUrlWithPassphrase`, `info`, `verifyPayload`, `close`, `has`, `aliases`, `search`, `hits`, `searchRaw`, `hitsRaw`, `free`
+- `SiltSingleIndex`: `fromBytes`, `fromBytesWithKey`, `fromBytesWithPassphrase`, `fromUrl`, `fromUrlWithKey`, `fromUrlWithPassphrase`, `isEncrypted`, `docCount`, `termCount`, `info`, `verifyPayload`, `search`, `hits`, `free`
 - SQLite Wasm helpers (`@shiroemons/silt-wasm/sqlite`): `registerWithSqliteWasm`, `registerWithSqlJs`, `registerWithSqliteSync`, `searchAndJoinAsync`, `buildHitsJoinSql`, `SILT_HITS_CTE_SQL`, `SILT_HITS_PARAM_CTE_SQL`
