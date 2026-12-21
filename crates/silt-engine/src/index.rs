@@ -640,7 +640,15 @@ impl Index {
         scratch: &mut SearchScratch,
     ) -> Result<SearchResponse> {
         let constrained = policy.apply(query)?;
-        self.search_with_scratch(&constrained, scratch)
+        let mut resp = self.search_with_scratch(&constrained, scratch)?;
+        if let Some(allowlist) = &policy.allowed_attributes {
+            for hit in &mut resp.hits {
+                if let Some(highlights) = &mut hit.highlights {
+                    highlights.retain(|field, _| allowlist.iter().any(|allowed| allowed == field));
+                }
+            }
+        }
+        Ok(resp)
     }
 
     /// Executes a full 6-stage search query and returns Block-Max WAND pruning statistics.
@@ -1619,6 +1627,11 @@ impl Index {
             HighlightPlan::new()
         };
 
+        let highlight_filter: Option<&[String]> = query
+            .attributes_to_retrieve
+            .as_deref()
+            .filter(|requested| !requested.iter().any(|name| name == "*"));
+
         for hit in hits {
             let Some(doc_map) = self.read_stored_doc(hit.doc_id)? else {
                 continue;
@@ -1626,6 +1639,11 @@ impl Index {
             if query.highlight {
                 let mut highlighted = BTreeMap::new();
                 for (field, val) in &doc_map {
+                    if let Some(requested) = highlight_filter
+                        && !requested.iter().any(|name| name == field)
+                    {
+                        continue;
+                    }
                     if let Some(raw_str) = val.as_str() {
                         highlighted.insert(
                             field.clone(),

@@ -3,7 +3,7 @@
 //! Japanese/ASCII match highlighting (`highlight`, custom tags, kana folding, typo matches).
 
 use silt_builder::{SchemaConfig, build_from_jsonl};
-use silt_engine::{Index, Query};
+use silt_engine::{Index, Query, SearchPolicy};
 
 const STORED_SCHEMA: &str = r#"
 [source]
@@ -118,6 +118,32 @@ fn retrieves_stored_fields_and_highlights_kana_and_typo_matches() -> Result<(), 
         typo_hl.get("title").map(String::as_str),
         Some("<mark>MacBook</mark> Pro 14インチ")
     );
+    assert_eq!(typo_hl.len(), 1);
+    assert!(!typo_hl.contains_key("brand_name"));
+
+    // 4) SearchPolicy::allowed_attributes restricts hit.highlights even when attributes_to_retrieve is omitted.
+    let policy = SearchPolicy::strict_public().with_allowed_attributes(vec!["title".to_owned()]);
+    let res_policy = idx
+        .search_with_policy(
+            &Query {
+                q: "まぐかっぷ".to_owned(),
+                highlight: true,
+                ..Query::default()
+            },
+            &policy,
+        )
+        .map_err(|e| e.to_string())?;
+    let hit_policy = res_policy.hits.first().ok_or("expected policy hit")?;
+    assert!(hit_policy.fields.is_none());
+    let policy_hl = hit_policy
+        .highlights
+        .as_ref()
+        .ok_or("expected policy highlights")?;
+    assert_eq!(
+        policy_hl.get("title").map(String::as_str),
+        Some("陶器 <em>マグカップ</em> 300ml")
+    );
+    assert!(!policy_hl.contains_key("brand_name"));
 
     let _ = std::fs::remove_file(&jsonl_path);
     let _ = std::fs::remove_file(&silt_path);
