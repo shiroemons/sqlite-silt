@@ -197,14 +197,18 @@ const crumbs = getHierarchicalBreadcrumb("関東 > 東京都 > 施設・駅・�
 
 | InstantSearch Widget / Feature | Algolia Parameter | Silt Mapping |
 | :--- | :--- | :--- |
-| `searchBox` | `query` | `q` (NFKC + kana folding + typo tolerance + prefix) |
+| `searchBox` | `query` | `q` (NFKC + kana folding + staged typo tolerance + prefix + multi-term `AND` + `removeWordsIfNoResults` + `optionalWords`) |
+| `configure` (matching & language) | `restrictSearchableAttributes`, `typoTolerance` (`true`/`false`/`"min"`/`"strict"`), `minWordSizefor1Typo`/`2Typos`, `disableTypoToleranceOnAttributes`, `queryType`, `enableSynonyms`, `advancedSyntax` (`"exact phrase"`, `-term`, `-"phrase"`), `removeStopWords`, `ignorePlurals`, `queryLanguages` | Direct `silt-engine` matching controls, optional `Positions` section (`silt build --positions`) with v1 fallback, and EN/JA stop-word / plural / orthographic expansion |
 | `hierarchicalMenu` / `breadcrumb` | Multi-level `facets` (`*.lvl0`, `*.lvl1`, ...), `facetFilters`, `hitsPerPage: 0`, `rootPath`, `showParentLevel`, `showMore` | `[[fields.hierarchical]]` Roaring Bitmap string facets + `IndexInfo.hierarchical_facets` metadata |
-| `refinementList` / `menu` | `facets`, `facetFilters` (including disjunctive batches) | Roaring Bitmap `facets` & `filter` (`string` / `integer` / arrays) |
-| `refinementList({ searchable: true })` | `searchForFacetValues` (`facetQuery`) | `POST /1/indexes/:index/facets/:facet/query` (kana-folded substring match) |
-| `rangeSlider` / `rangeInput` / `numericMenu` | `numericFilters`, `facets_stats` | Fast Field `NumericRange` (`gte`/`gt`/`lte`/`lt`) + `fast_field_bounds()` |
-| `sortBy` | Virtual replica `indexName` (`"<alias>:<field>:asc\|desc"`) | Explicit `sort: ["<field>:asc\|desc"]` (no duplicate index files needed) |
-| `hits` + `Highlight` | `attributesToRetrieve`, `highlightPreTag` / `highlightPostTag` | `StoredDocs` (`hit.fields` + `hit._highlightResult`) |
-| `pagination` / `hitsPerPage` / `stats` | `page`, `hitsPerPage`, `nbHits`, `processingTimeMS` | `offset`, `limit`, `total_hits`, elapsed timing |
+| `refinementList` / `menu` / `toggleRefinement` | `facets`, nested `AND`/`OR`/`-NOT` `facetFilters`, `tagFilters`, `filters` boolean AST, `optionalFilters` / `sumOrFiltersScores`, `sortFacetValuesBy` (`count`/`alpha`) | Roaring Bitmap `facets`, `filter_expr` / `filters` AST, soft-boost `optional_filters` |
+| `refinementList({ searchable: true })` | `searchForFacetValues` (`facetQuery`) & v5 `type: "facet"` batch | Full-bucket kana-folded substring match before `maxFacetHits` truncation |
+| `rangeSlider` / `rangeInput` / `numericMenu` | `numericFilters` (`>=`, `<=`, `>`, `<`, `=`, `!=`, `min to max`, nested `OR`), query-scoped `facets_stats` | Fast Field `NumericRange` / `FilterExpr` + dynamic `facets_stats` (`min`/`max`/`avg`/`sum`) |
+| `ratingMenu` / `dynamicWidgets` | `ratingFacets`, `renderingContent.facetOrdering` | Cumulative `>= N` `rating_facets` + persisted `[rendering_content.facetOrdering]` |
+| `geoSearch` | `aroundLatLng`, `aroundRadius` (meters / `"all"`), `aroundPrecision`, `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`, `<alias>:_geo:asc\|desc`, `_rankingInfo.geoDistance` / `matchedGeoLocation` | Columnar `__geo_lat` / `__geo_lng` `F64` Fast Fields (`[fields.geo]` in `schema.toml`) |
+| `sortBy` / `relevantSort` | Virtual replica `indexName` (`"<alias>:<field>:asc\|desc"`), `relevancyStrictness` / `appliedRelevancyStrictness` | Explicit `sort` + relevance-threshold pruning (no duplicate index files needed) |
+| `hits` + `Highlight` + `Snippet` | `attributesToRetrieve` (`-field` exclusions), `attributesToHighlight`, `attributesToSnippet` (`field:N`), `snippetEllipsisText`, `distinct` / `attributeForDistinct` | `StoredDocs` (`hit.fields`, `_highlightResult`, `_snippetResult`, attribute deduplication) |
+| `queryRuleCustomData` / `queryRuleContext` / diagnostics | `ruleContexts`, `enableRules`, `userData`, `appliedRules`, `getRankingInfo` (`_rankingInfo`), `clickAnalytics` (`queryID`) | Persisted `[[rules]]` evaluation, per-hit ranking diagnostics, CSPRNG `queryID` |
+| `pagination` / `infiniteHits` / `hitsPerPage` / `stats` | `page`, `hitsPerPage`, policy-capped `nbPages`, `offset` + `length`, `nbHits`, `processingTimeMS` | `offset`, `limit`, `total_hits`, `SearchPolicy::max_total_window` |
 
 ---
 

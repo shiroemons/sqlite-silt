@@ -95,6 +95,7 @@ type NumericRange struct {
 	Gt  *float64 `json:"gt,omitempty"`
 	Lte *float64 `json:"lte,omitempty"`
 	Lt  *float64 `json:"lt,omitempty"`
+	Ne  *float64 `json:"ne,omitempty"`
 }
 
 // Float64Ptr is a convenience helper for constructing NumericRange bounds.
@@ -157,27 +158,100 @@ type DiversitySpec struct {
 	Window       int    `json:"window"`
 }
 
+// GeoPoint represents a geographic coordinate pair (`lat`, `lng`).
+type GeoPoint struct {
+	Lat float64 `json:"lat"`
+	Lng float64 `json:"lng"`
+}
+
+// MatchedGeoLocation represents a matched document's coordinates and distance in meters.
+type MatchedGeoLocation struct {
+	Lat      float64 `json:"lat"`
+	Lng      float64 `json:"lng"`
+	Distance uint64  `json:"distance"`
+}
+
+// RankingInfo contains per-hit ranking diagnostics when `GetRankingInfo` is true (`_rankingInfo`).
+type RankingInfo struct {
+	NbTypos            uint32              `json:"nbTypos"`
+	FirstMatchedWord   uint32              `json:"firstMatchedWord"`
+	NbExactWords       uint32              `json:"nbExactWords"`
+	Words              uint32              `json:"words"`
+	Filters            uint32              `json:"filters"`
+	Promoted           bool                `json:"promoted"`
+	Score              float64             `json:"score"`
+	GeoDistance        *uint64             `json:"geoDistance,omitempty"`
+	GeoPrecision       *uint64             `json:"geoPrecision,omitempty"`
+	MatchedGeoLocation *MatchedGeoLocation `json:"matchedGeoLocation,omitempty"`
+}
+
+// FacetStats holds query-scoped numeric Fast Field summary statistics.
+type FacetStats struct {
+	Min float64 `json:"min"`
+	Max float64 `json:"max"`
+	Avg float64 `json:"avg"`
+	Sum float64 `json:"sum"`
+}
+
 // Query mirrors Silt's JSON query specification (`docs/query-spec.md`).
 type Query struct {
-	Q                string                     `json:"q,omitempty"`
-	Filter           map[string]FilterPredicate `json:"filter,omitempty"`
-	Facets               []string                   `json:"facets,omitempty"`
-	FacetLimit           int                        `json:"facet_limit,omitempty"`
-	Sort                 []string                   `json:"sort,omitempty"`
-	Boost                map[string]float64         `json:"boost,omitempty"`
-	Affinity             map[string]float64         `json:"affinity,omitempty"`
-	Pin                  []int64                    `json:"pin,omitempty"`
-	PinIgnoreFilters     bool                       `json:"pin_ignore_filters,omitempty"`
-	Exclude              []int64                    `json:"exclude,omitempty"`
-	Diversity            *DiversitySpec             `json:"diversity,omitempty"`
-	Limit                int                        `json:"limit,omitempty"`
-	Offset               int                        `json:"offset,omitempty"`
-	CandidateLimit       int                        `json:"candidate_limit,omitempty"`
-	Explain              bool                       `json:"explain,omitempty"`
-	AttributesToRetrieve []string                   `json:"attributes_to_retrieve,omitempty"`
-	Highlight            bool                       `json:"highlight,omitempty"`
-	HighlightPreTag      string                     `json:"highlight_pre_tag,omitempty"`
-	HighlightPostTag     string                     `json:"highlight_post_tag,omitempty"`
+	Q                                string                     `json:"q,omitempty"`
+	Filter                           map[string]FilterPredicate `json:"filter,omitempty"`
+	FilterExpr                       any                        `json:"filter_expr,omitempty"`
+	Filters                          string                     `json:"filters,omitempty"`
+	OptionalFilters                  any                        `json:"optional_filters,omitempty"`
+	SumOrFiltersScores               bool                       `json:"sum_or_filters_scores,omitempty"`
+	Facets                           []string                   `json:"facets,omitempty"`
+	FacetStats                       []string                   `json:"facet_stats,omitempty"`
+	FacetLimit                       int                        `json:"facet_limit,omitempty"`
+	FacetQuery                       string                     `json:"facet_query,omitempty"`
+	SortFacetValuesBy                string                     `json:"sort_facet_values_by,omitempty"`
+	RatingFacets                     any                        `json:"rating_facets,omitempty"`
+	Sort                             []string                   `json:"sort,omitempty"`
+	Boost                            map[string]float64         `json:"boost,omitempty"`
+	Affinity                         map[string]float64         `json:"affinity,omitempty"`
+	Pin                              []int64                    `json:"pin,omitempty"`
+	PinIgnoreFilters                 bool                       `json:"pin_ignore_filters,omitempty"`
+	Exclude                          []int64                    `json:"exclude,omitempty"`
+	Diversity                        *DiversitySpec             `json:"diversity,omitempty"`
+	Distinct                         any                        `json:"distinct,omitempty"`
+	AttributeForDistinct             string                     `json:"attribute_for_distinct,omitempty"`
+	Limit                            int                        `json:"limit,omitempty"`
+	Offset                           int                        `json:"offset,omitempty"`
+	CandidateLimit                   int                        `json:"candidate_limit,omitempty"`
+	Explain                          bool                       `json:"explain,omitempty"`
+	AttributesToRetrieve             []string                   `json:"attributes_to_retrieve,omitempty"`
+	AttributesToHighlight            []string                   `json:"attributes_to_highlight,omitempty"`
+	Highlight                        bool                       `json:"highlight,omitempty"`
+	HighlightPreTag                  string                     `json:"highlight_pre_tag,omitempty"`
+	HighlightPostTag                 string                     `json:"highlight_post_tag,omitempty"`
+	AttributesToSnippet              []string                   `json:"attributes_to_snippet,omitempty"`
+	SnippetEllipsisText              string                     `json:"snippet_ellipsis_text,omitempty"`
+	RestrictSearchableAttributes     []string                   `json:"restrict_searchable_attributes,omitempty"`
+	TypoTolerance                    any                        `json:"typo_tolerance,omitempty"`
+	MinWordSizeFor1Typo              *int                       `json:"min_word_size_for_1_typo,omitempty"`
+	MinWordSizeFor2Typos             *int                       `json:"min_word_size_for_2_typos,omitempty"`
+	DisableTypoToleranceOnAttributes []string                   `json:"disable_typo_tolerance_on_attributes,omitempty"`
+	QueryType                        string                     `json:"query_type,omitempty"`
+	MatchAllTerms                    bool                       `json:"match_all_terms,omitempty"`
+	RemoveWordsIfNoResults           string                     `json:"remove_words_if_no_results,omitempty"`
+	OptionalWords                    []string                   `json:"optional_words,omitempty"`
+	EnableSynonyms                   *bool                      `json:"enable_synonyms,omitempty"`
+	EnableRules                      *bool                      `json:"enable_rules,omitempty"`
+	RuleContexts                     []string                   `json:"rule_contexts,omitempty"`
+	GetRankingInfo                   bool                       `json:"get_ranking_info,omitempty"`
+	ClickAnalytics                   bool                       `json:"click_analytics,omitempty"`
+	AroundLatLng                     any                        `json:"around_lat_lng,omitempty"`
+	AroundRadius                     any                        `json:"around_radius,omitempty"`
+	AroundPrecision                  any                        `json:"around_precision,omitempty"`
+	MinimumAroundRadius              *uint64                    `json:"minimum_around_radius,omitempty"`
+	InsideBoundingBox                any                        `json:"inside_bounding_box,omitempty"`
+	InsidePolygon                    any                        `json:"inside_polygon,omitempty"`
+	AdvancedSyntax                   bool                       `json:"advanced_syntax,omitempty"`
+	RelevancyStrictness              *uint32                    `json:"relevancy_strictness,omitempty"`
+	RemoveStopWords                  any                        `json:"remove_stop_words,omitempty"`
+	IgnorePlurals                    any                        `json:"ignore_plurals,omitempty"`
+	QueryLanguages                   []string                   `json:"query_languages,omitempty"`
 }
 
 // TermExplain details a single query token's BM25F score contribution.
@@ -192,24 +266,28 @@ type TermExplain struct {
 
 // ScoreExplain breaks down a hit's final score into additive components.
 type ScoreExplain struct {
-	TextScore     float64       `json:"text_score"`
-	BusinessBoost float64       `json:"business_boost"`
-	AffinityBoost float64       `json:"affinity_boost"`
-	RuleBoost     float64       `json:"rule_boost"`
-	RulePenalty   float64       `json:"rule_penalty"`
-	Total         float64       `json:"total"`
-	Terms         []TermExplain `json:"terms"`
+	TextScore           float64       `json:"text_score"`
+	BusinessBoost       float64       `json:"business_boost"`
+	AffinityBoost       float64       `json:"affinity_boost"`
+	OptionalFilterBoost float64       `json:"optional_filter_boost,omitempty"`
+	RuleBoost           float64       `json:"rule_boost"`
+	RulePenalty         float64       `json:"rule_penalty"`
+	Total               float64       `json:"total"`
+	Terms               []TermExplain `json:"terms"`
 }
 
 // SearchHit represents a single ranked hit from `silt_search`.
 type SearchHit struct {
-	DocID      uint32            `json:"doc_id"`
-	ExternalID int64             `json:"external_id"`
-	Score      float64           `json:"score"`
-	Pinned     bool              `json:"pinned"`
-	Explain    *ScoreExplain     `json:"explain,omitempty"`
-	Fields     map[string]any    `json:"fields,omitempty"`
-	Highlights map[string]string `json:"highlights,omitempty"`
+	DocID           uint32            `json:"doc_id"`
+	ExternalID      int64             `json:"external_id"`
+	Score           float64           `json:"score"`
+	Pinned          bool              `json:"pinned"`
+	Explain         *ScoreExplain     `json:"explain,omitempty"`
+	RankingInfo     *RankingInfo      `json:"ranking_info,omitempty"`
+	Fields          map[string]any    `json:"fields,omitempty"`
+	Highlights      map[string]string `json:"highlights,omitempty"`
+	HighlightResult map[string]any    `json:"highlight_result,omitempty"`
+	SnippetResult   map[string]any    `json:"snippet_result,omitempty"`
 }
 
 // FacetBucket represents a `(value, count)` bucket returned by Roaring facet aggregation.
@@ -222,9 +300,16 @@ type FacetBucket struct {
 
 // SearchResponse is returned by `silt_search`.
 type SearchResponse struct {
-	Hits      []SearchHit              `json:"hits"`
-	TotalHits uint64                   `json:"total_hits"`
-	Facets    map[string][]FacetBucket `json:"facets"`
+	Hits                       []SearchHit              `json:"hits"`
+	TotalHits                  uint64                   `json:"total_hits"`
+	Facets                     map[string][]FacetBucket `json:"facets"`
+	FacetsStats                map[string]FacetStats    `json:"facets_stats,omitempty"`
+	RatingFacets               map[string][]FacetBucket `json:"rating_facets,omitempty"`
+	RenderingContent           map[string]any           `json:"rendering_content,omitempty"`
+	UserData                   []any                    `json:"user_data,omitempty"`
+	AppliedRules               []string                 `json:"applied_rules,omitempty"`
+	QueryID                    string                   `json:"query_id,omitempty"`
+	AppliedRelevancyStrictness *uint32                  `json:"applied_relevancy_strictness,omitempty"`
 }
 
 // OpenResponse is returned by `silt_open` and `silt_reload`.

@@ -29,9 +29,28 @@ export interface NumericRange {
   gt?: number;
   lte?: number;
   lt?: number;
+  ne?: number;
 }
 
 export type FilterPredicate = number[] | string[] | NumericRange;
+
+export type FilterExpr =
+  | { op: "and" | "or"; filters: FilterExpr[] }
+  | { op: "not"; filter: FilterExpr }
+  | { op: "facet"; field: string; value: number | string }
+  | { op: "numeric"; field: string; cmp: "eq" | "ne" | "gt" | "gte" | "lt" | "lte"; value: number }
+  | { op: "numeric_range"; field: string; gte: number; lte: number };
+
+export interface OptionalFilterClause {
+  field: string;
+  value: number | string;
+  score?: number;
+  negate?: boolean;
+}
+
+export interface OptionalFilterGroup {
+  filters: OptionalFilterClause[];
+}
 
 export type SortOrder = "asc" | "desc";
 
@@ -43,11 +62,35 @@ export interface DiversitySpec {
   window: number;
 }
 
+export type DistinctSpec =
+  | boolean
+  | number
+  | { field?: string; max_per_group: number };
+
+export type RatingFacetSpec = string | { field: string; max?: number };
+
+export type TypoToleranceMode = boolean | "min" | "strict";
+export type QueryType = "prefixLast" | "prefixAll" | "prefixNone";
+export type RemoveWordsIfNoResults = "none" | "lastWords" | "firstWords" | "allOptional";
+export type FacetSortOrder = "count" | "alpha";
+export type LanguageOption = boolean | string[] | string;
+export type GeoPointInput = string | { lat: number; lng: number };
+export type AroundRadiusInput = number | "all";
+export type AroundPrecisionInput = number | Array<{ from: number; value: number }>;
+
 export interface SiltQuery {
   q?: string;
   filter?: Record<string, FilterPredicate>;
+  filter_expr?: FilterExpr;
+  filters?: string;
+  optional_filters?: OptionalFilterGroup[];
+  sum_or_filters_scores?: boolean;
   facets?: string[];
+  facet_stats?: string[];
   facet_limit?: number;
+  facet_query?: string;
+  sort_facet_values_by?: FacetSortOrder;
+  rating_facets?: RatingFacetSpec[];
   sort?: SortSpec[];
   boost?: Record<string, number>;
   affinity?: Record<string, number>;
@@ -55,14 +98,44 @@ export interface SiltQuery {
   pin_ignore_filters?: boolean;
   exclude?: number[];
   diversity?: DiversitySpec;
+  distinct?: DistinctSpec;
+  attribute_for_distinct?: string;
   limit?: number;
   offset?: number;
   candidate_limit?: number;
   explain?: boolean;
   attributes_to_retrieve?: string[];
+  attributes_to_highlight?: string[];
   highlight?: boolean;
   highlight_pre_tag?: string;
   highlight_post_tag?: string;
+  attributes_to_snippet?: string[];
+  snippet_ellipsis_text?: string;
+  restrict_searchable_attributes?: string[];
+  typo_tolerance?: TypoToleranceMode;
+  min_word_size_for_1_typo?: number;
+  min_word_size_for_2_typos?: number;
+  disable_typo_tolerance_on_attributes?: string[];
+  query_type?: QueryType;
+  match_all_terms?: boolean;
+  remove_words_if_no_results?: RemoveWordsIfNoResults;
+  optional_words?: string[];
+  enable_synonyms?: boolean;
+  enable_rules?: boolean;
+  rule_contexts?: string[];
+  get_ranking_info?: boolean;
+  click_analytics?: boolean;
+  around_lat_lng?: GeoPointInput;
+  around_radius?: AroundRadiusInput;
+  around_precision?: AroundPrecisionInput;
+  minimum_around_radius?: number;
+  inside_bounding_box?: number[][] | number[];
+  inside_polygon?: number[][] | number[];
+  advanced_syntax?: boolean;
+  relevancy_strictness?: number;
+  remove_stop_words?: LanguageOption;
+  ignore_plurals?: LanguageOption;
+  query_languages?: string[];
 }
 
 export type MatchKind = "exact" | "prefix" | "typo1" | "typo2" | "synonym";
@@ -80,10 +153,37 @@ export interface ScoreExplain {
   text_score: number;
   business_boost: number;
   affinity_boost: number;
+  optional_filter_boost?: number;
   rule_boost: number;
   rule_penalty: number;
   total: number;
   terms: TermExplain[];
+}
+
+export interface MatchedGeoLocation {
+  lat: number;
+  lng: number;
+  distance: number;
+}
+
+export interface RankingInfo {
+  nbTypos: number;
+  firstMatchedWord: number;
+  nbExactWords: number;
+  words: number;
+  filters: number;
+  promoted: boolean;
+  score: number;
+  geoDistance?: number;
+  geoPrecision?: number;
+  matchedGeoLocation?: MatchedGeoLocation;
+}
+
+export interface FacetStats {
+  min: number;
+  max: number;
+  avg: number;
+  sum: number;
 }
 
 export interface SearchHit {
@@ -92,8 +192,11 @@ export interface SearchHit {
   score: number;
   pinned: boolean;
   explain?: ScoreExplain;
+  ranking_info?: RankingInfo;
   fields?: Record<string, unknown>;
   highlights?: Record<string, string>;
+  highlight_result?: Record<string, unknown>;
+  snippet_result?: Record<string, unknown>;
 }
 
 export interface FacetBucket {
@@ -106,6 +209,13 @@ export interface SearchResponse {
   hits: SearchHit[];
   total_hits: number;
   facets: Record<string, FacetBucket[]>;
+  facets_stats?: Record<string, FacetStats>;
+  rating_facets?: Record<string, FacetBucket[]>;
+  rendering_content?: Record<string, unknown>;
+  user_data?: unknown[];
+  applied_rules?: string[];
+  query_id?: string;
+  applied_relevancy_strictness?: number;
 }
 
 export interface OpenResponse {
@@ -132,6 +242,9 @@ export interface InfoResponse {
   extension_version: string;
   info: Record<string, unknown> & {
     hierarchical_facets?: HierarchicalFacetMeta[];
+    fast_fields?: string[];
+    has_geo?: boolean;
+    has_positions?: boolean;
   };
 }
 

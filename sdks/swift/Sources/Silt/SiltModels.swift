@@ -60,18 +60,26 @@ public enum SiltJSONValue: Codable, Sendable, Equatable {
     }
 }
 
-/// Numeric range filter predicate (`gte` / `gt` / `lte` / `lt`).
+/// Numeric range filter predicate (`gte` / `gt` / `lte` / `lt` / `ne`).
 public struct SiltNumericRange: Codable, Sendable, Equatable {
     public var gte: Double?
     public var gt: Double?
     public var lte: Double?
     public var lt: Double?
+    public var ne: Double?
 
-    public init(gte: Double? = nil, gt: Double? = nil, lte: Double? = nil, lt: Double? = nil) {
+    public init(
+        gte: Double? = nil,
+        gt: Double? = nil,
+        lte: Double? = nil,
+        lt: Double? = nil,
+        ne: Double? = nil
+    ) {
         self.gte = gte
         self.gt = gt
         self.lte = lte
         self.lt = lt
+        self.ne = ne
     }
 }
 
@@ -126,16 +134,62 @@ public struct SiltDiversityConfig: Codable, Sendable, Equatable {
     }
 }
 
+/// Geographic coordinate pair (`lat`, `lng`).
+public struct SiltGeoPoint: Codable, Sendable, Equatable {
+    public var lat: Double
+    public var lng: Double
+
+    public init(lat: Double, lng: Double) {
+        self.lat = lat
+        self.lng = lng
+    }
+}
+
+/// Matched document coordinates and raw Haversine distance in meters (`_rankingInfo.matchedGeoLocation`).
+public struct SiltMatchedGeoLocation: Codable, Sendable, Equatable {
+    public let lat: Double
+    public let lng: Double
+    public let distance: UInt64
+}
+
+/// Query-scoped numeric Fast Field summary statistics (`facets_stats`).
+public struct SiltFacetStats: Codable, Sendable, Equatable {
+    public let min: Double
+    public let max: Double
+    public let avg: Double
+    public let sum: Double
+}
+
+/// Per-hit ranking diagnostics returned when `getRankingInfo` is `true`.
+public struct SiltRankingInfo: Codable, Sendable, Equatable {
+    public let nbTypos: UInt32
+    public let firstMatchedWord: UInt32
+    public let nbExactWords: UInt32
+    public let words: UInt32
+    public let filters: UInt32
+    public let promoted: Bool
+    public let score: Double
+    public let geoDistance: UInt64?
+    public let geoPrecision: UInt64?
+    public let matchedGeoLocation: SiltMatchedGeoLocation?
+}
+
 /// Structured Silt search query matching `docs/query-spec.md`.
 public struct SiltQuery: Codable, Sendable, Equatable {
     public var q: String
     public var filter: [String: SiltFilterPredicate]?
+    public var filters: String?
     public var facets: [String]?
+    public var facetStats: [String]?
     public var facetLimit: Int?
+    public var facetQuery: String?
+    public var sortFacetValuesBy: String?
     public var sort: [String]?
     public var boost: [String: Double]?
     public var affinity: [String: Double]?
     public var diversity: SiltDiversityConfig?
+    public var distinct: SiltJSONValue?
+    public var attributeForDistinct: String?
     public var pin: [Int64]?
     public var exclude: [Int64]?
     public var limit: Int?
@@ -143,28 +197,88 @@ public struct SiltQuery: Codable, Sendable, Equatable {
     public var candidateLimit: Int?
     public var explain: Bool?
     public var attributesToRetrieve: [String]?
+    public var attributesToHighlight: [String]?
     public var highlight: Bool?
     public var highlightPreTag: String?
     public var highlightPostTag: String?
+    public var attributesToSnippet: [String]?
+    public var snippetEllipsisText: String?
+    public var restrictSearchableAttributes: [String]?
+    public var typoTolerance: SiltJSONValue?
+    public var queryType: String?
+    public var matchAllTerms: Bool?
+    public var removeWordsIfNoResults: String?
+    public var optionalWords: [String]?
+    public var enableSynonyms: Bool?
+    public var enableRules: Bool?
+    public var ruleContexts: [String]?
+    public var getRankingInfo: Bool?
+    public var clickAnalytics: Bool?
+    public var aroundLatLng: SiltGeoPoint?
+    public var aroundRadius: SiltJSONValue?
+    public var aroundPrecision: SiltJSONValue?
+    public var minimumAroundRadius: UInt64?
+    public var insideBoundingBox: [[Double]]?
+    public var insidePolygon: [[Double]]?
+    public var advancedSyntax: Bool?
+    public var relevancyStrictness: UInt32?
+    public var removeStopWords: SiltJSONValue?
+    public var ignorePlurals: SiltJSONValue?
+    public var queryLanguages: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case q, filter, facets, sort, boost, affinity, diversity, pin, exclude, limit, offset, explain, highlight
+        case q, filter, filters, facets, sort, boost, affinity, diversity, distinct, pin, exclude, limit, offset, explain, highlight
+        case facetStats = "facet_stats"
         case facetLimit = "facet_limit"
+        case facetQuery = "facet_query"
+        case sortFacetValuesBy = "sort_facet_values_by"
+        case attributeForDistinct = "attribute_for_distinct"
         case candidateLimit = "candidate_limit"
         case attributesToRetrieve = "attributes_to_retrieve"
+        case attributesToHighlight = "attributes_to_highlight"
         case highlightPreTag = "highlight_pre_tag"
         case highlightPostTag = "highlight_post_tag"
+        case attributesToSnippet = "attributes_to_snippet"
+        case snippetEllipsisText = "snippet_ellipsis_text"
+        case restrictSearchableAttributes = "restrict_searchable_attributes"
+        case typoTolerance = "typo_tolerance"
+        case queryType = "query_type"
+        case matchAllTerms = "match_all_terms"
+        case removeWordsIfNoResults = "remove_words_if_no_results"
+        case optionalWords = "optional_words"
+        case enableSynonyms = "enable_synonyms"
+        case enableRules = "enable_rules"
+        case ruleContexts = "rule_contexts"
+        case getRankingInfo = "get_ranking_info"
+        case clickAnalytics = "click_analytics"
+        case aroundLatLng = "around_lat_lng"
+        case aroundRadius = "around_radius"
+        case aroundPrecision = "around_precision"
+        case minimumAroundRadius = "minimum_around_radius"
+        case insideBoundingBox = "inside_bounding_box"
+        case insidePolygon = "inside_polygon"
+        case advancedSyntax = "advanced_syntax"
+        case relevancyStrictness = "relevancy_strictness"
+        case removeStopWords = "remove_stop_words"
+        case ignorePlurals = "ignore_plurals"
+        case queryLanguages = "query_languages"
     }
 
     public init(
         q: String = "",
         filter: [String: SiltFilterPredicate]? = nil,
+        filters: String? = nil,
         facets: [String]? = nil,
+        facetStats: [String]? = nil,
         facetLimit: Int? = nil,
+        facetQuery: String? = nil,
+        sortFacetValuesBy: String? = nil,
         sort: [String]? = nil,
         boost: [String: Double]? = nil,
         affinity: [String: Double]? = nil,
         diversity: SiltDiversityConfig? = nil,
+        distinct: SiltJSONValue? = nil,
+        attributeForDistinct: String? = nil,
         pin: [Int64]? = nil,
         exclude: [Int64]? = nil,
         limit: Int? = nil,
@@ -172,18 +286,49 @@ public struct SiltQuery: Codable, Sendable, Equatable {
         candidateLimit: Int? = nil,
         explain: Bool? = nil,
         attributesToRetrieve: [String]? = nil,
+        attributesToHighlight: [String]? = nil,
         highlight: Bool? = nil,
         highlightPreTag: String? = nil,
-        highlightPostTag: String? = nil
+        highlightPostTag: String? = nil,
+        attributesToSnippet: [String]? = nil,
+        snippetEllipsisText: String? = nil,
+        restrictSearchableAttributes: [String]? = nil,
+        typoTolerance: SiltJSONValue? = nil,
+        queryType: String? = nil,
+        matchAllTerms: Bool? = nil,
+        removeWordsIfNoResults: String? = nil,
+        optionalWords: [String]? = nil,
+        enableSynonyms: Bool? = nil,
+        enableRules: Bool? = nil,
+        ruleContexts: [String]? = nil,
+        getRankingInfo: Bool? = nil,
+        clickAnalytics: Bool? = nil,
+        aroundLatLng: SiltGeoPoint? = nil,
+        aroundRadius: SiltJSONValue? = nil,
+        aroundPrecision: SiltJSONValue? = nil,
+        minimumAroundRadius: UInt64? = nil,
+        insideBoundingBox: [[Double]]? = nil,
+        insidePolygon: [[Double]]? = nil,
+        advancedSyntax: Bool? = nil,
+        relevancyStrictness: UInt32? = nil,
+        removeStopWords: SiltJSONValue? = nil,
+        ignorePlurals: SiltJSONValue? = nil,
+        queryLanguages: [String]? = nil
     ) {
         self.q = q
         self.filter = filter
+        self.filters = filters
         self.facets = facets
+        self.facetStats = facetStats
         self.facetLimit = facetLimit
+        self.facetQuery = facetQuery
+        self.sortFacetValuesBy = sortFacetValuesBy
         self.sort = sort
         self.boost = boost
         self.affinity = affinity
         self.diversity = diversity
+        self.distinct = distinct
+        self.attributeForDistinct = attributeForDistinct
         self.pin = pin
         self.exclude = exclude
         self.limit = limit
@@ -191,9 +336,34 @@ public struct SiltQuery: Codable, Sendable, Equatable {
         self.candidateLimit = candidateLimit
         self.explain = explain
         self.attributesToRetrieve = attributesToRetrieve
+        self.attributesToHighlight = attributesToHighlight
         self.highlight = highlight
         self.highlightPreTag = highlightPreTag
         self.highlightPostTag = highlightPostTag
+        self.attributesToSnippet = attributesToSnippet
+        self.snippetEllipsisText = snippetEllipsisText
+        self.restrictSearchableAttributes = restrictSearchableAttributes
+        self.typoTolerance = typoTolerance
+        self.queryType = queryType
+        self.matchAllTerms = matchAllTerms
+        self.removeWordsIfNoResults = removeWordsIfNoResults
+        self.optionalWords = optionalWords
+        self.enableSynonyms = enableSynonyms
+        self.enableRules = enableRules
+        self.ruleContexts = ruleContexts
+        self.getRankingInfo = getRankingInfo
+        self.clickAnalytics = clickAnalytics
+        self.aroundLatLng = aroundLatLng
+        self.aroundRadius = aroundRadius
+        self.aroundPrecision = aroundPrecision
+        self.minimumAroundRadius = minimumAroundRadius
+        self.insideBoundingBox = insideBoundingBox
+        self.insidePolygon = insidePolygon
+        self.advancedSyntax = advancedSyntax
+        self.relevancyStrictness = relevancyStrictness
+        self.removeStopWords = removeStopWords
+        self.ignorePlurals = ignorePlurals
+        self.queryLanguages = queryLanguages
     }
 }
 
@@ -290,12 +460,18 @@ public struct SiltSearchHit: Codable, Sendable, Equatable {
     public let externalId: Int64
     public let score: Double
     public let pinned: Bool
+    public let rankingInfo: SiltRankingInfo?
     public let fields: [String: SiltJSONValue]?
     public let highlights: [String: String]?
+    public let highlightResult: [String: SiltJSONValue]?
+    public let snippetResult: [String: SiltJSONValue]?
 
     enum CodingKeys: String, CodingKey {
         case docId = "doc_id"
         case externalId = "external_id"
+        case rankingInfo = "ranking_info"
+        case highlightResult = "highlight_result"
+        case snippetResult = "snippet_result"
         case score, pinned, fields, highlights
     }
 }
@@ -318,10 +494,22 @@ public struct SiltSearchResponse: Codable, Sendable, Equatable {
     public let hits: [SiltSearchHit]
     public let totalHits: UInt64
     public let facets: [String: [SiltFacetBucket]]
+    public let facetsStats: [String: SiltFacetStats]?
+    public let ratingFacets: [String: [SiltFacetBucket]]?
+    public let userData: [SiltJSONValue]?
+    public let appliedRules: [String]?
+    public let queryId: String?
+    public let appliedRelevancyStrictness: UInt32?
 
     enum CodingKeys: String, CodingKey {
         case hits
         case totalHits = "total_hits"
         case facets
+        case facetsStats = "facets_stats"
+        case ratingFacets = "rating_facets"
+        case userData = "user_data"
+        case appliedRules = "applied_rules"
+        case queryId = "query_id"
+        case appliedRelevancyStrictness = "applied_relevancy_strictness"
     }
 }
