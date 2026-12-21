@@ -132,6 +132,10 @@ bench-1m:
 bench-5m:
 	cargo run --release -p silt-cli -- bench --preset 5m
 
+# Compare plaintext mmap vs XChaCha20-Poly1305 encrypted (HKDF-SHA256 & Argon2id)
+bench-encrypted preset="1m":
+	cargo run --release -p silt-cli -- bench --preset {{preset}} --compare-encrypted
+
 # Run cargo-fuzz harness (requires Rust nightly + `cargo install cargo-fuzz`)
 fuzz-binary seconds="60":
 	cargo +nightly fuzz run silt_binary_open -- -max_total_time={{seconds}}

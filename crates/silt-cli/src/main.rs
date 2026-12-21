@@ -23,8 +23,8 @@ use silt_builder::{
 };
 use silt_engine::{
     CatalogPreset, CipherKind, FilterPredicate, Index, NumericRange, Query, SearchPolicy,
-    SearchScratch, SiltKey, SyntheticCatalogIter, WandStats, inspect_encrypted_header,
-    is_encrypted_silt,
+    SearchScratch, SiltKey, SyntheticCatalogIter, WandStats, encrypt_silt_bytes,
+    inspect_encrypted_header, is_encrypted_silt,
 };
 
 #[derive(Debug, Parser)]
@@ -149,20 +149,7 @@ enum Command {
     /// Start a lightweight HTTP search server & embedded playground UI (Meilisearch/Algolia-style).
     Serve(Box<ServeArgs>),
     /// Run latency, build-time, file-size, and RSS benchmarks.
-    Bench {
-        /// Synthetic dataset preset (e.g., `10k`, `1m`, `5m`).
-        #[arg(long, default_value = "10k")]
-        preset: String,
-        /// Optional existing `.silt` file to benchmark query-only cold open, latency, and RSS.
-        #[arg(long)]
-        index: Option<PathBuf>,
-        /// Optional path to keep the generated `.silt` index file instead of deleting it.
-        #[arg(long)]
-        save_index: Option<PathBuf>,
-        /// Number of measured iterations per query class.
-        #[arg(long, default_value_t = 100)]
-        iterations: usize,
-    },
+    Bench(Box<BenchArgs>),
 }
 
 fn main() -> Result<()> {
@@ -214,18 +201,7 @@ fn main() -> Result<()> {
             &mut out,
         )?,
         Command::Serve(args) => cmd_serve(*args, &mut out)?,
-        Command::Bench {
-            preset,
-            index,
-            save_index,
-            iterations,
-        } => cmd_bench(
-            &preset,
-            index.as_deref(),
-            save_index.as_deref(),
-            iterations.max(1),
-            &mut out,
-        )?,
+        Command::Bench(args) => cmd_bench(*args, &mut out)?,
     }
 
     Ok(())
@@ -632,18 +608,47 @@ fn cmd_sample(
     Ok(())
 }
 
-fn cmd_bench(
-    preset_raw: &str,
-    existing_index: Option<&Path>,
-    save_index: Option<&Path>,
+#[derive(Debug, clap::Args)]
+struct BenchArgs {
+    /// Synthetic dataset preset (e.g., `10k`, `100k`, `1m`, `5m`).
+    #[arg(long, default_value = "10k")]
+    preset: String,
+    /// Optional existing `.silt` file to benchmark query-only cold open, latency, and RSS.
+    #[arg(long)]
+    index: Option<PathBuf>,
+    /// Optional path to keep the generated `.silt` index file instead of deleting it.
+    #[arg(long)]
+    save_index: Option<PathBuf>,
+    /// Number of measured iterations per query class.
+    #[arg(long, default_value_t = 100)]
     iterations: usize,
-    out: &mut impl Write,
-) -> Result<()> {
-    let (index_path, cleanup_temp, build_summary) = if let Some(path) = existing_index {
-        (path.to_path_buf(), false, None)
+    /// Encrypt the generated benchmark index with XChaCha20-Poly1305 before benchmarking.
+    #[arg(long)]
+    encrypt: bool,
+    /// Benchmark plaintext `mmap` side-by-side with XChaCha20-Poly1305 (HKDF-SHA256 & Argon2id).
+    #[arg(long)]
+    compare_encrypted: bool,
+    /// Optional key or passphrase (for `--index`, `--encrypt`, or `--compare-encrypted`).
+    #[command(flatten)]
+    key: KeyArgs,
+}
+
+fn cmd_bench(args: BenchArgs, out: &mut impl Write) -> Result<()> {
+    let iterations = args.iterations.max(1);
+    let provided_key = args.key.resolve_optional()?;
+    let has_existing_index = args.index.is_some();
+    let keep_saved_index = args.save_index.is_some();
+
+    if args.compare_encrypted && has_existing_index {
+        anyhow::bail!("`--compare-encrypted` cannot be combined with `--index`");
+    }
+
+    let (index_path, cleanup_temp, build_summary, plain_bytes) = if let Some(path) = args.index {
+        let size = fs::metadata(&path).map_or(0, |m| m.len());
+        (path, false, None, size)
     } else {
-        let preset = CatalogPreset::parse(preset_raw)?;
-        let dest = save_index.map_or_else(temp_bench_path, Path::to_path_buf);
+        let preset = CatalogPreset::parse(&args.preset)?;
+        let dest = args.save_index.unwrap_or_else(temp_bench_path);
         let mut raw_bytes = 0_u64;
         let build_start = Instant::now();
         let docs_iter = SyntheticCatalogIter::with_default_seed(preset).map(|item| {
@@ -666,50 +671,249 @@ fn cmd_bench(
             "size_ratio": (size_ratio * 1000.0).round() / 1000.0,
             "build_ms": build_ms,
         });
-        (dest, save_index.is_none(), Some(summary))
+        (dest, !keep_saved_index, Some(summary), stats.file_bytes)
+    };
+
+    let result = if args.compare_encrypted {
+        run_compare_encrypted_bench(
+            &args.preset,
+            &index_path,
+            plain_bytes,
+            build_summary.as_ref(),
+            iterations,
+            out,
+        )
+    } else {
+        let encrypt_generated = args.encrypt || (!has_existing_index && provided_key.is_some());
+        run_single_bench(
+            &args.preset,
+            &index_path,
+            plain_bytes,
+            build_summary.as_ref(),
+            iterations,
+            encrypt_generated,
+            provided_key,
+            out,
+        )
+    };
+
+    if cleanup_temp {
+        let _ = fs::remove_file(&index_path);
+    }
+    result
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI benchmark dispatcher passes parsed options cleanly without extra wrapper boilerplate"
+)]
+fn run_single_bench(
+    preset_raw: &str,
+    index_path: &Path,
+    plain_bytes: u64,
+    build_summary: Option<&serde_json::Value>,
+    iterations: usize,
+    encrypt_generated: bool,
+    provided_key: Option<SiltKey>,
+    out: &mut impl Write,
+) -> Result<()> {
+    let (active_key, encrypt_ms, encrypt_mb_per_s, enc_overhead) = if encrypt_generated {
+        let key = match provided_key {
+            Some(k) => k,
+            None => SiltKey::generate_random()?,
+        };
+        let enc_start = Instant::now();
+        let enc_bytes = encrypt_silt_file_atomically(index_path, &key)?;
+        let elapsed = enc_start.elapsed();
+        let enc_ms = duration_ms(elapsed);
+        let enc_mb_s = throughput_mb_per_s(plain_bytes, elapsed);
+        let overhead = enc_bytes.saturating_sub(plain_bytes);
+        (
+            Some(key),
+            Some(enc_ms),
+            Some(enc_mb_s),
+            Some((enc_bytes, overhead)),
+        )
+    } else {
+        (provided_key, None, None, None)
     };
 
     let open_start = Instant::now();
-    let index = Index::open(&index_path)?;
-    let cold_open_ms = duration_ms(open_start.elapsed());
-
-    let simple_query = build_simple_bench_query();
-    let typo_queries = build_typo_bench_queries();
-
-    let mut scratch = SearchScratch::new();
-    let (simple_p50_ms, simple_p99_ms, simple_wand) =
-        measure_query_latencies(&index, &[simple_query], iterations, &mut scratch)?;
-    let (typo_p50_ms, typo_p99_ms, typo_wand) =
-        measure_query_latencies(&index, &typo_queries, iterations, &mut scratch)?;
-
+    let index = match &active_key {
+        Some(key) => Index::open_with_key(index_path, key)?,
+        None => Index::open(index_path)?,
+    };
+    let open_elapsed = open_start.elapsed();
+    let cold_open_ms = duration_ms(open_elapsed);
+    let (simple, typo) = measure_bench_suites(&index, iterations)?;
     let rss_mb = current_process_rss_mb();
+
+    let kdf_name = active_key.as_ref().map(|k| match k {
+        SiltKey::RawKey(_) => "hkdf-sha256",
+        SiltKey::Passphrase(_) => "argon2id",
+    });
+    let file_bytes = fs::metadata(index_path).map_or(0, |m| m.len());
+    let decrypt_mb_per_s = if index.is_encrypted() {
+        Some(throughput_mb_per_s(file_bytes, open_elapsed))
+    } else {
+        None
+    };
 
     let report = json!({
         "preset": preset_raw,
         "doc_count": index.doc_count(),
         "term_count": index.term_count(),
+        "encrypted": index.is_encrypted(),
+        "kdf": kdf_name,
+        "file_bytes": file_bytes,
         "build": build_summary,
+        "encrypt_ms": encrypt_ms,
+        "encrypt_mb_per_s": encrypt_mb_per_s,
+        "overhead_bytes": enc_overhead.map(|(_, o)| o),
         "cold_open_ms": cold_open_ms,
-        "simple_filter_3facets": {
-            "p50_ms": simple_p50_ms,
-            "p99_ms": simple_p99_ms,
-            "total_blocks_skipped": simple_wand.blocks_skipped,
-            "total_blocks_decoded": simple_wand.blocks_decoded,
-        },
-        "typo_dist_1_2": {
-            "p50_ms": typo_p50_ms,
-            "p99_ms": typo_p99_ms,
-            "total_blocks_skipped": typo_wand.blocks_skipped,
-            "total_blocks_decoded": typo_wand.blocks_decoded,
-        },
+        "decrypt_mb_per_s": decrypt_mb_per_s,
+        "simple_filter_3facets": simple,
+        "typo_dist_1_2": typo,
         "process_rss_mb": rss_mb,
     });
     writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
-
-    if cleanup_temp {
-        let _ = fs::remove_file(&index_path);
-    }
     Ok(())
+}
+
+fn run_compare_encrypted_bench(
+    preset_raw: &str,
+    plain_path: &Path,
+    plain_bytes: u64,
+    build_summary: Option<&serde_json::Value>,
+    iterations: usize,
+    out: &mut impl Write,
+) -> Result<()> {
+    let plain_open_start = Instant::now();
+    let plain_index = Index::open(plain_path)?;
+    let plain_cold_open_ms = duration_ms(plain_open_start.elapsed());
+    let doc_count = plain_index.doc_count();
+    let term_count = plain_index.term_count();
+    let (plain_simple, plain_typo) = measure_bench_suites(&plain_index, iterations)?;
+    let plain_rss_mb = current_process_rss_mb();
+    drop(plain_index);
+
+    let plain_buf = fs::read(plain_path)?;
+    let hkdf_key = SiltKey::generate_random()?;
+    let hkdf_report = bench_encrypted_variant(
+        &plain_buf,
+        plain_bytes,
+        &hkdf_key,
+        "hkdf-sha256",
+        iterations,
+    )?;
+
+    let argon2_key = SiltKey::from_passphrase("silt-benchmark-passphrase-2026".to_owned())?;
+    let argon2_report =
+        bench_encrypted_variant(&plain_buf, plain_bytes, &argon2_key, "argon2id", iterations)?;
+    drop(plain_buf);
+
+    let report = json!({
+        "preset": preset_raw,
+        "doc_count": doc_count,
+        "term_count": term_count,
+        "build": build_summary,
+        "plaintext_mmap": {
+            "silt_bytes": plain_bytes,
+            "cold_open_ms": plain_cold_open_ms,
+            "simple_filter_3facets": plain_simple,
+            "typo_dist_1_2": plain_typo,
+            "process_rss_mb": plain_rss_mb,
+        },
+        "encrypted_hkdf_sha256": hkdf_report,
+        "encrypted_argon2id": argon2_report,
+    });
+    writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+    Ok(())
+}
+
+fn bench_encrypted_variant(
+    plain_buf: &[u8],
+    plain_bytes: u64,
+    key: &SiltKey,
+    kdf_label: &str,
+    iterations: usize,
+) -> Result<serde_json::Value> {
+    let enc_path = temp_bench_path();
+    let enc_start = Instant::now();
+    let encrypted = encrypt_silt_bytes(plain_buf, key)?;
+    let enc_elapsed = enc_start.elapsed();
+    let enc_bytes = u64::try_from(encrypted.len()).unwrap_or(0);
+    fs::write(&enc_path, &encrypted)?;
+    drop(encrypted);
+
+    let open_start = Instant::now();
+    let open_result = Index::open_with_key(&enc_path, key);
+    let open_elapsed = open_start.elapsed();
+    let _ = fs::remove_file(&enc_path);
+    let index = open_result?;
+
+    let (simple, typo) = measure_bench_suites(&index, iterations)?;
+    let rss_mb = current_process_rss_mb();
+    drop(index);
+
+    let overhead_bytes = enc_bytes.saturating_sub(plain_bytes);
+    let overhead_pct = if plain_bytes > 0 {
+        ((u64_to_f64(overhead_bytes) / u64_to_f64(plain_bytes)) * 100.0 * 10_000.0).round()
+            / 10_000.0
+    } else {
+        0.0
+    };
+
+    Ok(json!({
+        "cipher": "xchacha20-poly1305",
+        "kdf": kdf_label,
+        "silt_bytes": enc_bytes,
+        "overhead_bytes": overhead_bytes,
+        "overhead_pct": overhead_pct,
+        "encrypt_ms": duration_ms(enc_elapsed),
+        "encrypt_mb_per_s": throughput_mb_per_s(plain_bytes, enc_elapsed),
+        "cold_open_ms": duration_ms(open_elapsed),
+        "decrypt_mb_per_s": throughput_mb_per_s(enc_bytes, open_elapsed),
+        "simple_filter_3facets": simple,
+        "typo_dist_1_2": typo,
+        "process_rss_mb": rss_mb,
+    }))
+}
+
+fn measure_bench_suites(
+    index: &Index,
+    iterations: usize,
+) -> Result<(serde_json::Value, serde_json::Value)> {
+    let simple_query = build_simple_bench_query();
+    let typo_queries = build_typo_bench_queries();
+    let mut scratch = SearchScratch::new();
+    let (simple_p50_ms, simple_p99_ms, simple_wand) =
+        measure_query_latencies(index, &[simple_query], iterations, &mut scratch)?;
+    let (typo_p50_ms, typo_p99_ms, typo_wand) =
+        measure_query_latencies(index, &typo_queries, iterations, &mut scratch)?;
+
+    let simple = json!({
+        "p50_ms": simple_p50_ms,
+        "p99_ms": simple_p99_ms,
+        "total_blocks_skipped": simple_wand.blocks_skipped,
+        "total_blocks_decoded": simple_wand.blocks_decoded,
+    });
+    let typo = json!({
+        "p50_ms": typo_p50_ms,
+        "p99_ms": typo_p99_ms,
+        "total_blocks_skipped": typo_wand.blocks_skipped,
+        "total_blocks_decoded": typo_wand.blocks_decoded,
+    });
+    Ok((simple, typo))
+}
+
+fn throughput_mb_per_s(bytes: u64, elapsed: Duration) -> f64 {
+    let secs = elapsed.as_secs_f64();
+    if secs <= 0.0 {
+        return 0.0;
+    }
+    let mib = u64_to_f64(bytes) / (1024.0 * 1024.0);
+    (mib / secs * 10.0).round() / 10.0
 }
 
 fn build_simple_bench_query() -> Query {

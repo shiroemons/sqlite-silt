@@ -1,10 +1,12 @@
 /**
  * Large-scale comparison benchmark:
- *   SQLite `LIKE '%...%'` full scan  vs  Native `libsilt` (mmap)  vs  WebAssembly `silt-wasm`
+ *   SQLite `LIKE '%...%'` full scan
+ *     vs Native `libsilt` (plaintext `mmap` & XChaCha20-Poly1305 encrypted)
+ *     vs WebAssembly `silt-wasm` (plaintext & XChaCha20-Poly1305 encrypted)
  *
  * Generates a deterministic Japanese + English catalog of the requested size (default: 100k docs)
- * using `silt sample`, then measures open time, latency (p50 / p99), and live-stock hybrid JOIN
- * speed across all three engines.
+ * using `silt sample`, then measures open/decrypt time, latency (p50 / p99), and live-stock hybrid
+ * JOIN speed across all engines.
  *
  * Run:
  *   just example-scale          # 100,000 docs (default)
@@ -76,6 +78,9 @@ async function main() {
   try {
     const dbPath = path.join(tmpDir, "app.sqlite");
     const indexPath = path.join(tmpDir, "catalog.silt");
+    const encIndexPath = path.join(tmpDir, "catalog.enc.silt");
+    const benchKeyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const benchKeyBytes = Uint8Array.from(Buffer.from(benchKeyHex, "hex"));
 
     console.log(`\nGenerating deterministic synthetic dataset: preset=${preset} ...`);
     const genOut = execFileSync(
@@ -84,9 +89,16 @@ async function main() {
       { encoding: "utf8" },
     );
     const meta = JSON.parse(genOut);
+    const genEncOut = execFileSync(
+      siltBin,
+      ["sample", "--preset", preset, "--out", encIndexPath, "--encrypt", "--key-hex", benchKeyHex],
+      { encoding: "utf8" },
+    );
+    const encMeta = JSON.parse(genEncOut);
     console.log(
       `Ready: ${meta.doc_count.toLocaleString("en-US")} docs | ${meta.term_count.toLocaleString("en-US")} unique terms | ` +
-        `SQLite=${fmtBytes(meta.sqlite_bytes)} | .silt=${fmtBytes(meta.silt_bytes)} | build=${meta.elapsed_ms} ms\n`,
+        `SQLite=${fmtBytes(meta.sqlite_bytes)} | .silt(plain)=${fmtBytes(meta.silt_bytes)} | ` +
+        `.silt(enc)=${fmtBytes(encMeta.silt_bytes)} (+${encMeta.silt_bytes - meta.silt_bytes} B) | build=${meta.elapsed_ms} ms\n`,
     );
 
     const qFilterFacets = {
@@ -148,10 +160,23 @@ async function main() {
       nativeSilt.queryJoin("catalog", qLiveJoin, nativeJoinSql, [0]),
     );
     nativeSilt.close("catalog");
+
+    // 2b) Native libsilt (XChaCha20-Poly1305 encrypted, HKDF-SHA256) + node:sqlite
+    const tNativeEncOpen = performance.now();
+    nativeSilt.openEncrypted("catalog_enc", encIndexPath, benchKeyHex);
+    const nativeEncOpenMs = performance.now() - tNativeEncOpen;
+
+    const nativeEncFilterStats = measure(() => nativeSilt.search("catalog_enc", qFilterFacets));
+    const nativeEncTypoStats = measure(() => nativeSilt.search("catalog_enc", qTypo));
+    const nativeEncJoinStats = measure(() =>
+      nativeSilt.queryJoin("catalog_enc", qLiveJoin, nativeJoinSql, [0]),
+    );
+    nativeSilt.close("catalog_enc");
     nativeDb.close();
 
     // 3) WebAssembly silt-wasm + node:sqlite (allowExtension: false)
     let wasmReport = null;
+    let wasmEncReport = null;
     if (hasWasm && meta.silt_bytes <= 150 * 1024 * 1024) {
       await initSiltWasm(fs.readFileSync(wasmPath));
       const wasmSilt = new SiltWasm();
@@ -182,6 +207,22 @@ async function main() {
         joinStats: wasmJoinStats,
       };
       wasmSilt.close("catalog");
+
+      const tWasmEncOpen = performance.now();
+      wasmSilt.openBytesWithKey("catalog_enc", fs.readFileSync(encIndexPath), benchKeyBytes);
+      const wasmEncOpenMs = performance.now() - tWasmEncOpen;
+      const wasmEncFilterStats = measure(() => wasmAdapter.search("catalog_enc", qFilterFacets));
+      const wasmEncTypoStats = measure(() => wasmAdapter.search("catalog_enc", qTypo));
+      const wasmEncJoinStats = measure(() =>
+        wasmAdapter.queryJoin("catalog_enc", qLiveJoin, wasmJoinSql, [0]),
+      );
+      wasmEncReport = {
+        openMs: wasmEncOpenMs,
+        filterStats: wasmEncFilterStats,
+        typoStats: wasmEncTypoStats,
+        joinStats: wasmEncJoinStats,
+      };
+      wasmSilt.close("catalog_enc");
       wasmSilt.free();
       wasmDb.close();
     }
@@ -208,11 +249,21 @@ async function main() {
         "Live-Stock JOIN p99": fmtMs(nativeJoinStats.p99),
         Speedup: `${(likeJoinStats.p50 / Math.max(0.01, nativeJoinStats.p50)).toFixed(1)}x`,
       },
+      {
+        Engine: "Native libsilt (XChaCha20 enc)",
+        Open: fmtMs(nativeEncOpenMs),
+        "Filter+Facets p50": fmtMs(nativeEncFilterStats.p50),
+        "Filter+Facets p99": fmtMs(nativeEncFilterStats.p99),
+        "Typo (mabcook) p50": fmtMs(nativeEncTypoStats.p50),
+        "Live-Stock JOIN p50": fmtMs(nativeEncJoinStats.p50),
+        "Live-Stock JOIN p99": fmtMs(nativeEncJoinStats.p99),
+        Speedup: `${(likeJoinStats.p50 / Math.max(0.01, nativeEncJoinStats.p50)).toFixed(1)}x`,
+      },
     ];
 
     if (wasmReport) {
       rows.push({
-        Engine: "WebAssembly silt-wasm",
+        Engine: "WebAssembly silt-wasm (plain)",
         Open: fmtMs(wasmReport.openMs),
         "Filter+Facets p50": fmtMs(wasmReport.filterStats.p50),
         "Filter+Facets p99": fmtMs(wasmReport.filterStats.p99),
@@ -221,6 +272,18 @@ async function main() {
         "Live-Stock JOIN p99": fmtMs(wasmReport.joinStats.p99),
         Speedup: `${(likeJoinStats.p50 / Math.max(0.01, wasmReport.joinStats.p50)).toFixed(1)}x`,
       });
+      if (wasmEncReport) {
+        rows.push({
+          Engine: "WebAssembly silt-wasm (enc)",
+          Open: fmtMs(wasmEncReport.openMs),
+          "Filter+Facets p50": fmtMs(wasmEncReport.filterStats.p50),
+          "Filter+Facets p99": fmtMs(wasmEncReport.filterStats.p99),
+          "Typo (mabcook) p50": fmtMs(wasmEncReport.typoStats.p50),
+          "Live-Stock JOIN p50": fmtMs(wasmEncReport.joinStats.p50),
+          "Live-Stock JOIN p99": fmtMs(wasmEncReport.joinStats.p99),
+          Speedup: `${(likeJoinStats.p50 / Math.max(0.01, wasmEncReport.joinStats.p50)).toFixed(1)}x`,
+        });
+      }
     } else if (!hasWasm) {
       console.log("(Skipped Wasm comparison: run `just build-wasm` to include silt-wasm.)");
     }

@@ -71,20 +71,21 @@ just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
 | **Algolia InstantSearch (`sdks/instantsearch`)** | [`sdks/instantsearch/README.md`](sdks/instantsearch/README.md) | No (zero SQLite) | `instantsearch.js` / React / Vue InstantSearch via `silt serve` HTTP or browser `silt-wasm` |
 | **HTTP (`silt serve`)** | [`docs/query-spec.md`](docs/query-spec.md#embedded-http-api-silt-serve) | No (zero SQLite) | Any language via `POST /indexes/:alias/search`, `POST /1/indexes/*/queries` & Playground UI |
 
-## Benchmarks (1M & 5M Docs)
+## Benchmarks (100K, 1M & 5M Docs — Plaintext `mmap` & XChaCha20-Poly1305 Encrypted)
 
 Measured on Apple Silicon (`--release`, deterministic JA + ASCII synthetic e-commerce catalog ~450–500B/doc, 3 text fields, 4 Roaring facets, 4 numeric Fast Fields, warm OS page cache):
 
-| Metric | 1M Target | 1M Measured | 5M Stretch Target | 5M Measured |
+| Metric | 1M Target | 1M Plaintext (`mmap`) | 1M Encrypted (`XChaCha20`) | 5M Stretch (`mmap`) |
 | :--- | :--- | :--- | :--- | :--- |
-| `silt build` | <= 30s | **3.80s** | <= 3m (180s) | **19.89s** |
-| `.silt` file size (vs raw) | <= 1.5x | **94.8 MB (0.21x)** | <= 1.5x | **473.6 MB (0.21x)** |
-| Cold `silt_open` (O(1) `mmap`) | < 10ms | **0.08–0.16ms** | < 20ms | **0.08–0.48ms** |
-| Simple + filter + 3 facets (p99) | < 10ms | **4.01ms** | < 20ms | **19.38ms** (p50 18.08ms) |
-| Typo dist 1–2 (p99) | < 15ms | **3.49ms** | < 25ms | **10.15ms** (p50 9.04ms) |
-| Query-only Peak Memory Footprint | <= 128MB | **7.0 MB** | <= 256MB | **25.5 MB** |
+| `silt build` | <= 30s | **3.83s** | **3.98s** (+151ms encrypt, `597 MiB/s`) | **19.89s** |
+| `.silt` file size (vs raw) | <= 1.5x | **94.8 MB (0.21x)** | **94.8 MB (+23 KB / +0.025%)** | **473.6 MB (0.21x)** |
+| Cold `silt_open` | < 10ms (`mmap`) | **0.13ms** (O(1) `mmap`) | **172ms** (`HKDF`, `525 MiB/s`) / **187ms** (`Argon2id`) | **0.08–0.48ms** |
+| Simple + filter + 3 facets (p99) | < 10ms | **3.97ms** (p50 3.54ms) | **3.81ms** (p50 3.47ms) | **19.38ms** (p50 18.08ms) |
+| Typo dist 1–2 (p99) | < 15ms | **2.34ms** (p50 1.90ms) | **2.09ms** (p50 1.77ms) | **10.15ms** (p50 9.04ms) |
+| Query-only Memory Footprint | <= 128MB | **7.0 MB** private (`mmap`) | **~90.4 MB** (`Zeroizing` RAM) | **25.5 MB** private (`mmap`) |
 
-Reproduce locally: `just bench-1m` / `just bench-5m` (or `just example-scale 100k` for SQLite `LIKE` vs Native vs Wasm).
+- **100K mobile-sized encrypted snapshot (9.1 MiB)**: Cold open + AEAD decrypt takes **17.7 ms** (`HKDF-SHA256`) / **29.3 ms** (`Argon2id`), with **0.38 ms p99** filter+facet queries and **0.26 ms p99** typo queries.
+- Reproduce locally: `just bench-encrypted 1m`, `just bench-encrypted 100k`, `just bench-1m`, `just bench-5m`, or `just example-scale 100k` (SQLite `LIKE` vs Native vs Wasm). See [`benchmarks/README.md`](benchmarks/README.md) for the full breakdown.
 
 ## Documentation
 

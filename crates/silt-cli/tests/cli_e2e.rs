@@ -221,3 +221,40 @@ fn cli_zero_config_build_and_init_for_csv_and_tsv() {
     let _ = fs::remove_file(&index_path);
     let _ = fs::remove_file(&plain_path);
 }
+
+#[test]
+fn cli_bench_compare_encrypted_reports_all_three_modes() {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let out = Command::new(bin)
+        .args([
+            "bench",
+            "--preset",
+            "10k",
+            "--iterations",
+            "5",
+            "--compare-encrypted",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "silt bench --compare-encrypted failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["doc_count"], 10_000);
+    assert!(json["plaintext_mmap"]["cold_open_ms"].is_number());
+    assert_eq!(
+        json["encrypted_hkdf_sha256"]["cipher"],
+        "xchacha20-poly1305"
+    );
+    assert_eq!(json["encrypted_hkdf_sha256"]["kdf"], "hkdf-sha256");
+    assert!(
+        json["encrypted_hkdf_sha256"]["overhead_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(json["encrypted_argon2id"]["kdf"], "argon2id");
+    assert!(json["encrypted_argon2id"]["cold_open_ms"].is_number());
+}
