@@ -270,7 +270,11 @@ impl WasmRegistry {
         is_reload: bool,
     ) -> Result<String, String> {
         validate_alias(alias)?;
-        let op = if is_reload { "silt_reload" } else { "silt_open" };
+        let op = if is_reload {
+            "silt_reload"
+        } else {
+            "silt_open"
+        };
         let index = if let Some(k) = key {
             Index::from_bytes_with_key(bytes, k)
         } else {
