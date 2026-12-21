@@ -4,6 +4,7 @@ members = [
     "crates/silt-engine",
     "crates/silt-builder",
     "crates/silt-cli",
+    "crates/silt-ffi",
     "crates/silt-sqlite",
     "crates/silt-wasm",
     "sdks/rust",

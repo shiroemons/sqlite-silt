@@ -924,6 +924,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "silt-ffi"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+ "silt-builder",
+ "silt-engine",
+]
+
+[[package]]
 name = "silt-rusqlite"
 version = "0.2.0"
 dependencies = [

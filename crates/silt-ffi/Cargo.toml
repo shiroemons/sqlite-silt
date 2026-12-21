@@ -1,0 +1,27 @@
+[package]
+name = "silt-ffi"
+description = "Panic-safe C ABI and zero-dependency Android JNI bindings for embedding Silt in iOS, iPadOS, macOS, and Android apps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "silt_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["mmap", "jni"]
+mmap = ["silt-engine/mmap"]
+jni = []
+
+[dependencies]
+serde_json.workspace = true
+silt-engine = { workspace = true, default-features = false }
+
+[dev-dependencies]
+silt-builder.workspace = true
