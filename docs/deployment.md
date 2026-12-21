@@ -10,6 +10,7 @@
 | **CLI & `libsilt.dylib`** (macOS / local build) | `crates/silt-cli`, `crates/silt-sqlite` | Local Cargo build | `cargo build --release -p silt-cli && just build-ext` |
 | **JS / TS (Node.js & Bun)** (`@shiroemons/silt`) | [`sdks/js`](../sdks/js/README.md) | Not yet on npm (`package.json` ready) | Local path (`npm i /path/to/silt/sdks/js`) or `git` dependency |
 | **WebAssembly** (`@shiroemons/silt-wasm`) | [`sdks/wasm`](../sdks/wasm/README.md) | Not yet on npm (requires `just build-wasm` to generate `pkg/`) | Run `just build-wasm`, then `npm i /path/to/silt/sdks/wasm` |
+| **Algolia InstantSearch** (`@shiroemons/silt-instantsearch`) | [`sdks/instantsearch`](../sdks/instantsearch/README.md) | Not yet on npm (`package.json` ready, zero dependencies) | Local path (`npm i /path/to/silt/sdks/instantsearch`) or direct ESM import |
 | **Go** (`github.com/shiroemons/silt/sdks/go`) | [`sdks/go`](../sdks/go/README.md) | Go module ready (`sdks/go/v*` submodule tag not pushed yet) | `go get github.com/shiroemons/silt/sdks/go@main` (or `replace` local path) |
 | **Ruby** (`silt-search`) | [`sdks/ruby`](../sdks/ruby/README.md) | `.gemspec` ready; not yet on RubyGems.org | Bundler `gem "silt-search", github: "shiroemons/silt", glob: "sdks/ruby/*.gemspec"` or local `gem build` |
 | **Rust** (`silt-engine`, `silt-rusqlite`) | [`sdks/rust`](../sdks/rust/README.md) | Not yet on crates.io | `Cargo.toml` `git = "https://github.com/shiroemons/silt"` or local `path` |

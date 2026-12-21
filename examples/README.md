@@ -1,6 +1,6 @@
 # Silt Runnable Examples
 
-Every example below uses the same 12-item Japanese + English e-commerce catalog ([`data/catalog.jsonl`](data/catalog.jsonl)) and schema ([`docker/examples/schema.toml`](../docker/examples/schema.toml)), demonstrating kana folding (`まぐかっぷ` <-> `マグカップ`), typo tolerance (`mabcook` -> `MacBook`), exact model-number matching (`WH-1000XM5`), Roaring Bitmap facets, score `explain`, and hybrid live-stock SQLite `JOIN`s.
+Runnable examples covering real public open data (GeoNames Japan TSV & Japan Post UTF-8 CSV with **Algolia InstantSearch**), 10K–100K+ synthetic scale benchmarks, and language SDK demos built on the shared 12-item Japanese + English e-commerce catalog ([`data/catalog.jsonl`](data/catalog.jsonl)) and schema ([`docker/examples/schema.toml`](../docker/examples/schema.toml)). Every example highlights kana folding (`まぐかっぷ` <-> `マグカップ`), typo tolerance (`mabcook` -> `MacBook`, `shibyua` -> `Shibuya`), exact model-number matching (`WH-1000XM5`), Roaring Bitmap facets, and optional live-stock SQLite `JOIN`s.
 
 ## Quick Matrix
 

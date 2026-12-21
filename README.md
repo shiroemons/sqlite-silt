@@ -10,7 +10,7 @@ SQLite / JSONL / CSV / TSV / Excel (.xlsx) ──(schema.toml or auto)──▶ 
                      ┌──────────────────────────────────┼──────────────────────────────────┐
                      ▼                                  ▼                                  ▼
              HTTP (`silt serve`)            SDKs (`silt.search(...)`)              WebAssembly (`silt-wasm`)
-           Zero-dep API & Playground      No SQL needed (Rust/JS/Go/Ruby)         Browser / Edge / Workers
+       InstantSearch, API & Playground      No SQL needed (Rust/JS/Go/Ruby)         Browser / Edge / Workers
                                                         │
                                                         ▼ (Optional)
                                           Live SQLite `JOIN` (real-time stock)
@@ -88,7 +88,7 @@ Reproduce locally: `just bench-1m` / `just bench-5m` (or `just example-scale 100
 
 - **[`docs/schema-guide.md`](docs/schema-guide.md)** — Beginner guide: how Silt works, `silt init`, `schema.toml` reference & query mapping
 - **[`docs/deployment.md`](docs/deployment.md)** — Direct SQLite SQL API, Docker / Distroless deployment, SDK install status
-- **[`examples/README.md`](examples/README.md)** — Runnable examples across CLI, Rust, Node, Bun, Go, Ruby, and Wasm (12 to 1M docs)
+- **[`examples/README.md`](examples/README.md)** — Runnable examples: public open data + Algolia InstantSearch, CLI, Rust, Node, Bun, Go, Ruby, and Wasm
 - **[`docs/query-spec.md`](docs/query-spec.md)** — Query JSON schema, typo thresholds, scoring & merchandising rules
 - **[`docs/architecture.md`](docs/architecture.md)** — System architecture, reload safety, container & Wasm patterns
 - **[`docs/format-spec.md`](docs/format-spec.md)** — `.silt` binary format v1 specification
@@ -99,7 +99,7 @@ Reproduce locally: `just bench-1m` / `just bench-5m` (or `just example-scale 100
 
 ```bash
 just check        # fmt, clippy -D warnings, nextest, cargo-deny, rustdoc -D warnings
-just test-sdks    # JS/TS, Go, Ruby, Rust SDK tests
+just test-sdks    # JS/TS, InstantSearch, Go, Ruby, Rust SDK tests
 just test-wasm    # Build silt-wasm + SQLite Wasm adapter E2E tests
 just test-docker  # Locked-down distroless/cc container E2E test
 ```
