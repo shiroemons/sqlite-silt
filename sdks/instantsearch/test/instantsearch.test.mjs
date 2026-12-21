@@ -4,9 +4,11 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { libraryFilename, loadSilt } from "../../js/src/index.mjs";
 import {
   buildHierarchicalTree,
   createSiltHttpSearchClient,
@@ -30,6 +32,16 @@ function findSiltCli() {
     .map((bin) => ({ bin, mtimeMs: fs.statSync(bin).mtimeMs }))
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
   return candidates[0]?.bin ?? null;
+}
+
+function findNewestSiltLib() {
+  const filename = libraryFilename();
+  const candidates = ["debug", "release", "release-ext"]
+    .map((profile) => path.join(repoRoot, "target", profile, filename))
+    .filter((lib) => fs.existsSync(lib))
+    .map((lib) => ({ lib, mtimeMs: fs.statSync(lib).mtimeMs }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0]?.lib ?? undefined;
 }
 
 function getFreePort() {
@@ -523,6 +535,393 @@ store = true
     assert.equal(tree[0].data[0].label, "東京都");
     assert.equal(tree[0].data[0].data.length, 2);
   } finally {
+    child.kill("SIGTERM");
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 1 tri-mode parity: HTTP (silt serve), Wasm (SiltWasm), and Local (SiltClient)", async () => {
+  const siltBin = findSiltCli();
+  assert.ok(siltBin, "expected compiled silt CLI in target/{release,debug}/silt");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "silt-is-phase1-tri-"));
+  const jsonlPath = path.join(tmpDir, "catalog.jsonl");
+  const schemaPath = path.join(tmpDir, "schema.toml");
+  const indexPath = path.join(tmpDir, "catalog.silt");
+
+  // 140 docs so `city` has 140 distinct facet buckets (> default policy max_facet_limit = 100).
+  const lines = [];
+  for (let i = 0; i < 140; i += 1) {
+    const id = i + 1;
+    const brand = i % 3 === 0 ? "Apple" : i % 3 === 1 ? "Sony" : "Hario";
+    const status = i % 4 === 0 ? "sold" : "active";
+    const sale = i % 2 === 0 ? "true" : "false";
+    const tags =
+      i % 5 === 0
+        ? ["gift", "sale"]
+        : i % 5 === 1
+          ? ["gift", "new"]
+          : i % 5 === 2
+            ? ["sale", "archived"]
+            : i % 5 === 3
+              ? ["gift", "sale", "featured"]
+              : ["standard"];
+    const city = i === 135 ? "ホッカイドウ札幌" : `City-${String(i).padStart(3, "0")}`;
+    const priceYen = (i + 1) * 100;
+    const title =
+      i === 0
+        ? "<b>Apple & MacBook</b> Pro 14"
+        : i === 1
+          ? "Sony Headphones"
+          : i === 2
+            ? "Apple MacBook Air"
+            : `${brand} Gadget ${id}`;
+
+    lines.push(
+      JSON.stringify({
+        id,
+        title,
+        brand,
+        status,
+        sale,
+        tags,
+        _tags: tags,
+        city,
+        price_yen: priceYen,
+        author: {
+          name: i === 0 ? "Apple Team" : "Editor",
+          bio: i === 0 ? "MacBook specialist & <reviewer>" : "Catalog writer",
+        },
+        secret: `internal-cost-${id}`,
+      }),
+    );
+  }
+  fs.writeFileSync(jsonlPath, `${lines.join("\n")}\n`, "utf8");
+  fs.writeFileSync(
+    schemaPath,
+    `
+[source]
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 3.0
+store = true
+
+[[fields.facet]]
+name = "brand"
+type = "string"
+
+[[fields.facet]]
+name = "status"
+type = "string"
+
+[[fields.facet]]
+name = "sale"
+type = "string"
+
+[[fields.facet]]
+name = "tags"
+type = "string[]"
+
+[[fields.facet]]
+name = "_tags"
+type = "string[]"
+
+[[fields.facet]]
+name = "city"
+type = "string"
+
+[[fields.fast]]
+name = "price_yen"
+type = "i64"
+
+[fields]
+stored = ["brand", "status", "tags", "author", "secret", "price_yen"]
+`,
+    "utf8",
+  );
+
+  execFileSync(siltBin, [
+    "build",
+    "--no-encrypt",
+    "--config",
+    schemaPath,
+    "--source",
+    jsonlPath,
+    "--out",
+    indexPath,
+  ]);
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(
+    siltBin,
+    [
+      "serve",
+      indexPath,
+      "--alias",
+      "catalog",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--max-limit",
+      "20",
+      "--max-offset",
+      "45",
+    ],
+    { stdio: "ignore" },
+  );
+
+  const db = new DatabaseSync(":memory:", { allowExtension: true });
+  /** @type {any} */
+  let wasmRegistry = null;
+
+  try {
+    await waitForHealth(baseUrl);
+
+    // 1. HTTP client (`silt serve`)
+    const httpClient = createSiltHttpSearchClient({ url: baseUrl });
+
+    // 2. Local SQLite extension client (`@shiroemons/silt`)
+    const siltClient = loadSilt(db, { libraryPath: findNewestSiltLib() });
+    siltClient.open("catalog", indexPath);
+    const localClient = createSiltLocalSearchClient(siltClient, {
+      defaultAlias: "catalog",
+      aliases: ["catalog"],
+      maxTotalWindow: 45,
+    });
+
+    // 3. Real Wasm client (`@shiroemons/silt-wasm`) when pkg is built
+    const wasmFilePath = path.resolve(repoRoot, "sdks", "wasm", "pkg", "silt_wasm_bg.wasm");
+    /** @type {Array<{ name: string; client: import("../src/index.d.ts").InstantSearchClient }>} */
+    const clients = [
+      { name: "http", client: httpClient },
+      { name: "local", client: localClient },
+    ];
+    if (fs.existsSync(wasmFilePath)) {
+      const wasmMod = await import("../../wasm/src/index.mjs");
+      await wasmMod.initSiltWasm(fs.readFileSync(wasmFilePath));
+      wasmRegistry = new wasmMod.SiltWasm();
+      wasmRegistry.openBytes("catalog", fs.readFileSync(indexPath));
+      clients.push({
+        name: "wasm",
+        client: createSiltWasmSearchClient(wasmRegistry, {
+          defaultAlias: "catalog",
+          maxTotalWindow: 45,
+        }),
+      });
+    }
+
+    /** @type {Record<string, any>} */
+    const snapshots = {};
+
+    for (const { name, client } of clients) {
+      // A) Conjunctive AND + NOT `facetFilters`, `numericFilters` (`!=` + nested OR),
+      //    Algolia `filters` boolean AST, `tagFilters`, and dynamic `facets_stats`.
+      const batchA = await client.search({
+        requests: [
+          {
+            indexName: "catalog",
+            params: {
+              query: "",
+              facets: ["brand", "price_yen"],
+              facetFilters: ["tags:gift", "tags:sale", "-status:sold"],
+              hitsPerPage: 10,
+            },
+          },
+          {
+            indexName: "catalog",
+            params: {
+              query: "",
+              facets: ["price_yen"],
+              numericFilters: [["price_yen<500", "price_yen>13800"], "price_yen!=300"],
+              hitsPerPage: 20,
+            },
+          },
+          {
+            indexName: "catalog",
+            params: {
+              query: "",
+              facets: ["brand", "price_yen"],
+              filters: "brand:Apple AND NOT status:sold AND (price_yen < 2000 OR sale:true)",
+              hitsPerPage: 20,
+            },
+          },
+          {
+            indexName: "catalog",
+            params: {
+              query: "",
+              facets: ["price_yen"],
+              tagFilters: ["sale", "-archived"],
+              hitsPerPage: 10,
+            },
+          },
+          // Algolia v5 unified batch `type: "facet"` scanning all 140 buckets (> max_facet_limit)
+          {
+            type: "facet",
+            indexName: "catalog",
+            facet: "city",
+            facetQuery: "ほっかい",
+            maxFacetHits: 5,
+          },
+        ],
+      });
+
+      assert.equal(batchA.results.length, 5, `${name}: expected 5 batch results`);
+
+      // Check conjunctive AND + NOT facetFilters + dynamic facets_stats
+      const rAnd = batchA.results[0];
+      assert.ok(rAnd.nbHits > 0, `${name}: conjunctive tags AND should match docs`);
+      for (const h of rAnd.hits) {
+        assert.ok(h.tags.includes("gift") && h.tags.includes("sale"), `${name}: must have both tags`);
+        assert.notEqual(h.status, "sold", `${name}: must exclude sold`);
+      }
+      assert.ok(rAnd.facets_stats?.price_yen, `${name}: expected dynamic facets_stats`);
+      assert.ok(rAnd.facets_stats.price_yen.sum > 0, `${name}: expected real non-zero sum`);
+
+      // Check numericFilters `!=` and nested OR (`price_yen` in {100, 200, 400, 13900, 14000})
+      const rNum = batchA.results[1];
+      assert.equal(rNum.nbHits, 5, `${name}: numericFilters != + nested OR count`);
+      const prices = rNum.hits.map((h) => h.price_yen).sort((a, b) => a - b);
+      assert.deepEqual(prices, [100, 200, 400, 13900, 14000], `${name}: exact numeric OR/!= prices`);
+      assert.equal(rNum.facets_stats.price_yen.min, 100);
+      assert.equal(rNum.facets_stats.price_yen.max, 14000);
+      assert.equal(rNum.facets_stats.price_yen.sum, 28600);
+      assert.equal(rNum.facets_stats.price_yen.avg, 28600 / 5);
+
+      // Check Algolia `filters` boolean AST
+      const rFilters = batchA.results[2];
+      assert.ok(rFilters.nbHits > 0, `${name}: filters AST should match`);
+      for (const h of rFilters.hits) {
+        assert.equal(h.brand, "Apple");
+        assert.notEqual(h.status, "sold");
+      }
+
+      // Check `tagFilters`
+      const rTags = batchA.results[3];
+      assert.ok(rTags.nbHits > 0, `${name}: tagFilters should match`);
+      for (const h of rTags.hits) {
+        assert.ok(h.tags.includes("sale") && !h.tags.includes("archived"));
+      }
+
+      // Check Algolia v5 `type: "facet"` batch item found bucket #135 beyond max_facet_limit=100
+      const rV5Facet = batchA.results[4];
+      assert.equal(rV5Facet.facetHits.length, 1, `${name}: v5 type:facet must find bucket #135`);
+      assert.equal(rV5Facet.facetHits[0].value, "ホッカイドウ札幌");
+      assert.equal(rV5Facet.facetHits[0].highlighted, "<em>ホッカイ</em>ドウ札幌");
+      assert.equal(rV5Facet.facetHits[0].count, 1);
+
+      // B) `optionalFilters` with `sumOrFiltersScores: false` vs `true`
+      const optBatch = await client.search([
+        {
+          indexName: "catalog",
+          params: {
+            query: "gadget",
+            optionalFilters: [["brand:Hario<score=5>", "tags:featured<score=4>"]],
+            sumOrFiltersScores: false,
+            hitsPerPage: 5,
+          },
+        },
+        {
+          indexName: "catalog",
+          params: {
+            query: "gadget",
+            optionalFilters: [["brand:Hario<score=5>", "tags:featured<score=4>"]],
+            sumOrFiltersScores: true,
+            hitsPerPage: 5,
+          },
+        },
+      ]);
+      const maxTopScore = optBatch.results[0].hits[0]._score;
+      const sumTopScore = optBatch.results[1].hits[0]._score;
+      assert.ok(
+        sumTopScore > maxTopScore + 3.0,
+        `${name}: sumOrFiltersScores=true (${sumTopScore}) must exceed false (${maxTopScore})`,
+      );
+
+      // C) Pagination: `nbPages` capped to `maxTotalWindow = 45` (ceil(45/20) = 3),
+      //    final partial page (page 2) succeeds with 5 hits, and direct `offset` + `length` works.
+      const pageBatch = await client.search([
+        { indexName: "catalog", params: { query: "", page: 0, hitsPerPage: 20 } },
+        { indexName: "catalog", params: { query: "", page: 2, hitsPerPage: 20 } },
+        { indexName: "catalog", params: { query: "", offset: 5, length: 3 } },
+      ]);
+      assert.equal(pageBatch.results[0].nbHits, 140);
+      assert.equal(pageBatch.results[0].nbPages, 3, `${name}: nbPages capped by max_total_window=45`);
+      assert.equal(pageBatch.results[1].hits.length, 5, `${name}: partial final page within window`);
+      assert.equal(pageBatch.results[2].offset, 5);
+      assert.equal(pageBatch.results[2].length, 3);
+      assert.equal(pageBatch.results[2].hits.length, 3);
+      assert.equal(pageBatch.results[2].hits[0].objectID, "6");
+
+      // D) `_highlightResult` & attribute retrieval parity (`-secret`, `attributesToHighlight`,
+      //    `string[]`, nested `author.bio`, `matchedWords`, `matchLevel` full/partial/none, HTML escape)
+      const hlResp = await client.search([
+        {
+          indexName: "catalog",
+          params: {
+            query: "apple macbook pro",
+            attributesToRetrieve: ["*", "-secret"],
+            attributesToHighlight: ["title", "tags", "author.bio"],
+            hitsPerPage: 5,
+          },
+        },
+      ]);
+      const topHit = hlResp.results[0].hits[0];
+      assert.equal(topHit.objectID, "1");
+      assert.equal(topHit.secret, undefined, `${name}: -secret must exclude secret field`);
+      assert.equal(topHit._highlightResult.brand, undefined, `${name}: non-highlighted attr omitted`);
+      assert.equal(topHit._highlightResult.title.matchLevel, "full");
+      assert.deepEqual(topHit._highlightResult.title.matchedWords, ["apple", "macbook", "pro"]);
+      assert.equal(
+        topHit._highlightResult.title.value,
+        "&lt;b&gt;<em>Apple</em> &amp; <em>MacBook</em>&lt;/b&gt; <em>Pro</em> 14",
+      );
+      assert.ok(Array.isArray(topHit._highlightResult.tags), `${name}: string[] highlight array`);
+      assert.equal(topHit._highlightResult.tags[0].matchLevel, "none");
+      assert.equal(topHit._highlightResult.author.name, undefined);
+      assert.equal(topHit._highlightResult.author.bio.matchLevel, "partial");
+      assert.deepEqual(topHit._highlightResult.author.bio.matchedWords, ["macbook"]);
+      assert.equal(
+        topHit._highlightResult.author.bio.value,
+        "<em>MacBook</em> specialist &amp; &lt;reviewer&gt;",
+      );
+
+      // E) Standalone `searchForFacetValues` full-bucket scan beyond policy limit
+      const sffv = await client.searchForFacetValues([
+        {
+          indexName: "catalog",
+          params: { facetName: "city", facetQuery: "ほっかい", maxFacetHits: 5 },
+        },
+      ]);
+      assert.equal(sffv[0].facetHits.length, 1);
+      assert.equal(sffv[0].facetHits[0].value, "ホッカイドウ札幌");
+
+      snapshots[name] = {
+        rAndNbHits: rAnd.nbHits,
+        rAndStats: rAnd.facets_stats,
+        rNumIds: rNum.hits.map((h) => h.objectID),
+        rFiltersNbHits: rFilters.nbHits,
+        rTagsNbHits: rTags.nbHits,
+        v5Facet: rV5Facet.facetHits,
+        hlTop: topHit._highlightResult,
+        offsetIds: pageBatch.results[2].hits.map((h) => h.objectID),
+      };
+    }
+
+    // Verify 100% cross-environment agreement across HTTP, Local, and Wasm!
+    assert.deepEqual(snapshots.local, snapshots.http, "Local and HTTP responses must match 100%");
+    if (snapshots.wasm) {
+      assert.deepEqual(snapshots.wasm, snapshots.http, "Wasm and HTTP responses must match 100%");
+    }
+  } finally {
+    if (wasmRegistry) wasmRegistry.free();
+    db.close();
     child.kill("SIGTERM");
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
