@@ -381,8 +381,12 @@ export async function prepareGeoNamesJapan(opts = {}) {
   if (!fs.existsSync(rawTxtPath) || opts.force) {
     execFileSync("unzip", ["-o", zipPath, "JP.txt", "-d", workDir], { stdio: "inherit" });
   }
-  if (!fs.existsSync(tsvPath) || opts.force) {
-    console.log("Converting GeoNames JP.txt -> structured UTF-8 TSV with Japanese prefecture & category labels...");
+  const needsTsvRebuild =
+    opts.force ||
+    !fs.existsSync(tsvPath) ||
+    !fs.readFileSync(tsvPath, "utf8").slice(0, 256).includes("\tregion\t");
+  if (needsTsvRebuild) {
+    console.log("Converting GeoNames JP.txt -> structured UTF-8 TSV with Japanese region, prefecture & category labels...");
     const raw = fs.readFileSync(rawTxtPath, "utf8");
     const outLines = [
       "geonameid\tname\tname_ja\talternatenames\tregion\tprefecture\tcategory\tfeature_code\tpopulation\televation_m\tlatitude\tlongitude",

@@ -1,0 +1,1376 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>sqlite-silt Interactive Playground — Browser Wasm & SQLite Live JOIN</title>
+    <meta
+      name="description"
+      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン sqlite-silt のインタラクティブデモ。Algolia InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験できます。"
+    />
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css"
+    />
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --surface-subtle: #f1f5f9;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #64748b;
+        --accent: #2563eb;
+        --accent-hover: #1d4ed8;
+        --accent-soft: #eff6ff;
+        --ok: #15803d;
+        --ok-soft: #dcfce7;
+        --warn: #b45309;
+        --warn-soft: #fef3c7;
+        --danger: #b91c1c;
+        --danger-soft: #fee2e2;
+        --mark-bg: #fef08a;
+        --mark-text: #713f12;
+        --radius: 12px;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN",
+          "Noto Sans JP", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.55;
+      }
+
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+
+      a:hover {
+        text-decoration: underline;
+      }
+
+      .site-header {
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .header-inner {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 1.15rem 1.25rem 0;
+      }
+
+      .header-top {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem 1rem;
+        align-items: center;
+        justify-content: space-between;
+        padding-bottom: 0.9rem;
+      }
+
+      .brand h1 {
+        margin: 0;
+        font-size: 1.3rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+      }
+
+      .brand-pill {
+        font-size: 0.72rem;
+        font-weight: 700;
+        padding: 0.18rem 0.55rem;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        letter-spacing: 0.01em;
+      }
+
+      .brand p {
+        margin: 0.2rem 0 0;
+        font-size: 0.86rem;
+        color: var(--muted);
+      }
+
+      .header-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+      }
+
+      .status-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.3rem 0.7rem;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        background: var(--surface-subtle);
+        color: var(--muted);
+        border: 1px solid var(--border);
+      }
+
+      .status-badge.ok {
+        background: var(--ok-soft);
+        color: var(--ok);
+        border-color: transparent;
+      }
+
+      .status-badge.warn {
+        background: var(--warn-soft);
+        color: var(--warn);
+        border-color: transparent;
+      }
+
+      .gh-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        padding: 0.3rem 0.75rem;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: var(--text);
+        border: 1px solid var(--border);
+        background: var(--surface);
+      }
+
+      .gh-link:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+        text-decoration: none;
+      }
+
+      .tabs {
+        display: flex;
+        gap: 0.35rem;
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+
+      .tabs::-webkit-scrollbar {
+        display: none;
+      }
+
+      .tab-btn {
+        appearance: none;
+        border: none;
+        border-bottom: 3px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        font-size: 0.92rem;
+        font-weight: 700;
+        padding: 0.7rem 1rem;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: color 0.15s, border-color 0.15s;
+      }
+
+      .tab-btn:hover {
+        color: var(--text);
+      }
+
+      .tab-btn[aria-selected="true"] {
+        color: var(--accent);
+        border-bottom-color: var(--accent);
+      }
+
+      .tab-sub {
+        font-weight: 500;
+        font-size: 0.78rem;
+        margin-left: 0.35rem;
+        opacity: 0.85;
+      }
+
+      .container {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 1.25rem 1.25rem 3.5rem;
+      }
+
+      .tab-panel[hidden] {
+        display: none;
+      }
+
+      .info-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.65rem;
+        background: var(--accent-soft);
+        border: 1px solid #bfdbfe;
+        color: #1e3a8a;
+        border-radius: var(--radius);
+        padding: 0.75rem 1rem;
+        margin-bottom: 1rem;
+        font-size: 0.86rem;
+      }
+
+      .panel {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 1rem;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      }
+
+      .search-bar-wrap {
+        margin-bottom: 1.1rem;
+      }
+
+      .chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.45rem;
+        margin-top: 0.75rem;
+        align-items: center;
+        font-size: 0.8rem;
+        color: var(--muted);
+      }
+
+      .chip {
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        border-radius: 999px;
+        padding: 0.28rem 0.7rem;
+        font: inherit;
+        font-size: 0.8rem;
+        cursor: pointer;
+        transition: all 0.15s;
+      }
+
+      .chip:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+        background: var(--accent-soft);
+      }
+
+      .grid-layout {
+        display: grid;
+        grid-template-columns: 270px minmax(0, 1fr);
+        gap: 1.15rem;
+        align-items: start;
+      }
+
+      @media (max-width: 820px) {
+        .grid-layout {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .sidebar {
+        display: flex;
+        flex-direction: column;
+        gap: 0.9rem;
+      }
+
+      .sidebar-card h2 {
+        margin: 0 0 0.65rem;
+        font-size: 0.82rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+      }
+
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.65rem;
+        margin-bottom: 0.85rem;
+      }
+
+      .refinements-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.6rem;
+        margin-bottom: 0.85rem;
+      }
+
+      .breadcrumb-wrap {
+        margin-bottom: 0.65rem;
+        font-size: 0.84rem;
+      }
+
+      .ais-HierarchicalMenu-list--child {
+        margin-left: 0.85rem;
+        padding-left: 0.65rem;
+        border-left: 2px solid var(--border);
+      }
+
+      /* InstantSearch tweaks */
+      .ais-Hits-list {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+        gap: 0.85rem;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+
+      .ais-Hits-item {
+        padding: 1rem !important;
+        border: 1px solid var(--border) !important;
+        border-radius: 10px !important;
+        background: var(--surface) !important;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03) !important;
+      }
+
+      .ais-Highlight-highlighted,
+      mark {
+        background: var(--mark-bg);
+        color: var(--mark-text);
+        padding: 0 2px;
+        border-radius: 3px;
+        font-style: normal;
+        font-weight: 700;
+      }
+
+      .hit-title {
+        margin: 0 0 0.2rem;
+        font-size: 1rem;
+        font-weight: 700;
+      }
+
+      .hit-sub {
+        margin: 0 0 0.5rem;
+        font-size: 0.82rem;
+        color: var(--muted);
+      }
+
+      .hit-badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.35rem;
+        margin-bottom: 0.55rem;
+      }
+
+      .mini-badge {
+        display: inline-block;
+        font-size: 0.73rem;
+        padding: 0.14rem 0.5rem;
+        border-radius: 999px;
+        background: var(--surface-subtle);
+        color: #334155;
+        font-weight: 600;
+      }
+
+      .mini-badge.primary {
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+
+      .hit-metrics {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.7rem;
+        font-size: 0.78rem;
+        color: var(--muted);
+      }
+
+      #is-pagination {
+        margin-top: 1.25rem;
+        display: flex;
+        justify-content: center;
+      }
+
+      /* SQLite Wasm Tab controls */
+      .search-row {
+        display: flex;
+        gap: 0.6rem;
+      }
+
+      #panel-sqlite input[type="search"],
+      #panel-sqlite input[type="number"],
+      select.ctrl-select {
+        font: inherit;
+        color: var(--text);
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 0.55rem 0.75rem;
+      }
+
+      #panel-sqlite input[type="search"] {
+        flex: 1;
+        font-size: 0.96rem;
+      }
+
+      .btn {
+        font: inherit;
+        cursor: pointer;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        padding: 0.45rem 0.85rem;
+        font-size: 0.84rem;
+        font-weight: 600;
+        transition: all 0.15s;
+      }
+
+      .btn:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+
+      .btn.primary {
+        background: var(--accent);
+        color: #ffffff;
+        border-color: var(--accent);
+      }
+
+      .btn.primary:hover {
+        background: var(--accent-hover);
+        color: #ffffff;
+      }
+
+      .btn.active {
+        background: var(--accent-soft);
+        color: var(--accent);
+        border-color: var(--accent);
+      }
+
+      .controls-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.85rem 1.2rem;
+        align-items: center;
+        margin-top: 0.85rem;
+        padding-top: 0.85rem;
+        border-top: 1px solid var(--border);
+        font-size: 0.85rem;
+      }
+
+      .controls-row label {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+      }
+
+      .facet-list {
+        display: flex;
+        flex-direction: column;
+        gap: 0.35rem;
+      }
+
+      .facet-btn {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        width: 100%;
+        text-align: left;
+        padding: 0.42rem 0.65rem;
+        font-size: 0.84rem;
+        font-weight: 500;
+      }
+
+      .latency-pill {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.78rem;
+        padding: 0.28rem 0.75rem;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 700;
+      }
+
+      .product-card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 0.95rem 1.05rem;
+        margin-bottom: 0.75rem;
+      }
+
+      .card-top {
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 0.75rem;
+      }
+
+      .card-title {
+        margin: 0;
+        font-size: 0.98rem;
+        font-weight: 700;
+      }
+
+      .card-meta {
+        margin-top: 0.25rem;
+        font-size: 0.82rem;
+        color: var(--muted);
+      }
+
+      .card-desc {
+        margin: 0.55rem 0 0;
+        font-size: 0.86rem;
+      }
+
+      .card-actions {
+        margin-top: 0.7rem;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.6rem;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .stock-tag {
+        font-size: 0.78rem;
+        font-weight: 700;
+        padding: 0.2rem 0.6rem;
+        border-radius: 6px;
+        white-space: nowrap;
+      }
+
+      .stock-in {
+        color: var(--ok);
+        background: var(--ok-soft);
+      }
+
+      .stock-out {
+        color: var(--danger);
+        background: var(--danger-soft);
+      }
+
+      .code-box {
+        margin-top: 0.75rem;
+        padding: 0.85rem;
+        border-radius: 8px;
+        background: #0f172a;
+        color: #e2e8f0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.77rem;
+        overflow-x: auto;
+        max-height: 360px;
+        white-space: pre;
+      }
+
+      .error-banner {
+        display: none;
+        background: var(--danger-soft);
+        color: var(--danger);
+        border: 1px solid #fecaca;
+        border-radius: 10px;
+        padding: 0.8rem 1rem;
+        margin-bottom: 1rem;
+        font-size: 0.86rem;
+      }
+
+      .empty-box {
+        text-align: center;
+        padding: 2.5rem 1rem;
+        color: var(--muted);
+      }
+
+      .loading-box {
+        text-align: center;
+        padding: 3rem 1rem;
+        color: var(--muted);
+      }
+
+      footer {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 0 1.25rem 2.5rem;
+        font-size: 0.8rem;
+        color: var(--muted);
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="header-inner">
+        <div class="header-top">
+          <div class="brand">
+            <h1>
+              sqlite-silt Playground
+              <span class="brand-pill">100% Browser Wasm</span>
+            </h1>
+            <p>
+              検索サーバー不要。Rust 製 <code>silt-wasm</code> と SQLite Wasm をブラウザ内で直接実行するデモ
+            </p>
+          </div>
+          <div class="header-actions">
+            <span id="global-wasm-badge" class="status-badge">Wasm 初期化中...</span>
+            <a
+              class="gh-link"
+              href="https://github.com/shiroemons/sqlite-silt"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              GitHub ↗
+            </a>
+          </div>
+        </div>
+
+        <nav class="tabs" role="tablist" aria-label="デモ切替">
+          <button
+            id="tab-btn-instantsearch"
+            class="tab-btn"
+            role="tab"
+            type="button"
+            aria-selected="true"
+            aria-controls="panel-instantsearch"
+          >
+            1. Algolia InstantSearch UI
+            <span class="tab-sub">日本の地名 15,000 件</span>
+          </button>
+          <button
+            id="tab-btn-sqlite"
+            class="tab-btn"
+            role="tab"
+            type="button"
+            aria-selected="false"
+            aria-controls="panel-sqlite"
+          >
+            2. SQLite Wasm ライブ在庫 JOIN
+            <span class="tab-sub">EC カタログ 10,000 件 + LIKE 速度比較</span>
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="error-banner" class="error-banner" role="alert"></div>
+
+      <!-- =================================================================== -->
+      <!-- TAB 1: Algolia InstantSearch.js x Browser Wasm (15,000 Japan Places) -->
+      <!-- =================================================================== -->
+      <section
+        id="panel-instantsearch"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-btn-instantsearch"
+      >
+        <div class="info-banner">
+          <div>
+            <strong>Algolia InstantSearch.js × <code>@shiroemons/silt-instantsearch</code></strong> —
+            全国 47 都道府県の <strong>15,000 件</strong>（<code>places_jp.silt</code>）をブラウザだけでタイポ許容検索・階層ファセット（<code>HierarchicalMenu</code>）・ソートします。
+          </div>
+          <span id="is-status-badge" class="status-badge">読込中...</span>
+        </div>
+
+        <div class="panel search-bar-wrap">
+          <div id="is-searchbox"></div>
+          <div id="is-sample-chips" class="chips">
+            <span>試してみる:</span>
+            <button type="button" class="chip" data-is-query="ふじさん">ふじさん（同義語・かな）</button>
+            <button type="button" class="chip" data-is-query="shibyua">shibyua（タイポ許容）</button>
+            <button type="button" class="chip" data-is-query="清水寺">清水寺</button>
+            <button type="button" class="chip" data-is-query="空港">空港（17件）</button>
+            <button type="button" class="chip" data-is-query="温泉">温泉（70件）</button>
+            <button type="button" class="chip" data-is-query="北海道">北海道</button>
+          </div>
+        </div>
+
+        <div class="grid-layout">
+          <aside class="sidebar">
+            <div class="panel sidebar-card" id="is-hier-card">
+              <h2>エリア階層 (HierarchicalMenu)</h2>
+              <div id="is-hier-area"></div>
+            </div>
+            <div class="panel sidebar-card">
+              <h2>都道府県 (Prefecture)</h2>
+              <div id="is-facet-pref"></div>
+            </div>
+            <div class="panel sidebar-card">
+              <h2>種別 (Category)</h2>
+              <div id="is-facet-cat"></div>
+            </div>
+            <div class="panel sidebar-card">
+              <h2>標高 (Elevation m)</h2>
+              <div id="is-range-elev"></div>
+            </div>
+          </aside>
+
+          <div>
+            <div id="is-breadcrumb" class="breadcrumb-wrap"></div>
+            <div class="toolbar">
+              <div id="is-stats"></div>
+              <div id="is-sort-by"></div>
+            </div>
+            <div class="refinements-bar">
+              <div id="is-current-refinements"></div>
+              <div id="is-clear-refinements"></div>
+            </div>
+            <div id="is-hits">
+              <div class="panel loading-box">
+                <code>places_jp.silt</code> (15,000 件) を読み込んでいます...
+              </div>
+            </div>
+            <div id="is-pagination"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================================== -->
+      <!-- TAB 2: SQLite Wasm (sql.js) x silt-wasm Hybrid Live-Stock JOIN      -->
+      <!-- =================================================================== -->
+      <section
+        id="panel-sqlite"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-btn-sqlite"
+        hidden
+      >
+        <div class="info-banner">
+          <div>
+            <strong>SQLite Wasm (<code>sql.js</code>) × <code>silt-wasm</code> ハイブリッド JOIN</strong> —
+            各商品の<strong>「SQLite で在庫 0 にする」</strong>ボタンを押すと、<code>.silt</code> を再ビルドせずに検索結果から即時除外されます。
+          </div>
+          <span id="sq-status-badge" class="status-badge">タブ選択で読込</span>
+        </div>
+
+        <div class="panel search-bar-wrap">
+          <div class="search-row">
+            <input
+              id="sq-q"
+              type="search"
+              placeholder="キーワードを入力（例: まぐかっぷ 陶器 / mabcook / WH-1000XM5 / 財布 / 鍋）"
+              value="まぐかっぷ 陶器"
+              autocomplete="off"
+            />
+            <button id="sq-clear-btn" class="btn" type="button">クリア</button>
+          </div>
+
+          <div class="chips">
+            <span>試してみる:</span>
+            <button type="button" class="chip" data-sq-query="まぐかっぷ 陶器">まぐかっぷ 陶器（かな正規化）</button>
+            <button type="button" class="chip" data-sq-query="mabcook">mabcook（タイポ許容）</button>
+            <button type="button" class="chip" data-sq-query="WH-1000XM5">WH-1000XM5（型番保護）</button>
+            <button type="button" class="chip" data-sq-query="財布">財布（2文字漢字）</button>
+            <button type="button" class="chip" data-sq-query="鍋">鍋（1文字漢字）</button>
+            <button type="button" class="chip" data-sq-query="チタン">チタン</button>
+          </div>
+
+          <div class="controls-row">
+            <label>
+              <input id="sq-in-stock" type="checkbox" checked />
+              在庫ありのみ（SQLite ライブ <code>JOIN</code>）
+            </label>
+            <label>
+              最大価格:
+              <input id="sq-max-price" type="number" placeholder="上限なし" step="1000" min="0" style="width: 112px" />
+              円
+            </label>
+            <label>
+              並び替え:
+              <select id="sq-sort" class="ctrl-select">
+                <option value="">関連度順</option>
+                <option value="price_yen:asc">価格が安い順</option>
+                <option value="price_yen:desc">価格が高い順</option>
+              </select>
+            </label>
+            <label>
+              <input id="sq-explain" type="checkbox" />
+              スコア内訳 (<code>explain</code>)
+            </label>
+            <label>
+              <input id="sq-raw-json" type="checkbox" />
+              生 JSON レスポンス
+            </label>
+            <button id="sq-bench-like" class="btn primary" type="button">
+              SQLite LIKE と速度比較
+            </button>
+          </div>
+
+          <div id="sq-json-wrap" hidden>
+            <div id="sq-json-box" class="code-box"></div>
+          </div>
+        </div>
+
+        <div class="grid-layout">
+          <aside class="sidebar">
+            <div class="panel sidebar-card">
+              <h2>カテゴリ (Roaring Facets)</h2>
+              <div id="sq-category-facets" class="facet-list"></div>
+            </div>
+            <div class="panel sidebar-card">
+              <h2>ブランド Top 8</h2>
+              <div id="sq-brand-facets" class="facet-list"></div>
+            </div>
+          </aside>
+
+          <div>
+            <div class="toolbar">
+              <span id="sq-stats" style="font-size: 0.88rem; color: var(--muted)">準備中...</span>
+              <span id="sq-latency" class="latency-pill"></span>
+            </div>
+            <div id="sq-results">
+              <div class="panel loading-box">
+                <code>catalog.silt</code> (10,000 件) と <code>app.sqlite</code> を読み込んでいます...
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div>
+        Powered by <a href="https://github.com/shiroemons/sqlite-silt" target="_blank" rel="noopener noreferrer">sqlite-silt</a>
+        (<code>@shiroemons/silt-wasm</code> + <code>@shiroemons/silt-instantsearch</code> + <code>sql.js</code>)
+      </div>
+      <div>
+        GeoNames Japan Open Data: <a href="https://www.geonames.org/" target="_blank" rel="noopener noreferrer">GeoNames</a> (CC BY 4.0)
+      </div>
+    </footer>
+
+    <script src="https://cdn.jsdelivr.net/npm/instantsearch.js@4.75.5/dist/instantsearch.production.min.js"></script>
+    <script type="module">
+      import {
+        SiltWasm,
+        extensionVersion,
+        initSiltWasm,
+        registerWithSqlJs,
+      } from "./sdk/wasm/src/index.mjs";
+      import {
+        createSiltWasmSearchClient,
+        getHierarchicalFacets,
+      } from "./sdk/instantsearch/src/index.mjs";
+
+      const errorBanner = document.getElementById("error-banner");
+      const globalWasmBadge = document.getElementById("global-wasm-badge");
+
+      function showError(msg) {
+        errorBanner.textContent = msg;
+        errorBanner.style.display = "block";
+      }
+
+      function clearError() {
+        errorBanner.style.display = "none";
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;");
+      }
+
+      // Shared Wasm instance across both tabs
+      let wasmReadyPromise = null;
+      let sharedSilt = null;
+
+      async function ensureWasm() {
+        if (!wasmReadyPromise) {
+          wasmReadyPromise = (async () => {
+            await initSiltWasm("./sdk/wasm/pkg/silt_wasm_bg.wasm");
+            sharedSilt = new SiltWasm();
+            globalWasmBadge.textContent = `silt-wasm v${extensionVersion()} Ready`;
+            globalWasmBadge.classList.add("ok");
+            return sharedSilt;
+          })();
+        }
+        return wasmReadyPromise;
+      }
+
+      // =====================================================================
+      // TAB SWITCHING
+      // =====================================================================
+      const tabButtons = {
+        instantsearch: document.getElementById("tab-btn-instantsearch"),
+        sqlite: document.getElementById("tab-btn-sqlite"),
+      };
+      const tabPanels = {
+        instantsearch: document.getElementById("panel-instantsearch"),
+        sqlite: document.getElementById("panel-sqlite"),
+      };
+
+      function activateTab(name) {
+        clearError();
+        for (const key of Object.keys(tabButtons)) {
+          const active = key === name;
+          tabButtons[key].setAttribute("aria-selected", String(active));
+          tabPanels[key].hidden = !active;
+        }
+        if (window.location.hash !== `#${name}`) {
+          history.replaceState(null, "", `#${name}`);
+        }
+        if (name === "instantsearch") {
+          bootInstantSearch().catch((err) => showError(`InstantSearch 初期化エラー: ${err.message}`));
+        } else {
+          bootSqliteDemo().catch((err) => showError(`SQLite Wasm 初期化エラー: ${err.message}`));
+        }
+      }
+
+      tabButtons.instantsearch.addEventListener("click", () => activateTab("instantsearch"));
+      tabButtons.sqlite.addEventListener("click", () => activateTab("sqlite"));
+
+      // =====================================================================
+      // TAB 1: Algolia InstantSearch.js + Browser Wasm (15,000 Japan Places)
+      // =====================================================================
+      let isBootPromise = null;
+      let instantSearchInstance = null;
+
+      async function bootInstantSearch() {
+        if (isBootPromise) return isBootPromise;
+        isBootPromise = (async () => {
+          const badge = document.getElementById("is-status-badge");
+          badge.textContent = "places_jp.silt 読込中...";
+          const silt = await ensureWasm();
+
+          const t0 = performance.now();
+          const opened = await silt.openUrl("places", "./data/places_jp.silt");
+          const openMs = performance.now() - t0;
+
+          badge.textContent = `${opened.doc_count.toLocaleString("ja-JP")} 件 / open ${openMs.toFixed(0)} ms`;
+          badge.classList.add("ok");
+
+          const searchClient = createSiltWasmSearchClient(silt);
+          const search = window.instantsearch({
+            indexName: "places",
+            searchClient,
+          });
+
+          const hierDefs = getHierarchicalFacets(silt.info("places"));
+          const areaHier = hierDefs.find((h) => h.name === "area") ?? hierDefs[0] ?? null;
+          const hierCard = document.getElementById("is-hier-card");
+          if (!areaHier && hierCard) {
+            hierCard.hidden = true;
+          }
+
+          const widgets = [
+            window.instantsearch.widgets.searchBox({
+              container: "#is-searchbox",
+              placeholder: "地名・山・駅・空港・温泉を検索（例: ふじさん, shibyua, 清水寺, 空港）",
+            }),
+            window.instantsearch.widgets.stats({
+              container: "#is-stats",
+              templates: {
+                text(data, { html }) {
+                  return html`<strong>${data.nbHits.toLocaleString("ja-JP")}</strong> 件ヒット（<strong>${data.processingTimeMS} ms</strong>・ブラウザ内 Wasm）`;
+                },
+              },
+            }),
+            window.instantsearch.widgets.currentRefinements({
+              container: "#is-current-refinements",
+            }),
+            window.instantsearch.widgets.clearRefinements({
+              container: "#is-clear-refinements",
+              templates: { resetLabel: "フィルタをリセット" },
+            }),
+          ];
+
+          if (areaHier) {
+            widgets.push(
+              window.instantsearch.widgets.hierarchicalMenu({
+                container: "#is-hier-area",
+                attributes: areaHier.attributes,
+                separator: areaHier.separator,
+                limit: 8,
+                showMore: true,
+                showMoreLimit: 50,
+              }),
+              window.instantsearch.widgets.breadcrumb({
+                container: "#is-breadcrumb",
+                attributes: areaHier.attributes,
+                separator: areaHier.separator,
+                templates: {
+                  home: "全国",
+                },
+              }),
+            );
+          }
+
+          widgets.push(
+            window.instantsearch.widgets.refinementList({
+              container: "#is-facet-pref",
+              attribute: "prefecture",
+              searchable: true,
+              searchablePlaceholder: "都道府県を絞り込み...",
+              limit: 8,
+              showMore: true,
+            }),
+            window.instantsearch.widgets.refinementList({
+              container: "#is-facet-cat",
+              attribute: "category",
+              limit: 10,
+            }),
+            window.instantsearch.widgets.rangeInput({
+              container: "#is-range-elev",
+              attribute: "elevation_m",
+              templates: {
+                separatorText: "〜",
+                submitText: "適用",
+              },
+            }),
+            window.instantsearch.widgets.sortBy({
+              container: "#is-sort-by",
+              items: [
+                { label: "関連度順", value: "places" },
+                { label: "人口の多い順", value: "places:population:desc" },
+                { label: "標高の高い順", value: "places:elevation_m:desc" },
+                { label: "標高の低い順", value: "places:elevation_m:asc" },
+              ],
+            }),
+            window.instantsearch.widgets.hits({
+              container: "#is-hits",
+              templates: {
+                item(hit, { html, components }) {
+                  const pop =
+                    typeof hit.population === "number" && hit.population > 0
+                      ? `人口 ${hit.population.toLocaleString("ja-JP")}`
+                      : null;
+                  const elev =
+                    typeof hit.elevation_m === "number"
+                      ? `標高 ${hit.elevation_m.toLocaleString("ja-JP")}m`
+                      : null;
+                  const coords =
+                    typeof hit.latitude === "number" && typeof hit.longitude === "number"
+                      ? `${hit.latitude.toFixed(3)}, ${hit.longitude.toFixed(3)}`
+                      : null;
+                  return html`
+                    <article>
+                      <h3 class="hit-title">${components.Highlight({ attribute: "name_ja", hit })}</h3>
+                      <p class="hit-sub">${components.Highlight({ attribute: "name", hit })}</p>
+                      <div class="hit-badges">
+                        ${hit.region ? html`<span class="mini-badge">${hit.region}</span>` : ""}
+                        ${hit.prefecture
+                          ? html`<span class="mini-badge primary">${components.Highlight({ attribute: "prefecture", hit })}</span>`
+                          : ""}
+                        ${hit.category ? html`<span class="mini-badge">${hit.category}</span>` : ""}
+                        ${hit.feature_code ? html`<span class="mini-badge">${hit.feature_code}</span>` : ""}
+                      </div>
+                      <div class="hit-metrics">
+                        ${pop ? html`<span>${pop}</span>` : ""}
+                        ${elev ? html`<span>${elev}</span>` : ""}
+                        ${coords ? html`<span>${coords}</span>` : ""}
+                      </div>
+                    </article>
+                  `;
+                },
+                empty(results, { html }) {
+                  return html`<div class="panel empty-box">「${results.query}」に一致する地名が見つかりませんでした。</div>`;
+                },
+              },
+            }),
+            window.instantsearch.widgets.pagination({
+              container: "#is-pagination",
+            }),
+          );
+
+          search.addWidgets(widgets);
+
+          search.start();
+          instantSearchInstance = search;
+
+          for (const btn of document.querySelectorAll("[data-is-query]")) {
+            btn.addEventListener("click", () => {
+              const q = btn.getAttribute("data-is-query") ?? "";
+              search.helper?.setQuery(q).search();
+            });
+          }
+        })();
+        return isBootPromise;
+      }
+
+      // =====================================================================
+      // TAB 2: SQLite Wasm (sql.js) + silt-wasm Live-Stock JOIN (10,000 EC)
+      // =====================================================================
+      const sqState = {
+        bootPromise: null,
+        meta: null,
+        sqlDb: null,
+        sqlAdapter: null,
+        selectedCategory: null,
+        selectedBrand: null,
+        lastSiltMs: 0,
+      };
+
+      const sqEl = {
+        badge: document.getElementById("sq-status-badge"),
+        q: document.getElementById("sq-q"),
+        clearBtn: document.getElementById("sq-clear-btn"),
+        inStock: document.getElementById("sq-in-stock"),
+        maxPrice: document.getElementById("sq-max-price"),
+        sort: document.getElementById("sq-sort"),
+        explain: document.getElementById("sq-explain"),
+        rawJson: document.getElementById("sq-raw-json"),
+        jsonWrap: document.getElementById("sq-json-wrap"),
+        jsonBox: document.getElementById("sq-json-box"),
+        benchLike: document.getElementById("sq-bench-like"),
+        catFacets: document.getElementById("sq-category-facets"),
+        brandFacets: document.getElementById("sq-brand-facets"),
+        stats: document.getElementById("sq-stats"),
+        latency: document.getElementById("sq-latency"),
+        results: document.getElementById("sq-results"),
+      };
+
+      function buildSqliteQuery() {
+        const q = sqEl.q.value.trim();
+        const filter = {};
+        if (sqState.selectedCategory !== null) {
+          filter.category_id = [sqState.selectedCategory];
+        }
+        if (sqState.selectedBrand !== null) {
+          filter.brand_id = [sqState.selectedBrand];
+        }
+        const maxPriceVal = sqEl.maxPrice.value.trim();
+        if (maxPriceVal !== "" && Number.isFinite(Number(maxPriceVal))) {
+          filter.price_yen = { lte: Number(maxPriceVal) };
+        }
+        const sortVal = sqEl.sort.value;
+        return {
+          q,
+          ...(Object.keys(filter).length > 0 ? { filter } : {}),
+          ...(sortVal ? { sort: [sortVal] } : {}),
+          facets: ["category_id", "brand_id"],
+          facet_limit: 8,
+          boost: { sales_30d: 0.05 },
+          limit: 60,
+          explain: sqEl.explain.checked,
+        };
+      }
+
+      function renderFacetList(container, buckets, labels, selected, onSelect) {
+        const buttons = [];
+        const allBtn = document.createElement("button");
+        allBtn.type = "button";
+        allBtn.className = `btn facet-btn${selected === null ? " active" : ""}`;
+        const total = buckets.reduce((sum, b) => sum + b.count, 0);
+        allBtn.innerHTML = `<span>すべて</span><span>${total.toLocaleString("ja-JP")}</span>`;
+        allBtn.addEventListener("click", () => onSelect(null));
+        buttons.push(allBtn);
+
+        for (const bucket of buckets) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          const active = selected === bucket.value;
+          btn.className = `btn facet-btn${active ? " active" : ""}`;
+          const label = labels[bucket.value] ?? `#${bucket.value}`;
+          btn.innerHTML = `<span>${escapeHtml(label)}</span><span>${bucket.count.toLocaleString("ja-JP")}</span>`;
+          btn.addEventListener("click", () => onSelect(active ? null : bucket.value));
+          buttons.push(btn);
+        }
+        container.replaceChildren(...buttons);
+      }
+
+      function toggleItemStock(itemId, currentStock) {
+        if (!sqState.sqlDb) return;
+        const nextStock = currentStock > 0 ? 0 : 15;
+        sqState.sqlDb.run("UPDATE items SET stock = ? WHERE id = ?", [nextStock, itemId]);
+        runSqliteSearch();
+      }
+
+      function runSqliteSearch() {
+        if (!sharedSilt || !sqState.sqlAdapter) return;
+        const query = buildSqliteQuery();
+        const inStockOnly = sqEl.inStock.checked;
+
+        const t0 = performance.now();
+        const searchRes = sharedSilt.search("catalog", query);
+        const siltMs = performance.now() - t0;
+        sqState.lastSiltMs = siltMs;
+
+        if (sqEl.rawJson.checked) {
+          sqEl.jsonWrap.hidden = false;
+          const preview = {
+            query,
+            response: {
+              total_hits: searchRes.total_hits,
+              facets: searchRes.facets,
+              hits: searchRes.hits.slice(0, 3),
+            },
+          };
+          sqEl.jsonBox.textContent = JSON.stringify(preview, null, 2);
+        } else {
+          sqEl.jsonWrap.hidden = true;
+        }
+
+        const explainByDocId = new Map(searchRes.hits.map((h) => [h.external_id, h.explain]));
+
+        const tJoin = performance.now();
+        const whereClause = inStockOnly
+          ? "WHERE i.stock > 0 AND i.is_deleted = 0"
+          : "WHERE i.is_deleted = 0";
+        const rows = sqState.sqlAdapter.queryJoin(
+          "catalog",
+          query,
+          `SELECT h.rank, i.id, i.title, i.brand_name, i.description, i.category_id, i.price_yen, i.stock, h.score
+           FROM silt_hits AS h
+           JOIN items AS i ON i.id = h.doc_id
+           ${whereClause}
+           ORDER BY h.rank ASC
+           LIMIT 20`,
+        );
+        const joinMs = performance.now() - tJoin;
+
+        renderFacetList(
+          sqEl.catFacets,
+          searchRes.facets?.category_id ?? [],
+          sqState.meta?.categories ?? {},
+          sqState.selectedCategory,
+          (val) => {
+            sqState.selectedCategory = val;
+            runSqliteSearch();
+          },
+        );
+        renderFacetList(
+          sqEl.brandFacets,
+          searchRes.facets?.brand_id ?? [],
+          sqState.meta?.brands ?? {},
+          sqState.selectedBrand,
+          (val) => {
+            sqState.selectedBrand = val;
+            runSqliteSearch();
+          },
+        );
+
+        sqEl.stats.textContent =
+          `上位 ${rows.length} 件表示 / インデックス一致 ${searchRes.total_hits.toLocaleString("ja-JP")} 件` +
+          `（全 ${Number(sqState.meta?.doc_count ?? 10000).toLocaleString("ja-JP")} 件中）`;
+        sqEl.latency.textContent = `silt-wasm: ${siltMs.toFixed(2)} ms | SQLite Wasm JOIN: ${joinMs.toFixed(2)} ms`;
+
+        if (rows.length === 0) {
+          sqEl.results.innerHTML = `<div class="panel empty-box">一致する商品がありません。キーワードやフィルタを変更してみてください。</div>`;
+          return;
+        }
+
+        const fragment = document.createDocumentFragment();
+        for (const row of rows) {
+          const card = document.createElement("article");
+          card.className = "product-card";
+          const catName = sqState.meta?.categories?.[row.category_id] ?? `Category ${row.category_id}`;
+          const explain = explainByDocId.get(row.id);
+          const stockClass = row.stock > 0 ? "stock-in" : "stock-out";
+          const stockLabel = row.stock > 0 ? `在庫あり (${row.stock})` : "在庫切れ (0)";
+          const toggleLabel = row.stock > 0 ? "SQLite で在庫 0 にする" : "SQLite で在庫補充 (15)";
+
+          card.innerHTML = `
+            <div class="card-top">
+              <div>
+                <h3 class="card-title">#${row.rank} ${escapeHtml(row.title)}</h3>
+                <div class="card-meta">
+                  ID: ${row.id} ・ ${escapeHtml(row.brand_name)} ・ ${escapeHtml(catName)} ・
+                  <strong>¥${Number(row.price_yen).toLocaleString("ja-JP")}</strong> ・
+                  score: ${Number(row.score).toFixed(4)}
+                </div>
+              </div>
+              <span class="stock-tag ${stockClass}">${stockLabel}</span>
+            </div>
+            <p class="card-desc">${escapeHtml(row.description)}</p>
+            <div class="card-actions">
+              <span class="card-meta">ブラウザ内 SQLite Wasm (<code>sql.js</code>) でリアルタイム JOIN</span>
+              <button type="button" class="btn" data-toggle-stock="${row.id}">${toggleLabel}</button>
+            </div>
+            ${
+              explain
+                ? `<div class="code-box">${escapeHtml(JSON.stringify(explain, null, 2))}</div>`
+                : ""
+            }
+          `;
+          card.querySelector("[data-toggle-stock]")?.addEventListener("click", () => {
+            toggleItemStock(Number(row.id), Number(row.stock));
+          });
+          fragment.appendChild(card);
+        }
+        sqEl.results.replaceChildren(fragment);
+      }
+
+      async function bootSqliteDemo() {
+        if (sqState.bootPromise) return sqState.bootPromise;
+        sqState.bootPromise = (async () => {
+          sqEl.badge.textContent = "catalog.silt & sql.js 読込中...";
+          const silt = await ensureWasm();
+
+          const [metaResp, _, sqlMod, sqliteResp] = await Promise.all([
+            fetch("./data/catalog_meta.json"),
+            silt.openUrl("catalog", "./data/catalog.silt"),
+            import("https://esm.sh/sql.js@1.13.0"),
+            fetch("./data/app.sqlite"),
+          ]);
+
+          sqState.meta = await metaResp.json();
+          const initSqlJs = sqlMod.default;
+          const SQL = await initSqlJs({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/sql.js@1.13.0/dist/${file}`,
+          });
+          const sqliteBytes = new Uint8Array(await sqliteResp.arrayBuffer());
+          const db = new SQL.Database(sqliteBytes);
+          sqState.sqlDb = db;
+          sqState.sqlAdapter = registerWithSqlJs(db, silt);
+
+          sqEl.badge.textContent = `10,000 件 + SQLite Wasm (sql.js) 接続中`;
+          sqEl.badge.classList.add("ok");
+
+          runSqliteSearch();
+        })();
+        return sqState.bootPromise;
+      }
+
+      sqEl.benchLike.addEventListener("click", () => {
+        if (!sqState.sqlDb) return;
+        const q = sqEl.q.value.trim();
+        if (!q) return;
+        const token = q.split(/\s+/)[0] ?? q;
+        const pattern = `%${token}%`;
+        const t0 = performance.now();
+        const stmt = sqState.sqlDb.prepare(
+          "SELECT COUNT(*) AS cnt FROM items WHERE is_deleted = 0 AND (title LIKE ? OR description LIKE ?)",
+        );
+        stmt.bind([pattern, pattern]);
+        stmt.step();
+        const row = stmt.getAsObject();
+        stmt.free();
+        const likeMs = performance.now() - t0;
+        const speedup = likeMs / Math.max(0.01, sqState.lastSiltMs);
+        sqEl.latency.textContent =
+          `silt-wasm: ${sqState.lastSiltMs.toFixed(2)} ms vs SQLite LIKE: ${likeMs.toFixed(2)} ms (${speedup.toFixed(1)}x 高速 / LIKE一致 ${Number(row.cnt).toLocaleString("ja-JP")} 件)`;
+      });
+
+      sqEl.q.addEventListener("input", runSqliteSearch);
+      sqEl.inStock.addEventListener("change", runSqliteSearch);
+      sqEl.maxPrice.addEventListener("input", runSqliteSearch);
+      sqEl.sort.addEventListener("change", runSqliteSearch);
+      sqEl.explain.addEventListener("change", runSqliteSearch);
+      sqEl.rawJson.addEventListener("change", runSqliteSearch);
+      sqEl.clearBtn.addEventListener("click", () => {
+        sqEl.q.value = "";
+        sqEl.maxPrice.value = "";
+        sqEl.sort.value = "";
+        sqState.selectedCategory = null;
+        sqState.selectedBrand = null;
+        runSqliteSearch();
+      });
+
+      for (const btn of document.querySelectorAll("[data-sq-query]")) {
+        btn.addEventListener("click", () => {
+          sqEl.q.value = btn.getAttribute("data-sq-query") ?? "";
+          sqState.selectedCategory = null;
+          sqState.selectedBrand = null;
+          runSqliteSearch();
+        });
+      }
+
+      // Boot initial tab from URL hash
+      const initialTab = window.location.hash === "#sqlite" ? "sqlite" : "instantsearch";
+      activateTab(initialTab);
+    </script>
+  </body>
+</html>

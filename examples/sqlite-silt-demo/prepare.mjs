@@ -1,0 +1,224 @@
+/**
+ * Prepares the static 100%-browser WebAssembly bundle inside `examples/sqlite-silt-demo/`:
+ * - `data/places_jp.silt` (up to 15,000 curated GeoNames Japan places with `area.lvl0..lvl2`
+ *   hierarchical facets, falling back to the bundled 40-place sample when offline)
+ * - `data/catalog.silt`, `data/app.sqlite`, `data/catalog_meta.json` (10,000 EC items for sql.js JOIN)
+ * - `sdk/wasm/{pkg,src}` and `sdk/instantsearch/src/index.mjs`
+ *
+ * Usage:
+ *   node examples/sqlite-silt-demo/prepare.mjs            # reuse cached JP.zip/JP.txt or sample
+ *   node examples/sqlite-silt-demo/prepare.mjs --download # download full GeoNames JP.zip if absent
+ *   node examples/sqlite-silt-demo/prepare.mjs --force    # rebuild all artifacts
+ */
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  findSiltCli,
+  prepareGeoNamesJapan,
+  repoRoot,
+  workDir as openDataWorkDir,
+} from "../open-data/prepare.mjs";
+import { BRANDS, CATEGORIES } from "../wasm/prepare.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const demoDir = __dirname;
+export const dataDir = path.join(demoDir, "data");
+export const sdkDir = path.join(demoDir, "sdk");
+
+const MAX_PLACES_DOCS = 15_000;
+const NOTABLE_FEATURE_CODES = new Set([
+  "AIRP",
+  "CSTL",
+  "ISL",
+  "ISLS",
+  "LK",
+  "MT",
+  "MTS",
+  "PCLI",
+  "PPL",
+  "PPLA",
+  "PPLA2",
+  "PPLA3",
+  "PPLC",
+  "PPLH",
+  "PPLX",
+  "PRK",
+  "RGN",
+  "RSTN",
+  "SHRN",
+  "SPA",
+  "SPNG",
+  "TMPL",
+  "VLC",
+  "ADM1",
+  "ADM2",
+  "ADM3",
+  "ADM3H",
+]);
+
+function copyFileEnsuringDir(src, dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(src, dest);
+}
+
+/**
+ * Copies the latest `@shiroemons/silt-wasm` and `@shiroemons/silt-instantsearch` bundles into
+ * `examples/sqlite-silt-demo/sdk/` so the folder can be deployed directly to static hosts.
+ */
+export function syncSdkFiles() {
+  const wasmPkgDir = path.join(repoRoot, "sdks", "wasm", "pkg");
+  const wasmBinary = path.join(wasmPkgDir, "silt_wasm_bg.wasm");
+  if (!fs.existsSync(wasmBinary)) {
+    throw new Error(
+      `Built Wasm bundle not found at ${wasmBinary}. Run \`just build-wasm\` first.`,
+    );
+  }
+
+  copyFileEnsuringDir(wasmBinary, path.join(sdkDir, "wasm", "pkg", "silt_wasm_bg.wasm"));
+  copyFileEnsuringDir(
+    path.join(wasmPkgDir, "silt_wasm.js"),
+    path.join(sdkDir, "wasm", "pkg", "silt_wasm.js"),
+  );
+  copyFileEnsuringDir(
+    path.join(repoRoot, "sdks", "wasm", "src", "index.mjs"),
+    path.join(sdkDir, "wasm", "src", "index.mjs"),
+  );
+  copyFileEnsuringDir(
+    path.join(repoRoot, "sdks", "wasm", "src", "sqlite.mjs"),
+    path.join(sdkDir, "wasm", "src", "sqlite.mjs"),
+  );
+  copyFileEnsuringDir(
+    path.join(repoRoot, "sdks", "instantsearch", "src", "index.mjs"),
+    path.join(sdkDir, "instantsearch", "src", "index.mjs"),
+  );
+}
+
+/**
+ * Selects up to `MAX_PLACES_DOCS` notable rows from a full GeoNames TSV so the browser Wasm
+ * `.silt` snapshot stays compact (~8–9 MB) while preserving airports, stations, hot springs,
+ * mountains, temples, shrines, and populated cities across all 47 prefectures.
+ */
+function buildCuratedPlacesTsv(fullTsvPath, outTsvPath) {
+  const raw = fs.readFileSync(fullTsvPath, "utf8");
+  const lines = raw.split("\n").filter(Boolean);
+  if (lines.length <= MAX_PLACES_DOCS + 1) {
+    fs.copyFileSync(fullTsvPath, outTsvPath);
+    return lines.length - 1;
+  }
+
+  const header = lines[0];
+  const scored = [];
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    const cols = line.split("\t");
+    if (cols.length < 11) continue;
+    const fcode = cols[7] || "";
+    const pop = Number.parseInt(cols[8] || "0", 10) || 0;
+    const elev = Number.parseInt(cols[9] || "0", 10) || 0;
+
+    let priority = 0;
+    if (fcode === "PPLC" || fcode === "PPLA" || fcode === "ADM1") priority += 1_000_000;
+    else if (fcode === "AIRP" || fcode === "SPA" || fcode === "TMPL" || fcode === "SHRN" || fcode === "CSTL")
+      priority += 500_000;
+    else if (fcode === "RSTN" || fcode === "PPLA2" || fcode === "ADM2") priority += 200_000;
+    else if (NOTABLE_FEATURE_CODES.has(fcode)) priority += 50_000;
+
+    priority += Math.min(pop, 500_000) + Math.min(Math.max(elev, 0) * 50, 200_000);
+    scored.push({ priority, line });
+  }
+
+  scored.sort((a, b) => b.priority - a.priority);
+  const selected = scored.slice(0, MAX_PLACES_DOCS).map((s) => s.line);
+  fs.writeFileSync(outTsvPath, [header, ...selected].join("\n"), "utf8");
+  return selected.length;
+}
+
+/**
+ * Builds all static demo assets into `examples/sqlite-silt-demo/{data,sdk}`.
+ * @param {{ download?: boolean; force?: boolean; preset?: string }} [opts]
+ */
+export async function prepareDemo(opts = {}) {
+  const siltBin = findSiltCli();
+  const preset = opts.preset ?? "10k";
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  syncSdkFiles();
+
+  // 1. Build `data/places_jp.silt` (using full GeoNames JP.txt if cached or `--download` set)
+  const placesOut = path.join(dataDir, "places_jp.silt");
+  if (!fs.existsSync(placesOut) || opts.force) {
+    const schemaPath = path.join(repoRoot, "examples", "open-data", "geonames_jp.schema.toml");
+    const cachedJpTxt = path.join(openDataWorkDir, "JP.txt");
+    const cachedJpZip = path.join(openDataWorkDir, "JP.zip");
+    const hasFullCache = fs.existsSync(cachedJpTxt) || fs.existsSync(cachedJpZip);
+
+    let sourceTsv;
+    if (opts.download || hasFullCache) {
+      const prepared = await prepareGeoNamesJapan({
+        download: true,
+        force: opts.download && opts.force,
+      });
+      const curatedTsv = path.join(openDataWorkDir, "places_jp_demo_15k.tsv");
+      const count = buildCuratedPlacesTsv(prepared.sourcePath, curatedTsv);
+      console.log(`Selected ${count.toLocaleString("en-US")} curated places -> ${curatedTsv}`);
+      sourceTsv = curatedTsv;
+    } else {
+      sourceTsv = path.join(repoRoot, "examples", "open-data", "data", "sample_jp_places.tsv");
+    }
+
+    execFileSync(
+      siltBin,
+      ["build", "--no-encrypt", "--config", schemaPath, "--source", sourceTsv, "--out", placesOut],
+      { stdio: "inherit" },
+    );
+  }
+
+  // 2. Build `data/catalog.silt`, `data/app.sqlite`, and `data/catalog_meta.json`
+  const catalogSilt = path.join(dataDir, "catalog.silt");
+  const catalogSqlite = path.join(dataDir, "app.sqlite");
+  const catalogMeta = path.join(dataDir, "catalog_meta.json");
+  if (
+    !fs.existsSync(catalogSilt) ||
+    !fs.existsSync(catalogSqlite) ||
+    !fs.existsSync(catalogMeta) ||
+    opts.force
+  ) {
+    const raw = execFileSync(
+      siltBin,
+      ["sample", "--preset", preset, "--sqlite", catalogSqlite, "--out", catalogSilt],
+      { encoding: "utf8" },
+    );
+    const stats = JSON.parse(raw);
+    fs.writeFileSync(
+      catalogMeta,
+      JSON.stringify(
+        {
+          preset,
+          doc_count: stats.doc_count,
+          term_count: stats.term_count,
+          silt_bytes: stats.silt_bytes,
+          sqlite_bytes: stats.sqlite_bytes,
+          build_ms: stats.elapsed_ms,
+          categories: CATEGORIES,
+          brands: BRANDS,
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  await prepareDemo({
+    download: args.includes("--download"),
+    force: args.includes("--force"),
+  });
+  console.log(`Static playground bundle ready in ${demoDir}`);
+}

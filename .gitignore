@@ -8,6 +8,8 @@
 /sdks/android/build
 /sdks/android/src/main/jniLibs
 /examples/wasm/data
+/examples/sqlite-silt-demo/data
+/examples/sqlite-silt-demo/sdk
 **/*.rs.bk
 *.silt
 *.sidx

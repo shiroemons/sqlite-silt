@@ -109,6 +109,11 @@ example-serve preset="10k" port="7700":
 	target/release/silt sample --preset {{preset}} --out target/demo/serve_{{preset}}.silt --store
 	target/release/silt serve target/demo/serve_{{preset}}.silt --alias catalog --port {{port}}
 
+# Static 100%-browser Wasm playground (InstantSearch HierarchicalMenu + SQLite Wasm live JOIN)
+example-playground-demo: build-wasm
+	cargo build --release -p silt-cli
+	node examples/sqlite-silt-demo/server.mjs
+
 # Public open-data + Algolia InstantSearch UI (bundled sample by default; pass `geonames-jp` or `japan-post` to download full live data)
 example-open-data dataset="sample":
 	cargo build --release -p silt-cli
