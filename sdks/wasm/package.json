@@ -1,7 +1,7 @@
 {
-  "name": "@shiroemons/silt",
+  "name": "@shiroemons/silt-wasm",
   "version": "0.1.0",
-  "description": "Thin TypeScript/Node.js SQLite adapter SDK for the Silt read-only mmap search engine",
+  "description": "WebAssembly search engine and SQLite Wasm adapters for Silt (browsers, Node.js, Deno, Bun, Cloudflare Workers)",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "main": "./src/index.mjs",
@@ -10,21 +10,32 @@
     ".": {
       "types": "./src/index.d.ts",
       "import": "./src/index.mjs"
+    },
+    "./sqlite": {
+      "types": "./src/sqlite.d.ts",
+      "import": "./src/sqlite.mjs"
+    },
+    "./pkg": {
+      "types": "./pkg/silt_wasm.d.ts",
+      "import": "./pkg/silt_wasm.js"
     }
   },
   "files": [
     "src",
+    "pkg",
     "README.md"
   ],
-  "engines": {
-    "node": "^22.13.0 || ^24.0.0 || ^26.0.0"
-  },
   "scripts": {
-    "test": "node --test test/silt.test.mjs"
+    "test": "node --test test/silt_wasm.test.mjs"
   },
   "keywords": [
     "silt",
+    "wasm",
+    "webassembly",
     "sqlite",
+    "sqlite-wasm",
+    "sql.js",
+    "wa-sqlite",
     "search",
     "full-text-search",
     "japanese",
@@ -34,6 +45,6 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/shiroemons/silt.git",
-    "directory": "sdks/node"
+    "directory": "sdks/wasm"
   }
 }

@@ -5,6 +5,7 @@ members = [
     "crates/silt-builder",
     "crates/silt-cli",
     "crates/silt-sqlite",
+    "crates/silt-wasm",
     "sdks/rust",
 ]
 
@@ -32,6 +33,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 unicode-normalization = "0.1"
+wasm-bindgen = "0.2"
 
 # Builder / CLI only
 anyhow = "1"
@@ -91,3 +93,9 @@ opt-level = 3
 inherits = "release"
 opt-level = "z"
 panic = "unwind"
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+strip = false

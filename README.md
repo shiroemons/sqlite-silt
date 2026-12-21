@@ -12,6 +12,7 @@ Designed for **1M–10M short-to-medium documents** (Japanese + ASCII first), **
 - **BM25F + Block-Max WAND**: 128-doc bitpacked posting blocks with early block pruning.
 - **Merchandising Built-In**: Synonyms, custom Fast Field boosts (`log1p` / `linear`), persisted rules (`boost` / `demote` / `exclude`), top-window diversity, query-time affinity, `pin` (`exclude > pin`), and full score `explain`.
 - **SQLite Hybrid Queries**: Fetch top-K hits via `silt_hits()` and `JOIN` live SQLite tables for real-time stock, pricing, and visibility. Version-safe SQLite 3.3.7+ C-ABI (`libsilt.so` / `libsilt.dylib`) loads cleanly from Debian 12 (`3.40.1`) through modern SQLite (`3.54+`).
+- **WebAssembly & SQLite Wasm**: Compile `silt-wasm` to `wasm32-unknown-unknown` and run the same `.silt` snapshots in browsers (`@sqlite.org/sqlite-wasm`, `sql.js`, `wa-sqlite`), Node.js, Deno, Bun, and Cloudflare Workers via `@shiroemons/silt-wasm`.
 - **Container-First & Minimal**: Multi-arch `FROM scratch` GHCR artifact image (`ghcr.io/shiroemons/silt`) containing static musl `/usr/local/bin/silt` and glibc `/usr/local/lib/libsilt.so` ready for `gcr.io/distroless/cc-debian12:nonroot`.
 
 ## Quick Start (CLI)
@@ -40,11 +41,25 @@ silt query catalog.silt '{
 }'
 ```
 
+## Try Runnable Examples
+
+All runnable examples live under [`examples/`](examples/README.md) and share the same 12-item Japanese + English sample catalog:
+
+```bash
+just example-cli           # Standalone CLI: build -> inspect --verify -> query
+just example-rust-engine   # Pure Rust silt-engine (zero SQLite)
+just example-rust-sqlite   # Rust silt-rusqlite hybrid live-stock JOIN
+just example-node          # Node.js built-in node:sqlite + libsilt (zero npm install)
+just example-bun           # Bun built-in bun:sqlite + libsilt (zero npm install)
+just example-wasm-node     # WebAssembly silt-wasm + node:sqlite (no native extension)
+just example-wasm-browser  # Interactive browser UI + SQLite Wasm (http://127.0.0.1:4173)
+```
+
 ## Language SDKs (Thin SQLite Adapters)
 
 Rather than hand-writing `.load` and JSON SQL strings, use the thin adapter SDK for your language under [`sdks/`](sdks/). Each SDK auto-resolves `libsilt.{so,dylib}` (`SILT_LIB_PATH`, `/usr/local/lib`, or local `target/`), provides typed `open` / `search` / `hits` / `reload` / `close` APIs, and supports live SQLite hybrid `JOIN`s.
 
-### Node.js / TypeScript ([`sdks/node`](sdks/node/README.md))
+### JavaScript / TypeScript — Node.js & Bun ([`sdks/js`](sdks/js/README.md))
 
 Zero runtime dependencies — supports **Node.js 22, 24, and 26** built-in `node:sqlite`, `better-sqlite3`, and **Bun (`bun:sqlite`)**:
 
@@ -78,9 +93,9 @@ const inStock = silt.queryJoin(
 );
 ```
 
-### Bun ([`sdks/node`](sdks/node/README.md))
+#### Bun (`bun:sqlite`)
 
-`@shiroemons/silt` works directly with Bun's built-in `bun:sqlite`. On Linux (Docker / Cloud Run / Fly.io), extension loading works out of the box; on macOS, point Bun at Homebrew's `libsqlite3` once before opening a database:
+`@shiroemons/silt` ([`sdks/js`](sdks/js/README.md)) works directly with Bun's built-in `bun:sqlite`. On Linux (Docker / Cloud Run / Fly.io), extension loading works out of the box; on macOS, point Bun at Homebrew's `libsqlite3` once before opening a database:
 
 ```ts
 import { Database } from "bun:sqlite";
@@ -170,6 +185,115 @@ silt.open("catalog", "/data/catalog.silt")?;
 let hits = silt.hits("catalog", &Query { q: "まぐかっぷ".to_owned(), limit: 20, ..Query::default() })?;
 ```
 
+### WebAssembly & SQLite Wasm ([`sdks/wasm`](sdks/wasm/README.md))
+
+Run the exact same `.silt` snapshot files in **browsers** (`@sqlite.org/sqlite-wasm`, `sql.js`, `wa-sqlite`), **Node.js**, **Deno**, **Bun**, or **Cloudflare Workers** — no native `.so`/`.dylib` extension loader required.
+
+> **Why a JS/Wasm bridge instead of `.load libsilt.so`?**
+> Standard SQLite Wasm builds cannot `dlopen` native shared libraries. `@shiroemons/silt-wasm` runs `silt-engine` directly in WebAssembly and registers `silt_search` / `silt_hits_json` / `silt_info` / `silt_close` on your SQLite Wasm handle, then uses SQLite's built-in `json_each(...)` CTE to perform live-table hybrid `JOIN`s without recompiling SQLite.
+
+#### 1. Build the Wasm package and a `.silt` snapshot
+
+```bash
+# One-time toolchain setup
+rustup target add wasm32-unknown-unknown
+cargo install --locked wasm-bindgen-cli --version 0.2.130
+
+# Generates sdks/wasm/pkg/{silt_wasm.js, silt_wasm_bg.wasm, silt_wasm.d.ts}
+just build-wasm
+
+# Verify with the bundled Wasm + SQLite E2E test suite
+just test-wasm
+
+# Build a .silt snapshot (identical format to native Silt; serve it as a static asset or load from disk)
+cargo run --release -p silt-cli -- build \
+  --config docker/examples/schema.toml \
+  --source app.sqlite \
+  --out public/indexes/catalog.silt
+```
+
+To use the locally built package from another JS/TS project (before publishing to npm):
+
+```bash
+npm install /path/to/silt/sdks/wasm
+# or in package.json: "@shiroemons/silt-wasm": "file:../silt/sdks/wasm"
+```
+
+#### 2. Browser standalone (no SQLite required)
+
+```ts
+import { initSiltWasm, SiltWasm } from "@shiroemons/silt-wasm";
+
+await initSiltWasm(); // loads silt_wasm_bg.wasm relative to the package
+
+const silt = new SiltWasm();
+await silt.openUrl("catalog", "/indexes/catalog.silt");
+
+const res = silt.search("catalog", {
+  q: "まぐかっぷ",
+  filter: { category_id: [10], price_yen: { gte: 500, lte: 5000 } },
+  facets: ["brand_id", "color_id"],
+  limit: 20,
+});
+console.log(res.hits, res.facets);
+
+silt.free(); // release Wasm linear memory when done
+```
+
+#### 3. Browser + SQLite Wasm (`@sqlite.org/sqlite-wasm` / `sql.js` / `wa-sqlite`)
+
+```ts
+import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
+import { initSiltWasm, SiltWasm, registerWithSqliteWasm } from "@shiroemons/silt-wasm";
+
+await initSiltWasm();
+const silt = new SiltWasm();
+await silt.openUrl("catalog", "/indexes/catalog.silt");
+
+const sqlite3 = await sqlite3InitModule();
+const db = new sqlite3.oo1.DB("/app.sqlite", "r");
+const adapter = registerWithSqliteWasm(db, silt); // for sql.js, use registerWithSqlJs(db, silt)
+
+// Hybrid live-stock JOIN via JS-registered `silt_hits_json()` + SQLite `json_each()`
+const rows = adapter.queryJoin(
+  "catalog",
+  { q: "まぐかっぷ", filter: { category_id: [10] }, limit: 50 },
+  `SELECT h.rank, i.id, i.title, i.stock, h.score
+   FROM silt_hits AS h
+   JOIN items AS i ON i.id = h.doc_id
+   WHERE i.stock > ? AND i.is_deleted = 0
+   ORDER BY h.rank ASC
+   LIMIT 20`,
+  [0],
+);
+```
+
+For **async SQLite** (`wa-sqlite`, `@sqlite.org/sqlite-wasm` Worker1 Promiser, Cloudflare D1) where synchronous JS callbacks cannot be registered, use `searchAndJoinAsync` (no custom SQL functions needed).
+
+#### 4. Node.js / Bun / Deno / Cloudflare Workers
+
+```ts
+import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { initSiltWasm, SiltWasm, registerWithSqliteSync } from "@shiroemons/silt-wasm";
+
+// Pass raw .wasm bytes explicitly in server/CLI JS runtimes
+await initSiltWasm(fs.readFileSync("./node_modules/@shiroemons/silt-wasm/pkg/silt_wasm_bg.wasm"));
+
+const silt = new SiltWasm();
+silt.openBytes("catalog", fs.readFileSync("./catalog.silt"));
+
+const db = new DatabaseSync("./app.sqlite"); // allowExtension is NOT needed
+const adapter = registerWithSqliteSync(db, silt);
+const rows = adapter.queryJoin(
+  "catalog",
+  { q: "まぐかっぷ", limit: 20 },
+  `SELECT h.rank, i.id, i.title FROM silt_hits AS h JOIN items AS i ON i.id = h.doc_id ORDER BY h.rank ASC`,
+);
+```
+
+> **Memory guideline**: Unlike native `mmap`, Wasm loads the `.silt` file into linear memory (`Uint8Array`). For browser apps, keep snapshots in the **1 MB–50 MB** range (or shard by category) and call `silt.free()` / `silt.close(alias)` when unloading. See [`sdks/wasm/README.md`](sdks/wasm/README.md) for `sql.js`, `wa-sqlite`, and Cloudflare Workers examples.
+
 ## Direct SQLite SQL API
 
 You can also load `libsilt.so` / `libsilt.dylib` directly from the `sqlite3` CLI or any SQLite client:
@@ -255,6 +379,10 @@ just check
 # Run all language SDK test suites (Node.js, Go, Ruby, Rust)
 just test-sdks
 
+# Build WebAssembly package and run SQLite Wasm adapter E2E tests
+just build-wasm
+just test-wasm
+
 # Build & run locked-down distroless/cc container E2E test (--read-only --cap-drop=ALL --memory=128m)
 just test-docker
 
@@ -268,15 +396,18 @@ just fuzz-query 60
 ```text
 silt/
 ├── crates/
-│   ├── silt-engine/   # Pure Rust search core (zero SQLite dependency)
+│   ├── silt-engine/   # Pure Rust search core (zero SQLite dependency, Wasm-ready)
 │   ├── silt-builder/  # Offline .silt index builder (rayon parallel)
 │   ├── silt-cli/      # Standalone CLI (build / query / inspect / bench)
-│   └── silt-sqlite/   # Thin C-ABI SQLite loadable extension (cdylib)
+│   ├── silt-sqlite/   # Thin C-ABI SQLite loadable extension (cdylib)
+│   └── silt-wasm/     # WebAssembly (`wasm-bindgen`) bindings
 ├── sdks/
-│   ├── node/          # Node.js / Bun / TypeScript thin SQLite adapter
+│   ├── js/            # Node.js / Bun / TypeScript thin SQLite adapter (`@shiroemons/silt`)
 │   ├── go/            # Go `database/sql` thin adapter (`mattn/go-sqlite3`, etc.)
 │   ├── ruby/          # Ruby `sqlite3` / ActiveRecord thin adapter gem
-│   └── rust/          # Rust `rusqlite` adapter (`silt-rusqlite`)
+│   ├── rust/          # Rust `rusqlite` adapter (`silt-rusqlite`) + Cargo examples
+│   └── wasm/          # Browser / Edge / SQLite Wasm JS/TS SDK (`@shiroemons/silt-wasm`)
+├── examples/          # Runnable CLI, Node, Bun, Go, Ruby, and Wasm (Node + browser) demos
 ├── fuzz/              # `cargo-fuzz` targets (`silt_binary_open`, `query_json_decode`)
 ├── docs/              # Architecture, binary format, query spec, milestones
 ├── docker/            # Distroless Cloud Run / Fly.io example & locked-down E2E harness

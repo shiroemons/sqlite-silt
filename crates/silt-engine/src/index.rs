@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -26,6 +27,7 @@ use crate::format::{
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
 };
+#[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 use crate::mmap::MappedFile;
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids};
 use crate::query::{
@@ -42,13 +44,22 @@ use crate::{FOOTER_SIZE, HEADER_SIZE};
 /// Backing byte storage for an immutable `.silt` snapshot.
 #[derive(Debug)]
 enum IndexBacking {
+    #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
     Mapped(MappedFile),
     Owned(Vec<u8>),
 }
 
 impl IndexBacking {
+    #[cfg_attr(
+        not(all(feature = "mmap", not(target_family = "wasm"))),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "cannot be const when the mmap backing variant is enabled"
+        )
+    )]
     fn as_bytes(&self) -> &[u8] {
         match self {
+            #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
             Self::Mapped(mapped) => mapped.as_bytes(),
             Self::Owned(vec) => vec.as_slice(),
         }
@@ -200,12 +211,16 @@ impl Index {
     ///
     /// # Errors
     /// Returns [`SiltError`] if the file cannot be mapped or violates any `.silt` v1 invariant.
+    #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mapped = MappedFile::open(path)?;
         Self::parse(IndexBacking::Mapped(mapped))
     }
 
     /// Parses and validates a `.silt` v1 image from an owned byte vector.
+    ///
+    /// This constructor works on all targets, including WebAssembly (`wasm32-unknown-unknown`)
+    /// where OS `mmap` is unavailable.
     ///
     /// # Errors
     /// Returns [`SiltError`] if the buffer violates any `.silt` v1 invariant.

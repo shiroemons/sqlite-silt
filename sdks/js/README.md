@@ -80,5 +80,5 @@ const res = silt.search("catalog", { q: "mabcook", limit: 10 });
 
 ```bash
 cargo build -p silt-sqlite -p silt-cli
-npm --prefix sdks/node test
+npm --prefix sdks/js test
 ```

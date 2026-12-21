@@ -40,3 +40,9 @@ Silt separates **offline index compilation** from **online read-only querying** 
 
 ### Why `distroless/cc` (not `distroless/base`)
 `silt-sqlite` is compiled with `panic = "unwind"` so every C FFI entry point can safely trap panics via `std::panic::catch_unwind`. On Linux glibc, Rust unwinding requires `libgcc_s.so.1`, which is included in `distroless/cc-debian12:nonroot`.
+
+## WebAssembly & SQLite Wasm Pattern
+- `silt-engine` gates `memmap2` behind the default `mmap` feature (`#[cfg(all(feature = "mmap", not(target_family = "wasm")))]`), allowing `Index::from_bytes(Vec<u8>)` to compile cleanly to `wasm32-unknown-unknown` with zero `unsafe`.
+- `silt-wasm` wraps `silt-engine` via `wasm-bindgen`, exposing `SiltIndex` and `SiltRegistry` (matching `silt-sqlite`'s `open`/`reload`/`info`/`close`/`search`/`hits` semantics) while reusing internal `SearchScratch` buffers.
+- Because standard SQLite Wasm builds (`@sqlite.org/sqlite-wasm`, `sql.js`, `wa-sqlite`) do not support dynamic `.so`/`.dylib` loading (`dlopen`), `@shiroemons/silt-wasm` bridges Silt into SQLite Wasm via JS-registered SQL scalar functions (`silt_search`, `silt_hits_json`, `silt_info`, `silt_close`) and standard SQLite JSON1 `json_each(...)` CTEs for hybrid live-table `JOIN`s (plus a driver-agnostic async `searchAndJoinAsync` path for Worker/D1 SQLite).
+- Note that Wasm loads the `.silt` snapshot into linear memory rather than OS `mmap` page cache, so browser deployments should size or shard `.silt` snapshots to fit comfortably in browser memory (typically 1 MB–50 MB).

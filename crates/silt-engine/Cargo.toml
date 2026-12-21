@@ -10,11 +10,15 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["mmap"]
+mmap = ["dep:memmap2"]
+
 [dependencies]
 bytemuck.workspace = true
 crc32fast.workspace = true
 fst.workspace = true
-memmap2.workspace = true
+memmap2 = { workspace = true, optional = true }
 roaring.workspace = true
 serde.workspace = true
 serde_json.workspace = true

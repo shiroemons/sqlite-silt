@@ -21,6 +21,16 @@ fmt:
 build-ext:
 	cargo build -p silt-sqlite --profile release-ext
 
+# Build WebAssembly package into sdks/wasm/pkg (requires wasm32-unknown-unknown + wasm-bindgen-cli)
+build-wasm:
+	cargo build -p silt-wasm --target wasm32-unknown-unknown --profile release-wasm
+	wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --out-dir sdks/wasm/pkg
+
+# Run WebAssembly & SQLite Wasm adapter E2E tests
+test-wasm: build-wasm
+	cargo build -p silt-cli
+	node --test sdks/wasm/test/silt_wasm.test.mjs
+
 # Lint Dockerfiles (requires hadolint)
 lint-docker:
 	hadolint Dockerfile docker/examples/Dockerfile.distroless docker/Dockerfile.e2e
@@ -30,13 +40,49 @@ test-docker:
 	docker build -f docker/Dockerfile.e2e -t silt-e2e:local .
 	docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65532:65532 --memory=128m silt-e2e:local
 
-# Run all language SDK test suites (Node.js, Go, Ruby, Rust)
+# Run all language SDK test suites (JS/TS, Go, Ruby, Rust)
 test-sdks:
 	cargo build -p silt-sqlite -p silt-cli
-	node --test sdks/node/test/silt.test.mjs
+	node --test sdks/js/test/silt.test.mjs
 	cd sdks/go && go test -v ./...
 	ruby sdks/ruby/test/test_silt.rb
 	cargo nextest run -p silt-rusqlite
+
+# Runnable examples (see examples/README.md)
+example-cli:
+	cargo build -p silt-cli
+	bash examples/cli/run.sh
+
+example-rust-engine:
+	cargo run -p silt-rusqlite --example pure_engine
+
+example-rust-sqlite:
+	cargo build -p silt-sqlite
+	cargo run -p silt-rusqlite --example sqlite_join
+
+example-node:
+	cargo build -p silt-sqlite -p silt-cli
+	node examples/js/node-demo.mjs
+
+example-bun:
+	cargo build -p silt-sqlite -p silt-cli
+	bun examples/js/bun-demo.mjs
+
+example-go:
+	cargo build -p silt-sqlite -p silt-cli
+	cd examples/go && go run .
+
+example-ruby:
+	cargo build -p silt-sqlite -p silt-cli
+	ruby examples/ruby/demo.rb
+
+example-wasm-node: build-wasm
+	cargo build -p silt-cli
+	node examples/wasm/node-sqlite-demo.mjs
+
+example-wasm-browser: build-wasm
+	cargo build -p silt-cli
+	node examples/wasm/browser/server.mjs
 
 # Run 1M benchmark preset
 bench-1m:

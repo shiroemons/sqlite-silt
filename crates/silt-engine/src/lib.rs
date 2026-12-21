@@ -1,6 +1,7 @@
 //! Pure Rust read-only search engine core for Silt.
 //!
-//! `unsafe` is strictly isolated to [`mmap`]; all other modules enforce `#![forbid(unsafe_code)]`.
+//! `unsafe` is strictly isolated to `mmap` (enabled by default on non-Wasm targets); all other
+//! modules enforce `#![forbid(unsafe_code)]`.
 
 pub mod automaton;
 pub mod error;
@@ -8,6 +9,7 @@ pub mod facets;
 pub mod format;
 pub mod index;
 pub mod merchandising;
+#[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 pub mod mmap;
 pub mod postings;
 pub mod query;

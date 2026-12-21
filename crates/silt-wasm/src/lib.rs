@@ -1,0 +1,217 @@
+//! WebAssembly (`wasm-bindgen`) bindings for Silt.
+//!
+//! Exposes [`SiltIndex`] (single in-memory `.silt` snapshot) and [`SiltRegistry`] (multi-index
+//! alias registry matching `silt-sqlite`) to browsers, Node.js, Deno, Bun, and edge JS runtimes.
+//! All search logic lives in `silt-engine` and [`core`], both of which enforce
+//! `#![forbid(unsafe_code)]`.
+
+#![forbid(unsafe_code)]
+
+use wasm_bindgen::prelude::*;
+
+pub mod core;
+
+pub use core::{HitRow, WasmIndex, WasmRegistry, wasm_version};
+
+/// Returns the `silt-wasm` package version string.
+#[wasm_bindgen(js_name = extensionVersion)]
+#[must_use]
+pub fn extension_version() -> String {
+    wasm_version().to_owned()
+}
+
+/// Single in-memory `.silt` v1 search index with a reusable scratch buffer.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct SiltIndex {
+    inner: WasmIndex,
+}
+
+#[wasm_bindgen]
+impl SiltIndex {
+    /// Parses and validates an immutable `.silt` v1 snapshot from a `Uint8Array`.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if the byte buffer violates any `.silt` v1 structural invariant.
+    #[wasm_bindgen(js_name = fromBytes)]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, JsError> {
+        let inner = WasmIndex::from_bytes(bytes.to_vec()).map_err(|msg| JsError::new(&msg))?;
+        Ok(Self { inner })
+    }
+
+    /// Number of indexed documents.
+    #[wasm_bindgen(getter, js_name = docCount)]
+    #[must_use]
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "#[wasm_bindgen] does not support const fn exports"
+    )]
+    pub fn doc_count(&self) -> u32 {
+        self.inner.doc_count()
+    }
+
+    /// Number of unique vocabulary terms.
+    #[wasm_bindgen(getter, js_name = termCount)]
+    #[must_use]
+    #[expect(
+        clippy::missing_const_for_fn,
+        reason = "#[wasm_bindgen] does not support const fn exports"
+    )]
+    pub fn term_count(&self) -> u32 {
+        self.inner.term_count()
+    }
+
+    /// Verifies full payload and section CRC32C checksums.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` on checksum mismatch or corruption.
+    #[wasm_bindgen(js_name = verifyPayload)]
+    pub fn verify_payload(&self) -> Result<(), JsError> {
+        self.inner
+            .verify_payload()
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Returns diagnostic index metadata serialized as JSON.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if JSON serialization fails.
+    #[wasm_bindgen(js_name = infoJson)]
+    pub fn info_json(&self) -> Result<String, JsError> {
+        self.inner.info_json().map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Executes `query_json` and returns the full `SearchResponse` serialized as JSON.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `query_json` is invalid or search fails.
+    #[wasm_bindgen(js_name = searchJson)]
+    pub fn search_json(&mut self, query_json: &str) -> Result<String, JsError> {
+        self.inner
+            .search_json(query_json)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Executes `query_json` and returns a JSON array of `{ rank, doc_id, score, pinned }` rows
+    /// compatible with SQLite `json_each(...)` joins.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `query_json` is invalid or search fails.
+    #[wasm_bindgen(js_name = hitsJson)]
+    pub fn hits_json(&mut self, query_json: &str) -> Result<String, JsError> {
+        self.inner
+            .hits_json(query_json)
+            .map_err(|msg| JsError::new(&msg))
+    }
+}
+
+/// Alias-keyed registry of in-memory `.silt` snapshots matching `silt-sqlite`'s SQL API.
+#[wasm_bindgen]
+#[derive(Debug, Default)]
+pub struct SiltRegistry {
+    inner: WasmRegistry,
+}
+
+#[wasm_bindgen]
+impl SiltRegistry {
+    /// Creates an empty `SiltRegistry`.
+    #[wasm_bindgen(constructor)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: WasmRegistry::new(),
+        }
+    }
+
+    /// Validates `bytes` and registers the `.silt` snapshot under `alias`.
+    ///
+    /// Returns a JSON status envelope matching `silt_open`.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is empty or `bytes` fails validation.
+    #[wasm_bindgen(js_name = openBytes)]
+    pub fn open_bytes(&mut self, alias: &str, bytes: &[u8]) -> Result<String, JsError> {
+        self.inner
+            .open_bytes(alias, bytes.to_vec())
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Validates `bytes` before replacing `alias`, keeping any existing snapshot on error.
+    ///
+    /// Returns a JSON status envelope matching `silt_reload`.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is empty or `bytes` fails validation.
+    #[wasm_bindgen(js_name = reloadBytes)]
+    pub fn reload_bytes(&mut self, alias: &str, bytes: &[u8]) -> Result<String, JsError> {
+        self.inner
+            .reload_bytes(alias, bytes.to_vec())
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Returns metadata JSON matching `silt_info`.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is not open.
+    #[wasm_bindgen(js_name = infoJson)]
+    pub fn info_json(&self, alias: &str) -> Result<String, JsError> {
+        self.inner
+            .info_json(alias)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Verifies full payload and section CRC32C checksums for `alias`.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is not open or checksum verification fails.
+    #[wasm_bindgen(js_name = verifyPayload)]
+    pub fn verify_payload(&self, alias: &str) -> Result<(), JsError> {
+        self.inner
+            .verify_payload(alias)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Unregisters `alias`, returning `true` if it was open.
+    pub fn close(&mut self, alias: &str) -> bool {
+        self.inner.close(alias)
+    }
+
+    /// Returns `true` if `alias` is currently registered.
+    #[must_use]
+    pub fn has(&self, alias: &str) -> bool {
+        self.inner.has(alias)
+    }
+
+    /// Returns a JSON array of currently open alias names.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if JSON serialization fails.
+    #[wasm_bindgen(js_name = aliasesJson)]
+    pub fn aliases_json(&self) -> Result<String, JsError> {
+        serde_json::to_string(&self.inner.aliases())
+            .map_err(|err| JsError::new(&format!("JSON encode error: {err}")))
+    }
+
+    /// Executes `query_json` against `alias` and returns the full `SearchResponse` as JSON.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is not open or the query fails.
+    #[wasm_bindgen(js_name = searchJson)]
+    pub fn search_json(&mut self, alias: &str, query_json: &str) -> Result<String, JsError> {
+        self.inner
+            .search_json(alias, query_json)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Executes `query_json` against `alias` and returns a JSON array of
+    /// `{ rank, doc_id, score, pinned }` rows compatible with SQLite `json_each(...)`.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is not open or the query fails.
+    #[wasm_bindgen(js_name = hitsJson)]
+    pub fn hits_json(&mut self, alias: &str, query_json: &str) -> Result<String, JsError> {
+        self.inner
+            .hits_json(alias, query_json)
+            .map_err(|msg| JsError::new(&msg))
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "silt-wasm"
+description = "WebAssembly (wasm-bindgen) bindings for the Silt pure-Rust search engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+silt-engine = { workspace = true, default-features = false }
+wasm-bindgen.workspace = true
+
+[dev-dependencies]
+silt-builder.workspace = true
