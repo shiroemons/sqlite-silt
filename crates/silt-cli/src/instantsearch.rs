@@ -6,14 +6,15 @@
 //!   sort suffix `<alias>:<field>:asc|desc`, URL-encoded `params` strings and JSON params objects)
 //! - `POST /1/indexes/:indexName/facets/:facetName/query` (`searchForFacetValues`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 use silt_engine::text::normalize_text;
 use silt_engine::{
-    FilterPredicate, Index, IndexInfo, NumericRange, Query, SearchHit, SearchResponse,
-    SearchScratch, SortSpec, highlight_text,
+    FilterExpr, FilterValue, Index, IndexInfo, OptionalFilter, OptionalFilterGroup, Query,
+    SearchHit, SearchResponse, SearchScratch, SortSpec, highlight_text, parse_facet_filter_atom,
+    parse_numeric_filter_atom, parse_optional_filter_atom, parse_tag_filter_atom,
 };
 
 use crate::serve::{HttpResponse, ServeRegistry, percent_decode};
@@ -372,11 +373,34 @@ fn build_silt_query(
         query.sort.push(sort_spec);
     }
 
-    if let Some(ff) = params.get("facetFilters") {
-        apply_facet_filters(ff, &string_facets, &mut query.filter);
+    let mut filter_expr_parts = Vec::new();
+    if let Some(ff) = params.get("facetFilters")
+        && let Some(expr) = parse_facet_filters_expr(ff, &string_facets)
+    {
+        filter_expr_parts.push(expr);
     }
-    if let Some(nf) = params.get("numericFilters") {
-        apply_numeric_filters(nf, &mut query.filter)?;
+    if let Some(tf) = params.get("tagFilters")
+        && let Some(expr) = parse_tag_filters_expr(tf)
+    {
+        filter_expr_parts.push(expr);
+    }
+    if let Some(nf) = params.get("numericFilters")
+        && let Some(expr) = parse_numeric_filters_expr(nf)?
+    {
+        filter_expr_parts.push(expr);
+    }
+    query.filter_expr = FilterExpr::and_all(filter_expr_parts);
+
+    if let Some(raw_filters) = get_str_param(params, "filters")
+        && !raw_filters.trim().is_empty()
+    {
+        query.filters = Some(raw_filters);
+    }
+    if let Some(opt_raw) = params.get("optionalFilters") {
+        query.optional_filters = parse_optional_filters_groups(opt_raw, &string_facets)?;
+    }
+    if let Some(sum_or) = get_bool_param(params, "sumOrFiltersScores") {
+        query.sum_or_filters_scores = sum_or;
     }
 
     if !info.stored_fields.is_empty() {
@@ -439,174 +463,261 @@ fn parse_string_list_param(val: Option<&Value>) -> Option<Vec<String>> {
     }
 }
 
-fn apply_facet_filters(
+fn build_facet_filter_atom_expr(raw: &str, string_facets: &BTreeSet<&str>) -> Option<FilterExpr> {
+    let (negated, field, val) = parse_facet_filter_atom(raw)?;
+    let value = if string_facets.contains(field.as_str()) {
+        FilterValue::Str(val)
+    } else if let Ok(int_val) = val.parse::<i64>() {
+        FilterValue::Int(int_val)
+    } else {
+        FilterValue::Str(val)
+    };
+    let expr = FilterExpr::Facet { field, value };
+    Some(if negated { expr.negate() } else { expr })
+}
+
+/// Parses Algolia `facetFilters` preserving nested array semantics:
+/// outer array = `AND`, inner array = `OR`, leading `-` = `NOT`.
+fn parse_facet_filters_expr(raw: &Value, string_facets: &BTreeSet<&str>) -> Option<FilterExpr> {
+    match raw {
+        Value::String(s) => build_facet_filter_atom_expr(s, string_facets),
+        Value::Array(outer) => {
+            let mut and_terms = Vec::new();
+            for item in outer {
+                match item {
+                    Value::String(s) => {
+                        if let Some(expr) = build_facet_filter_atom_expr(s, string_facets) {
+                            and_terms.push(expr);
+                        }
+                    }
+                    Value::Array(inner) => {
+                        let mut or_terms = Vec::new();
+                        for sub in inner {
+                            if let Some(s) = sub.as_str()
+                                && let Some(expr) = build_facet_filter_atom_expr(s, string_facets)
+                            {
+                                or_terms.push(expr);
+                            }
+                        }
+                        if let Some(or_expr) = FilterExpr::or_all(or_terms) {
+                            and_terms.push(or_expr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            FilterExpr::and_all(and_terms)
+        }
+        _ => None,
+    }
+}
+
+fn build_tag_atom_expr(raw: &str) -> Option<FilterExpr> {
+    let (negated, tag) = parse_tag_filter_atom(raw)?;
+    let expr = FilterExpr::Facet {
+        field: "_tags".to_owned(),
+        value: FilterValue::Str(tag),
+    };
+    Some(if negated { expr.negate() } else { expr })
+}
+
+/// Parses Algolia `tagFilters` (nested JSON arrays or comma/parenthesis string syntax such as
+/// `"sale,(featured,new),-archived"`).
+fn parse_tag_filters_expr(raw: &Value) -> Option<FilterExpr> {
+    match raw {
+        Value::String(s) => parse_tag_filters_string(s),
+        Value::Array(outer) => {
+            let mut and_terms = Vec::new();
+            for item in outer {
+                match item {
+                    Value::String(s) => {
+                        if let Some(expr) = build_tag_atom_expr(s) {
+                            and_terms.push(expr);
+                        }
+                    }
+                    Value::Array(inner) => {
+                        let mut or_terms = Vec::new();
+                        for sub in inner {
+                            if let Some(s) = sub.as_str()
+                                && let Some(expr) = build_tag_atom_expr(s)
+                            {
+                                or_terms.push(expr);
+                            }
+                        }
+                        if let Some(or_expr) = FilterExpr::or_all(or_terms) {
+                            and_terms.push(or_expr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            FilterExpr::and_all(and_terms)
+        }
+        _ => None,
+    }
+}
+
+fn parse_tag_filters_string(raw: &str) -> Option<FilterExpr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut and_terms = Vec::new();
+    let mut current = String::new();
+    let mut in_parens = false;
+    let mut or_terms = Vec::new();
+
+    for ch in trimmed.chars() {
+        match ch {
+            '(' if !in_parens => {
+                if !current.trim().is_empty()
+                    && let Some(expr) = build_tag_atom_expr(&current)
+                {
+                    and_terms.push(expr);
+                }
+                current.clear();
+                or_terms.clear();
+                in_parens = true;
+            }
+            ')' if in_parens => {
+                if !current.trim().is_empty()
+                    && let Some(expr) = build_tag_atom_expr(&current)
+                {
+                    or_terms.push(expr);
+                }
+                current.clear();
+                if let Some(or_expr) = FilterExpr::or_all(std::mem::take(&mut or_terms)) {
+                    and_terms.push(or_expr);
+                }
+                in_parens = false;
+            }
+            ',' => {
+                if !current.trim().is_empty()
+                    && let Some(expr) = build_tag_atom_expr(&current)
+                {
+                    if in_parens {
+                        or_terms.push(expr);
+                    } else {
+                        and_terms.push(expr);
+                    }
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    if !current.trim().is_empty()
+        && let Some(expr) = build_tag_atom_expr(&current)
+    {
+        if in_parens {
+            or_terms.push(expr);
+        } else {
+            and_terms.push(expr);
+        }
+    }
+    if let Some(or_expr) = FilterExpr::or_all(or_terms) {
+        and_terms.push(or_expr);
+    }
+    FilterExpr::and_all(and_terms)
+}
+
+/// Parses Algolia `numericFilters` preserving nested array AND / OR semantics and `!=`.
+fn parse_numeric_filters_expr(raw: &Value) -> Result<Option<FilterExpr>, String> {
+    match raw {
+        Value::String(s) => parse_numeric_filter_atom(s).map_err(|e| e.to_string()),
+        Value::Array(outer) => {
+            let mut and_terms = Vec::new();
+            for item in outer {
+                match item {
+                    Value::String(s) => {
+                        if let Some(expr) =
+                            parse_numeric_filter_atom(s).map_err(|e| e.to_string())?
+                        {
+                            and_terms.push(expr);
+                        }
+                    }
+                    Value::Array(inner) => {
+                        let mut or_terms = Vec::new();
+                        for sub in inner {
+                            if let Some(s) = sub.as_str()
+                                && let Some(expr) =
+                                    parse_numeric_filter_atom(s).map_err(|e| e.to_string())?
+                            {
+                                or_terms.push(expr);
+                            }
+                        }
+                        if let Some(or_expr) = FilterExpr::or_all(or_terms) {
+                            and_terms.push(or_expr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(FilterExpr::and_all(and_terms))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn normalize_optional_filter(
+    mut opt: OptionalFilter,
+    string_facets: &BTreeSet<&str>,
+) -> OptionalFilter {
+    if string_facets.contains(opt.field.as_str()) {
+        opt.value = FilterValue::Str(opt.value.to_label());
+    }
+    opt
+}
+
+fn parse_optional_filters_groups(
     raw: &Value,
     string_facets: &BTreeSet<&str>,
-    filter: &mut BTreeMap<String, FilterPredicate>,
-) {
-    let mut exprs = Vec::new();
-    collect_filter_strings(raw, &mut exprs);
-
-    for expr in exprs {
-        let trimmed = expr.trim();
-        if trimmed.is_empty() || trimmed.starts_with('-') {
-            continue;
-        }
-        let Some((field, raw_val)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let field = field.trim();
-        let val = unescape_algolia_facet_value(&unquote_filter_value(raw_val.trim()));
-        if field.is_empty() || val.is_empty() {
-            continue;
-        }
-
-        if string_facets.contains(field) {
-            push_string_filter(filter, field, val);
-        } else if let Ok(int_val) = val.parse::<i64>() {
-            push_int_filter(filter, field, int_val);
-        } else {
-            push_string_filter(filter, field, val);
-        }
-    }
-}
-
-fn push_string_filter(filter: &mut BTreeMap<String, FilterPredicate>, field: &str, value: String) {
-    match filter.get_mut(field) {
-        Some(FilterPredicate::InStrings(list)) => {
-            if !list.iter().any(|v| v == &value) {
-                list.push(value);
+) -> Result<Vec<OptionalFilterGroup>, String> {
+    let mut groups = Vec::new();
+    match raw {
+        Value::String(s) => {
+            if let Some(opt) = parse_optional_filter_atom(s).map_err(|e| e.to_string())? {
+                groups.push(OptionalFilterGroup {
+                    filters: vec![normalize_optional_filter(opt, string_facets)],
+                });
             }
         }
-        _ => {
-            filter.insert(field.to_owned(), FilterPredicate::InStrings(vec![value]));
-        }
-    }
-}
-
-fn push_int_filter(filter: &mut BTreeMap<String, FilterPredicate>, field: &str, value: i64) {
-    match filter.get_mut(field) {
-        Some(FilterPredicate::In(list)) => {
-            if !list.contains(&value) {
-                list.push(value);
-            }
-        }
-        _ => {
-            filter.insert(field.to_owned(), FilterPredicate::In(vec![value]));
-        }
-    }
-}
-
-fn apply_numeric_filters(
-    raw: &Value,
-    filter: &mut BTreeMap<String, FilterPredicate>,
-) -> Result<(), String> {
-    let mut exprs = Vec::new();
-    collect_filter_strings(raw, &mut exprs);
-
-    for expr in exprs {
-        let trimmed = expr.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        apply_single_numeric_filter(trimmed, filter)?;
-    }
-    Ok(())
-}
-
-fn apply_single_numeric_filter(
-    expr: &str,
-    filter: &mut BTreeMap<String, FilterPredicate>,
-) -> Result<(), String> {
-    // Support Algolia range syntax: `field:min to max`
-    if let Some((field, rest)) = expr.split_once(':')
-        && let Some((raw_lo, raw_hi)) = split_case_insensitive_to(rest)
-    {
-        let lo = raw_lo
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| format!("invalid numericFilter lower bound in `{expr}`"))?;
-        let hi = raw_hi
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| format!("invalid numericFilter upper bound in `{expr}`"))?;
-        update_numeric_range(filter, field.trim(), |range| {
-            range.gte = Some(range.gte.map_or(lo, |cur| cur.max(lo)));
-            range.lte = Some(range.lte.map_or(hi, |cur| cur.min(hi)));
-        });
-        return Ok(());
-    }
-
-    for op in [">=", "<=", "!=", "=", ">", "<"] {
-        if let Some((field, raw_num)) = expr.split_once(op) {
-            let num = raw_num
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| format!("invalid numericFilter value in `{expr}`"))?;
-            update_numeric_range(filter, field.trim(), |range| match op {
-                ">=" => range.gte = Some(range.gte.map_or(num, |cur| cur.max(num))),
-                ">" => range.gt = Some(range.gt.map_or(num, |cur| cur.max(num))),
-                "<=" => range.lte = Some(range.lte.map_or(num, |cur| cur.min(num))),
-                "<" => range.lt = Some(range.lt.map_or(num, |cur| cur.min(num))),
-                "=" => {
-                    range.gte = Some(range.gte.map_or(num, |cur| cur.max(num)));
-                    range.lte = Some(range.lte.map_or(num, |cur| cur.min(num)));
+        Value::Array(outer) => {
+            for item in outer {
+                match item {
+                    Value::String(s) => {
+                        if let Some(opt) =
+                            parse_optional_filter_atom(s).map_err(|e| e.to_string())?
+                        {
+                            groups.push(OptionalFilterGroup {
+                                filters: vec![normalize_optional_filter(opt, string_facets)],
+                            });
+                        }
+                    }
+                    Value::Array(inner) => {
+                        let mut group_filters = Vec::new();
+                        for sub in inner {
+                            if let Some(s) = sub.as_str()
+                                && let Some(opt) =
+                                    parse_optional_filter_atom(s).map_err(|e| e.to_string())?
+                            {
+                                group_filters.push(normalize_optional_filter(opt, string_facets));
+                            }
+                        }
+                        if !group_filters.is_empty() {
+                            groups.push(OptionalFilterGroup {
+                                filters: group_filters,
+                            });
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            });
-            return Ok(());
-        }
-    }
-
-    Ok(())
-}
-
-fn update_numeric_range(
-    filter: &mut BTreeMap<String, FilterPredicate>,
-    field: &str,
-    update: impl FnOnce(&mut NumericRange),
-) {
-    let mut range = match filter.get(field) {
-        Some(FilterPredicate::Range(existing)) => *existing,
-        _ => NumericRange::default(),
-    };
-    update(&mut range);
-    filter.insert(field.to_owned(), FilterPredicate::Range(range));
-}
-
-fn split_case_insensitive_to(s: &str) -> Option<(&str, &str)> {
-    let lower = s.to_ascii_lowercase();
-    let idx = lower.find(" to ")?;
-    let lo = s.get(..idx)?;
-    let hi = s.get(idx.saturating_add(4)..)?;
-    Some((lo, hi))
-}
-
-fn collect_filter_strings(val: &Value, out: &mut Vec<String>) {
-    match val {
-        Value::String(s) => out.push(s.clone()),
-        Value::Array(arr) => {
-            for item in arr {
-                collect_filter_strings(item, out);
             }
         }
         _ => {}
     }
-}
-
-fn unquote_filter_value(s: &str) -> String {
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        return s.get(1..s.len().saturating_sub(1)).unwrap_or(s).to_owned();
-    }
-    s.to_owned()
-}
-
-/// Unescapes `algoliasearch-helper`'s leading hyphen escape (`\-foo` -> `-foo`).
-fn unescape_algolia_facet_value(s: &str) -> String {
-    s.strip_prefix("\\-")
-        .map_or_else(|| s.to_owned(), |rest| format!("-{rest}"))
+    Ok(groups)
 }
 
 #[expect(
@@ -771,9 +882,23 @@ fn get_usize_param(params: &Map<String, Value>, key: &str) -> Option<usize> {
     })
 }
 
+fn get_bool_param(params: &Map<String, Value>, key: &str) -> Option<bool> {
+    params.get(key).and_then(|v| match v {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{highlight_facet_label, unescape_algolia_facet_value};
+    use silt_engine::unescape_algolia_value;
+
+    use super::highlight_facet_label;
 
     #[test]
     fn highlights_facet_labels_with_kana_and_width_folding() {
@@ -793,7 +918,7 @@ mod tests {
 
     #[test]
     fn unescapes_algolia_leading_hyphen_facet_values() {
-        assert_eq!(unescape_algolia_facet_value("\\-Special"), "-Special");
-        assert_eq!(unescape_algolia_facet_value("Normal"), "Normal");
+        assert_eq!(unescape_algolia_value("\\-Special"), "-Special");
+        assert_eq!(unescape_algolia_value("Normal"), "Normal");
     }
 }

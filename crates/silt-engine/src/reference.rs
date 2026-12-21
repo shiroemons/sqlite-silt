@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::Result;
+use crate::filter::{FilterExpr, FilterValue, OptionalFilterGroup, parse_algolia_filters};
 pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, RuleAction};
 use crate::merchandising::{
     EvaluatedRules, apply_organic_diversity, evaluate_rules, parse_affinity_entries,
@@ -107,8 +108,10 @@ pub struct ReferenceDocument {
     pub external_id: i64,
     /// Raw text per [`FieldId`].
     pub text_fields: BTreeMap<FieldId, String>,
-    /// Categorical facet values (`field_name -> i64`).
+    /// Categorical integer facet values (`field_name -> i64`).
     pub facet_fields: BTreeMap<String, i64>,
+    /// Categorical string / `string[]` facet values (`field_name -> labels`).
+    pub string_facets: BTreeMap<String, Vec<String>>,
     /// Numeric fast field values (`field_name -> f64`).
     pub fast_fields: BTreeMap<String, f64>,
 }
@@ -139,6 +142,7 @@ impl ReferenceDocument {
             external_id: item.external_id,
             text_fields,
             facet_fields,
+            string_facets: BTreeMap::new(),
             fast_fields,
         }
     }
@@ -152,6 +156,7 @@ struct IndexedDoc {
     field_term_freqs: BTreeMap<FieldId, HashMap<String, u32>>,
     field_lengths: BTreeMap<FieldId, u32>,
     facet_fields: BTreeMap<String, i64>,
+    string_facets: BTreeMap<String, Vec<String>>,
     fast_fields: BTreeMap<String, f64>,
 }
 
@@ -234,6 +239,8 @@ pub struct ReferenceEngine {
     external_to_idx: HashMap<i64, usize>,
     avg_field_lengths: BTreeMap<FieldId, f64>,
     doc_freqs: BTreeMap<String, u32>,
+    string_facet_dicts: BTreeMap<String, Vec<String>>,
+    string_facet_label_to_id: BTreeMap<String, HashMap<String, i64>>,
 }
 
 impl ReferenceEngine {
@@ -247,8 +254,15 @@ impl ReferenceEngine {
         let mut external_to_idx = HashMap::new();
         let mut field_len_totals: BTreeMap<FieldId, u64> = BTreeMap::new();
         let mut doc_freqs: BTreeMap<String, u32> = BTreeMap::new();
+        let mut string_vocab: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for doc in documents {
+            for (field, labels) in &doc.string_facets {
+                let set = string_vocab.entry(field.clone()).or_default();
+                for label in labels {
+                    set.insert(label.clone());
+                }
+            }
             let mut field_term_freqs = BTreeMap::new();
             let mut field_lengths = BTreeMap::new();
             let mut doc_unique_terms = HashSet::new();
@@ -283,8 +297,23 @@ impl ReferenceEngine {
                 field_term_freqs,
                 field_lengths,
                 facet_fields: doc.facet_fields,
+                string_facets: doc.string_facets,
                 fast_fields: doc.fast_fields,
             });
+        }
+
+        let mut string_facet_dicts = BTreeMap::new();
+        let mut string_facet_label_to_id = BTreeMap::new();
+        for (field, labels) in string_vocab {
+            let list: Vec<String> = labels.into_iter().collect();
+            let mut label_map = HashMap::with_capacity(list.len());
+            for (idx, label) in list.iter().enumerate() {
+                if let Ok(id_i64) = i64::try_from(idx) {
+                    label_map.insert(label.clone(), id_i64);
+                }
+            }
+            string_facet_dicts.insert(field.clone(), list);
+            string_facet_label_to_id.insert(field, label_map);
         }
 
         let doc_count_f64 = usize_to_f64(docs.len()).max(1.0);
@@ -300,6 +329,8 @@ impl ReferenceEngine {
             external_to_idx,
             avg_field_lengths,
             doc_freqs,
+            string_facet_dicts,
+            string_facet_label_to_id,
         }
     }
 
@@ -350,6 +381,16 @@ impl ReferenceEngine {
 
         let rules = evaluate_rules(&self.schema.rules, &normalized_q, &query.exclude);
         let affinities = parse_affinity_entries(&query.affinity)?;
+        let mut expr_parts = Vec::new();
+        if let Some(expr) = &query.filter_expr {
+            expr_parts.push(expr.clone());
+        }
+        if let Some(raw_filters) = &query.filters
+            && let Some(parsed) = parse_algolia_filters(raw_filters)?
+        {
+            expr_parts.push(parsed);
+        }
+        let combined_expr = FilterExpr::and_all(expr_parts);
 
         // Stage 3 & 4 (brute-force): scan all docs linearly for text relevance & facets.
         let mut text_candidates = Vec::new();
@@ -360,7 +401,7 @@ impl ReferenceEngine {
 
         for (doc_idx, doc) in self.docs.iter().enumerate() {
             if rules.excluded_external_ids.contains(&doc.external_id)
-                || !matches_filters(doc, &query.filter)
+                || !matches_filters(doc, &query.filter, combined_expr.as_ref())
             {
                 continue;
             }
@@ -371,7 +412,7 @@ impl ReferenceEngine {
                 continue;
             };
 
-            accumulate_facets(doc, &mut facet_counts);
+            accumulate_facets(doc, &self.string_facet_label_to_id, &mut facet_counts);
             text_candidates.push(TextCandidate {
                 doc_idx,
                 doc_id: doc.doc_id,
@@ -413,7 +454,14 @@ impl ReferenceEngine {
         }
 
         // Stage 6b: Pinning pass (`exclude` always overrides `pin`).
-        let combined = self.apply_pinning(query, organic, &rules, &expanded_groups, &affinities);
+        let combined = self.apply_pinning(
+            query,
+            organic,
+            &rules,
+            &expanded_groups,
+            &affinities,
+            combined_expr.as_ref(),
+        );
 
         let hits: Vec<SearchHit> = combined
             .into_iter()
@@ -421,7 +469,7 @@ impl ReferenceEngine {
             .take(query.limit)
             .collect();
 
-        let facets = finalize_facets(facet_counts, query.facet_limit);
+        let facets = finalize_facets(facet_counts, &self.string_facet_dicts, query.facet_limit);
 
         Ok(SearchResponse {
             hits,
@@ -444,6 +492,11 @@ impl ReferenceEngine {
             };
             let business_boost = self.compute_business_boost(doc, &query.boost);
             let affinity_boost = compute_affinity_boost(doc, affinities);
+            let optional_filter_boost = compute_optional_filter_boost(
+                doc,
+                &query.optional_filters,
+                query.sum_or_filters_scores,
+            );
             let rule_boost = rules
                 .rule_boosts
                 .get(&doc.external_id)
@@ -454,13 +507,18 @@ impl ReferenceEngine {
                 .get(&doc.external_id)
                 .copied()
                 .unwrap_or(0.0);
-            let total =
-                cand.text_score + business_boost + affinity_boost + rule_boost - rule_penalty;
+            let total = cand.text_score
+                + business_boost
+                + affinity_boost
+                + optional_filter_boost
+                + rule_boost
+                - rule_penalty;
 
             let explain = query.explain.then_some(ScoreExplain {
                 text_score: cand.text_score,
                 business_boost,
                 affinity_boost,
+                optional_filter_boost,
                 rule_boost,
                 rule_penalty,
                 total,
@@ -658,6 +716,7 @@ impl ReferenceEngine {
         rules: &EvaluatedRules,
         expanded_groups: &[(String, Vec<ExpandedTerm>)],
         affinities: &[(&str, i64, f64)],
+        combined_expr: Option<&FilterExpr>,
     ) -> Vec<SearchHit> {
         let mut organic_by_ext: HashMap<i64, ScoredCandidate> =
             HashMap::with_capacity(organic.len());
@@ -678,7 +737,7 @@ impl ReferenceEngine {
             let Some(doc) = self.docs.get(doc_idx) else {
                 continue;
             };
-            if !query.pin_ignore_filters && !matches_filters(doc, &query.filter) {
+            if !query.pin_ignore_filters && !matches_filters(doc, &query.filter, combined_expr) {
                 continue;
             }
 
@@ -698,6 +757,11 @@ impl ReferenceEngine {
                     .unwrap_or((0.0, Vec::new()));
                 let business_boost = self.compute_business_boost(doc, &query.boost);
                 let affinity_boost = compute_affinity_boost(doc, affinities);
+                let optional_filter_boost = compute_optional_filter_boost(
+                    doc,
+                    &query.optional_filters,
+                    query.sum_or_filters_scores,
+                );
                 let rule_boost = rules
                     .rule_boosts
                     .get(&doc.external_id)
@@ -708,13 +772,18 @@ impl ReferenceEngine {
                     .get(&doc.external_id)
                     .copied()
                     .unwrap_or(0.0);
-                let total =
-                    text_score + business_boost + affinity_boost + rule_boost - rule_penalty;
+                let total = text_score
+                    + business_boost
+                    + affinity_boost
+                    + optional_filter_boost
+                    + rule_boost
+                    - rule_penalty;
 
                 let explain = query.explain.then_some(ScoreExplain {
                     text_score,
                     business_boost,
                     affinity_boost,
+                    optional_filter_boost,
                     rule_boost,
                     rule_penalty,
                     total,
@@ -762,7 +831,11 @@ fn update_best_match(map: &mut BTreeMap<String, MatchKind>, term: &str, kind: Ma
     }
 }
 
-fn matches_filters(doc: &IndexedDoc, filters: &BTreeMap<String, FilterPredicate>) -> bool {
+fn matches_filters(
+    doc: &IndexedDoc,
+    filters: &BTreeMap<String, FilterPredicate>,
+    filter_expr: Option<&FilterExpr>,
+) -> bool {
     for (field, predicate) in filters {
         match predicate {
             FilterPredicate::In(allowed) => {
@@ -776,8 +849,16 @@ fn matches_filters(doc: &IndexedDoc, filters: &BTreeMap<String, FilterPredicate>
                     return false;
                 }
             }
-            FilterPredicate::InStrings(_) => {
-                return false;
+            FilterPredicate::InStrings(allowed) => {
+                if allowed.is_empty() {
+                    return false;
+                }
+                let Some(labels) = doc.string_facets.get(field) else {
+                    return false;
+                };
+                if !labels.iter().any(|l| allowed.iter().any(|a| a == l)) {
+                    return false;
+                }
             }
             FilterPredicate::Range(range) => {
                 let Some(&val) = doc.fast_fields.get(field) else {
@@ -789,12 +870,67 @@ fn matches_filters(doc: &IndexedDoc, filters: &BTreeMap<String, FilterPredicate>
             }
         }
     }
+    if let Some(expr) = filter_expr
+        && !doc_matches_filter_expr(doc, expr)
+    {
+        return false;
+    }
     true
 }
 
-fn accumulate_facets(doc: &IndexedDoc, counts: &mut BTreeMap<String, BTreeMap<i64, u64>>) {
+fn doc_matches_facet_value(doc: &IndexedDoc, field: &str, value: &FilterValue) -> bool {
+    if let Some(labels) = doc.string_facets.get(field) {
+        let target = value.to_label();
+        return labels.iter().any(|l| l == &target);
+    }
+    if let Some(&val) = doc.facet_fields.get(field)
+        && let Some(key) = value.as_int_key()
+    {
+        return val == key;
+    }
+    false
+}
+
+fn doc_matches_filter_expr(doc: &IndexedDoc, expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::And { filters } => filters
+            .iter()
+            .all(|child| doc_matches_filter_expr(doc, child)),
+        FilterExpr::Or { filters } => filters
+            .iter()
+            .any(|child| doc_matches_filter_expr(doc, child)),
+        FilterExpr::Not { filter } => !doc_matches_filter_expr(doc, filter),
+        FilterExpr::Facet { field, value } => doc_matches_facet_value(doc, field, value),
+        FilterExpr::Numeric { field, cmp, value } => doc
+            .fast_fields
+            .get(field)
+            .is_some_and(|&v| cmp.matches(v, *value)),
+        FilterExpr::NumericRange { field, gte, lte } => doc
+            .fast_fields
+            .get(field)
+            .is_some_and(|&v| v >= *gte && v <= *lte),
+    }
+}
+
+fn accumulate_facets(
+    doc: &IndexedDoc,
+    string_label_to_id: &BTreeMap<String, HashMap<String, i64>>,
+    counts: &mut BTreeMap<String, BTreeMap<i64, u64>>,
+) {
     for (field, bucket_map) in counts.iter_mut() {
-        if let Some(&val) = doc.facet_fields.get(field) {
+        if let Some(labels) = doc.string_facets.get(field)
+            && let Some(label_map) = string_label_to_id.get(field)
+        {
+            let mut seen = BTreeSet::new();
+            for label in labels {
+                if let Some(&id) = label_map.get(label)
+                    && seen.insert(id)
+                {
+                    let entry = bucket_map.entry(id).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+        } else if let Some(&val) = doc.facet_fields.get(field) {
             let entry = bucket_map.entry(val).or_insert(0);
             *entry = entry.saturating_add(1);
         }
@@ -803,16 +939,26 @@ fn accumulate_facets(doc: &IndexedDoc, counts: &mut BTreeMap<String, BTreeMap<i6
 
 fn finalize_facets(
     counts: BTreeMap<String, BTreeMap<i64, u64>>,
+    string_dicts: &BTreeMap<String, Vec<String>>,
     facet_limit: usize,
 ) -> BTreeMap<String, Vec<FacetBucket>> {
     let mut out = BTreeMap::new();
     for (field, map) in counts {
+        let dict = string_dicts.get(&field);
         let mut buckets: Vec<FacetBucket> = map
             .into_iter()
-            .map(|(value, count)| FacetBucket {
-                value,
-                label: None,
-                count,
+            .map(|(value, count)| {
+                let label = dict.and_then(|labels| {
+                    usize::try_from(value)
+                        .ok()
+                        .and_then(|idx| labels.get(idx))
+                        .cloned()
+                });
+                FacetBucket {
+                    value,
+                    label,
+                    count,
+                }
             })
             .collect();
         buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
@@ -820,6 +966,38 @@ fn finalize_facets(
         out.insert(field, buckets);
     }
     out
+}
+
+fn compute_optional_filter_boost(
+    doc: &IndexedDoc,
+    groups: &[OptionalFilterGroup],
+    sum_or_filters_scores: bool,
+) -> f64 {
+    let mut total = 0.0_f64;
+    for group in groups {
+        if sum_or_filters_scores {
+            for clause in &group.filters {
+                let matched =
+                    doc_matches_facet_value(doc, &clause.field, &clause.value) != clause.negate;
+                if matched {
+                    total += clause.score;
+                }
+            }
+        } else {
+            let mut best: Option<f64> = None;
+            for clause in &group.filters {
+                let matched =
+                    doc_matches_facet_value(doc, &clause.field, &clause.value) != clause.negate;
+                if matched {
+                    best = Some(best.map_or(clause.score, |cur| cur.max(clause.score)));
+                }
+            }
+            if let Some(group_score) = best {
+                total += group_score;
+            }
+        }
+    }
+    total
 }
 
 fn compute_affinity_boost(doc: &IndexedDoc, affinities: &[(&str, i64, f64)]) -> f64 {

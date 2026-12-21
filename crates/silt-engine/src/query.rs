@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
+use crate::filter::{FilterExpr, OptionalFilterGroup, parse_algolia_filters};
 use crate::text::tokenize_query;
 use crate::types::DocId;
 
@@ -102,6 +103,9 @@ pub struct NumericRange {
     /// Exclusive upper bound (`<`).
     #[serde(default)]
     pub lt: Option<f64>,
+    /// Exclusion bound (`!=`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ne: Option<f64>,
 }
 
 impl NumericRange {
@@ -128,6 +132,11 @@ impl NumericRange {
         {
             return false;
         }
+        if let Some(bound) = self.ne
+            && value.partial_cmp(&bound) == Some(std::cmp::Ordering::Equal)
+        {
+            return false;
+        }
         true
     }
 
@@ -136,7 +145,10 @@ impl NumericRange {
     /// # Errors
     /// Returns [`SiltError::InvalidQuery`] if any bound is non-finite.
     pub fn validate(&self, field: &str) -> Result<()> {
-        for bound in [self.gte, self.gt, self.lte, self.lt].into_iter().flatten() {
+        for bound in [self.gte, self.gt, self.lte, self.lt, self.ne]
+            .into_iter()
+            .flatten()
+        {
             if !bound.is_finite() {
                 return Err(SiltError::InvalidQuery(format!(
                     "filter range for field `{field}` contains non-finite bound"
@@ -582,6 +594,44 @@ impl SearchPolicy {
                 )));
             }
         }
+        let max_expr_leaves = self.max_filters.saturating_mul(self.max_filter_values);
+        let mut expr_leaves = 0_usize;
+        if let Some(expr) = &query.filter_expr {
+            expr_leaves = expr_leaves.saturating_add(expr.leaf_count());
+        }
+        if let Some(raw_filters) = &query.filters {
+            let max_filter_bytes = self.max_query_bytes.saturating_mul(4).max(1_024);
+            if raw_filters.len() > max_filter_bytes {
+                return Err(SiltError::InvalidQuery(format!(
+                    "`filters` length {} exceeds policy limit {max_filter_bytes}",
+                    raw_filters.len()
+                )));
+            }
+            if let Some(parsed) = parse_algolia_filters(raw_filters)? {
+                expr_leaves = expr_leaves.saturating_add(parsed.leaf_count());
+            }
+        }
+        if expr_leaves > max_expr_leaves {
+            return Err(SiltError::InvalidQuery(format!(
+                "filter expression predicate count {expr_leaves} exceeds policy limit {max_expr_leaves}"
+            )));
+        }
+        if query.optional_filters.len() > self.max_filters {
+            return Err(SiltError::InvalidQuery(format!(
+                "optional_filters group count {} exceeds policy max_filters {}",
+                query.optional_filters.len(),
+                self.max_filters
+            )));
+        }
+        for group in &query.optional_filters {
+            if group.filters.len() > self.max_filter_values {
+                return Err(SiltError::InvalidQuery(format!(
+                    "optional_filters group has {} clauses, exceeding policy max_filter_values {}",
+                    group.filters.len(),
+                    self.max_filter_values
+                )));
+            }
+        }
         if query.pin.len() > self.max_pin_ids {
             return Err(SiltError::InvalidQuery(format!(
                 "pin count {} exceeds policy max_pin_ids {}",
@@ -632,6 +682,10 @@ impl SearchPolicy {
 
 /// Structured search query matching `docs/query-spec.md`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Query mirrors independent JSON boolean flags in docs/query-spec.md"
+)]
 pub struct Query {
     /// Free-text query string (may be empty for pure filter/browse queries).
     #[serde(default)]
@@ -639,6 +693,22 @@ pub struct Query {
     /// Per-field facet membership and numeric range filters.
     #[serde(default)]
     pub filter: BTreeMap<String, FilterPredicate>,
+    /// Optional structured boolean filter AST (`AND` / `OR` / `NOT` / facet / numeric predicates),
+    /// combined with [`Query::filter`] and [`Query::filters`] via logical `AND`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_expr: Option<FilterExpr>,
+    /// Optional Algolia-compatible boolean filter expression string (e.g.
+    /// `"brand:Apple AND NOT status:sold AND (price < 5000 OR sale:true)"`), combined with
+    /// [`Query::filter`] and [`Query::filter_expr`] via logical `AND`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<String>,
+    /// Optional soft-boosting filter groups (Algolia `optionalFilters` parity).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_filters: Vec<OptionalFilterGroup>,
+    /// When `true`, matching clauses inside an `optional_filters` OR group sum their scores
+    /// instead of taking the maximum (Algolia `sumOrFiltersScores` parity).
+    #[serde(default)]
+    pub sum_or_filters_scores: bool,
     /// Facet field names to aggregate counts for.
     #[serde(default)]
     pub facets: Vec<String>,
@@ -699,6 +769,10 @@ impl Default for Query {
         Self {
             q: String::new(),
             filter: BTreeMap::new(),
+            filter_expr: None,
+            filters: None,
+            optional_filters: Vec::new(),
+            sum_or_filters_scores: false,
             facets: Vec::new(),
             facet_limit: DEFAULT_FACET_LIMIT,
             sort: Vec::new(),
@@ -741,6 +815,15 @@ impl Query {
             if let FilterPredicate::Range(range) = predicate {
                 range.validate(field)?;
             }
+        }
+        if let Some(expr) = &self.filter_expr {
+            expr.validate()?;
+        }
+        if let Some(raw_filters) = &self.filters {
+            let _parsed = parse_algolia_filters(raw_filters)?;
+        }
+        for group in &self.optional_filters {
+            group.validate()?;
         }
         for spec in &self.sort {
             if spec.field.trim().is_empty() {
@@ -821,6 +904,14 @@ pub struct TermExplain {
     pub contribution: f64,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes field by reference"
+)]
+fn is_zero_f64(value: &f64) -> bool {
+    value.partial_cmp(&0.0) == Some(std::cmp::Ordering::Equal)
+}
+
 /// Complete score breakdown for a single hit when `Query::explain` is `true`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoreExplain {
@@ -830,11 +921,14 @@ pub struct ScoreExplain {
     pub business_boost: f64,
     /// Additive boost from query-time affinity (`query.affinity`).
     pub affinity_boost: f64,
+    /// Additive boost from matching `query.optional_filters` groups.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub optional_filter_boost: f64,
     /// Additive boost from matching merchandising rules.
     pub rule_boost: f64,
     /// Non-negative penalty subtracted by demote rules.
     pub rule_penalty: f64,
-    /// Total final score (`text_score + business_boost + affinity_boost + rule_boost - rule_penalty`).
+    /// Total final score (`text_score + business_boost + affinity_boost + optional_filter_boost + rule_boost - rule_penalty`).
     pub total: f64,
     /// Per-query-token BM25F breakdown.
     pub terms: Vec<TermExplain>,
@@ -844,7 +938,11 @@ impl ScoreExplain {
     /// Computes the arithmetic sum of all top-level score components.
     #[must_use]
     pub fn component_sum(&self) -> f64 {
-        self.text_score + self.business_boost + self.affinity_boost + self.rule_boost
+        self.text_score
+            + self.business_boost
+            + self.affinity_boost
+            + self.optional_filter_boost
+            + self.rule_boost
             - self.rule_penalty
     }
 }

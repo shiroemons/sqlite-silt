@@ -108,18 +108,250 @@ export function parseAlgoliaParams(request) {
 }
 
 /**
- * Flattens nested Algolia filter strings/arrays into a flat string list.
- * @param {unknown} raw
- * @param {string[]} out
+ * Parses a single Algolia `facetFilters` atom (`"brand:Apple"`, `"-status:sold"`, `"area:\\-Special"`).
+ * @param {string} raw
+ * @param {Set<string>} stringFacetSet
+ * @returns {{ negated: boolean; field: string; value: number | string } | null}
  */
-function collectFilterStrings(raw, out) {
+function parseFacetFilterAtom(raw, stringFacetSet) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return null;
+  let negated = false;
+  let rest = trimmed;
+  if (rest.startsWith("-")) {
+    negated = true;
+    rest = rest.slice(1);
+  }
+  const colonIdx = rest.indexOf(":");
+  if (colonIdx <= 0) return null;
+  const field = unquote(rest.slice(0, colonIdx).trim());
+  const valStr = unescapeAlgoliaFacetValue(unquote(rest.slice(colonIdx + 1).trim()));
+  if (!field || !valStr) return null;
+
+  const isStringFacet = stringFacetSet.has(field);
+  const maybeInt = !isStringFacet && /^-?\d+$/.test(valStr) ? Number.parseInt(valStr, 10) : null;
+  const value = maybeInt !== null && Number.isSafeInteger(maybeInt) ? maybeInt : valStr;
+  return { negated, field, value };
+}
+
+/**
+ * Converts a parsed facet filter atom into a Silt `FilterExpr`.
+ * @param {{ negated: boolean; field: string; value: number | string }} atom
+ * @returns {Record<string, any>}
+ */
+function facetAtomToExpr(atom) {
+  const base = { op: "facet", field: atom.field, value: atom.value };
+  return atom.negated ? { op: "not", filter: base } : base;
+}
+
+/**
+ * Parses a single Algolia `tagFilters` atom (`"sale"`, `"-archived"`, `"\\-promo"`).
+ * @param {string} raw
+ * @returns {Record<string, any> | null}
+ */
+function parseTagFilterAtomExpr(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return null;
+  let negated = false;
+  let rest = trimmed;
+  if (rest.startsWith("-")) {
+    negated = true;
+    rest = rest.slice(1);
+  }
+  const tag = unescapeAlgoliaFacetValue(unquote(rest.trim()));
+  if (!tag) return null;
+  const base = { op: "facet", field: "_tags", value: tag };
+  return negated ? { op: "not", filter: base } : base;
+}
+
+/**
+ * Parses Algolia `tagFilters` (nested JSON arrays or `"sale,(featured,new),-archived"` string).
+ * @param {unknown} raw
+ * @returns {Record<string, any> | null}
+ */
+function parseTagFiltersExpr(raw) {
   if (typeof raw === "string") {
-    out.push(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    /** @type {Record<string, any>[]} */
+    const andTerms = [];
+    /** @type {Record<string, any>[]} */
+    let orTerms = [];
+    let current = "";
+    let inParens = false;
+    for (const ch of trimmed) {
+      if (ch === "(" && !inParens) {
+        const expr = parseTagFilterAtomExpr(current);
+        if (expr) andTerms.push(expr);
+        current = "";
+        orTerms = [];
+        inParens = true;
+      } else if (ch === ")" && inParens) {
+        const expr = parseTagFilterAtomExpr(current);
+        if (expr) orTerms.push(expr);
+        current = "";
+        if (orTerms.length === 1) andTerms.push(orTerms[0]);
+        else if (orTerms.length > 1) andTerms.push({ op: "or", filters: orTerms });
+        orTerms = [];
+        inParens = false;
+      } else if (ch === ",") {
+        const expr = parseTagFilterAtomExpr(current);
+        if (expr) {
+          if (inParens) orTerms.push(expr);
+          else andTerms.push(expr);
+        }
+        current = "";
+      } else {
+        current += ch;
+      }
+    }
+    const tail = parseTagFilterAtomExpr(current);
+    if (tail) {
+      if (inParens) orTerms.push(tail);
+      else andTerms.push(tail);
+    }
+    if (orTerms.length === 1) andTerms.push(orTerms[0]);
+    else if (orTerms.length > 1) andTerms.push({ op: "or", filters: orTerms });
+    return collapseAndExpr(andTerms);
+  }
+  if (Array.isArray(raw)) {
+    /** @type {Record<string, any>[]} */
+    const andTerms = [];
+    for (const item of raw) {
+      if (typeof item === "string") {
+        const expr = parseTagFilterAtomExpr(item);
+        if (expr) andTerms.push(expr);
+      } else if (Array.isArray(item)) {
+        /** @type {Record<string, any>[]} */
+        const orTerms = [];
+        for (const sub of item) {
+          if (typeof sub === "string") {
+            const expr = parseTagFilterAtomExpr(sub);
+            if (expr) orTerms.push(expr);
+          }
+        }
+        if (orTerms.length === 1) andTerms.push(orTerms[0]);
+        else if (orTerms.length > 1) andTerms.push({ op: "or", filters: orTerms });
+      }
+    }
+    return collapseAndExpr(andTerms);
+  }
+  return null;
+}
+
+/**
+ * Parses a single Algolia `numericFilters` atom (`"price >= 100"`, `"price != 500"`, `"price:100 to 500"`).
+ * @param {string} raw
+ * @returns {Record<string, any> | null}
+ */
+function parseNumericFilterAtomExpr(raw) {
+  const expr = String(raw ?? "").trim();
+  if (!expr) return null;
+  const rangeMatch = /^([^:]+):\s*(-?\d+(?:\.\d+)?)\s+to\s+(-?\d+(?:\.\d+)?)$/i.exec(expr);
+  if (rangeMatch) {
+    const field = unquote(rangeMatch[1].trim());
+    const lo = Number(rangeMatch[2]);
+    const hi = Number(rangeMatch[3]);
+    if (!field || !Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+    return { op: "numeric_range", field, gte: lo, lte: hi };
+  }
+  const opMatch = /^([^<>!=]+?)\s*(>=|<=|!=|=|>|<)\s*(-?\d+(?:\.\d+)?)$/.exec(expr);
+  if (opMatch) {
+    const field = unquote(opMatch[1].trim());
+    const rawOp = opMatch[2];
+    const num = Number(opMatch[3]);
+    if (!field || !Number.isFinite(num)) return null;
+    const cmpMap = {
+      ">=": "gte",
+      "<=": "lte",
+      "!=": "ne",
+      "=": "eq",
+      ">": "gt",
+      "<": "lt",
+    };
+    return { op: "numeric", field, cmp: cmpMap[rawOp], value: num };
+  }
+  return null;
+}
+
+/**
+ * Parses a single Algolia `optionalFilters` atom (`"brand:Apple<score=2>"`, `"-status:sold"`).
+ * @param {string} raw
+ * @param {Set<string>} stringFacetSet
+ * @returns {{ field: string; value: number | string; score: number; negate: boolean } | null}
+ */
+function parseOptionalFilterAtom(raw, stringFacetSet) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return null;
+  let body = trimmed;
+  let score = 1.0;
+  const scoreMatch = /<\s*score\s*=\s*([^>]+)\s*>$/i.exec(trimmed);
+  if (scoreMatch) {
+    const parsedScore = Number(scoreMatch[1].trim());
+    if (!Number.isFinite(parsedScore)) {
+      throw new Error(`invalid optionalFilter score in \`${trimmed}\``);
+    }
+    score = parsedScore;
+    body = trimmed.slice(0, scoreMatch.index).trim();
+  }
+  if (!body) return null;
+  let negate = false;
+  if (body.startsWith("-")) {
+    negate = true;
+    body = body.slice(1);
+  }
+  const colonIdx = body.indexOf(":");
+  const field = colonIdx > 0 ? unquote(body.slice(0, colonIdx).trim()) : "_tags";
+  const rawVal = colonIdx > 0 ? body.slice(colonIdx + 1).trim() : body.trim();
+  const valStr = unescapeAlgoliaFacetValue(unquote(rawVal));
+  if (!field || !valStr) return null;
+  const isStringFacet = stringFacetSet.has(field);
+  const maybeInt = !isStringFacet && /^-?\d+$/.test(valStr) ? Number.parseInt(valStr, 10) : null;
+  const value = maybeInt !== null && Number.isSafeInteger(maybeInt) ? maybeInt : valStr;
+  return { field, value, score, negate };
+}
+
+/**
+ * Parses Algolia `optionalFilters` (string, array, or nested OR arrays) into Silt `OptionalFilterGroup[]`.
+ * @param {unknown} raw
+ * @param {Set<string>} stringFacetSet
+ * @returns {Array<{ filters: Array<{ field: string; value: number | string; score: number; negate: boolean }> }>}
+ */
+function parseOptionalFiltersGroups(raw, stringFacetSet) {
+  /** @type {Array<{ filters: Array<{ field: string; value: number | string; score: number; negate: boolean }> }>} */
+  const groups = [];
+  if (typeof raw === "string") {
+    const clause = parseOptionalFilterAtom(raw, stringFacetSet);
+    if (clause) groups.push({ filters: [clause] });
   } else if (Array.isArray(raw)) {
     for (const item of raw) {
-      collectFilterStrings(item, out);
+      if (typeof item === "string") {
+        const clause = parseOptionalFilterAtom(item, stringFacetSet);
+        if (clause) groups.push({ filters: [clause] });
+      } else if (Array.isArray(item)) {
+        const clauses = [];
+        for (const sub of item) {
+          if (typeof sub === "string") {
+            const clause = parseOptionalFilterAtom(sub, stringFacetSet);
+            if (clause) clauses.push(clause);
+          }
+        }
+        if (clauses.length > 0) groups.push({ filters: clauses });
+      }
     }
   }
+  return groups;
+}
+
+/**
+ * Collapses a list of `FilterExpr` terms into a single conjunction or `null`.
+ * @param {Record<string, any>[]} terms
+ * @returns {Record<string, any> | null}
+ */
+function collapseAndExpr(terms) {
+  if (terms.length === 0) return null;
+  if (terms.length === 1) return terms[0];
+  return { op: "and", filters: terms };
 }
 
 /**
@@ -219,73 +451,138 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
 
   /** @type {Record<string, any>} */
   const filter = {};
+  /** @type {Record<string, any>[]} */
+  const filterExprParts = [];
 
-  // Translate `facetFilters`
+  // Translate `facetFilters` preserving nested AND / OR semantics and `-field:value` NOT exclusions.
   if (params.facetFilters != null) {
-    /** @type {string[]} */
-    const exprs = [];
-    collectFilterStrings(params.facetFilters, exprs);
-    for (const rawExpr of exprs) {
-      const expr = rawExpr.trim();
-      if (!expr || expr.startsWith("-")) continue;
-      const colonIdx = expr.indexOf(":");
-      if (colonIdx <= 0) continue;
-      const field = expr.slice(0, colonIdx).trim();
-      const val = unescapeAlgoliaFacetValue(unquote(expr.slice(colonIdx + 1).trim()));
-      if (!field || !val) continue;
+    const rawOuter = Array.isArray(params.facetFilters)
+      ? params.facetFilters
+      : typeof params.facetFilters === "string"
+        ? [params.facetFilters]
+        : [];
+    /** @type {Array<Array<{ negated: boolean; field: string; value: number | string }>>} */
+    const parsedGroups = [];
+    for (const item of rawOuter) {
+      if (typeof item === "string") {
+        const atom = parseFacetFilterAtom(item, stringFacetSet);
+        if (atom) parsedGroups.push([atom]);
+      } else if (Array.isArray(item)) {
+        const group = [];
+        for (const sub of item) {
+          if (typeof sub === "string") {
+            const atom = parseFacetFilterAtom(sub, stringFacetSet);
+            if (atom) group.push(atom);
+          }
+        }
+        if (group.length > 0) parsedGroups.push(group);
+      }
+    }
 
-      const isStringFacet = stringFacetSet.has(field);
-      const maybeInt = !isStringFacet && /^-?\d+$/.test(val) ? Number.parseInt(val, 10) : null;
-      if (maybeInt !== null && Number.isSafeInteger(maybeInt)) {
-        const list = Array.isArray(filter[field]) ? filter[field] : [];
-        if (!list.includes(maybeInt)) list.push(maybeInt);
-        filter[field] = list;
-      } else {
-        const list = Array.isArray(filter[field]) ? filter[field] : [];
-        if (!list.includes(val)) list.push(val);
-        filter[field] = list;
+    // Use compact `siltQuery.filter` map when every group is a positive single-field OR on a
+    // distinct field (preserves backward compatibility); use `filter_expr` for negations,
+    // same-field AND (`refinementList({ operator: "and" })`), or cross-field OR.
+    const seenFields = new Set();
+    let canUseSimpleFilter = true;
+    for (const group of parsedGroups) {
+      const firstField = group[0].field;
+      if (seenFields.has(firstField)) {
+        canUseSimpleFilter = false;
+        break;
+      }
+      seenFields.add(firstField);
+      if (group.some((a) => a.negated || a.field !== firstField)) {
+        canUseSimpleFilter = false;
+        break;
+      }
+    }
+
+    if (canUseSimpleFilter) {
+      for (const group of parsedGroups) {
+        const field = group[0].field;
+        const values = [];
+        for (const atom of group) {
+          if (!values.includes(atom.value)) values.push(atom.value);
+        }
+        filter[field] = values;
+      }
+    } else {
+      for (const group of parsedGroups) {
+        if (group.length === 1) {
+          filterExprParts.push(facetAtomToExpr(group[0]));
+        } else {
+          filterExprParts.push({ op: "or", filters: group.map(facetAtomToExpr) });
+        }
       }
     }
   }
 
-  // Translate `numericFilters`
+  // Translate `tagFilters` (`_tags` facet with AND / OR / NOT).
+  if (params.tagFilters != null) {
+    const tagExpr = parseTagFiltersExpr(params.tagFilters);
+    if (tagExpr) filterExprParts.push(tagExpr);
+  }
+
+  // Translate `numericFilters` preserving nested OR ranges and `!=` exclusion.
   if (params.numericFilters != null) {
-    /** @type {string[]} */
-    const exprs = [];
-    collectFilterStrings(params.numericFilters, exprs);
-    for (const rawExpr of exprs) {
-      const expr = rawExpr.trim();
-      if (!expr) continue;
-
-      // Algolia range syntax: `field:min to max`
-      const rangeMatch = /^([^:]+):\s*(-?\d+(?:\.\d+)?)\s+to\s+(-?\d+(?:\.\d+)?)$/i.exec(expr);
-      if (rangeMatch) {
-        const field = rangeMatch[1].trim();
-        const lo = Number(rangeMatch[2]);
-        const hi = Number(rangeMatch[3]);
-        const cur = filter[field] && !Array.isArray(filter[field]) ? filter[field] : {};
-        cur.gte = cur.gte != null ? Math.max(cur.gte, lo) : lo;
-        cur.lte = cur.lte != null ? Math.min(cur.lte, hi) : hi;
-        filter[field] = cur;
-        continue;
-      }
-
-      const opMatch = /^([^<>!=]+?)\s*(>=|<=|!=|=|>|<)\s*(-?\d+(?:\.\d+)?)$/.exec(expr);
-      if (opMatch) {
-        const field = opMatch[1].trim();
-        const op = opMatch[2];
-        const num = Number(opMatch[3]);
-        if (!Number.isFinite(num)) continue;
-        const cur = filter[field] && !Array.isArray(filter[field]) ? filter[field] : {};
-        if (op === ">=") cur.gte = cur.gte != null ? Math.max(cur.gte, num) : num;
-        else if (op === ">") cur.gt = cur.gt != null ? Math.max(cur.gt, num) : num;
-        else if (op === "<=") cur.lte = cur.lte != null ? Math.min(cur.lte, num) : num;
-        else if (op === "<") cur.lt = cur.lt != null ? Math.min(cur.lt, num) : num;
-        else if (op === "=") {
-          cur.gte = cur.gte != null ? Math.max(cur.gte, num) : num;
-          cur.lte = cur.lte != null ? Math.min(cur.lte, num) : num;
+    const rawOuter = Array.isArray(params.numericFilters)
+      ? params.numericFilters
+      : typeof params.numericFilters === "string"
+        ? [params.numericFilters]
+        : [];
+    /** @type {Array<Record<string, any>[]>} */
+    const parsedNumGroups = [];
+    let canUseSimpleNumeric = true;
+    for (const item of rawOuter) {
+      if (typeof item === "string") {
+        const expr = parseNumericFilterAtomExpr(item);
+        if (expr) {
+          if (expr.op === "numeric" && expr.cmp === "ne") canUseSimpleNumeric = false;
+          parsedNumGroups.push([expr]);
         }
-        filter[field] = cur;
+      } else if (Array.isArray(item)) {
+        const group = [];
+        for (const sub of item) {
+          if (typeof sub === "string") {
+            const expr = parseNumericFilterAtomExpr(sub);
+            if (expr) {
+              if (expr.op === "numeric" && expr.cmp === "ne") canUseSimpleNumeric = false;
+              group.push(expr);
+            }
+          }
+        }
+        if (group.length > 1) canUseSimpleNumeric = false;
+        if (group.length > 0) parsedNumGroups.push(group);
+      }
+    }
+
+    if (canUseSimpleNumeric) {
+      for (const [expr] of parsedNumGroups) {
+        if (expr.op === "numeric_range") {
+          const cur = filter[expr.field] && !Array.isArray(filter[expr.field]) ? filter[expr.field] : {};
+          cur.gte = cur.gte != null ? Math.max(cur.gte, expr.gte) : expr.gte;
+          cur.lte = cur.lte != null ? Math.min(cur.lte, expr.lte) : expr.lte;
+          filter[expr.field] = cur;
+        } else if (expr.op === "numeric") {
+          const cur = filter[expr.field] && !Array.isArray(filter[expr.field]) ? filter[expr.field] : {};
+          if (expr.cmp === "gte") cur.gte = cur.gte != null ? Math.max(cur.gte, expr.value) : expr.value;
+          else if (expr.cmp === "gt") cur.gt = cur.gt != null ? Math.max(cur.gt, expr.value) : expr.value;
+          else if (expr.cmp === "lte") cur.lte = cur.lte != null ? Math.min(cur.lte, expr.value) : expr.value;
+          else if (expr.cmp === "lt") cur.lt = cur.lt != null ? Math.min(cur.lt, expr.value) : expr.value;
+          else if (expr.cmp === "eq") {
+            cur.gte = cur.gte != null ? Math.max(cur.gte, expr.value) : expr.value;
+            cur.lte = cur.lte != null ? Math.min(cur.lte, expr.value) : expr.value;
+          }
+          filter[expr.field] = cur;
+        }
+      }
+    } else {
+      for (const group of parsedNumGroups) {
+        if (group.length === 1) {
+          filterExprParts.push(group[0]);
+        } else {
+          filterExprParts.push({ op: "or", filters: group });
+        }
       }
     }
   }
@@ -301,6 +598,25 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
 
   if (Object.keys(filter).length > 0) {
     siltQuery.filter = filter;
+  }
+
+  const combinedFilterExpr = collapseAndExpr(filterExprParts);
+  if (combinedFilterExpr) {
+    siltQuery.filter_expr = combinedFilterExpr;
+  }
+
+  if (typeof params.filters === "string" && params.filters.trim().length > 0) {
+    siltQuery.filters = params.filters;
+  }
+
+  if (params.optionalFilters != null) {
+    const optGroups = parseOptionalFiltersGroups(params.optionalFilters, stringFacetSet);
+    if (optGroups.length > 0) {
+      siltQuery.optional_filters = optGroups;
+    }
+  }
+  if (params.sumOrFiltersScores === true || params.sumOrFiltersScores === "true") {
+    siltQuery.sum_or_filters_scores = true;
   }
 
   if (Array.isArray(context.sort) && context.sort.length > 0) {

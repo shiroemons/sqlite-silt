@@ -7,6 +7,7 @@ pub mod automaton;
 pub mod crypto;
 pub mod error;
 pub mod facets;
+pub mod filter;
 pub mod format;
 pub mod highlight;
 pub mod index;
@@ -27,6 +28,12 @@ pub use crypto::{
     inspect_encrypted_header, is_encrypted_silt,
 };
 pub use error::{Result, SiltError};
+pub use filter::{
+    DEFAULT_OPTIONAL_FILTER_SCORE, FilterExpr, FilterValue, MAX_FILTER_DEPTH, NumericOp,
+    OptionalFilter, OptionalFilterGroup, parse_algolia_filters, parse_facet_filter_atom,
+    parse_numeric_filter_atom, parse_optional_filter_atom, parse_tag_filter_atom,
+    unescape_algolia_value, unquote_filter_token,
+};
 pub use format::{
     DEFAULT_HIERARCHICAL_SEPARATOR, FacetFieldMeta, FastFieldKind, FastFieldMeta, FileFooter,
     FileHeader, HierarchicalFacetMeta, IndexMetadata, SectionKind, TermTableEntry, TextFieldMeta,
