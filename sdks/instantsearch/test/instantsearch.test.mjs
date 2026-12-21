@@ -1589,3 +1589,446 @@ user_data = { badge = "Editor Pick" }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Phase 3 tri-mode parity: HTTP (silt serve), Wasm, and Local (geoSearch, advancedSyntax, relevantSort, language)", async (t) => {
+  const siltBin = findSiltCli();
+  if (!siltBin) {
+    t.skip("silt CLI binary not built; run `cargo build --workspace` first");
+    return;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "silt-is-phase3-"));
+  const jsonlPath = path.join(tmpDir, "catalog.jsonl");
+  const schemaPath = path.join(tmpDir, "schema.toml");
+  const indexPath = path.join(tmpDir, "catalog.silt");
+
+  const docs = [
+    {
+      id: 101,
+      title: "Handcrafted Coffee Mug Tokyo",
+      description: "Artisan ceramic coffee mug for travel and daily pour over",
+      category: "drinkware",
+      brand: "KuroCraft",
+      price: 2800,
+      rating: 4.8,
+      _geoloc: { lat: 35.6812, lng: 139.7671 },
+    },
+    {
+      id: 102,
+      title: "Coffee Beans Grinder Set",
+      description: "Stainless mug coffee bundle with ceramic burr grinder and knives",
+      category: "drinkware",
+      brand: "KuroCraft",
+      price: 6500,
+      rating: 4.5,
+      _geoloc: { lat: 35.658, lng: 139.7016 },
+    },
+    {
+      id: 103,
+      title: "Travel Tea Box Set",
+      description: "Portable tea boxes and travel cup for outdoor camping",
+      category: "drinkware",
+      brand: "MoriGear",
+      price: 1800,
+      rating: 4.2,
+      _geoloc: { lat: 35.6896, lng: 139.7006 },
+    },
+    {
+      id: 104,
+      title: "WH-1000XM5 Wireless Headphones",
+      description: "Flagship noise cancelling headphones for children and adults",
+      category: "audio",
+      brand: "SonicJP",
+      price: 42000,
+      rating: 4.9,
+      _geoloc: { lat: 35.4658, lng: 139.6223 },
+    },
+    {
+      id: 105,
+      title: "陶器 コーヒー サーバー",
+      description: "職人達 が 作る 陶器 の ドリップ サーバ と カップ",
+      category: "drinkware",
+      brand: "KansaiKiln",
+      price: 3900,
+      rating: 4.6,
+      _geoloc: { lat: 34.6937, lng: 135.5023 },
+    },
+    {
+      id: 106,
+      title: "職人 手作り バイオリン ケース",
+      description: "人々 に 愛される 軽量 ヴァイオリン 収納 ボックス",
+      category: "music",
+      brand: "KyotoStrings",
+      price: 15000,
+      rating: 4.7,
+      _geoloc: { lat: 35.0116, lng: 135.7681 },
+    },
+    {
+      id: 107,
+      title: "Minimalist Coffee Mug",
+      description: "Budget plain mug without handle",
+      category: "drinkware",
+      brand: "KitaHome",
+      price: 900,
+      rating: 3.2,
+      _geoloc: { lat: 43.0618, lng: 141.3545 },
+    },
+    {
+      id: 108,
+      title: "Digital Coffee Brewing Guide",
+      description: "Online guide covering coffee mug care and espresso ratios",
+      category: "books",
+      brand: "PressLab",
+      price: 1200,
+      rating: 4.1,
+    },
+  ];
+
+  fs.writeFileSync(jsonlPath, `${docs.map((d) => JSON.stringify(d)).join("\n")}\n`, "utf8");
+  fs.writeFileSync(
+    schemaPath,
+    `
+attribute_for_distinct = "brand"
+store_positions = true
+
+[source]
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 3.0
+store = true
+
+[[fields.text]]
+name = "description"
+weight = 1.0
+store = true
+
+[[fields.facet]]
+name = "category"
+type = "string"
+
+[[fields.facet]]
+name = "brand"
+type = "string"
+
+[[fields.fast]]
+name = "price"
+type = "i64"
+
+[[fields.fast]]
+name = "rating"
+type = "f32"
+
+[fields.geo]
+source = "_geoloc"
+store = true
+
+[fields]
+stored = ["category", "brand", "price", "rating"]
+`,
+    "utf8",
+  );
+
+  execFileSync(siltBin, [
+    "build",
+    "--no-encrypt",
+    "--positions",
+    "--config",
+    schemaPath,
+    "--source",
+    jsonlPath,
+    "--out",
+    indexPath,
+  ]);
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(
+    siltBin,
+    ["serve", indexPath, "--alias", "places", "--host", "127.0.0.1", "--port", String(port)],
+    { stdio: "ignore" },
+  );
+
+  const db = new DatabaseSync(":memory:", { allowExtension: true });
+  /** @type {any} */
+  let wasmRegistry = null;
+
+  try {
+    await waitForHealth(baseUrl);
+
+    const httpClient = createSiltHttpSearchClient({ url: baseUrl });
+    const siltClient = loadSilt(db, { libraryPath: findNewestSiltLib() });
+    siltClient.open("places", indexPath);
+    const localClient = createSiltLocalSearchClient(siltClient, {
+      defaultAlias: "places",
+      aliases: ["places"],
+    });
+
+    const wasmFilePath = path.resolve(repoRoot, "sdks", "wasm", "pkg", "silt_wasm_bg.wasm");
+    const clients = [
+      { name: "http", client: httpClient },
+      { name: "local", client: localClient },
+    ];
+    if (process.env.SILT_REQUIRE_WASM === "1") {
+      assert.ok(
+        fs.existsSync(wasmFilePath),
+        "SILT_REQUIRE_WASM=1 but sdks/wasm/pkg/silt_wasm_bg.wasm was not found",
+      );
+    }
+    if (fs.existsSync(wasmFilePath)) {
+      const wasmMod = await import("../../wasm/src/index.mjs");
+      await wasmMod.initSiltWasm(fs.readFileSync(wasmFilePath));
+      wasmRegistry = new wasmMod.SiltWasm();
+      wasmRegistry.openBytes("places", fs.readFileSync(indexPath));
+      clients.push({
+        name: "wasm",
+        client: createSiltWasmSearchClient(wasmRegistry, { defaultAlias: "places" }),
+      });
+    }
+
+    /** @type {Record<string, any>} */
+    const snapshots = {};
+
+    for (const { name, client } of clients) {
+      const batch = await client.search([
+        // 0: geoSearch aroundLatLng + aroundRadius (10km) + _rankingInfo.geoDistance/matchedGeoLocation
+        {
+          indexName: "places",
+          params: {
+            query: "",
+            aroundLatLng: "35.6812, 139.7671",
+            aroundRadius: 10000,
+            aroundPrecision: 500,
+            getRankingInfo: true,
+            hitsPerPage: 10,
+          },
+        },
+        // 1: geoSearch aroundRadius: "all" + explicit _geo:desc virtual replica sort
+        {
+          indexName: "places:_geo:desc",
+          params: {
+            query: "",
+            aroundLatLng: "35.6812, 139.7671",
+            aroundRadius: "all",
+            getRankingInfo: true,
+            hitsPerPage: 10,
+          },
+        },
+        // 2: geoSearch minimumAroundRadius expansion (5km floor, hitsPerPage=4 -> includes Yokohama)
+        {
+          indexName: "places",
+          params: {
+            query: "",
+            aroundLatLng: "35.6812, 139.7671",
+            minimumAroundRadius: 5000,
+            hitsPerPage: 4,
+          },
+        },
+        // 3: geoSearch insideBoundingBox (Kansai)
+        {
+          indexName: "places",
+          params: {
+            query: "",
+            insideBoundingBox: [[35.1, 135.9, 34.5, 135.4]],
+            getRankingInfo: true,
+            hitsPerPage: 10,
+          },
+        },
+        // 4: geoSearch insidePolygon (Sapporo)
+        {
+          indexName: "places",
+          params: {
+            query: "",
+            insidePolygon: [[42.8, 141.0, 42.8, 141.7, 43.3, 141.7, 43.3, 141.0]],
+            hitsPerPage: 10,
+          },
+        },
+        // 5: advancedSyntax exact phrase + -term exclusion
+        {
+          indexName: "places",
+          params: {
+            query: '"coffee mug" -budget',
+            advancedSyntax: true,
+            hitsPerPage: 10,
+          },
+        },
+        // 6: advancedSyntax excluded phrase
+        {
+          indexName: "places",
+          params: {
+            query: 'coffee -"coffee mug"',
+            advancedSyntax: true,
+            hitsPerPage: 10,
+          },
+        },
+        // 7: relevantSort virtual replica price:asc with relevancyStrictness: 0 vs 85
+        {
+          indexName: "places:price:asc",
+          params: {
+            query: "coffee mug",
+            relevancyStrictness: 0,
+            facets: ["brand", "price"],
+            hitsPerPage: 10,
+          },
+        },
+        {
+          indexName: "places:price:asc",
+          params: {
+            query: "coffee mug",
+            relevancyStrictness: 85,
+            facets: ["brand", "price"],
+            hitsPerPage: 10,
+          },
+        },
+        // 9: EN removeStopWords + ignorePlurals
+        {
+          indexName: "places",
+          params: {
+            query: "the coffee mugs for",
+            removeStopWords: true,
+            ignorePlurals: ["en"],
+            typoTolerance: false,
+            queryType: "prefixNone",
+            hitsPerPage: 10,
+          },
+        },
+        // 10: JA removeStopWords + ignorePlurals (長音揺れ + 粒子除去)
+        {
+          indexName: "places",
+          params: {
+            query: "陶器 の サーバ を",
+            removeStopWords: true,
+            ignorePlurals: true,
+            queryLanguages: ["ja"],
+            typoTolerance: false,
+            queryType: "prefixNone",
+            hitsPerPage: 10,
+          },
+        },
+      ]);
+
+      assert.equal(batch.results.length, 11, `${name}: expected 11 Phase 3 results`);
+
+      // 0: aroundRadius 10km + aroundPrecision 500 (Shibuya 102 & Shinjuku 103 both quantize to 6000m bucket, tie-breaking by doc_id)
+      assert.deepEqual(
+        batch.results[0].hits.map((h) => h.objectID),
+        ["101", "102", "103"],
+        `${name}: aroundRadius 10km order with aroundPrecision 500`,
+      );
+      assert.equal(batch.results[0].hits[0]._rankingInfo.geoDistance, 0);
+      assert.equal(batch.results[0].hits[0]._rankingInfo.geoPrecision, 500);
+      assert.equal(batch.results[0].hits[1]._rankingInfo.geoDistance, 6000);
+      assert.equal(batch.results[0].hits[2]._rankingInfo.geoDistance, 6000);
+      assert.deepEqual(batch.results[0].hits[0]._rankingInfo.matchedGeoLocation, {
+        lat: 35.6812,
+        lng: 139.7671,
+        distance: 0,
+      });
+      assert.deepEqual(batch.results[0].hits[0]._geoloc, { lat: 35.6812, lng: 139.7671 });
+
+      // 1: _geo:desc with aroundRadius="all"
+      assert.equal(batch.results[1].nbHits, 8, `${name}: aroundRadius=all`);
+      assert.equal(batch.results[1].hits[0].objectID, "107", `${name}: farthest Sapporo first`);
+      assert.equal(batch.results[1].hits[7].objectID, "108", `${name}: missing-geo last`);
+      assert.equal(batch.results[1].hits[7]._rankingInfo.geoDistance, undefined);
+
+      // 2: minimumAroundRadius expansion
+      assert.deepEqual(
+        batch.results[2].hits.map((h) => h.objectID),
+        ["101", "103", "102", "104"],
+        `${name}: minimumAroundRadius expands to include Yokohama`,
+      );
+
+      // 3: insideBoundingBox (Kansai)
+      assert.deepEqual(
+        batch.results[3].hits.map((h) => h.objectID).sort(),
+        ["105", "106"],
+        `${name}: insideBoundingBox Kansai`,
+      );
+
+      // 4: insidePolygon (Sapporo)
+      assert.deepEqual(
+        batch.results[4].hits.map((h) => h.objectID),
+        ["107"],
+        `${name}: insidePolygon Sapporo`,
+      );
+
+      // 5 & 6: advancedSyntax
+      assert.deepEqual(
+        batch.results[5].hits.map((h) => h.objectID).sort(),
+        ["101", "108"],
+        `${name}: exact phrase "coffee mug" -budget`,
+      );
+      assert.deepEqual(
+        batch.results[6].hits.map((h) => h.objectID),
+        ["102"],
+        `${name}: excluded phrase coffee -"coffee mug"`,
+      );
+
+      // 7 & 8: relevantSort
+      assert.equal(batch.results[7].appliedRelevancyStrictness, 0);
+      assert.equal(batch.results[7].nbHits, 4);
+      assert.equal(batch.results[8].appliedRelevancyStrictness, 85);
+      assert.ok(
+        batch.results[8].nbHits >= 1 && batch.results[8].nbHits < batch.results[7].nbHits,
+        `${name}: relevancyStrictness=85 must prune weaker hits`,
+      );
+
+      // 9 & 10: language processing
+      assert.deepEqual(
+        batch.results[9].hits.map((h) => h.objectID).sort(),
+        ["101", "102", "107", "108"],
+        `${name}: EN removeStopWords + ignorePlurals`,
+      );
+      assert.deepEqual(
+        batch.results[10].hits.map((h) => h.objectID),
+        ["105"],
+        `${name}: JA removeStopWords + ignorePlurals`,
+      );
+
+      snapshots[name] = {
+        geoRadius: {
+          ids: batch.results[0].hits.map((h) => h.objectID),
+          ri0: batch.results[0].hits[0]._rankingInfo,
+          ri1: batch.results[0].hits[1]._rankingInfo,
+        },
+        geoDescIds: batch.results[1].hits.map((h) => h.objectID),
+        minAroundIds: batch.results[2].hits.map((h) => h.objectID),
+        bboxIds: batch.results[3].hits.map((h) => h.objectID),
+        polyIds: batch.results[4].hits.map((h) => h.objectID),
+        advPhraseIds: batch.results[5].hits.map((h) => h.objectID),
+        advExclIds: batch.results[6].hits.map((h) => h.objectID),
+        relSort0: {
+          nbHits: batch.results[7].nbHits,
+          applied: batch.results[7].appliedRelevancyStrictness,
+          ids: batch.results[7].hits.map((h) => h.objectID),
+          facets: batch.results[7].facets,
+          facetsStats: batch.results[7].facets_stats,
+        },
+        relSort85: {
+          nbHits: batch.results[8].nbHits,
+          applied: batch.results[8].appliedRelevancyStrictness,
+          ids: batch.results[8].hits.map((h) => h.objectID),
+          facets: batch.results[8].facets,
+          facetsStats: batch.results[8].facets_stats,
+        },
+        langEnIds: batch.results[9].hits.map((h) => h.objectID),
+        langJaIds: batch.results[10].hits.map((h) => h.objectID),
+      };
+    }
+
+    assert.deepEqual(snapshots.local, snapshots.http, "Phase 3: Local and HTTP must match 100%");
+    if (snapshots.wasm) {
+      assert.deepEqual(snapshots.wasm, snapshots.http, "Phase 3: Wasm and HTTP must match 100%");
+    }
+  } finally {
+    if (wasmRegistry) wasmRegistry.free();
+    db.close();
+    child.kill("SIGTERM");
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
