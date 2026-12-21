@@ -32,8 +32,8 @@ use crate::merchandising::{
 use crate::mmap::MappedFile;
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids};
 use crate::query::{
-    FacetBucket, FilterPredicate, NumericRange, Query, ScoreExplain, SearchHit, SearchResponse,
-    SortOrder, SortSpec,
+    FacetBucket, FilterPredicate, NumericRange, Query, ScoreExplain, SearchHit, SearchPolicy,
+    SearchResponse, SortOrder, SortSpec,
 };
 use crate::text::{normalize_text, tokenize_query};
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
@@ -557,6 +557,35 @@ impl Index {
     ) -> Result<SearchResponse> {
         let (response, _stats) = self.search_with_stats(query, scratch)?;
         Ok(response)
+    }
+
+    /// Executes a search query after enforcing `policy` bounds and attribute allowlists.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidQuery`] if `query` violates `policy` or is malformed, or
+    /// [`SiltError::InvalidFormat`] if on-disk structures are corrupted.
+    pub fn search_with_policy(
+        &self,
+        query: &Query,
+        policy: &SearchPolicy,
+    ) -> Result<SearchResponse> {
+        let mut scratch = SearchScratch::new();
+        self.search_with_policy_and_scratch(query, policy, &mut scratch)
+    }
+
+    /// Executes a policy-enforced search query reusing caller-provided [`SearchScratch`] buffers.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidQuery`] if `query` violates `policy` or is malformed, or
+    /// [`SiltError::InvalidFormat`] if on-disk structures are corrupted.
+    pub fn search_with_policy_and_scratch(
+        &self,
+        query: &Query,
+        policy: &SearchPolicy,
+        scratch: &mut SearchScratch,
+    ) -> Result<SearchResponse> {
+        let constrained = policy.apply(query)?;
+        self.search_with_scratch(&constrained, scratch)
     }
 
     /// Executes a full 6-stage search query and returns Block-Max WAND pruning statistics.

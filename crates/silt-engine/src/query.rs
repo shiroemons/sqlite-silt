@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
+use crate::text::tokenize_query;
 use crate::types::DocId;
 
 /// Default maximum number of hits returned when `limit` is omitted.
@@ -16,6 +17,45 @@ pub const DEFAULT_FACET_LIMIT: usize = 20;
 
 /// Default candidate pool size before merchandising re-ranking.
 pub const DEFAULT_CANDIDATE_LIMIT: usize = 500;
+
+/// Default maximum UTF-8 byte length of `Query::q` enforced by [`SearchPolicy`].
+pub const DEFAULT_POLICY_MAX_QUERY_BYTES: usize = 1_024;
+
+/// Default maximum normalized token count in `Query::q` enforced by [`SearchPolicy`].
+pub const DEFAULT_POLICY_MAX_QUERY_TOKENS: usize = 32;
+
+/// Default maximum page size (`Query::limit`) enforced by [`SearchPolicy`].
+pub const DEFAULT_POLICY_MAX_LIMIT: usize = 100;
+
+/// Default maximum pagination offset (`Query::offset`) enforced by [`SearchPolicy`].
+pub const DEFAULT_POLICY_MAX_OFFSET: usize = 1_000;
+
+/// Default maximum pagination depth (`offset + limit`) enforced by [`SearchPolicy`].
+pub const DEFAULT_POLICY_MAX_TOTAL_WINDOW: usize = 1_000;
+
+/// Default maximum `Query::candidate_limit` enforced by [`SearchPolicy`].
+pub const DEFAULT_POLICY_MAX_CANDIDATE_LIMIT: usize = 2_000;
+
+/// Default maximum `Query::facet_limit` enforced by [`SearchPolicy`].
+pub const DEFAULT_POLICY_MAX_FACET_LIMIT: usize = 100;
+
+/// Default maximum number of facet fields requested per query.
+pub const DEFAULT_POLICY_MAX_FACETS: usize = 20;
+
+/// Default maximum number of filter clauses per query.
+pub const DEFAULT_POLICY_MAX_FILTERS: usize = 32;
+
+/// Default maximum number of values inside a single `IN` filter clause.
+pub const DEFAULT_POLICY_MAX_FILTER_VALUES: usize = 128;
+
+/// Default maximum number of `pin` external IDs per query.
+pub const DEFAULT_POLICY_MAX_PIN_IDS: usize = 100;
+
+/// Default maximum number of `exclude` external IDs per query.
+pub const DEFAULT_POLICY_MAX_EXCLUDE_IDS: usize = 100;
+
+/// Maximum UTF-8 byte length allowed for custom highlight tags under [`SearchPolicy`].
+pub const MAX_HIGHLIGHT_TAG_BYTES: usize = 64;
 
 /// How a query token matched a vocabulary term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -236,6 +276,358 @@ const fn default_facet_limit() -> usize {
 
 const fn default_candidate_limit() -> usize {
     DEFAULT_CANDIDATE_LIMIT
+}
+
+const fn default_policy_max_query_bytes() -> usize {
+    DEFAULT_POLICY_MAX_QUERY_BYTES
+}
+
+const fn default_policy_max_query_tokens() -> usize {
+    DEFAULT_POLICY_MAX_QUERY_TOKENS
+}
+
+const fn default_policy_max_limit() -> usize {
+    DEFAULT_POLICY_MAX_LIMIT
+}
+
+const fn default_policy_max_offset() -> usize {
+    DEFAULT_POLICY_MAX_OFFSET
+}
+
+const fn default_policy_max_total_window() -> usize {
+    DEFAULT_POLICY_MAX_TOTAL_WINDOW
+}
+
+const fn default_policy_max_candidate_limit() -> usize {
+    DEFAULT_POLICY_MAX_CANDIDATE_LIMIT
+}
+
+const fn default_policy_max_facet_limit() -> usize {
+    DEFAULT_POLICY_MAX_FACET_LIMIT
+}
+
+const fn default_policy_max_facets() -> usize {
+    DEFAULT_POLICY_MAX_FACETS
+}
+
+const fn default_policy_max_filters() -> usize {
+    DEFAULT_POLICY_MAX_FILTERS
+}
+
+const fn default_policy_max_filter_values() -> usize {
+    DEFAULT_POLICY_MAX_FILTER_VALUES
+}
+
+const fn default_policy_max_pin_ids() -> usize {
+    DEFAULT_POLICY_MAX_PIN_IDS
+}
+
+const fn default_policy_max_exclude_ids() -> usize {
+    DEFAULT_POLICY_MAX_EXCLUDE_IDS
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Configurable anti-scraping and anti-DoS policy enforced before query execution.
+///
+/// Use [`SearchPolicy::default`] for balanced API / embedded app protection, or
+/// [`SearchPolicy::strict_public`] for internet-facing search endpoints where bulk dataset
+/// extraction, deep pagination, score-explain leakage, and custom HTML highlight tags must
+/// be blocked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPolicy {
+    /// Maximum UTF-8 byte length of `Query::q`.
+    #[serde(default = "default_policy_max_query_bytes")]
+    pub max_query_bytes: usize,
+    /// Maximum number of normalized tokens parsed from `Query::q`.
+    #[serde(default = "default_policy_max_query_tokens")]
+    pub max_query_tokens: usize,
+    /// Maximum page size (`Query::limit`).
+    #[serde(default = "default_policy_max_limit")]
+    pub max_limit: usize,
+    /// Maximum pagination offset (`Query::offset`).
+    #[serde(default = "default_policy_max_offset")]
+    pub max_offset: usize,
+    /// Maximum reachable result window (`offset + limit`) to prevent full-index scraping.
+    #[serde(default = "default_policy_max_total_window")]
+    pub max_total_window: usize,
+    /// Maximum organic candidate pool size (`Query::candidate_limit`).
+    #[serde(default = "default_policy_max_candidate_limit")]
+    pub max_candidate_limit: usize,
+    /// Maximum facet buckets returned per field (`Query::facet_limit`).
+    #[serde(default = "default_policy_max_facet_limit")]
+    pub max_facet_limit: usize,
+    /// Maximum number of facet fields requested in a single query.
+    #[serde(default = "default_policy_max_facets")]
+    pub max_facets: usize,
+    /// Maximum number of filter clauses in `Query::filter`.
+    #[serde(default = "default_policy_max_filters")]
+    pub max_filters: usize,
+    /// Maximum number of values inside a single `IN` filter clause.
+    #[serde(default = "default_policy_max_filter_values")]
+    pub max_filter_values: usize,
+    /// Maximum number of `Query::pin` IDs.
+    #[serde(default = "default_policy_max_pin_ids")]
+    pub max_pin_ids: usize,
+    /// Maximum number of `Query::exclude` IDs.
+    #[serde(default = "default_policy_max_exclude_ids")]
+    pub max_exclude_ids: usize,
+    /// Whether empty browse-all queries (`q == ""`) are allowed.
+    #[serde(default = "default_true")]
+    pub allow_empty_query: bool,
+    /// Whether `Query::explain = true` (which exposes internal weights/rules) is allowed.
+    #[serde(default = "default_true")]
+    pub allow_explain: bool,
+    /// Whether callers may override `highlight_pre_tag` / `highlight_post_tag`.
+    #[serde(default = "default_true")]
+    pub allow_custom_highlight_tags: bool,
+    /// Optional allowlist of stored fields callers may request via `attributes_to_retrieve`.
+    ///
+    /// When `Some(list)`, wildcard `["*"]` expands strictly to `list`, and requesting any
+    /// field not present in `list` is rejected with [`SiltError::InvalidQuery`].
+    #[serde(default)]
+    pub allowed_attributes: Option<Vec<String>>,
+}
+
+impl Default for SearchPolicy {
+    fn default() -> Self {
+        Self {
+            max_query_bytes: DEFAULT_POLICY_MAX_QUERY_BYTES,
+            max_query_tokens: DEFAULT_POLICY_MAX_QUERY_TOKENS,
+            max_limit: DEFAULT_POLICY_MAX_LIMIT,
+            max_offset: DEFAULT_POLICY_MAX_OFFSET,
+            max_total_window: DEFAULT_POLICY_MAX_TOTAL_WINDOW,
+            max_candidate_limit: DEFAULT_POLICY_MAX_CANDIDATE_LIMIT,
+            max_facet_limit: DEFAULT_POLICY_MAX_FACET_LIMIT,
+            max_facets: DEFAULT_POLICY_MAX_FACETS,
+            max_filters: DEFAULT_POLICY_MAX_FILTERS,
+            max_filter_values: DEFAULT_POLICY_MAX_FILTER_VALUES,
+            max_pin_ids: DEFAULT_POLICY_MAX_PIN_IDS,
+            max_exclude_ids: DEFAULT_POLICY_MAX_EXCLUDE_IDS,
+            allow_empty_query: true,
+            allow_explain: true,
+            allow_custom_highlight_tags: true,
+            allowed_attributes: None,
+        }
+    }
+}
+
+impl SearchPolicy {
+    /// Returns a hardened policy suitable for public / internet-facing search endpoints.
+    ///
+    /// Caps pagination depth to 500 hits (`max_limit = 50`), blocks empty browse-all queries,
+    /// disables `explain` score internals, and disallows custom HTML highlight tags.
+    #[must_use]
+    pub const fn strict_public() -> Self {
+        Self {
+            max_query_bytes: 256,
+            max_query_tokens: 16,
+            max_limit: 50,
+            max_offset: 500,
+            max_total_window: 500,
+            max_candidate_limit: 1_000,
+            max_facet_limit: 50,
+            max_facets: 10,
+            max_filters: 16,
+            max_filter_values: 64,
+            max_pin_ids: 20,
+            max_exclude_ids: 50,
+            allow_empty_query: false,
+            allow_explain: false,
+            allow_custom_highlight_tags: false,
+            allowed_attributes: None,
+        }
+    }
+
+    /// Parses a [`SearchPolicy`] from JSON, filling any omitted fields with [`Self::default`].
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidQuery`] if the JSON is malformed.
+    pub fn from_json_str(input: &str) -> Result<Self> {
+        serde_json::from_str(input)
+            .map_err(|err| SiltError::InvalidQuery(format!("policy JSON parse error: {err}")))
+    }
+
+    /// Restricts stored attributes retrievable through this policy to `attributes`.
+    #[must_use]
+    pub fn with_allowed_attributes(mut self, attributes: Vec<String>) -> Self {
+        self.allowed_attributes = Some(attributes);
+        self
+    }
+
+    /// Validates `query` against this policy and returns a constrained [`Query`] ready for
+    /// execution.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidQuery`] if `query` violates any policy bound or attempts to
+    /// access a disallowed capability or stored attribute.
+    pub fn apply(&self, query: &Query) -> Result<Query> {
+        query.validate()?;
+        self.check_query_text(query)?;
+        self.check_pagination_and_facets(query)?;
+        self.check_filters_and_merchandising(query)?;
+        self.check_output_capabilities(query)?;
+
+        let mut constrained = query.clone();
+        if let Some(allowlist) = &self.allowed_attributes
+            && let Some(requested) = &query.attributes_to_retrieve
+        {
+            if requested.iter().any(|field| field == "*") {
+                constrained.attributes_to_retrieve = if allowlist.is_empty() {
+                    None
+                } else {
+                    Some(allowlist.clone())
+                };
+            } else {
+                for field in requested {
+                    if !allowlist.iter().any(|allowed| allowed == field) {
+                        return Err(SiltError::InvalidQuery(format!(
+                            "attribute `{field}` is not permitted by search policy"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(constrained)
+    }
+
+    fn check_query_text(&self, query: &Query) -> Result<()> {
+        if query.q.len() > self.max_query_bytes {
+            return Err(SiltError::InvalidQuery(format!(
+                "query length {} exceeds policy max_query_bytes {}",
+                query.q.len(),
+                self.max_query_bytes
+            )));
+        }
+        if !self.allow_empty_query && query.q.trim().is_empty() {
+            return Err(SiltError::InvalidQuery(
+                "empty browse-all queries are disabled by search policy".to_owned(),
+            ));
+        }
+        let tokens = tokenize_query(&query.q);
+        if tokens.len() > self.max_query_tokens {
+            return Err(SiltError::InvalidQuery(format!(
+                "query token count {} exceeds policy max_query_tokens {}",
+                tokens.len(),
+                self.max_query_tokens
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_pagination_and_facets(&self, query: &Query) -> Result<()> {
+        if query.limit > self.max_limit {
+            return Err(SiltError::InvalidQuery(format!(
+                "limit {} exceeds policy max_limit {}",
+                query.limit, self.max_limit
+            )));
+        }
+        if query.offset > self.max_offset {
+            return Err(SiltError::InvalidQuery(format!(
+                "offset {} exceeds policy max_offset {}",
+                query.offset, self.max_offset
+            )));
+        }
+        let window_end = query.offset.checked_add(query.limit).ok_or_else(|| {
+            SiltError::InvalidQuery("offset + limit arithmetic overflow".to_owned())
+        })?;
+        if window_end > self.max_total_window {
+            return Err(SiltError::InvalidQuery(format!(
+                "pagination window (offset + limit = {window_end}) exceeds policy max_total_window {}",
+                self.max_total_window
+            )));
+        }
+        if query.candidate_limit > self.max_candidate_limit {
+            return Err(SiltError::InvalidQuery(format!(
+                "candidate_limit {} exceeds policy max_candidate_limit {}",
+                query.candidate_limit, self.max_candidate_limit
+            )));
+        }
+        if query.facet_limit > self.max_facet_limit {
+            return Err(SiltError::InvalidQuery(format!(
+                "facet_limit {} exceeds policy max_facet_limit {}",
+                query.facet_limit, self.max_facet_limit
+            )));
+        }
+        if query.facets.len() > self.max_facets {
+            return Err(SiltError::InvalidQuery(format!(
+                "facet field count {} exceeds policy max_facets {}",
+                query.facets.len(),
+                self.max_facets
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_filters_and_merchandising(&self, query: &Query) -> Result<()> {
+        if query.filter.len() > self.max_filters {
+            return Err(SiltError::InvalidQuery(format!(
+                "filter clause count {} exceeds policy max_filters {}",
+                query.filter.len(),
+                self.max_filters
+            )));
+        }
+        for (field, pred) in &query.filter {
+            let count = match pred {
+                FilterPredicate::In(vals) => vals.len(),
+                FilterPredicate::InStrings(vals) => vals.len(),
+                FilterPredicate::Range(_) => 0,
+            };
+            if count > self.max_filter_values {
+                return Err(SiltError::InvalidQuery(format!(
+                    "filter `{field}` has {count} values, exceeding policy max_filter_values {}",
+                    self.max_filter_values
+                )));
+            }
+        }
+        if query.pin.len() > self.max_pin_ids {
+            return Err(SiltError::InvalidQuery(format!(
+                "pin count {} exceeds policy max_pin_ids {}",
+                query.pin.len(),
+                self.max_pin_ids
+            )));
+        }
+        if query.exclude.len() > self.max_exclude_ids {
+            return Err(SiltError::InvalidQuery(format!(
+                "exclude count {} exceeds policy max_exclude_ids {}",
+                query.exclude.len(),
+                self.max_exclude_ids
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_output_capabilities(&self, query: &Query) -> Result<()> {
+        if !self.allow_explain && query.explain {
+            return Err(SiltError::InvalidQuery(
+                "explain is disabled by search policy".to_owned(),
+            ));
+        }
+        if !self.allow_custom_highlight_tags
+            && (query.highlight_pre_tag.is_some() || query.highlight_post_tag.is_some())
+        {
+            return Err(SiltError::InvalidQuery(
+                "custom highlight tags are disabled by search policy".to_owned(),
+            ));
+        }
+        if let Some(tag) = &query.highlight_pre_tag
+            && tag.len() > MAX_HIGHLIGHT_TAG_BYTES
+        {
+            return Err(SiltError::InvalidQuery(format!(
+                "highlight_pre_tag exceeds {MAX_HIGHLIGHT_TAG_BYTES} bytes"
+            )));
+        }
+        if let Some(tag) = &query.highlight_post_tag
+            && tag.len() > MAX_HIGHLIGHT_TAG_BYTES
+        {
+            return Err(SiltError::InvalidQuery(format!(
+                "highlight_post_tag exceeds {MAX_HIGHLIGHT_TAG_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Structured search query matching `docs/query-spec.md`.
@@ -576,6 +968,73 @@ mod tests {
         );
         assert!(Query::from_json_str(r#"{ "sort": ["price_yen:sideways"] }"#).is_err());
         assert!(Query::from_json_str(r#"{ "sort": [":asc"] }"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn search_policy_enforces_limits_and_attribute_allowlist() -> Result<()> {
+        let strict = SearchPolicy::strict_public()
+            .with_allowed_attributes(vec!["title".to_owned(), "price_yen".to_owned()]);
+
+        // Empty browse-all query blocked in strict mode.
+        assert!(strict.apply(&Query::default()).is_err());
+
+        // Deep pagination / bulk dump blocked.
+        let dump_q = Query {
+            q: "まぐかっぷ".to_owned(),
+            limit: 500,
+            ..Query::default()
+        };
+        assert!(strict.apply(&dump_q).is_err());
+
+        let deep_page = Query {
+            q: "まぐかっぷ".to_owned(),
+            offset: 480,
+            limit: 40,
+            ..Query::default()
+        };
+        assert!(strict.apply(&deep_page).is_err());
+
+        // Explain and custom highlight tags blocked in strict mode.
+        let explain_q = Query {
+            q: "まぐかっぷ".to_owned(),
+            explain: true,
+            ..Query::default()
+        };
+        assert!(strict.apply(&explain_q).is_err());
+
+        let xss_tag_q = Query {
+            q: "まぐかっぷ".to_owned(),
+            highlight: true,
+            highlight_pre_tag: Some("<script>".to_owned()),
+            ..Query::default()
+        };
+        assert!(strict.apply(&xss_tag_q).is_err());
+
+        // Wildcard attributes expand strictly to allowlist, and unlisted attributes are rejected.
+        let wildcard_q = Query {
+            q: "まぐかっぷ".to_owned(),
+            attributes_to_retrieve: Some(vec!["*".to_owned()]),
+            ..Query::default()
+        };
+        let constrained = strict.apply(&wildcard_q)?;
+        assert_eq!(
+            constrained.attributes_to_retrieve,
+            Some(vec!["title".to_owned(), "price_yen".to_owned()])
+        );
+
+        let forbidden_attr_q = Query {
+            q: "まぐかっぷ".to_owned(),
+            attributes_to_retrieve: Some(vec!["title".to_owned(), "internal_cost".to_owned()]),
+            ..Query::default()
+        };
+        assert!(strict.apply(&forbidden_attr_q).is_err());
+
+        // JSON policy parsing applies defaults for omitted fields.
+        let parsed = SearchPolicy::from_json_str(r#"{"max_limit":25,"allow_explain":false}"#)?;
+        assert_eq!(parsed.max_limit, 25);
+        assert!(!parsed.allow_explain);
+        assert_eq!(parsed.max_offset, DEFAULT_POLICY_MAX_OFFSET);
         Ok(())
     }
 }

@@ -30,7 +30,7 @@ pub use index::{Index, IndexInfo, SearchScratch};
 pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
 pub use query::{
     DiversityConfig, FacetBucket, FilterPredicate, MatchKind, NumericRange, Query, ScoreExplain,
-    SearchHit, SearchResponse, SortOrder, SortSpec, TermExplain,
+    SearchHit, SearchPolicy, SearchResponse, SortOrder, SortSpec, TermExplain,
 };
 pub use reference::{
     ReferenceDocument, ReferenceEngine, ReferenceRule, ReferenceSchema, ReferenceSearchOptions,
