@@ -3489,17 +3489,26 @@ impl Index {
         stats: &mut WandStats,
     ) -> Result<Vec<WandHit>> {
         let selected = self.select_top_k_by_fast_sort(query, matched, resolved_sorts, top_k)?;
-        let mut candidates = Vec::with_capacity(selected.len());
-        for doc_id in selected {
-            let cursors = self.build_group_cursors(expanded_groups, stats)?;
-            let (score, terms) = score_single_doc(cursors, doc_id, self, want_explain)?;
-            candidates.push(WandHit {
-                doc_id,
-                score,
-                terms,
-            });
-        }
-        Ok(candidates)
+        // One pass over all selected documents: preparing the cursors again for each of them would
+        // multiply the cost of a token that expands to thousands of terms.
+        let selected_bitmap: RoaringBitmap =
+            selected.iter().map(|doc_id| doc_id.as_u32()).collect();
+        let cursors = self.build_group_cursors(expanded_groups, stats)?;
+        let mut scored: HashMap<DocId, WandHit> =
+            score_bitmap_docs(cursors, &selected_bitmap, self, want_explain, stats)?
+                .into_iter()
+                .map(|hit| (hit.doc_id, hit))
+                .collect();
+        Ok(selected
+            .into_iter()
+            .map(|doc_id| {
+                scored.remove(&doc_id).unwrap_or_else(|| WandHit {
+                    doc_id,
+                    score: 0.0,
+                    terms: Vec::new(),
+                })
+            })
+            .collect())
     }
 
     fn empty_facet_map(&self, requested_facets: &[String]) -> BTreeMap<String, Vec<FacetBucket>> {
