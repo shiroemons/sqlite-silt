@@ -338,7 +338,36 @@ struct TypoTable<'a> {
     ids: HashMap<DamerauState, u32>,
     /// State after reading a character of `class` in `state`, at `state * CLASSES + class`.
     next: Vec<u32>,
+    /// What may follow each state, computed when a walk first gets there.
+    followers: Vec<Option<Followers>>,
+    /// Distinct characters of the query in ascending order.
+    alphabet: Vec<char>,
+    /// Backs [`Followers::Only`].
+    query_chars: Vec<QueryChar>,
     ascii_class: [u8; 128],
+}
+
+/// Characters that can follow a state without ending the walk.
+#[derive(Debug, Clone)]
+enum Followers {
+    /// Any character, because there is an edit left to spend on it.
+    Any,
+    /// Only the characters at these positions of [`TypoTable::query_chars`], in ascending order.
+    Only(Range<usize>),
+}
+
+/// A character of the query and the state it leads to.
+#[derive(Debug, Clone, Copy)]
+struct QueryChar {
+    utf8: [u8; 4],
+    len: usize,
+    state: u32,
+}
+
+impl QueryChar {
+    fn bytes(&self) -> &[u8] {
+        self.utf8.get(..self.len).unwrap_or(&[])
+    }
 }
 
 /// Position in a [`TypoTable`] plus the bytes of an unfinished character.
@@ -366,11 +395,18 @@ impl<'a> TypoTable<'a> {
         for (code, slot) in (0_u32..).zip(&mut ascii_class) {
             *slot = u8::try_from(dfa.char_class(code)).unwrap_or(0);
         }
+        let query = dfa.query.iter().copied();
+        let mut alphabet: Vec<char> = query.filter_map(char::from_u32).collect();
+        alphabet.sort_unstable();
+        alphabet.dedup();
         Self {
             dfa,
             states: vec![DamerauState::DEAD],
             ids: HashMap::new(),
             next: vec![TypoCursor::DEAD.state; CLASSES],
+            followers: vec![None],
+            alphabet,
+            query_chars: Vec::new(),
             ascii_class,
         }
     }
@@ -393,6 +429,7 @@ impl<'a> TypoTable<'a> {
         self.states.push(state);
         self.next
             .resize(self.states.len().saturating_mul(CLASSES), UNKNOWN_STATE);
+        self.followers.push(None);
         self.ids.insert(state, id);
         id
     }
@@ -416,6 +453,10 @@ impl<'a> TypoTable<'a> {
                 || self.dfa.char_class(cur_char),
                 |&class| usize::from(class),
             );
+        self.advance_class(state, class)
+    }
+
+    fn advance_class(&mut self, state: u32, class: usize) -> u32 {
         let from = usize::try_from(state).unwrap_or(0);
         let slot = from.saturating_mul(CLASSES).saturating_add(class);
         match self.next.get(slot) {
@@ -437,6 +478,44 @@ impl<'a> TypoTable<'a> {
         next
     }
 
+    /// Returns what can follow `cursor`. Inside a character that is always [`Followers::Any`], as only
+    /// states that accept any character are walked byte by byte.
+    fn followers(&mut self, cursor: TypoCursor) -> Followers {
+        let state = usize::try_from(cursor.state).unwrap_or(0);
+        if cursor.utf8.pending != 0 {
+            return Followers::Any;
+        }
+        if let Some(Some(known)) = self.followers.get(state) {
+            return known.clone();
+        }
+        let followers = self.compute_followers(cursor.state);
+        if let Some(slot) = self.followers.get_mut(state) {
+            *slot = Some(followers.clone());
+        }
+        followers
+    }
+
+    #[cold]
+    fn compute_followers(&mut self, state: u32) -> Followers {
+        if self.advance_class(state, OTHER_CLASS) != TypoCursor::DEAD.state {
+            return Followers::Any;
+        }
+        let start = self.query_chars.len();
+        for ch in self.alphabet.clone() {
+            let next = self.advance(state, u32::from(ch));
+            if next != TypoCursor::DEAD.state {
+                let mut utf8 = [0; 4];
+                let len = ch.encode_utf8(&mut utf8).len();
+                self.query_chars.push(QueryChar {
+                    utf8,
+                    len,
+                    state: next,
+                });
+            }
+        }
+        Followers::Only(start..self.query_chars.len())
+    }
+
     /// Returns the edit distance of the key read so far when it is within the limit.
     fn distance(&self, cursor: TypoCursor) -> Option<u8> {
         if cursor.utf8.pending != 0 {
@@ -450,41 +529,71 @@ impl<'a> TypoTable<'a> {
 /// One node on the current path of [`walk_typos`].
 struct WalkFrame<'f> {
     node: Node<'f>,
-    next: usize,
     output: u64,
     cursor: TypoCursor,
+    /// Length of the key that leads here.
+    key_len: usize,
+    followers: Followers,
+    /// Next transition to look at when any character may follow.
+    next: usize,
 }
 
 /// Returns every key within the edit distance of `dfa` in ascending order, with its value and
 /// distance.
 ///
 /// `fst`'s own stream decodes the child node of every transition before asking the automaton about
-/// it. Typo automata reject almost all of them, so this walk asks first.
+/// it. Typo automata reject almost all of them, so this walk asks first. Once the edits are used up,
+/// only a few characters of the query can follow, and those are looked up instead of being searched
+/// for among all transitions of the node.
 fn walk_typos(fst: &Fst<&[u8]>, dfa: &DamerauLevenshteinAutomaton) -> Vec<(Vec<u8>, u64, u8)> {
     let mut out = Vec::new();
     let mut table = TypoTable::new(dfa);
     let mut key: Vec<u8> = Vec::new();
+    let start = table.start();
     let mut stack = vec![WalkFrame {
         node: fst.root(),
-        next: 0,
         output: 0,
-        cursor: table.start(),
+        cursor: start,
+        key_len: 0,
+        followers: table.followers(start),
+        next: 0,
     }];
     while let Some(frame) = stack.last_mut() {
-        if frame.next >= frame.node.len() {
-            stack.pop();
-            key.pop();
-            continue;
-        }
-        let transition = frame.node.transition(frame.next);
-        frame.next = frame.next.saturating_add(1);
-        let cursor = table.accept(frame.cursor, transition.inp);
-        if cursor.is_dead() {
-            continue;
-        }
-        let output = frame.output.saturating_add(transition.out.value());
-        let node = fst.node(transition.addr);
-        key.push(transition.inp);
+        key.truncate(frame.key_len);
+        let (node, output, cursor) = match &mut frame.followers {
+            Followers::Any => {
+                if frame.next >= frame.node.len() {
+                    stack.pop();
+                    continue;
+                }
+                let transition = frame.node.transition(frame.next);
+                frame.next = frame.next.saturating_add(1);
+                let cursor = table.accept(frame.cursor, transition.inp);
+                if cursor.is_dead() {
+                    continue;
+                }
+                key.push(transition.inp);
+                let node = fst.node(transition.addr);
+                (node, transition.out.value(), cursor)
+            }
+            Followers::Only(positions) => {
+                let Some(follower) = positions.next().and_then(|at| table.query_chars.get(at))
+                else {
+                    stack.pop();
+                    continue;
+                };
+                let Some((node, output)) = descend(fst, frame.node, follower.bytes()) else {
+                    continue;
+                };
+                key.extend_from_slice(follower.bytes());
+                let cursor = TypoCursor {
+                    state: follower.state,
+                    utf8: Utf8Decoder::IDLE,
+                };
+                (node, output, cursor)
+            }
+        };
+        let output = frame.output.saturating_add(output);
         if node.is_final()
             && let Some(distance) = table.distance(cursor)
         {
@@ -493,12 +602,26 @@ fn walk_typos(fst: &Fst<&[u8]>, dfa: &DamerauLevenshteinAutomaton) -> Vec<(Vec<u
         }
         stack.push(WalkFrame {
             node,
-            next: 0,
             output,
             cursor,
+            key_len: key.len(),
+            followers: table.followers(cursor),
+            next: 0,
         });
     }
     out
+}
+
+/// Follows `bytes` from `node` and returns the node they lead to with the sum of the outputs.
+fn descend<'f>(fst: &'f Fst<&[u8]>, node: Node<'f>, bytes: &[u8]) -> Option<(Node<'f>, u64)> {
+    let mut node = node;
+    let mut output = 0_u64;
+    for &byte in bytes {
+        let transition = node.transition(node.find_input(byte)?);
+        output = output.saturating_add(transition.out.value());
+        node = fst.node(transition.addr);
+    }
+    Some((node, output))
 }
 
 /// Returns every key of `fst_map` within `max_dist` edits of `token` in ascending order, with its
@@ -776,13 +899,7 @@ fn prefix_term_ids(fst: &Fst<&[u8]>, prefix: &str, term_count: u32) -> Result<Ra
 
 /// Returns the values of the first and last key starting with `prefix`.
 fn prefix_value_bounds(fst: &Fst<&[u8]>, prefix: &[u8]) -> Option<(u64, u64)> {
-    let mut node = fst.root();
-    let mut output = 0_u64;
-    for &byte in prefix {
-        let transition = node.transition(node.find_input(byte)?);
-        output = output.saturating_add(transition.out.value());
-        node = fst.node(transition.addr);
-    }
+    let (mut node, output) = descend(fst, fst.root(), prefix)?;
 
     let mut first_node = node;
     let mut first = output;
