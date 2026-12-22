@@ -26,6 +26,11 @@ const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
 const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8_192;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// Longest pause within a request, and between two requests on one connection.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Ends long-lived connections now and then, so that clients spread over new ones.
+const MAX_REQUESTS_PER_CONNECTION: usize = 1_000;
 
 /// Security and policy configuration for `silt serve`.
 #[derive(Debug, Clone)]
@@ -293,6 +298,8 @@ struct HttpRequest {
     authorization: Option<String>,
     /// Optional `X-API-Key` or `x-algolia-api-key` header value.
     api_key_header: Option<String>,
+    /// Whether the client leaves the connection open for another request.
+    keep_alive: bool,
     /// Raw request body bytes.
     body: Vec<u8>,
 }
@@ -330,6 +337,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// RAII guard tracking active worker connections against `max_concurrent_connections`.
 struct ConnectionGuard {
     counter: Arc<AtomicUsize>,
+    max_connections: usize,
 }
 
 impl ConnectionGuard {
@@ -348,11 +356,18 @@ impl ConnectionGuard {
                 Ok(_) => {
                     return Some(Self {
                         counter: Arc::clone(counter),
+                        max_connections,
                     });
                 }
                 Err(observed) => current = observed,
             }
         }
+    }
+
+    /// Returns whether an idle connection may keep its place: once half of the places are taken,
+    /// each one is given back after a single request.
+    fn has_spare_capacity(&self) -> bool {
+        self.counter.load(Ordering::Relaxed).saturating_mul(2) <= self.max_connections
     }
 }
 
@@ -489,7 +504,7 @@ pub(crate) fn run_server(
     out.flush()?;
 
     for stream_res in listener.incoming() {
-        let Ok(mut stream) = stream_res else {
+        let Ok(stream) = stream_res else {
             continue;
         };
         let Some(guard) =
@@ -500,52 +515,89 @@ pub(crate) fn run_server(
                 "Service Unavailable",
                 "server busy: too many concurrent connections",
             );
-            let _ = write_http_response(&mut stream, &busy, config.cors_origin.as_deref());
+            let _ = write_http_response(
+                &stream,
+                &busy,
+                config.cors_origin.as_deref(),
+                ResponseFraming::default(),
+            );
             continue;
         };
         let reg = Arc::clone(&registry);
         let cfg = Arc::clone(&config);
         let _ = thread::spawn(move || {
-            let _conn_guard = guard;
-            let _ = handle_connection(stream, &reg, &cfg);
+            let _ = handle_connection(&stream, &reg, &cfg, &guard);
         });
     }
     Ok(())
 }
 
+/// Answers the requests of one connection until the client or the server ends it.
 fn handle_connection(
-    mut stream: TcpStream,
+    stream: &TcpStream,
     registry: &ServeRegistry,
     config: &ServeConfig,
+    guard: &ConnectionGuard,
 ) -> Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+    let cors_origin = config.cors_origin.as_deref();
 
-    let response = match read_http_request(&stream) {
-        Ok(Some(req)) => dispatch_request(&req, registry, config),
-        Ok(None) => return Ok(()),
-        Err((status, reason, msg)) => HttpResponse::error(status, reason, &msg),
-    };
-    write_http_response(&mut stream, &response, config.cors_origin.as_deref())
+    // The reader lives as long as the connection, because it may already hold the next request.
+    let mut reader = BufReader::new(stream);
+    for served in 1..=MAX_REQUESTS_PER_CONNECTION {
+        // A client that sends nothing more has not made a mistake, so there is nothing to answer.
+        if !matches!(reader.fill_buf(), Ok(buffered) if !buffered.is_empty()) {
+            return Ok(());
+        }
+        let request = match read_http_request(&mut reader) {
+            Ok(Some(request)) => request,
+            Ok(None) => return Ok(()),
+            // After an error the end of the request is unknown, so the connection cannot be reused.
+            Err((status, reason, msg)) => {
+                let response = HttpResponse::error(status, reason, &msg);
+                return write_http_response(
+                    stream,
+                    &response,
+                    cors_origin,
+                    ResponseFraming::default(),
+                );
+            }
+        };
+        let response = dispatch_request(&request, registry, config);
+        let framing = ResponseFraming {
+            keep_alive: request.keep_alive
+                && served < MAX_REQUESTS_PER_CONNECTION
+                && guard.has_spare_capacity(),
+            head_only: request.method == "HEAD",
+        };
+        write_http_response(stream, &response, cors_origin, framing)?;
+        if !framing.keep_alive {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Status, reason phrase, and message of a request that cannot be answered normally.
+type RequestError = (u16, &'static str, String);
+
+fn bad_request(message: impl Into<String>) -> RequestError {
+    (400, "Bad Request", message.into())
 }
 
 fn read_bounded_line(
     reader: &mut BufReader<&TcpStream>,
     buf: &mut String,
-) -> std::result::Result<usize, (u16, &'static str, String)> {
+) -> std::result::Result<usize, RequestError> {
     buf.clear();
     let max_read = u64::try_from(MAX_HEADER_LINE_BYTES.saturating_add(1)).unwrap_or(8_193);
     let n = reader
         .by_ref()
         .take(max_read)
         .read_line(buf)
-        .map_err(|err| {
-            (
-                400,
-                "Bad Request",
-                format!("failed to read HTTP line: {err}"),
-            )
-        })?;
+        .map_err(|err| bad_request(format!("failed to read HTTP line: {err}")))?;
     if n > MAX_HEADER_LINE_BYTES {
         return Err((
             431,
@@ -556,12 +608,103 @@ fn read_bounded_line(
     Ok(n)
 }
 
+fn is_blank_line(line: &str) -> bool {
+    line == "\r\n" || line == "\n"
+}
+
+/// Header fields that decide how a request is read, authorized, and answered.
+///
+/// A proxy in front of the server must find the same end of the request, or it could be made to pass
+/// on a hidden second one. Headers that allow more than one reading are therefore rejected.
+#[derive(Debug, Default)]
+struct RequestHeaders {
+    content_length: Option<usize>,
+    authorization: Option<String>,
+    api_key: Option<String>,
+    wants_close: bool,
+    wants_keep_alive: bool,
+}
+
+impl RequestHeaders {
+    fn read(reader: &mut BufReader<&TcpStream>) -> std::result::Result<Self, RequestError> {
+        let mut headers = Self::default();
+        let mut line = String::new();
+        for _ in 0..=MAX_HEADER_LINES {
+            if read_bounded_line(reader, &mut line)? == 0 || is_blank_line(&line) {
+                return Ok(headers);
+            }
+            headers.apply(&line)?;
+        }
+        Err((
+            431,
+            "Request Header Fields Too Large",
+            format!("request has more than {MAX_HEADER_LINES} header lines"),
+        ))
+    }
+
+    fn apply(&mut self, line: &str) -> std::result::Result<(), RequestError> {
+        let Some((name, value)) = line.split_once(':') else {
+            return Ok(());
+        };
+        if name.trim() != name {
+            return Err(bad_request("whitespace around a header name"));
+        }
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            // `parse` alone would also accept a leading `+`.
+            let length = value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| value.parse::<usize>().ok())
+                .flatten()
+                .ok_or_else(|| bad_request("invalid Content-Length header"))?;
+            if self.content_length.is_some_and(|known| known != length) {
+                return Err(bad_request("conflicting Content-Length headers"));
+            }
+            self.content_length = Some(length);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err((
+                501,
+                "Not Implemented",
+                "Transfer-Encoding is not supported; send Content-Length".to_owned(),
+            ));
+        } else if name.eq_ignore_ascii_case("connection") {
+            for option in value.split(',').map(str::trim) {
+                self.wants_close |= option.eq_ignore_ascii_case("close");
+                self.wants_keep_alive |= option.eq_ignore_ascii_case("keep-alive");
+            }
+        } else if name.eq_ignore_ascii_case("authorization") {
+            self.authorization = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("x-api-key")
+            || name.eq_ignore_ascii_case("x-algolia-api-key")
+        {
+            self.api_key = Some(value.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Returns whether a client speaking `version` leaves the connection open for another request.
+    fn allow_keep_alive(&self, version: Option<&str>) -> bool {
+        !self.wants_close
+            && match version {
+                Some("HTTP/1.1") => true,
+                Some("HTTP/1.0") => self.wants_keep_alive,
+                _ => false,
+            }
+    }
+}
+
 fn read_http_request(
-    stream: &TcpStream,
-) -> std::result::Result<Option<HttpRequest>, (u16, &'static str, String)> {
-    let mut reader = BufReader::new(stream);
+    reader: &mut BufReader<&TcpStream>,
+) -> std::result::Result<Option<HttpRequest>, RequestError> {
     let mut request_line = String::new();
-    let n = read_bounded_line(&mut reader, &mut request_line)?;
+    let first = read_bounded_line(reader, &mut request_line)?;
+    // Some clients end a body with a line break that its length does not include.
+    let n = if is_blank_line(&request_line) {
+        read_bounded_line(reader, &mut request_line)?
+    } else {
+        first
+    };
     if n == 0 {
         return Ok(None);
     }
@@ -569,42 +712,15 @@ fn read_http_request(
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
-        .ok_or_else(|| (400, "Bad Request", "missing HTTP method".to_owned()))?
+        .ok_or_else(|| bad_request("missing HTTP method"))?
         .to_owned();
     let target = parts
         .next()
-        .ok_or_else(|| (400, "Bad Request", "missing HTTP target".to_owned()))?;
+        .ok_or_else(|| bad_request("missing HTTP target"))?;
     let (raw_path, query_string) = target.split_once('?').map_or((target, ""), |(p, q)| (p, q));
 
-    let mut content_length = 0_usize;
-    let mut authorization: Option<String> = None;
-    let mut api_key_header: Option<String> = None;
-    let mut line = String::new();
-    for _ in 0..MAX_HEADER_LINES {
-        let read = read_bounded_line(&mut reader, &mut line)?;
-        if read == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((name, val)) = line.split_once(':') {
-            let header_name = name.trim();
-            if header_name.eq_ignore_ascii_case("content-length") {
-                content_length = val.trim().parse::<usize>().map_err(|_| {
-                    (
-                        400,
-                        "Bad Request",
-                        "invalid Content-Length header".to_owned(),
-                    )
-                })?;
-            } else if header_name.eq_ignore_ascii_case("authorization") {
-                authorization = Some(val.trim().to_owned());
-            } else if header_name.eq_ignore_ascii_case("x-api-key")
-                || header_name.eq_ignore_ascii_case("x-algolia-api-key")
-            {
-                api_key_header = Some(val.trim().to_owned());
-            }
-        }
-    }
-
+    let headers = RequestHeaders::read(reader)?;
+    let content_length = headers.content_length.unwrap_or(0);
     if content_length > MAX_REQUEST_BODY_BYTES {
         return Err((
             413,
@@ -612,35 +728,42 @@ fn read_http_request(
             format!("request body exceeds limit ({MAX_REQUEST_BODY_BYTES} bytes)"),
         ));
     }
-
     let mut body = vec![0_u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body).map_err(|err| {
-            (
-                400,
-                "Bad Request",
-                format!("failed to read request body: {err}"),
-            )
-        })?;
-    }
+    reader
+        .read_exact(&mut body)
+        .map_err(|err| bad_request(format!("failed to read request body: {err}")))?;
 
     Ok(Some(HttpRequest {
         method,
         path: percent_decode(raw_path),
         query_string: query_string.to_owned(),
-        authorization,
-        api_key_header,
+        keep_alive: headers.allow_keep_alive(parts.next()),
+        authorization: headers.authorization,
+        api_key_header: headers.api_key,
         body,
     }))
 }
 
+/// How the answer to one request is framed on its connection.
+#[derive(Debug, Clone, Copy, Default)]
+struct ResponseFraming {
+    /// Announces that the connection accepts another request.
+    keep_alive: bool,
+    /// Leaves out the body, which a client does not expect after `HEAD`.
+    head_only: bool,
+}
+
 fn write_http_response(
-    stream: &mut TcpStream,
+    mut stream: &TcpStream,
     resp: &HttpResponse,
     cors_origin: Option<&str>,
+    framing: ResponseFraming,
 ) -> Result<()> {
+    // One write for the whole response: on a connection that stays open, small separate writes would
+    // wait for the client's delayed acknowledgements.
+    let mut message = Vec::with_capacity(resp.body.len().saturating_add(512));
     write!(
-        stream,
+        message,
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n",
         resp.status,
         resp.reason,
@@ -648,18 +771,27 @@ fn write_http_response(
         resp.body.len()
     )?;
     if resp.content_type.starts_with("application/json") {
-        write!(stream, "Cache-Control: no-store\r\n")?;
+        write!(message, "Cache-Control: no-store\r\n")?;
     }
     if let Some(origin) = cors_origin {
         write!(
-            stream,
+            message,
             "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, x-algolia-api-key, x-algolia-application-id, x-algolia-agent\r\n"
         )?;
     }
-    write!(stream, "Connection: close\r\n\r\n")?;
-    if !resp.body.is_empty() {
-        stream.write_all(&resp.body)?;
+    let connection = if framing.keep_alive {
+        format!(
+            "keep-alive\r\nKeep-Alive: timeout={}",
+            READ_TIMEOUT.as_secs()
+        )
+    } else {
+        "close".to_owned()
+    };
+    write!(message, "Connection: {connection}\r\n\r\n")?;
+    if !framing.head_only {
+        message.extend_from_slice(&resp.body);
     }
+    stream.write_all(&message)?;
     stream.flush()?;
     Ok(())
 }
@@ -997,6 +1129,7 @@ mod tests {
             query_string: query_string.to_owned(),
             authorization: None,
             api_key_header: None,
+            keep_alive: false,
             body,
         }
     }
@@ -1098,6 +1231,148 @@ mod tests {
             &cfg,
         );
         assert_eq!(not_found.status, 404);
+
+        drop(reg);
+        let _ = std::fs::remove_file(&silt_path);
+        Ok(())
+    }
+
+    /// Sends `input` over one connection and returns everything the server answers until it closes.
+    fn exchange(registry: &ServeRegistry, max_connections: usize, input: &str) -> Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        let guard = ConnectionGuard::try_acquire(&Arc::new(AtomicUsize::new(0)), max_connections)
+            .context("no free connection")?;
+        thread::scope(|scope| {
+            // The stream moves into the thread, so that it closes as soon as the server is done.
+            let handler = scope.spawn(move || {
+                handle_connection(&server, registry, &ServeConfig::default(), &guard)
+            });
+            client.write_all(input.as_bytes())?;
+            client.shutdown(std::net::Shutdown::Write)?;
+            let mut output = String::new();
+            client.read_to_string(&mut output)?;
+            handler
+                .join()
+                .map_err(|_| anyhow::anyhow!("connection thread panicked"))??;
+            Ok(output)
+        })
+    }
+
+    fn statuses(output: &str) -> Vec<&str> {
+        output
+            .split("HTTP/1.1 ")
+            .skip(1)
+            .filter_map(|response| response.get(..3))
+            .collect()
+    }
+
+    #[test]
+    fn connection_answers_requests_until_one_side_ends_it() -> Result<()> {
+        let silt_path = std::env::temp_dir().join(format!(
+            "silt_serve_keep_alive_unit_test_{}.silt",
+            std::process::id()
+        ));
+        let _ = export_synthetic_dataset_with_options(
+            CatalogPreset::Custom(30),
+            None,
+            &silt_path,
+            true,
+        )?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
+        let health = "GET /health HTTP/1.1\r\nHost: a\r\n\r\n";
+        let last = "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
+
+        let search =
+            "POST /indexes/default/search HTTP/1.1\r\nContent-Length: 13\r\n\r\n{\"q\":\"kinto\"}";
+        let output = exchange(&reg, 128, &format!("{health}{search}\r\n{last}{health}"))?;
+        assert_eq!(statuses(&output), ["200", "200", "200"]);
+        assert_eq!(output.matches("Connection: keep-alive\r\n").count(), 2);
+        assert_eq!(output.matches("Keep-Alive: timeout=5\r\n").count(), 2);
+        assert_eq!(output.matches("Connection: close\r\n").count(), 1);
+        assert!(output.contains("total_hits"));
+
+        // A request that fails after it was read completely does not cost the client the connection.
+        let missing = "GET /missing HTTP/1.1\r\n\r\n";
+        let output = exchange(&reg, 128, &format!("{missing}{health}"))?;
+        assert_eq!(statuses(&output), ["404", "200"]);
+
+        // The body announced for HEAD must not reach the client, which would take it for a response.
+        let output = exchange(&reg, 128, "HEAD /missing HTTP/1.1\r\n\r\n")?;
+        assert!(output.ends_with("\r\n\r\n"), "{output}");
+        assert!(!output.contains("Content-Length: 0"), "{output}");
+
+        let old = "GET /health HTTP/1.0\r\n\r\n";
+        let old_keep = "GET /health HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n";
+        assert_eq!(
+            statuses(&exchange(&reg, 128, &format!("{old}{old}"))?).len(),
+            1
+        );
+        let output = exchange(&reg, 128, &format!("{old_keep}{old_keep}"))?;
+        assert_eq!(statuses(&output).len(), 2);
+
+        // One of two places is half of them, but one of one is all of them.
+        let twice = format!("{health}{health}");
+        assert_eq!(statuses(&exchange(&reg, 2, &twice)?).len(), 2);
+        assert_eq!(statuses(&exchange(&reg, 1, &twice)?).len(), 1);
+
+        let many = exchange(&reg, 128, &health.repeat(MAX_REQUESTS_PER_CONNECTION + 1))?;
+        assert_eq!(statuses(&many).len(), MAX_REQUESTS_PER_CONNECTION);
+
+        assert_eq!(exchange(&reg, 128, "")?, "");
+
+        drop(reg);
+        let _ = std::fs::remove_file(&silt_path);
+        Ok(())
+    }
+
+    /// Whatever follows a request whose end is unclear must not be answered as a second request.
+    #[test]
+    fn connection_ends_after_a_request_with_an_unclear_length() -> Result<()> {
+        let silt_path = std::env::temp_dir().join(format!(
+            "silt_serve_framing_unit_test_{}.silt",
+            std::process::id()
+        ));
+        let _ = export_synthetic_dataset_with_options(
+            CatalogPreset::Custom(30),
+            None,
+            &silt_path,
+            true,
+        )?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
+        let hidden = "GET /health HTTP/1.1\r\n\r\n";
+        for (headers, status) in [
+            ("Transfer-Encoding: chunked\r\n".to_owned(), "501"),
+            (
+                "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n".to_owned(),
+                "501",
+            ),
+            (
+                "Content-Length: 0\r\nContent-Length: 26\r\n".to_owned(),
+                "400",
+            ),
+            ("Content-Length: +0\r\n".to_owned(), "400"),
+            ("Content-Length: 0, 26\r\n".to_owned(), "400"),
+            ("Content-Length:\r\n".to_owned(), "400"),
+            ("Content-Length : 26\r\n".to_owned(), "400"),
+            ("X-Note: a\r\n Content-Length: 26\r\n".to_owned(), "400"),
+            ("Content-Length: 9999999\r\n".to_owned(), "413"),
+            ("X-Note: a\r\n".repeat(MAX_HEADER_LINES + 1), "431"),
+        ] {
+            let input = format!("POST /indexes HTTP/1.1\r\n{headers}\r\n{hidden}");
+            let output = exchange(&reg, 128, &input)?;
+            assert_eq!(statuses(&output), [status], "{headers:?}");
+            assert!(output.contains("Connection: close\r\n"), "{headers:?}");
+        }
+
+        let full = "X-Note: a\r\n".repeat(MAX_HEADER_LINES);
+        let output = exchange(
+            &reg,
+            128,
+            &format!("GET /health HTTP/1.1\r\n{full}\r\n{hidden}"),
+        )?;
+        assert_eq!(statuses(&output), ["200", "200"]);
 
         drop(reg);
         let _ = std::fs::remove_file(&silt_path);
