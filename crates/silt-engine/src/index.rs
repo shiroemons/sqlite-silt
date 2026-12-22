@@ -355,6 +355,9 @@ pub struct IndexInfo {
 /// Document ids gathered from short posting lists before they are merged into a bitmap.
 const SHORT_LIST_BATCH_DOCS: usize = 65_536;
 
+/// Smallest buffer of [`select_top_k`], so that a tiny `top_k` does not trim after every few documents.
+const MIN_TOP_K_BUFFER: usize = 1_024;
+
 /// Reusable scratch buffers for low-allocation hot query execution.
 #[derive(Debug, Default)]
 pub struct SearchScratch {
@@ -1047,6 +1050,7 @@ impl Index {
                     query,
                     filters,
                     excluded_bm,
+                    rules,
                     resolved_sorts,
                     needs_rerank,
                 )?,
@@ -2082,6 +2086,7 @@ impl Index {
         query: &Query,
         filters: &PreparedFilters,
         excluded_bm: &RoaringBitmap,
+        rules: &EvaluatedRules,
         resolved_sorts: &[ResolvedSort],
         needs_rerank: bool,
     ) -> Result<RetrievalResult> {
@@ -2102,7 +2107,7 @@ impl Index {
             || !query.affinity.is_empty()
             || !query.optional_filters.is_empty()
             || query.diversity.is_some()
-            || !self.metadata.rules.is_empty();
+            || rules.has_score_modifiers();
 
         let doc_ids: Vec<DocId> = if fast_or_geo_primary_sort && !has_score_modifiers {
             self.select_top_k_by_fast_sort(query, &eligible, resolved_sorts, top_k)?
@@ -2202,17 +2207,17 @@ impl Index {
         }
 
         if !resolved_sorts.is_empty() {
-            let mut keyed: Vec<(Vec<SortKey>, RankedCandidate)> = Vec::with_capacity(ranked.len());
-            for cand in ranked {
-                let keys = self.eval_sort_keys(query, cand.doc_id, cand.score, resolved_sorts)?;
-                keyed.push((keys, cand));
+            let mut keys = Vec::with_capacity(ranked.len().saturating_mul(resolved_sorts.len()));
+            for cand in &ranked {
+                self.append_sort_keys(query, cand.doc_id, cand.score, resolved_sorts, &mut keys)?;
             }
-            keyed.sort_by(|(ka, ca), (kb, cb)| {
-                compare_sort_key_slices(ka, kb, resolved_sorts)
-                    .then_with(|| cb.score.total_cmp(&ca.score))
-                    .then_with(|| ca.doc_id.cmp(&cb.doc_id))
+            let mut rows: Vec<(usize, RankedCandidate)> = ranked.into_iter().enumerate().collect();
+            rows.sort_by(|(row_a, a), (row_b, b)| {
+                compare_sort_rows(&keys, *row_a, *row_b, resolved_sorts)
+                    .then_with(|| b.score.total_cmp(&a.score))
+                    .then_with(|| a.doc_id.cmp(&b.doc_id))
             });
-            return Ok(keyed.into_iter().map(|(_, c)| c).collect());
+            return Ok(rows.into_iter().map(|(_, cand)| cand).collect());
         }
 
         if needs_rerank {
@@ -3765,35 +3770,44 @@ impl Index {
         }
     }
 
-    fn eval_sort_keys(
+    /// Appends one key per sort clause to `keys`, so that callers keep the keys of all documents in a
+    /// single allocation.
+    fn append_sort_keys(
         &self,
         query: &Query,
         doc_id: DocId,
         score: f64,
         resolved_sorts: &[ResolvedSort],
-    ) -> Result<Vec<SortKey>> {
-        let mut keys = Vec::with_capacity(resolved_sorts.len());
+        keys: &mut Vec<SortKey>,
+    ) -> Result<()> {
         for &spec in resolved_sorts {
-            match spec {
-                ResolvedSort::Score(_) => keys.push(SortKey::F64(score)),
-                ResolvedSort::FastField(col, _) => keys.push(self.read_fast_sort_key(col, doc_id)?),
+            keys.push(match spec {
+                ResolvedSort::Score(_) => SortKey::F64(score),
+                ResolvedSort::FastField(col, _) => self.read_fast_sort_key(col, doc_id)?,
                 ResolvedSort::GeoDistance(_) => {
-                    let key = if let Some(center) = query.around_lat_lng
-                        && let Some(pt) = self.read_geo_point(doc_id)?
-                    {
-                        let raw = haversine_distance_u64(center, pt);
-                        let default_prec = AroundPrecision::default();
-                        let prec = query.around_precision.as_ref().unwrap_or(&default_prec);
-                        let (bucketed, _) = prec.quantize(raw);
-                        Some(bucketed)
-                    } else {
-                        None
-                    };
-                    keys.push(SortKey::GeoDist(key));
+                    SortKey::GeoDist(self.bucketed_geo_distance(query, doc_id)?)
                 }
-            }
+            });
         }
-        Ok(keys)
+        Ok(())
+    }
+
+    /// Returns the distance from the query center rounded to the query precision, or `None` when the
+    /// query has no center or the document has no location.
+    fn bucketed_geo_distance(&self, query: &Query, doc_id: DocId) -> Result<Option<u64>> {
+        let Some(center) = query.around_lat_lng else {
+            return Ok(None);
+        };
+        let Some(point) = self.read_geo_point(doc_id)? else {
+            return Ok(None);
+        };
+        let default_precision = AroundPrecision::default();
+        let precision = query
+            .around_precision
+            .as_ref()
+            .unwrap_or(&default_precision);
+        let (bucketed, _) = precision.quantize(haversine_distance_u64(center, point));
+        Ok(Some(bucketed))
     }
 
     fn select_top_k_by_fast_sort(
@@ -3816,24 +3830,84 @@ impl Index {
             })
             .copied()
             .collect();
-        let total_usize = usize::try_from(matched.len()).unwrap_or(usize::MAX);
-        let mut entries: Vec<(Vec<SortKey>, DocId)> = Vec::with_capacity(total_usize);
-        for raw_id in matched {
+        if let [only] = fast_only.as_slice() {
+            return self.select_top_k_by_single_key(query, matched, *only, top_k);
+        }
+
+        let mut keys = Vec::new();
+        let mut order: Vec<(usize, DocId)> = Vec::new();
+        for (row, raw_id) in matched.iter().enumerate() {
             let doc_id = DocId(raw_id);
-            let keys = self.eval_sort_keys(query, doc_id, 0.0, &fast_only)?;
-            entries.push((keys, doc_id));
+            self.append_sort_keys(query, doc_id, 0.0, &fast_only, &mut keys)?;
+            order.push((row, doc_id));
         }
-        let keep = top_k.min(entries.len());
-        if keep < entries.len() {
-            entries.select_nth_unstable_by(keep, |(ka, da), (kb, db)| {
-                compare_sort_key_slices(ka, kb, &fast_only).then_with(|| da.cmp(db))
-            });
-            entries.truncate(keep);
+        let compare = |&(row_a, doc_a): &(usize, DocId), &(row_b, doc_b): &(usize, DocId)| {
+            compare_sort_rows(&keys, row_a, row_b, &fast_only).then_with(|| doc_a.cmp(&doc_b))
+        };
+        if top_k < order.len() {
+            order.select_nth_unstable_by(top_k, compare);
+            order.truncate(top_k);
         }
-        entries.sort_by(|(ka, da), (kb, db)| {
-            compare_sort_key_slices(ka, kb, &fast_only).then_with(|| da.cmp(db))
-        });
-        Ok(entries.into_iter().map(|(_, id)| id).collect())
+        order.sort_unstable_by(compare);
+        Ok(order.into_iter().map(|(_, doc_id)| doc_id).collect())
+    }
+
+    /// Selects the Top-K documents for one sort clause while holding only `O(top_k)` entries.
+    ///
+    /// Every key is mapped to a `u64` whose ascending order is the requested one, so sorting a million
+    /// documents neither allocates per document nor compares enum values.
+    fn select_top_k_by_single_key(
+        &self,
+        query: &Query,
+        matched: &RoaringBitmap,
+        spec: ResolvedSort,
+        top_k: usize,
+    ) -> Result<Vec<DocId>> {
+        match spec {
+            ResolvedSort::FastField(col, order) => {
+                let column = col.range.slice(self.backing.as_bytes())?;
+                let descending = matches!(order, SortOrder::Desc);
+                let directed = |key: u64| if descending { !key } else { key };
+                let offset = |raw_id: u32, size: usize| {
+                    usize::try_from(raw_id)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(size)
+                };
+                match col.kind {
+                    FastFieldKind::I64 => select_top_k(matched, top_k, |raw_id| {
+                        let value = read_i64_le(column, offset(raw_id, 8))?;
+                        Ok(directed(i64_order_key(value)))
+                    }),
+                    FastFieldKind::U32 => select_top_k(matched, top_k, |raw_id| {
+                        let value = read_u32_le(column, offset(raw_id, 4))?;
+                        Ok(directed(u64::from(value)))
+                    }),
+                    FastFieldKind::F32 => select_top_k(matched, top_k, |raw_id| {
+                        let value = read_f32_le(column, offset(raw_id, 4))?;
+                        Ok(directed(f64_order_key(f64::from(value))))
+                    }),
+                    FastFieldKind::F64 => select_top_k(matched, top_k, |raw_id| {
+                        let value = f64::from_bits(read_u64_le(column, offset(raw_id, 8))?);
+                        Ok(directed(f64_order_key(value)))
+                    }),
+                }
+            }
+            ResolvedSort::GeoDistance(order) => {
+                let farthest = u64::MAX.saturating_sub(1);
+                select_top_k(matched, top_k, |raw_id| {
+                    // Documents without a location come last in both directions.
+                    let Some(distance) = self.bucketed_geo_distance(query, DocId(raw_id))? else {
+                        return Ok(u64::MAX);
+                    };
+                    let near = distance.min(farthest);
+                    Ok(match order {
+                        SortOrder::Asc => near,
+                        SortOrder::Desc => farthest.saturating_sub(near),
+                    })
+                })
+            }
+            ResolvedSort::Score(_) => Ok(matched.iter().take(top_k).map(DocId).collect()),
+        }
     }
 
     fn read_fast_value_f64(&self, col: RuntimeFastColumn, doc_id: DocId) -> Result<f64> {
@@ -4476,12 +4550,19 @@ fn build_facet_label_index(
     Ok(facet_label_to_id)
 }
 
-fn compare_sort_key_slices(
-    ka: &[SortKey],
-    kb: &[SortKey],
+/// Compares two documents whose sort keys are stored as rows of `resolved_sorts.len()` keys.
+fn compare_sort_rows(
+    keys: &[SortKey],
+    row_a: usize,
+    row_b: usize,
     resolved_sorts: &[ResolvedSort],
 ) -> std::cmp::Ordering {
-    for ((a, b), spec) in ka.iter().zip(kb.iter()).zip(resolved_sorts.iter()) {
+    let width = resolved_sorts.len();
+    let row = |idx: usize| {
+        let start = idx.saturating_mul(width);
+        keys.get(start..start.saturating_add(width)).unwrap_or(&[])
+    };
+    for ((a, b), spec) in row(row_a).iter().zip(row(row_b)).zip(resolved_sorts) {
         let order = match *spec {
             ResolvedSort::Score(o)
             | ResolvedSort::FastField(_, o)
@@ -4493,6 +4574,51 @@ fn compare_sort_key_slices(
         }
     }
     std::cmp::Ordering::Equal
+}
+
+/// Maps an `i64` to a `u64` with the same order.
+const fn i64_order_key(value: i64) -> u64 {
+    value.cast_unsigned() ^ (1 << 63)
+}
+
+/// Maps an `f64` to a `u64` whose order equals [`f64::total_cmp`].
+const fn f64_order_key(value: f64) -> u64 {
+    let bits = value.to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | (1 << 63)
+    }
+}
+
+/// Returns the `top_k` documents with the smallest `(key, doc_id)`, in that order.
+///
+/// Candidates are buffered up to twice `top_k` and then cut back to the best `top_k`, which also
+/// yields a bound that rejects most of the remaining documents with one comparison.
+fn select_top_k(
+    matched: &RoaringBitmap,
+    top_k: usize,
+    key: impl Fn(u32) -> Result<u64>,
+) -> Result<Vec<DocId>> {
+    let trim_len = top_k.saturating_mul(2).max(MIN_TOP_K_BUFFER);
+    let total = usize::try_from(matched.len()).unwrap_or(usize::MAX);
+    let mut kept: Vec<(u64, u32)> = Vec::with_capacity(trim_len.min(total));
+    let mut worst: Option<(u64, u32)> = None;
+    for raw_id in matched {
+        let entry = (key(raw_id)?, raw_id);
+        if worst.is_some_and(|bound| entry >= bound) {
+            continue;
+        }
+        kept.push(entry);
+        if kept.len() >= trim_len {
+            let (_, bound, _) = kept.select_nth_unstable(top_k);
+            worst = Some(*bound);
+            kept.truncate(top_k);
+        }
+    }
+    kept.sort_unstable();
+    kept.truncate(top_k);
+    Ok(kept.into_iter().map(|(_, raw_id)| DocId(raw_id)).collect())
 }
 
 /// Merges gathered `doc_ids` into `target` at once and clears them. A broad prefix expands to
@@ -4949,4 +5075,50 @@ fn u64_to_f64(value: u64) -> f64 {
         },
         f64::from,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_keys_sort_like_the_values_they_encode() {
+        let ints = [i64::MIN, -2, -1, 0, 1, 2, i64::MAX];
+        assert!(ints.is_sorted_by_key(|&value| i64_order_key(value)));
+
+        let mut floats = vec![
+            f64::NAN,
+            f64::INFINITY,
+            1.5,
+            f64::MIN_POSITIVE,
+            0.0,
+            -0.0,
+            -1.5,
+            f64::NEG_INFINITY,
+            -f64::NAN,
+        ];
+        floats.sort_by(f64::total_cmp);
+        assert!(floats.is_sorted_by_key(|&value| f64_order_key(value)));
+    }
+
+    #[test]
+    fn select_top_k_equals_a_full_sort() {
+        let matched: RoaringBitmap = (0..10_000_u32).filter(|id| id % 3 != 0).collect();
+        // Few distinct keys, so most comparisons fall through to the document id.
+        let key = |raw_id: u32| Ok(u64::from(raw_id.wrapping_mul(2_654_435_761) >> 26));
+        let mut expected: Vec<(u64, u32)> = matched
+            .iter()
+            .map(|raw_id| (key(raw_id).unwrap(), raw_id))
+            .collect();
+        expected.sort_unstable();
+        for top_k in [1, 10, 511, 512, 513, 3_000, 6_665, 6_666, 6_667, 20_000] {
+            let got = select_top_k(&matched, top_k, key).unwrap();
+            let want: Vec<DocId> = expected
+                .iter()
+                .take(top_k)
+                .map(|&(_, raw_id)| DocId(raw_id))
+                .collect();
+            assert_eq!(got, want, "top_k={top_k}");
+        }
+    }
 }
