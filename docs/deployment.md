@@ -6,7 +6,7 @@
 
 | Target / SDK | Directory | Package Status | How to Install |
 | :--- | :--- | :--- | :--- |
-| **CLI & `libsilt.so`** (Linux amd64/arm64) | [Dockerfile](../Dockerfile) | Published via GitHub Releases & GHCR on `v*.*.*` tags | `scripts/install.sh`, release tarball, `COPY --from=ghcr.io/shiroemons/sqlite-silt:v0.7`, or `cargo install silt-cli` |
+| **CLI & `libsilt.so`** (Linux amd64/arm64) | [Dockerfile](../Dockerfile) | Published via GitHub Releases & GHCR on `v*.*.*` tags | `scripts/install.sh`, release tarball, `COPY --from=ghcr.io/shiroemons/sqlite-silt:0.7`, or `cargo install silt-cli` |
 | **CLI & `libsilt.dylib`** (macOS arm64/amd64) | `crates/silt-cli`, `crates/silt-sqlite` | Prebuilt release tarballs (`silt-macos-*.tar.gz`) + crates.io | `scripts/install.sh`, GitHub Releases tarball, or `cargo install silt-cli` |
 | **CLI & `silt.dll`** (Windows amd64/arm64) | `crates/silt-cli`, `crates/silt-sqlite` | Prebuilt static-CRT zip (`silt-windows-*.zip`) + crates.io | `scripts/install.ps1`, GitHub Releases zip, or `cargo install silt-cli` |
 | **Swift (iOS / iPadOS / macOS)** | [`sdks/swift`](../sdks/swift/README.md) | SwiftPM package ready (`SiltFFI.xcframework` via `just build-xcframework`) | Local SwiftPM path / XCFramework (supports `XChaCha20-Poly1305` HKDF & Argon2id) |
@@ -61,11 +61,11 @@ SELECT silt_close('catalog');
 
 ## Docker / Distroless Deployment
 
-Copy `silt` and `libsilt.so` from the multi-arch `FROM scratch` artifact image (`ghcr.io/shiroemons/sqlite-silt:v0.7`) into a locked-down `gcr.io/distroless/cc-debian12:nonroot` container — see [docker/examples/Dockerfile.distroless](../docker/examples/Dockerfile.distroless):
+Copy `silt` and `libsilt.so` from the multi-arch `FROM scratch` artifact image (`ghcr.io/shiroemons/sqlite-silt:0.7`) into a locked-down `gcr.io/distroless/cc-debian12:nonroot` container — see [docker/examples/Dockerfile.distroless](../docker/examples/Dockerfile.distroless):
 
 ```dockerfile
 # syntax=docker/dockerfile:1.10
-FROM ghcr.io/shiroemons/sqlite-silt:v0.7 AS silt
+FROM ghcr.io/shiroemons/sqlite-silt:0.7 AS silt
 
 FROM scratch AS index-builder
 COPY --from=silt /usr/local/bin/silt /silt

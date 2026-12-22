@@ -16,7 +16,7 @@ Key facts to know before integrating or modifying Silt:
   - npm: `@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`
   - RubyGems: `silt-search`
   - Go: `github.com/shiroemons/sqlite-silt/sdks/go`
-  - Container artifact image: `ghcr.io/shiroemons/sqlite-silt:v0.7` (`/usr/local/bin/silt`, `/usr/local/lib/libsilt.so`)
+  - Container artifact image: `ghcr.io/shiroemons/sqlite-silt:0.7` (`/usr/local/bin/silt`, `/usr/local/lib/libsilt.so`)
 - **Non-goals (v1)**: No real-time SQLite `INSERT`/`UPDATE`/`DELETE` or WAL sync, no long-document snippet optimization, no built-in LLM inference or dense vector search, and no distributed clustering/replication.
 
 ## Core Documentation
