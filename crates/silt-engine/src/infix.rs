@@ -14,14 +14,12 @@
 //! - Term lists: LEB128 `count` (`>= 1`), then `count` LEB128 values (first `TermId` is absolute,
 //!   subsequent ones are strictly positive deltas).
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
-
 use fst::raw::{Fst, Node};
-use fst::{Automaton, IntoStreamer, Map, MapBuilder, Streamer};
+use fst::{IntoStreamer, Map, MapBuilder, Streamer};
 
 use crate::automaton::{
-    DamerauLevenshteinAutomaton, ExpandedVocabMatch, PrefixAutomaton, TokenExpandOptions,
-    classify_typo_kind,
+    ExpandedVocabMatch, PrefixAutomaton, TokenExpandOptions, collect_typo_matches, guard_fst,
+    utf8_key,
 };
 use crate::error::{Result, SiltError};
 use crate::format::read_u64_le;
@@ -234,9 +232,8 @@ impl<'a> KanaInfixDictionary<'a> {
         let mut candidates = Vec::new();
 
         if options.allow_prefix {
-            for (suffix, offset, kind) in
-                self.search(PrefixAutomaton::new(token), |_| Some(MatchKind::Infix))?
-            {
+            for (suffix, offset) in self.search_prefix(token)? {
+                let kind = MatchKind::Infix;
                 self.add_candidates(&mut candidates, &suffix, offset, kind, token_chars)?;
             }
         } else if let Some(offset) = guard_fst(|| self.suffixes.get(token))? {
@@ -253,6 +250,7 @@ impl<'a> KanaInfixDictionary<'a> {
         if matches.is_empty() && candidates.is_empty() {
             for (suffix, offset, kind) in self.search_typos(token, options.max_typo_dist.min(2))? {
                 let suffix_chars = suffix.chars().count();
+                let offset = ByteOffset(offset);
                 self.add_candidates(&mut candidates, &suffix, offset, kind, suffix_chars)?;
             }
         }
@@ -313,42 +311,26 @@ impl<'a> KanaInfixDictionary<'a> {
         Ok(())
     }
 
-    /// Collects the suffixes accepted by `automaton` for which `select` returns a value. Filtering
-    /// happens while streaming, so scanning the whole dictionary never buffers it in memory.
-    fn search<T>(
-        &self,
-        automaton: impl Automaton,
-        select: impl Fn(&str) -> Option<T>,
-    ) -> Result<Vec<(String, ByteOffset, T)>> {
+    fn search_prefix(&self, token: &str) -> Result<Vec<(String, ByteOffset)>> {
         guard_fst(|| {
-            let mut stream = self.suffixes.search(automaton).into_stream();
+            let mut stream = self
+                .suffixes
+                .search(PrefixAutomaton::new(token))
+                .into_stream();
             let mut out = Vec::new();
             while let Some((key, offset)) = stream.next() {
-                let suffix = utf8_key(key)?;
-                if let Some(selected) = select(suffix) {
-                    out.push((suffix.to_owned(), ByteOffset(offset), selected));
-                }
+                out.push((utf8_key(key)?.to_owned(), ByteOffset(offset)));
             }
             Ok(out)
         })?
     }
 
-    fn search_typos(
-        &self,
-        token: &str,
-        max_dist: usize,
-    ) -> Result<Vec<(String, ByteOffset, MatchKind)>> {
+    fn search_typos(&self, token: &str, max_dist: usize) -> Result<Vec<(String, u64, MatchKind)>> {
         let longest_match = MAX_KANA_INFIX_TERM_CHARS.saturating_add(max_dist);
         if max_dist == 0 || token.chars().count() > longest_match {
             return Ok(Vec::new());
         }
-        let max_dist_u8 = u8::try_from(max_dist).unwrap_or(2);
-        let select = |suffix: &str| classify_typo_kind(token, suffix, max_dist);
-        // Tokens beyond the stack-allocated DFA limit are verified against every suffix instead.
-        DamerauLevenshteinAutomaton::new(token, max_dist_u8).map_or_else(
-            || self.search(PrefixAutomaton::new(""), select),
-            |dfa| self.search(dfa, select),
-        )
+        collect_typo_matches(&self.suffixes, token, max_dist)
     }
 
     fn add_candidates(
@@ -505,17 +487,6 @@ impl<'f> TermReader<'f> {
             });
         }
     }
-}
-
-/// Runs an FST traversal, converting panics on corrupted node bytes into structured errors.
-fn guard_fst<T>(traverse: impl FnOnce() -> T) -> Result<T> {
-    catch_unwind(AssertUnwindSafe(traverse))
-        .map_err(|_| SiltError::InvalidFormat("corrupted FST traversal state".to_owned()))
-}
-
-fn utf8_key(key: &[u8]) -> Result<&str> {
-    std::str::from_utf8(key)
-        .map_err(|_| SiltError::InvalidFormat("non-UTF-8 key in FST".to_owned()))
 }
 
 fn write_varint(mut value: u32, out: &mut Vec<u8>) {
