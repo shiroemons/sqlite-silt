@@ -2,8 +2,10 @@
 //! Offline `.silt` v1 binary compiler with chunked parallel tokenization, portable Roaring
 //! Bitmap facets, columnar Fast Fields, and atomic file writes.
 
+use std::collections::hash_map::{DefaultHasher, Entry};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
+use std::hash::Hasher;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1774,6 +1776,49 @@ struct EncodedTermPostings {
     max_score_q16: u16,
 }
 
+/// Postings section under construction, in which terms with equal posting lists share one.
+///
+/// Words that always occur together have equal lists. Besides fixed phrases, these are the words of a
+/// unique name, and words that occur once make up most of a large vocabulary.
+struct SharedPostings {
+    bytes: Vec<u8>,
+    /// Offset of the first list with a given hash.
+    offsets: HashMap<u64, ByteOffset>,
+}
+
+impl SharedPostings {
+    fn with_capacity(bytes: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(bytes),
+            offsets: HashMap::new(),
+        }
+    }
+
+    /// Returns the offset of `list`, which is appended unless the section already contains it.
+    fn append(&mut self, list: &[u8]) -> Result<ByteOffset> {
+        let end =
+            ByteOffset(u64::try_from(self.bytes.len()).map_err(|_| {
+                BuildError::InvalidSchema("postings section exceeds u64".to_owned())
+            })?);
+        let mut hasher = DefaultHasher::new();
+        hasher.write(list);
+        match self.offsets.entry(hasher.finish()) {
+            Entry::Occupied(known) => {
+                let start = usize::try_from(known.get().as_u64()).unwrap_or(usize::MAX);
+                let stored = self.bytes.get(start..start.saturating_add(list.len()));
+                if stored == Some(list) {
+                    return Ok(*known.get());
+                }
+            }
+            Entry::Vacant(new) => {
+                new.insert(end);
+            }
+        }
+        self.bytes.extend_from_slice(list);
+        Ok(end)
+    }
+}
+
 type VocabPostingsOutput = (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 fn encode_vocab_and_postings_parallel(
@@ -1819,7 +1864,7 @@ fn encode_vocab_and_postings_parallel(
     let mut fst_builder = MapBuilder::memory();
     let mut term_table_bytes = Vec::with_capacity(encoded_terms.len().saturating_mul(24));
     let total_posting_bytes: usize = encoded_terms.iter().map(|t| t.encoded.len()).sum();
-    let mut postings_bytes = Vec::with_capacity(total_posting_bytes);
+    let mut postings = SharedPostings::with_capacity(total_posting_bytes);
     let mut per_term_positions = if store_positions {
         Vec::with_capacity(encoded_terms.len())
     } else {
@@ -1831,14 +1876,10 @@ fn encode_vocab_and_postings_parallel(
             .map_err(|_| BuildError::InvalidSchema("TermId exceeds u64".to_owned()))?;
         fst_builder.insert(item.term.as_bytes(), term_id_u64)?;
 
-        let posting_offset =
-            ByteOffset(u64::try_from(postings_bytes.len()).map_err(|_| {
-                BuildError::InvalidSchema("postings section exceeds u64".to_owned())
-            })?);
         let posting_len = u32::try_from(item.encoded.len()).map_err(|_| {
             BuildError::InvalidSchema("single term posting list exceeds u32".to_owned())
         })?;
-        postings_bytes.extend_from_slice(&item.encoded);
+        let posting_offset = postings.append(&item.encoded)?;
         if store_positions {
             per_term_positions.push(item.encoded_positions);
         }
@@ -1863,7 +1904,7 @@ fn encode_vocab_and_postings_parallel(
     Ok((
         vocab_bytes,
         term_table_bytes,
-        postings_bytes,
+        postings.bytes,
         positions_bytes,
         kana_infix_bytes,
     ))
