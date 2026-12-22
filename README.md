@@ -77,7 +77,7 @@ just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
 
 **No SQL is required** to search, filter, sort, facet, or highlight in any SDK — SQL is only used if you opt in to a live-table `JOIN` (e.g. `WHERE stock > 0`).
 
-> **Distribution (`v0.7.0`)**: Published on **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`), **RubyGems** (`silt-search`), and **GitHub Releases / GHCR** (prebuilt `silt` CLI & SQLite extensions for Linux, macOS, and Windows). See [`docs/deployment.md`](docs/deployment.md#sdk-distribution--install-status) for install commands and [`sdks/`](sdks/) for per-language guides.
+> **Distribution (`v0.7.1`)**: Published on **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`), **RubyGems** (`silt-search`), and **GitHub Releases / GHCR** (prebuilt `silt` CLI & SQLite extensions for Linux, macOS, and Windows). See [`docs/deployment.md`](docs/deployment.md#sdk-distribution--install-status) for install commands and [`sdks/`](sdks/) for per-language guides.
 
 | Runtime / Language | SDK Guide | SQL Needed? | Notes |
 | :--- | :--- | :--- | :--- |
