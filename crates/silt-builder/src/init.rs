@@ -356,11 +356,16 @@ pub fn infer_schema_from_jsonl(jsonl_path: impl AsRef<Path>) -> Result<InferredS
     let mut sample_count = 0_usize;
 
     for (line_idx, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
+        let raw_line = line_res?;
+        let line = if line_idx == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(&raw_line)
+        } else {
+            &raw_line
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let val: serde_json::Value = serde_json::from_str(&line)?;
+        let val: serde_json::Value = serde_json::from_str(line)?;
         let obj = val.as_object().ok_or_else(|| {
             BuildError::InvalidSchema(format!(
                 "JSONL line {} is not a JSON object",
@@ -1106,7 +1111,26 @@ mod tests {
             })
             .map_err(|e| e.to_string())?;
         assert!(res.total_hits >= 2);
+        drop(idx);
         let _ = std::fs::remove_file(&out_silt);
+        Ok(())
+    }
+
+    #[test]
+    fn infers_schema_from_jsonl_with_utf8_bom_and_crlf() -> std::result::Result<(), String> {
+        let jsonl_path =
+            std::env::temp_dir().join(format!("silt_test_init_bom_{}.jsonl", std::process::id()));
+        std::fs::write(
+            &jsonl_path,
+            "\u{feff}{\"id\":1,\"title\":\"Coffee Mug\",\"price_yen\":1800}\r\n{\"id\":2,\"title\":\"Tea Pot\",\"price_yen\":2400}\r\n",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let inferred = infer_schema_from_jsonl(&jsonl_path).map_err(|e| e.to_string())?;
+        assert_eq!(inferred.id_column, "id");
+        assert!(inferred.text_fields.iter().any(|(n, _)| n == "title"));
+
+        let _ = std::fs::remove_file(&jsonl_path);
         Ok(())
     }
 
@@ -1130,6 +1154,7 @@ mod tests {
 
         let idx = Index::open(&built_silt).map_err(|e| e.to_string())?;
         assert_eq!(idx.doc_count(), 50);
+        drop(idx);
 
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(&tmp_silt);

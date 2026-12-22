@@ -235,7 +235,8 @@ impl SchemaConfig {
     /// Returns [`BuildError::SchemaParse`] on TOML syntax errors or
     /// [`BuildError::InvalidSchema`] if required fields are empty.
     pub fn from_toml_str(input: &str) -> Result<Self> {
-        let cfg: Self = toml::from_str(input)?;
+        let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
+        let cfg: Self = toml::from_str(stripped)?;
         if cfg.source.id_column.trim().is_empty() {
             return Err(BuildError::InvalidSchema(
                 "source.id_column must not be empty".to_owned(),
@@ -536,12 +537,17 @@ pub fn build_from_jsonl(
 
     let mut row_num = 0_usize;
     for (line_idx, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
+        let raw_line = line_res?;
+        let line = if line_idx == 0 {
+            raw_line.strip_prefix('\u{feff}').unwrap_or(&raw_line)
+        } else {
+            &raw_line
+        };
         if line.trim().is_empty() {
             continue;
         }
         row_num = row_num.saturating_add(1);
-        let value: serde_json::Value = serde_json::from_str(&line)?;
+        let value: serde_json::Value = serde_json::from_str(line)?;
         let obj = value.as_object().ok_or_else(|| {
             BuildError::InvalidSchema(format!(
                 "JSONL line {} is not a JSON object",
@@ -1073,5 +1079,48 @@ mod tests {
         assert_eq!(parsed.fields.text.len(), 3);
         assert_eq!(parsed.fields.facet.len(), 2);
         assert_eq!(parsed.fields.fast.len(), 2);
+    }
+
+    #[test]
+    fn parses_schema_toml_with_utf8_bom_and_crlf() -> Result<()> {
+        let raw = include_str!("../../../docker/examples/schema.toml");
+        let with_bom = format!("\u{feff}{}", raw.replace('\n', "\r\n"));
+        let parsed = SchemaConfig::from_toml_str(&with_bom)?;
+        assert_eq!(parsed.source.id_column, "id");
+        assert_eq!(parsed.fields.text.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn builds_jsonl_with_utf8_bom_and_crlf_and_overwrites_atomically() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("silt_bom_jsonl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let jsonl_path = dir.join("items.jsonl");
+        let out_silt = dir.join("catalog.silt");
+
+        std::fs::write(
+            &jsonl_path,
+            "\u{feff}{\"id\":1,\"title\":\"美濃焼 マグカップ\"}\r\n{\"id\":2,\"title\":\"陶器 ティーポット\"}\r\n",
+        )?;
+
+        let cfg = SchemaConfig::from_toml_str(
+            "\u{feff}[source]\r\nid_column = \"id\"\r\n[tokenizer]\r\npreset = \"ja_en_default\"\r\n[[fields.text]]\r\nname = \"title\"\r\nweight = 2.0\r\n",
+        )?;
+
+        let first = build_from_jsonl(&cfg, &jsonl_path, &out_silt)?;
+        assert_eq!(first.doc_count, 2);
+
+        // Overwriting an existing `.silt` file atomically must succeed and leave no `.tmp` files.
+        let second = build_from_jsonl(&cfg, &jsonl_path, &out_silt)?;
+        assert_eq!(second.doc_count, 2);
+
+        let leftover_tmp = std::fs::read_dir(&dir)?
+            .filter_map(std::result::Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!leftover_tmp, "atomic build left behind a temporary file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

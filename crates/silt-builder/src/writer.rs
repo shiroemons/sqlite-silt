@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fst::MapBuilder;
 use rayon::prelude::*;
@@ -1177,6 +1178,9 @@ pub fn default_key_path_for(index_path: &Path) -> PathBuf {
 
 /// Writes a 64-character hex symmetric key file with owner-only (`0600`) permissions on Unix.
 ///
+/// On Windows, the key file inherits the parent directory's NTFS ACL (for private keys, store
+/// inside a user-only directory such as `%USERPROFILE%` or restrict access with `icacls`).
+///
 /// # Errors
 /// Returns [`BuildError`] if `key` is not a raw 32-byte key or filesystem I/O fails.
 pub fn write_key_file_restricted(path: impl AsRef<Path>, key: &SiltKey) -> Result<()> {
@@ -1197,6 +1201,11 @@ pub fn write_key_file_restricted(path: impl AsRef<Path>, key: &SiltKey) -> Resul
         opts.mode(0o600);
     }
     let mut file = opts.open(dest)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(hex.as_bytes())?;
     file.write_all(b"\n")?;
     file.sync_all()?;
@@ -2048,6 +2057,8 @@ fn pad_to_8(buf: &mut Vec<u8>) -> Result<ByteOffset> {
 }
 
 fn write_file_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -2055,19 +2066,29 @@ fn write_file_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
     }
 
     let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = dest
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("index.silt");
-    let tmp_path = dest.with_file_name(format!(".{file_name}.tmp.{pid}"));
+    let tmp_path = dest.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
 
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut file = File::create(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
 
-    fs::rename(&tmp_path, dest)?;
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 

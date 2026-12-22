@@ -180,7 +180,7 @@ impl SiltKey {
     /// # Errors
     /// Returns [`SiltError::DecryptionFailed`] if the hex string is not 64 valid hex digits.
     pub fn from_hex(hex_str: &str) -> Result<Self> {
-        let trimmed = hex_str.trim();
+        let trimmed = hex_str.strip_prefix('\u{feff}').unwrap_or(hex_str).trim();
         let bytes = trimmed.as_bytes();
         if bytes.len() != RAW_KEY_LEN * 2 {
             return Err(SiltError::DecryptionFailed(format!(
@@ -844,6 +844,18 @@ mod tests {
             inspect_encrypted_header(&bomb),
             Err(SiltError::InvalidFormat(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn from_hex_accepts_utf8_bom_and_crlf() -> Result<()> {
+        let key = SiltKey::generate_random()?;
+        let hex = key
+            .to_hex()
+            .ok_or_else(|| SiltError::DecryptionFailed("missing hex".to_owned()))?;
+        let with_bom = format!("\u{feff}{}\r\n", hex.as_str());
+        let parsed = SiltKey::from_hex(&with_bom)?;
+        assert_eq!(parsed.to_hex().as_deref(), Some(&*hex));
         Ok(())
     }
 }
