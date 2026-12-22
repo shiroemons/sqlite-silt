@@ -12,9 +12,9 @@ use silt_builder::{
     build_to_bytes,
 };
 use silt_engine::{
-    CatalogPreset, DocId, FacetSortOrder, FacetStats, FieldId, FilterExpr, FilterPredicate,
-    FilterValue, HighlightMatchLevel, HighlightNode, Index, NumericOp, NumericRange,
-    OptionalFilter, OptionalFilterGroup, Query, ReferenceDocument, ReferenceEngine,
+    CatalogPreset, DistinctConfig, DiversityConfig, DocId, FacetSortOrder, FacetStats, FieldId,
+    FilterExpr, FilterPredicate, FilterValue, HighlightMatchLevel, HighlightNode, Index, NumericOp,
+    NumericRange, OptionalFilter, OptionalFilterGroup, Query, ReferenceDocument, ReferenceEngine,
     ReferenceSchema, ReferenceTextField, SearchPolicy, SearchResponse, SearchScratch,
     SyntheticCatalogIter, SyntheticItem,
 };
@@ -630,4 +630,63 @@ fn repeated_string_facet_queries_match_reference() -> silt_builder::Result<()> {
             ("kana label", query(None, Some("ほっかいどう"), by_count)),
         ],
     )
+}
+
+#[test]
+fn repeated_distinct_and_diversity_queries_match_reference() -> silt_builder::Result<()> {
+    let distinct = |q: &str, field: &str, max: usize| Query {
+        q: q.to_owned(),
+        distinct: Some(DistinctConfig::count(max)),
+        attribute_for_distinct: Some(field.to_owned()),
+        facets: vec![field.to_owned()],
+        explain: true,
+        limit: 30,
+        ..Query::default()
+    };
+    let diverse = |q: &str, field: &str| Query {
+        q: q.to_owned(),
+        diversity: Some(DiversityConfig {
+            field: field.to_owned(),
+            max_per_window: 2,
+            window: 10,
+        }),
+        limit: 30,
+        ..Query::default()
+    };
+
+    let (index, reference) = build_10k_pair()?;
+    assert_repeated_searches_agree(
+        &index,
+        &reference,
+        &[
+            ("browse", distinct("", "brand_id", 1)),
+            ("text", distinct("まぐかっぷ", "brand_id", 3)),
+            ("fast field", distinct("陶器", "rating_x10", 2)),
+            ("diverse", diverse("まぐかっぷ", "brand_id")),
+        ],
+    )?;
+
+    // `_tags` holds several values per document, so it always stays on the bitmap path.
+    let (index, reference) = build_rich_string_facet_pair()?;
+    assert_repeated_searches_agree(
+        &index,
+        &reference,
+        &[
+            ("unique values", distinct("", "city", 1)),
+            ("few values", distinct("product", "brand", 2)),
+            ("several values", distinct("", "_tags", 1)),
+        ],
+    )?;
+
+    // The reference applies diversity to integer facets only. The first answer still reads the
+    // bitmaps, so later ones have to equal it.
+    for field in ["status", "_tags"] {
+        let query = diverse("product", field);
+        let first = index.search(&query)?;
+        for round in 1..40 {
+            let label = format!("diverse {field} (round {round})");
+            assert_phase1_agreement(&label, &index.search(&query)?, &first);
+        }
+    }
+    Ok(())
 }

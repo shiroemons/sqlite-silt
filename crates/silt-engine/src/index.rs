@@ -233,8 +233,26 @@ struct RankedCandidate {
     doc_id: DocId,
     external_id: i64,
     score: f64,
-    explain: Option<ScoreExplain>,
-    ranking_info: Option<RankingInfo>,
+    /// Boxed because most queries leave both empty, and sorting moves the whole candidate.
+    explain: Option<Box<ScoreExplain>>,
+    ranking_info: Option<Box<RankingInfo>>,
+}
+
+impl RankedCandidate {
+    fn into_hit(self, pinned: bool) -> SearchHit {
+        SearchHit {
+            doc_id: self.doc_id,
+            external_id: self.external_id,
+            score: self.score,
+            pinned,
+            explain: self.explain.map(|explain| *explain),
+            ranking_info: self.ranking_info.map(|info| *info),
+            fields: None,
+            highlights: None,
+            highlight_result: None,
+            snippet_result: None,
+        }
+    }
 }
 
 /// Bundled facet buckets, numeric stats, and cumulative rating counts over a matched bitmap.
@@ -360,6 +378,9 @@ const MIN_TOP_K_BUFFER: usize = 1_024;
 
 /// Sparsest result set (documents per hit) for which numeric columns are scanned as a whole.
 const COLUMN_SCAN_DOCS_PER_HIT: u64 = 4;
+
+/// Cost of finding the group of one document in a hash map, in document reads.
+const DISTINCT_HASH_READS: u64 = 20;
 
 /// Reusable scratch buffers for low-allocation hot query execution.
 #[derive(Debug, Default)]
@@ -1210,62 +1231,65 @@ impl Index {
         })
     }
 
+    /// Keeps the first `distinct_max` candidates per value of `distinct_field`. Candidates without a
+    /// facet value are never grouped.
     fn deduplicate_ranked(
         &self,
-        ranked: Vec<RankedCandidate>,
+        mut ranked: Vec<RankedCandidate>,
         eligible: &RoaringBitmap,
         distinct_field: &str,
         distinct_max: usize,
     ) -> Result<(Vec<RankedCandidate>, RoaringBitmap)> {
-        let mut deduped = Vec::with_capacity(ranked.len());
-        let mut deduped_bitmap = RoaringBitmap::new();
-
         if let Some(&field_id) = self.facet_name_to_id.get(distinct_field) {
             let facets_sec = self.facets_section_slice()?;
-            let mut doc_to_val: HashMap<u32, i64> =
-                HashMap::with_capacity(usize::try_from(eligible.len()).unwrap_or(0).min(65_536));
-            for entry in self.facet_store.entries_for_field(field_id) {
-                let bm = entry.bitmap(facets_sec)?;
-                for raw_id in eligible & bm {
-                    doc_to_val.entry(raw_id).or_insert(entry.value_key);
-                }
-            }
-            let mut counts: HashMap<i64, usize> = HashMap::new();
-            for cand in ranked {
-                if let Some(&key) = doc_to_val.get(&cand.doc_id.as_u32()) {
-                    let count = counts.entry(key).or_insert(0);
-                    if *count >= distinct_max {
-                        continue;
+            let entries = self.facet_store.entries_for_field(field_id);
+            let saving = self
+                .bitmap_intersection_cost(eligible.len(), entries.len())
+                .saturating_add(eligible.len().saturating_mul(DISTINCT_HASH_READS));
+            if let Some(ordinals) =
+                self.facet_store
+                    .ordinals(facets_sec, field_id, self.header.doc_count, saving)
+            {
+                let mut counts = vec![0_usize; entries.len()];
+                ranked.retain(|cand| {
+                    counts
+                        .get_mut(ordinal_of(ordinals, cand.doc_id))
+                        .is_none_or(|count| admit_to_group(count, distinct_max))
+                });
+            } else {
+                let mut doc_to_val: HashMap<u32, i64> = HashMap::with_capacity(
+                    usize::try_from(eligible.len()).unwrap_or(0).min(65_536),
+                );
+                for entry in entries {
+                    for raw_id in eligible & entry.bitmap(facets_sec)? {
+                        doc_to_val.entry(raw_id).or_insert(entry.value_key);
                     }
-                    *count = count.saturating_add(1);
                 }
-                deduped_bitmap.insert(cand.doc_id.as_u32());
-                deduped.push(cand);
+                let mut counts: HashMap<i64, usize> = HashMap::new();
+                ranked.retain(|cand| {
+                    doc_to_val.get(&cand.doc_id.as_u32()).is_none_or(|&value| {
+                        admit_to_group(counts.entry(value).or_insert(0), distinct_max)
+                    })
+                });
             }
-            return Ok((deduped, deduped_bitmap));
-        }
-
-        if let Some(&col) = self.fast_columns.get(distinct_field) {
+        } else if let Some(&col) = self.fast_columns.get(distinct_field) {
             let mut counts: HashMap<u64, usize> = HashMap::new();
+            let mut kept = Vec::new();
             for cand in ranked {
-                let val = self.read_fast_value_f64(col, cand.doc_id)?;
-                let key = canonical_f64_bits(val);
-                let count = counts.entry(key).or_insert(0);
-                if *count >= distinct_max {
-                    continue;
+                let value = self.read_fast_value_f64(col, cand.doc_id)?;
+                let count = counts.entry(canonical_f64_bits(value)).or_insert(0);
+                if admit_to_group(count, distinct_max) {
+                    kept.push(cand);
                 }
-                *count = count.saturating_add(1);
-                deduped_bitmap.insert(cand.doc_id.as_u32());
-                deduped.push(cand);
             }
-            return Ok((deduped, deduped_bitmap));
+            ranked = kept;
         }
 
-        for cand in ranked {
-            deduped_bitmap.insert(cand.doc_id.as_u32());
-            deduped.push(cand);
-        }
-        Ok((deduped, deduped_bitmap))
+        let mut kept_ids: Vec<u32> = ranked.iter().map(|cand| cand.doc_id.as_u32()).collect();
+        kept_ids.sort_unstable();
+        let kept_bitmap = RoaringBitmap::from_sorted_iter(kept_ids)
+            .map_err(|_| SiltError::InvalidFormat("duplicate ranked document".to_owned()))?;
+        Ok((ranked, kept_bitmap))
     }
 
     fn apply_filters_to_bitmap(
@@ -2197,8 +2221,8 @@ impl Index {
                 doc_id: hit.doc_id,
                 external_id,
                 score: total,
-                explain,
-                ranking_info,
+                explain: explain.map(Box::new),
+                ranking_info: ranking_info.map(Box::new),
             });
         }
 
@@ -2217,7 +2241,7 @@ impl Index {
         }
 
         if needs_rerank {
-            ranked.sort_by(|a, b| {
+            ranked.sort_unstable_by(|a, b| {
                 b.score
                     .total_cmp(&a.score)
                     .then_with(|| a.doc_id.cmp(&b.doc_id))
@@ -2244,18 +2268,7 @@ impl Index {
         if query.pin.is_empty() {
             return Ok(organic
                 .into_iter()
-                .map(|c| SearchHit {
-                    doc_id: c.doc_id,
-                    external_id: c.external_id,
-                    score: c.score,
-                    pinned: false,
-                    explain: c.explain,
-                    ranking_info: c.ranking_info,
-                    fields: None,
-                    highlights: None,
-                    highlight_result: None,
-                    snippet_result: None,
-                })
+                .map(|cand| cand.into_hit(false))
                 .collect());
         }
 
@@ -2285,22 +2298,11 @@ impl Index {
             }
 
             if let Some(existing) = organic_by_ext.get(&pin_ext_id) {
-                let mut ranking_info = existing.ranking_info.clone();
-                if let Some(ref mut ri) = ranking_info {
-                    ri.promoted = true;
+                let mut hit = existing.clone().into_hit(true);
+                if let Some(info) = &mut hit.ranking_info {
+                    info.promoted = true;
                 }
-                pinned_hits.push(SearchHit {
-                    doc_id: existing.doc_id,
-                    external_id: existing.external_id,
-                    score: existing.score,
-                    pinned: true,
-                    explain: existing.explain.clone(),
-                    ranking_info,
-                    fields: None,
-                    highlights: None,
-                    highlight_result: None,
-                    snippet_result: None,
-                });
+                pinned_hits.push(hit);
             } else {
                 pinned_hits.push(self.score_unranked_pinned_doc(
                     query,
@@ -2316,23 +2318,12 @@ impl Index {
         }
 
         let mut final_hits = pinned_hits;
-        for cand in organic {
-            if pinned_set.contains(&cand.external_id) {
-                continue;
-            }
-            final_hits.push(SearchHit {
-                doc_id: cand.doc_id,
-                external_id: cand.external_id,
-                score: cand.score,
-                pinned: false,
-                explain: cand.explain,
-                ranking_info: cand.ranking_info,
-                fields: None,
-                highlights: None,
-                highlight_result: None,
-                snippet_result: None,
-            });
-        }
+        final_hits.extend(
+            organic
+                .into_iter()
+                .filter(|cand| !pinned_set.contains(&cand.external_id))
+                .map(|cand| cand.into_hit(false)),
+        );
         Ok(final_hits)
     }
 
@@ -2987,8 +2978,18 @@ impl Index {
             return Ok(None);
         };
         let facets_sec = self.facets_section_slice()?;
+        let entries = self.facet_store.entries_for_field(field_id);
+        let saving = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+        if let Some(ordinals) =
+            self.facet_store
+                .ordinals(facets_sec, field_id, self.header.doc_count, saving)
+        {
+            return Ok(entries
+                .get(ordinal_of(ordinals, doc_id))
+                .map(|entry| entry.value_key));
+        }
         let target = doc_id.as_u32();
-        for entry in self.facet_store.entries_for_field(field_id) {
+        for entry in entries {
             let bm = entry.bitmap(facets_sec)?;
             if bm.contains(target) {
                 return Ok(Some(entry.value_key));
@@ -3342,11 +3343,7 @@ impl Index {
         };
         let mut counts = vec![0_u64; values];
         for raw_id in matched {
-            let ordinal = ordinals
-                .get(usize::try_from(raw_id).unwrap_or(usize::MAX))
-                .copied()
-                .unwrap_or(NO_ORDINAL);
-            if let Some(count) = counts.get_mut(usize::from(ordinal)) {
+            if let Some(count) = counts.get_mut(ordinal_of(ordinals, DocId(raw_id))) {
                 *count = count.saturating_add(1);
             }
         }
@@ -5167,6 +5164,25 @@ fn sort_facet_buckets(buckets: &mut [FacetBucket], sort_by: FacetSortOrder) {
             });
         }
     }
+}
+
+/// Returns the facet entry index of `doc_id`, which is out of range for documents without a value.
+fn ordinal_of(ordinals: &[u16], doc_id: DocId) -> usize {
+    usize::from(
+        ordinals
+            .get(doc_id.as_usize())
+            .copied()
+            .unwrap_or(NO_ORDINAL),
+    )
+}
+
+/// Counts one more document of a group, or returns `false` if the group already has `max` of them.
+const fn admit_to_group(count: &mut usize, max: usize) -> bool {
+    if *count >= max {
+        return false;
+    }
+    *count = count.saturating_add(1);
+    true
 }
 
 fn canonical_f64_bits(v: f64) -> u64 {
