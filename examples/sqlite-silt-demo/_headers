@@ -1,21 +1,21 @@
 /sdk/wasm/pkg/*.wasm
   Content-Type: application/wasm
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=0, must-revalidate
 
 /sdk/*.mjs
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=0, must-revalidate
 
 /sdk/*.js
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=0, must-revalidate
 
 /data/*.gz
   Content-Type: application/octet-stream
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=0, must-revalidate
 
 /data/*.silt
   Content-Type: application/octet-stream
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=0, must-revalidate
 
 /data/*.sqlite
   Content-Type: application/octet-stream
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=0, must-revalidate

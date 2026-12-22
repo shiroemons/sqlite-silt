@@ -9,8 +9,8 @@
       content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン sqlite-silt のインタラクティブデモ。Algolia InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験できます。"
     />
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.5.0-2" as="fetch" crossorigin />
-    <link rel="preload" href="./data/places_jp.silt.gz?v=0.5.0-2" as="fetch" crossorigin />
+    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.5.0-3" as="fetch" crossorigin />
+    <link rel="preload" href="./data/places_jp.silt.gz?v=0.5.0-3" as="fetch" crossorigin />
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css"
@@ -886,18 +886,19 @@
       defer
     ></script>
     <script type="module">
+      import * as wasmBindings from "./sdk/wasm/pkg/silt_wasm.js?v=0.5.0-3";
       import {
         SiltWasm,
         extensionVersion,
         initSiltWasm,
         registerWithSqlJs,
-      } from "./sdk/wasm/src/index.mjs?v=0.5.0-2";
+      } from "./sdk/wasm/src/index.mjs?v=0.5.0-3";
       import {
         createSiltWasmSearchClient,
         getHierarchicalFacets,
-      } from "./sdk/instantsearch/src/index.mjs?v=0.5.0-2";
+      } from "./sdk/instantsearch/src/index.mjs?v=0.5.0-3";
 
-      const ASSET_VERSION = "0.5.0-2";
+      const ASSET_VERSION = "0.5.0-3";
 
       const errorBanner = document.getElementById("error-banner");
       const globalWasmBadge = document.getElementById("global-wasm-badge");
@@ -949,7 +950,9 @@
       async function ensureWasm() {
         if (!wasmReadyPromise) {
           wasmReadyPromise = (async () => {
-            await initSiltWasm(`./sdk/wasm/pkg/silt_wasm_bg.wasm?v=${ASSET_VERSION}`);
+            await initSiltWasm(`./sdk/wasm/pkg/silt_wasm_bg.wasm?v=${ASSET_VERSION}`, {
+              bindings: wasmBindings,
+            });
             sharedSilt = new SiltWasm();
             globalWasmBadge.textContent = `silt-wasm v${extensionVersion()} Ready`;
             globalWasmBadge.classList.add("ok");
