@@ -1,6 +1,6 @@
 # Antigravity / Agent Handoff Guide
 
-This repository has completed **all v1 milestones (M0–M4)** and shipped **`v0.7.1`** for **Silt**:
+This repository has completed **all v1 milestones (M0–M4)** and shipped **`v0.8.0`** for **Silt**:
 - Strict Rust workspace configuration (`Cargo.toml`, `clippy.toml`, `rustfmt.toml`, `deny.toml`, `justfile`, Rust `1.100.1`, Edition `2024`)
 - Engineering constitution (`AGENTS.md`), LLM index (`llms.txt`), and specifications (`docs/architecture.md`, `docs/format-spec.md`, `docs/query-spec.md`, `docs/schema-guide.md`, `docs/security.md`, `docs/deployment.md`, `docs/milestones.md`, `docs/roadmap.md`)
 - Hardened Dockerfiles (`Dockerfile`, `docker/examples/Dockerfile.distroless`, `docker/Dockerfile.e2e`) and CI/Release workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)
@@ -32,7 +32,7 @@ This repository has completed **all v1 milestones (M0–M4)** and shipped **`v0.
   - C-ABI entry point `sqlite3_silt_init`, scalar functions (`silt_open`, `silt_open_encrypted`, `silt_open_passphrase`, `silt_reload`, `silt_reload_encrypted`, `silt_reload_passphrase`, `silt_info`, `silt_close`, `silt_search`), and eponymous table-valued function `silt_hits(alias, query_json)` — every `extern "C"` callback protected by `ffi_panic_boundary` (`catch_unwind`) (`crates/silt-sqlite/src/lib.rs`, `crates/silt-sqlite/src/vtab.rs`)
   - Concurrent 8-thread search + 60-reload stress test and real `sqlite3` `.load` hybrid live-stock `JOIN` integration test (`crates/silt-sqlite/tests/extension_e2e.rs`)
   - Multi-arch `FROM scratch` artifact image (`Dockerfile`) with `readelf -d` static/glibc linkage audit, hardened Distroless CC example (`docker/examples/Dockerfile.distroless`), locked-down `--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65532:65532 --memory=128m` E2E verification (`docker/Dockerfile.e2e`, `docker/e2e_harness.c`), and GitHub Releases + GHCR multi-arch release CI (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)
-- **Post-M4 Additions (`v0.2.0`–`v0.7.1`)**:
+- **Post-M4 Additions (`v0.2.0`–`v0.8.0`)**:
   - **Default AEAD Encryption (`SILTENC\0` v1)**: Pure-Rust `XChaCha20-Poly1305` 64 KiB STREAM envelope with `HKDF-SHA256` (`<out>.key`) and `Argon2id` (`--passphrase`) + `Zeroizing` RAM scrubbing (`crates/silt-engine/src/crypto.rs`)
   - **Security & `SearchPolicy` Guardrails**: Anti-scraping pagination/facet/filter caps, `SearchPolicy::strict_public()`, `silt serve` API/admin keys, `--reload-dir`, `--cors-origin`, and SQLite `SILT_ALLOWED_DIR` (`docs/security.md`)
   - **StoredDocs, Highlighting, String/Array & Hierarchical Facets, Explicit Sort**: Optional `StoredDocs` (section kind `7`), kana/width-aware token highlighting (`crates/silt-engine/src/highlight.rs`), dictionary-encoded `string` / `string[]` facets, `[[fields.hierarchical]]` (`*.lvl0`, `*.lvl1`, ...), and explicit numeric / `_score` sorting
@@ -57,7 +57,8 @@ This repository has completed **all v1 milestones (M0–M4)** and shipped **`v0.
     - **`relevantSort`**: `relevancyStrictness` (`0..=100`) relevance-threshold pruning on virtual-replica sorted queries with `appliedRelevancyStrictness` on responses and full consistency across `nbHits`, `facets`, `facets_stats`, and `distinct`
     - **Language-aware query processing (`crates/silt-engine/src/language.rs`)**: Per-query / per-locale `removeStopWords` and `ignorePlurals` (`queryLanguages`) for English (`en`) and Japanese (`ja`) stop-word removal, singular/plural forms, and Japanese kana/kanji orthographic variants (`ー`長音, ヴァ行, `々`, `達`/`たち`/`ども`)
     - Verified via `ReferenceEngine` differential & v1 backward-compatibility tests (`crates/silt-builder/tests/differential_phase3.rs`) and HTTP / Wasm / Local tri-mode parity tests (`sdks/instantsearch/test/instantsearch.test.mjs`)
-  - **Kana Compound Infix Search & Wide Expansion Optimization (`v0.7.0`)**: `SectionKind::KanaInfix = 9` suffix dictionary (opt-in in `v0.7.x`, on by default afterwards; disable with `kana_infix = false` / `silt build --no-kana-infix`, `MatchKind::Infix`, partial highlighting, lazy CRC32C) and doc-id windowed scoring for wide term expansions (`>= 32` terms)
+  - **Kana Compound Infix Search & Wide Expansion Optimization (`v0.7.0`)**: `SectionKind::KanaInfix = 9` suffix dictionary (opt-in in `v0.7.x`, on by default since `v0.8.0`; disable with `kana_infix = false` / `silt build --no-kana-infix`, `MatchKind::Infix`, partial highlighting, lazy CRC32C) and doc-id windowed scoring for wide term expansions (`>= 32` terms)
+  - **Query Pipeline Performance & Compressed Stored Fields (`v0.8.0`)**: Windowed dense scoring, per-document facet value columns, full-column range scans, cached edit-distance rows, exact candidate selection for multi-key sorts, shared posting lists, and `SectionKind::CompressedStoredDocs = 10` (LZ4 blocks with a shared dictionary; on by default, disable with `compress_stored = false` / `silt build --no-compress-stored` for readers up to `v0.7.1`), plus HTTP keep-alive in `silt serve`
 
 ## Roadmap Status (`docs/roadmap.md`)
 
@@ -79,7 +80,7 @@ just bench-5m     # 5M stretch benchmark
 
 ## Release & Post-v1 Verification
 
-- **Latest Release (`v0.7.1`)**: Published on **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`), **RubyGems** (`silt-search`), and **GitHub Releases / GHCR** (prebuilt Linux/macOS/Windows CLI & SQLite extensions, `ghcr.io/shiroemons/sqlite-silt`). Remember the **English GitHub Release Notes** rule in `AGENTS.md` after every tagged release.
+- **Latest Release (`v0.8.0`)**: Published on **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`), **RubyGems** (`silt-search`), and **GitHub Releases / GHCR** (prebuilt Linux/macOS/Windows CLI & SQLite extensions, `ghcr.io/shiroemons/sqlite-silt`). Remember the **English GitHub Release Notes** rule in `AGENTS.md` after every tagged release.
 - **5M-Document Stretch Benchmark (All Targets Passed)**:
   - `silt build` (5M docs): **`19.89s`** (`<= 3m`)
   - `.silt` file size: **`473.6 MB`** vs raw `2.26 GB` (**`0.209x`** `<= 1.5x`)
