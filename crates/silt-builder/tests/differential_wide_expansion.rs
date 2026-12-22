@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Differential verification of short prefixes that expand to dozens of vocabulary terms.
+//! Differential verification of query tokens that expand to dozens of vocabulary terms.
 //!
 //! Such groups are scored window by window instead of document at a time, so every retrieval path
 //! that walks group cursors must still agree 100% with the brute-force `ReferenceEngine`.
@@ -30,6 +30,9 @@ fn wide_vocabulary_catalog() -> Vec<SyntheticItem> {
         .map(|(idx, mut item)| {
             let seed = idx.wrapping_mul(7_919) % 2_003;
             item.title = format!("{} {}", word(seed), word(seed / 5));
+            if idx.is_multiple_of(3) {
+                item.title.push_str("かっぷ");
+            }
             if idx.is_multiple_of(4) {
                 item.description = format!("{} {}", word(seed / 3), item.description);
             }
@@ -94,6 +97,23 @@ fn cases() -> Result<Vec<(&'static str, Query)>> {
                 ..query("か")
             },
         ),
+        ("wide_infix_group", query("カップ")),
+        ("wide_infix_and_wide_prefix", query("カップ か")),
+        (
+            "wide_infix_fast_field_sort",
+            Query {
+                sort: vec![SortSpec::parse("price_yen:asc")?],
+                ..query("カップ")
+            },
+        ),
+        (
+            "wide_infix_with_pinned_documents",
+            Query {
+                pin: vec![100_000, 100_003, 100_006, 104_998],
+                limit: 5,
+                ..query("カップ")
+            },
+        ),
     ])
 }
 
@@ -125,6 +145,29 @@ fn assert_agreement(label: &str, actual: &SearchResponse, expected: &SearchRespo
     }
 }
 
+/// Without `explain`, matched terms are not recovered and skipped blocks are never decoded. Neither
+/// may change what is found or how it is ranked.
+fn assert_same_without_explain(
+    label: &str,
+    index: &Index,
+    q: &Query,
+    explained: &SearchResponse,
+) -> Result<()> {
+    let plain = index.search(&Query {
+        explain: false,
+        ..q.clone()
+    })?;
+    let ranking = |response: &SearchResponse| -> Vec<(i64, u64)> {
+        let hits = response.hits.iter();
+        hits.map(|hit| (hit.external_id, hit.score.to_bits()))
+            .collect()
+    };
+    assert_eq!(plain.total_hits, explained.total_hits, "{label}: total");
+    assert_eq!(plain.facets, explained.facets, "{label}: facets");
+    assert_eq!(ranking(&plain), ranking(explained), "{label}: ranking");
+    Ok(())
+}
+
 fn assert_cases_match_reference(selected: impl Fn(usize) -> bool) -> Result<()> {
     let items = wide_vocabulary_catalog();
     let docs: Vec<BuildDocument> = items.iter().map(BuildDocument::from_synthetic).collect();
@@ -139,6 +182,7 @@ fn assert_cases_match_reference(selected: impl Fn(usize) -> bool) -> Result<()> 
             let actual = index.search(&q)?;
             assert!(!actual.hits.is_empty(), "{label}: must exercise retrieval");
             assert_agreement(label, &actual, &reference.search(&q)?);
+            assert_same_without_explain(label, &index, &q, &actual)?;
         }
     }
     Ok(())

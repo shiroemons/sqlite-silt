@@ -105,6 +105,29 @@ fn assert_agreement(label: &str, actual: &SearchResponse, expected: &SearchRespo
     }
 }
 
+/// Without `explain`, matched terms are not recovered and skipped blocks are never decoded. Neither
+/// may change what is found or how it is ranked.
+fn assert_same_without_explain(
+    label: &str,
+    index: &Index,
+    q: &Query,
+    explained: &SearchResponse,
+) -> Result<()> {
+    let plain = index.search(&Query {
+        explain: false,
+        ..q.clone()
+    })?;
+    let ranking = |response: &SearchResponse| -> Vec<(i64, u64)> {
+        let hits = response.hits.iter();
+        hits.map(|hit| (hit.external_id, hit.score.to_bits()))
+            .collect()
+    };
+    assert_eq!(plain.total_hits, explained.total_hits, "{label}: total");
+    assert_eq!(plain.facets, explained.facets, "{label}: facets");
+    assert_eq!(ranking(&plain), ranking(explained), "{label}: ranking");
+    Ok(())
+}
+
 fn matching_control_cases() -> Result<Vec<(&'static str, Query)>> {
     let mut filter = BTreeMap::new();
     filter.insert("category_id".to_owned(), FilterPredicate::In(vec![10, 50]));
@@ -220,7 +243,9 @@ fn assert_cases_match_reference(selected: impl Fn(usize) -> bool) -> Result<()> 
         ReferenceEngine::new(schema, items.iter().map(ReferenceDocument::from_synthetic));
     for (idx, (label, q)) in matching_control_cases()?.into_iter().enumerate() {
         if selected(idx) {
-            assert_agreement(label, &index.search(&q)?, &reference.search(&q)?);
+            let actual = index.search(&q)?;
+            assert_agreement(label, &actual, &reference.search(&q)?);
+            assert_same_without_explain(label, &index, &q, &actual)?;
         }
     }
     Ok(())
@@ -322,6 +347,8 @@ fn highlights_only_the_matched_part_of_the_compound() {
         "ﾏｸﾞｶｯﾌﾟ ホルダー",
         "カップ",
         "ワイヤレスヘッドホン",
+        "マグカップホルダー 陶器",
+        "カップカップ",
     ];
     let docs: Vec<BuildDocument> = (1_i64..)
         .zip(titles)
@@ -337,11 +364,12 @@ fn highlights_only_the_matched_part_of_the_compound() {
     let (bytes, _) = build_to_bytes(&schema, &docs).unwrap();
     let index = Index::from_bytes(bytes).unwrap();
 
-    let highlighted = |q: &str| -> BTreeMap<i64, String> {
+    let search = |q: &str, explain: bool| -> BTreeMap<i64, String> {
         let response = index
             .search(&Query {
                 q: q.to_owned(),
                 highlight: true,
+                explain,
                 limit: 10,
                 ..Query::default()
             })
@@ -353,12 +381,28 @@ fn highlights_only_the_matched_part_of_the_compound() {
             .collect()
     };
 
+    // Matched terms are recovered only for `explain`; highlighting must not depend on them.
+    let highlighted = |q: &str| {
+        let plain = search(q, false);
+        assert_eq!(plain, search(q, true), "{q}");
+        plain
+    };
+
     let cups = highlighted("カップ");
     assert_eq!(cups[&1], "陶器 マグ<em>カップ</em> 300ml");
     assert_eq!(cups[&2], "耐熱 まぐ<em>かっぷ</em>");
     assert_eq!(cups[&3], "ﾏｸﾞ<em>ｶｯﾌﾟ</em> ホルダー");
     assert_eq!(cups[&4], "<em>カップ</em>");
-    assert_eq!(cups.len(), 4);
+    assert_eq!(cups[&6], "マグ<em>カップ</em>ホルダー 陶器");
+    // A prefix match is not an infix match as well.
+    assert_eq!(cups[&7], "<em>カップ</em>カップ");
+    assert_eq!(cups.len(), 6);
+
+    // Tokens before the last one match only the end of a compound.
+    let with_material = highlighted("カップ 陶器");
+    assert_eq!(with_material[&6], "マグカップホルダー <em>陶器</em>");
+    assert_eq!(with_material[&7], "カップ<em>カップ</em>");
+
     assert_eq!(
         highlighted("ヘッドポン")[&5],
         "ワイヤレス<em>ヘッドホン</em>"

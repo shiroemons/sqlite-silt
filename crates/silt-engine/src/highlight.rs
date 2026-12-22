@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::infix::kana_infix_span;
 use crate::text::{
     TokenRun, is_kanji_char, normalize_text, normalize_with_char_spans, tokenize_with_spans,
 };
@@ -139,13 +140,22 @@ fn single_kanji_char(term: &str) -> Option<char> {
     (chars.next().is_none() && is_kanji_char(first)).then_some(first)
 }
 
+/// Kana compounds that matched a query token only in part.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PartialMatches {
+    /// `Some(allow_prefix)` when the token matched inside compounds as written. The part to highlight
+    /// follows from the document text alone, so these terms are not listed one by one.
+    pub(crate) infix_prefix: Option<bool>,
+    /// Matched characters per compound that matched with typos.
+    pub(crate) typo_terms: HashMap<String, CharSpan>,
+}
+
 #[derive(Debug, Clone)]
 struct HighlightGroup {
     query_token: String,
     exact_terms: HashSet<String>,
     prefix: Option<PrefixEntry>,
-    /// Matched characters per kana compound term that matched only in part.
-    partial_terms: HashMap<String, CharSpan>,
+    partial: PartialMatches,
     /// Single-character Kanji terms (from the query token, exact/synonym matches, or prefix)
     /// highlighted at any position inside multi-character Kanji runs.
     single_kanji_chars: Vec<char>,
@@ -154,7 +164,10 @@ struct HighlightGroup {
 impl HighlightGroup {
     /// Returns the original byte span of the matched part when `run` is a partially matched compound.
     fn partial_match_span(&self, run: &TokenRun) -> Option<(usize, usize)> {
-        let span = self.partial_terms.get(run.text.as_str())?;
+        let typo_span = self.partial.typo_terms.get(run.text.as_str()).copied();
+        let span = typo_span.or_else(|| {
+            kana_infix_span(&run.text, &self.query_token, self.partial.infix_prefix?)
+        })?;
         let last = span.start.saturating_add(span.len).checked_sub(1)?;
         let &(orig_start, _) = run.char_spans.get(span.start)?;
         let &(_, orig_end) = run.char_spans.get(last)?;
@@ -187,8 +200,11 @@ impl HighlightGroup {
             spans.push((orig_start, orig_end));
         }
 
-        // 3. Kana infix match (highlight only the matched part of the compound).
-        if let Some(span) = self.partial_match_span(run) {
+        // 3. Kana infix match (highlight only the matched part of the compound). A run that matched as a
+        //    whole or by its prefix is not an infix match, even if the token occurs in it again.
+        if spans.len() == before
+            && let Some(span) = self.partial_match_span(run)
+        {
             spans.push(span);
         }
 
@@ -294,7 +310,7 @@ impl HighlightPlan {
         query_token: &str,
         exact_terms: impl IntoIterator<Item = String>,
         prefix: Option<&str>,
-        partial_terms: HashMap<String, CharSpan>,
+        partial: PartialMatches,
     ) {
         let norm_token = normalize_text(query_token);
         if norm_token.is_empty() {
@@ -319,7 +335,8 @@ impl HighlightPlan {
                 })
             }
         });
-        if exact_set.is_empty() && prefix_entry.is_none() && partial_terms.is_empty() {
+        let has_partial = partial.infix_prefix.is_some() || !partial.typo_terms.is_empty();
+        if exact_set.is_empty() && prefix_entry.is_none() && !has_partial {
             return;
         }
         let mut single_kanji_chars = Vec::new();
@@ -341,7 +358,7 @@ impl HighlightPlan {
             query_token: norm_token,
             exact_terms: exact_set,
             prefix: prefix_entry,
-            partial_terms,
+            partial,
             single_kanji_chars,
         });
         if self.total_query_tokens < self.groups.len() {
@@ -352,13 +369,18 @@ impl HighlightPlan {
     /// Registers a standalone full-token normalized term (convenience helper for unit tests).
     #[cfg(test)]
     pub(crate) fn add_exact_term(&mut self, term: &str) {
-        self.add_group(term, [term.to_owned()], None, HashMap::new());
+        self.add_group(term, [term.to_owned()], None, PartialMatches::default());
     }
 
     /// Registers a standalone trailing-token normalized prefix (convenience helper for unit tests).
     #[cfg(test)]
     pub(crate) fn add_prefix(&mut self, prefix: &str) {
-        self.add_group(prefix, std::iter::empty(), Some(prefix), HashMap::new());
+        self.add_group(
+            prefix,
+            std::iter::empty(),
+            Some(prefix),
+            PartialMatches::default(),
+        );
     }
 
     /// Returns `true` when no highlight targets were registered.
@@ -1002,7 +1024,12 @@ mod tests {
     #[test]
     fn highlight_plan_highlights_single_kanji_anywhere_in_kanji_runs() {
         let mut station_plan = HighlightPlan::with_total_query_tokens(1);
-        station_plan.add_group("駅", ["station".to_owned()], None, HashMap::new());
+        station_plan.add_group(
+            "駅",
+            ["station".to_owned()],
+            None,
+            PartialMatches::default(),
+        );
         assert_eq!(
             station_plan.highlight("東京駅", "<em>", "</em>"),
             "東京<em>駅</em>"
@@ -1025,8 +1052,13 @@ mod tests {
         );
 
         let mut tokyo_station = HighlightPlan::with_total_query_tokens(2);
-        tokyo_station.add_group("東京", ["東京".to_owned()], None, HashMap::new());
-        tokyo_station.add_group("駅", ["station".to_owned()], None, HashMap::new());
+        tokyo_station.add_group("東京", ["東京".to_owned()], None, PartialMatches::default());
+        tokyo_station.add_group(
+            "駅",
+            ["station".to_owned()],
+            None,
+            PartialMatches::default(),
+        );
         let field = tokyo_station.highlight_field("東京駅", "<em>", "</em>");
         assert_eq!(field.value, "<em>東京駅</em>");
         assert_eq!(field.match_level, HighlightMatchLevel::Full);
@@ -1038,7 +1070,7 @@ mod tests {
             "station",
             ["station".to_owned(), "駅".to_owned()],
             None,
-            HashMap::new(),
+            PartialMatches::default(),
         );
         assert_eq!(
             syn_station.highlight("渋谷駅", "<em>", "</em>"),
@@ -1065,8 +1097,13 @@ mod tests {
     #[test]
     fn highlight_field_reports_partial_full_none_fully_highlighted_and_escapes_html() {
         let mut plan = HighlightPlan::with_total_query_tokens(2);
-        plan.add_group("macbook", ["macbook".to_owned()], None, HashMap::new());
-        plan.add_group("pro", ["pro".to_owned()], None, HashMap::new());
+        plan.add_group(
+            "macbook",
+            ["macbook".to_owned()],
+            None,
+            PartialMatches::default(),
+        );
+        plan.add_group("pro", ["pro".to_owned()], None, PartialMatches::default());
 
         let full = plan.highlight_field("MacBook Pro", "<em>", "</em>");
         assert_eq!(full.value, "<em>MacBook</em> <em>Pro</em>");
@@ -1093,7 +1130,12 @@ mod tests {
     #[test]
     fn snippet_field_centers_matches_handles_japanese_and_escapes_html() {
         let mut plan = HighlightPlan::with_total_query_tokens(1);
-        plan.add_group("macbook", ["macbook".to_owned()], None, HashMap::new());
+        plan.add_group(
+            "macbook",
+            ["macbook".to_owned()],
+            None,
+            PartialMatches::default(),
+        );
 
         let long_en = "One two three four five six <b>MacBook & Pro</b> seven eight nine ten";
         let snip = plan.snippet_field(long_en, 5, "<em>", "</em>", "...");
@@ -1120,7 +1162,7 @@ mod tests {
             "まぐかっぷ",
             ["まぐかっぷ".to_owned()],
             None,
-            HashMap::new(),
+            PartialMatches::default(),
         );
         let ja_text = "毎日 コーヒータイム 彩る 高品質 陶器 マグカップ 保温性 優れています";
         let ja_snip = ja_plan.snippet_field(ja_text, 4, "<mark>", "</mark>", "…");

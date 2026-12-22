@@ -72,6 +72,18 @@ pub fn kana_infix_suffixes(term: &str) -> impl Iterator<Item = &str> {
         .filter_map(|(byte_idx, _)| term.get(byte_idx..))
 }
 
+/// Returns the characters of a normalized `term` that [`MatchKind::Infix`] matches for `token`: the
+/// leftmost suffix equal to `token`, or starting with it when `allow_prefix` is set.
+pub(crate) fn kana_infix_span(term: &str, token: &str, allow_prefix: bool) -> Option<CharSpan> {
+    let suffix = kana_infix_suffixes(term)
+        .find(|&suffix| suffix == token || (allow_prefix && suffix.starts_with(token)))?;
+    let head = term.get(..term.len().checked_sub(suffix.len())?)?;
+    Some(CharSpan {
+        start: head.chars().count(),
+        len: token.chars().count(),
+    })
+}
+
 const fn can_start_kana_word(ch: char) -> bool {
     !matches!(
         ch,
@@ -201,6 +213,10 @@ impl<'a> KanaInfixDictionary<'a> {
     /// starts with `token` and prefix matching is allowed. Typo matching against suffixes runs only
     /// when nothing else matched, so tokens that already have results never pay for it.
     ///
+    /// Recovering the text of a term from its ID costs more than everything else here once a token
+    /// matches thousands of terms. `resolve_terms` therefore states whether the caller reports matched
+    /// terms; without it, new [`MatchKind::Infix`] entries carry neither `term` nor `matched_chars`.
+    ///
     /// # Errors
     /// Returns [`SiltError::InvalidFormat`] if the dictionary or vocabulary bytes are corrupted.
     pub fn extend_matches(
@@ -208,6 +224,7 @@ impl<'a> KanaInfixDictionary<'a> {
         vocabulary: &Map<&[u8]>,
         token: &str,
         options: TokenExpandOptions,
+        resolve_terms: bool,
         matches: &mut Vec<ExpandedVocabMatch>,
     ) -> Result<()> {
         if !is_kana_infix_token(token) {
@@ -243,8 +260,8 @@ impl<'a> KanaInfixDictionary<'a> {
             return Ok(());
         }
         // Keep one candidate per term: the highest decay, then the longest suffix, i.e. the
-        // leftmost occurrence.
-        candidates.sort_unstable_by(|a, b| {
+        // leftmost occurrence. Term lists arrive as ascending runs, which a stable sort merges cheaply.
+        candidates.sort_by(|a, b| {
             a.term_id
                 .cmp(&b.term_id)
                 .then_with(|| b.kind.decay().total_cmp(&a.kind.decay()))
@@ -263,7 +280,10 @@ impl<'a> KanaInfixDictionary<'a> {
             {
                 *seen = true;
                 if candidate.kind.decay() > existing.kind.decay() {
-                    existing.matched_chars = Some(candidate.char_span(&existing.term)?);
+                    existing.matched_chars = match &existing.term {
+                        Some(term) => Some(candidate.char_span(term)?),
+                        None => None,
+                    };
                     existing.kind = candidate.kind;
                 }
             }
@@ -274,16 +294,22 @@ impl<'a> KanaInfixDictionary<'a> {
             if seen {
                 continue;
             }
-            let term = terms.read(candidate.term_id)?;
+            let (term, matched_chars) = if resolve_terms || candidate.kind != MatchKind::Infix {
+                let term = terms.read(candidate.term_id)?;
+                let matched_chars = candidate.char_span(&term)?;
+                (Some(term), Some(matched_chars))
+            } else {
+                (None, None)
+            };
             matches.push(ExpandedVocabMatch {
-                matched_chars: Some(candidate.char_span(&term)?),
                 term,
                 term_id: candidate.term_id,
                 kind: candidate.kind,
+                matched_chars,
             });
         }
-        // Ids are assigned in ascending term order.
-        matches.sort_unstable_by_key(|m| m.term_id);
+        // Ids are assigned in ascending term order. Both parts are sorted, so a stable sort only merges.
+        matches.sort_by_key(|m| m.term_id);
         Ok(())
     }
 
@@ -551,13 +577,13 @@ mod tests {
             max_typo_dist,
             enable_synonyms: true,
         };
-        dict.extend_matches(&vocab, token, options, &mut matches)
+        dict.extend_matches(&vocab, token, options, true, &mut matches)
             .unwrap();
         matches
     }
 
     fn terms(matches: &[ExpandedVocabMatch]) -> Vec<&str> {
-        matches.iter().map(|m| m.term.as_str()).collect()
+        matches.iter().filter_map(|m| m.term.as_deref()).collect()
     }
 
     #[test]
@@ -622,7 +648,7 @@ mod tests {
                 enable_synonyms: false,
             };
             let mut matches = Vec::new();
-            dict.extend_matches(&vocab, token, options, &mut matches)
+            dict.extend_matches(&vocab, token, options, true, &mut matches)
                 .unwrap();
             matches.iter().map(|m| m.kind).collect()
         };
@@ -643,7 +669,7 @@ mod tests {
         };
         for len in 0..section.len() {
             if let Ok(dict) = KanaInfixDictionary::parse(&section[..len], 6) {
-                let _ = dict.extend_matches(&vocab, "かっぷ", options, &mut Vec::new());
+                let _ = dict.extend_matches(&vocab, "かっぷ", options, true, &mut Vec::new());
             }
         }
         for idx in 0..section.len() {
@@ -651,15 +677,16 @@ mod tests {
                 let mut bad = section.clone();
                 bad[idx] ^= flip;
                 if let Ok(dict) = KanaInfixDictionary::parse(&bad, 6) {
-                    let _ = dict.extend_matches(&vocab, "かっぷ", options, &mut Vec::new());
-                    let _ = dict.extend_matches(&vocab, "へっどぽん", options, &mut Vec::new());
+                    let _ = dict.extend_matches(&vocab, "かっぷ", options, true, &mut Vec::new());
+                    let _ =
+                        dict.extend_matches(&vocab, "へっどぽん", options, true, &mut Vec::new());
                 }
             }
         }
         // Valid layout whose term ids exceed the vocabulary must be rejected on read.
         let dict = KanaInfixDictionary::parse(&section, 1).unwrap();
         assert!(
-            dict.extend_matches(&vocab, "かっぷ", options, &mut Vec::new())
+            dict.extend_matches(&vocab, "かっぷ", options, true, &mut Vec::new())
                 .is_err()
         );
     }

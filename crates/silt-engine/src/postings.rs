@@ -324,6 +324,28 @@ pub fn decode_block(
     Ok(())
 }
 
+/// Reads the first [`DocId`] of a posting list from the payload of its first block without decoding
+/// the rest. [`decode_block`] validates the block before any of its postings are scored.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] on truncation or a corrupt bit width.
+pub(crate) fn first_doc_id(payload: &[u8]) -> Result<DocId> {
+    let truncated = || SiltError::InvalidFormat("truncated doc_id stream".to_owned());
+    let (&bit_width, packed) = payload.split_first().ok_or_else(truncated)?;
+    if bit_width > 32 {
+        return Err(SiltError::InvalidFormat(format!(
+            "invalid bitpack width: {bit_width} (max 32)"
+        )));
+    }
+    let mut value = 0_u64;
+    for (idx, shift) in (0..u32::from(bit_width)).step_by(8).enumerate() {
+        let byte = packed.get(idx).copied().ok_or_else(truncated)?;
+        value |= u64::from(byte) << shift;
+    }
+    let mask = (1_u64 << u32::from(bit_width)).saturating_sub(1);
+    Ok(DocId(u32::try_from(value & mask).unwrap_or(0)))
+}
+
 /// Decodes only the [`DocId`] stream from a compressed posting block (skipping `field_masks` and
 /// `field_tfs`), appending decoded `u32` doc IDs into `out_doc_ids`.
 ///
@@ -622,6 +644,30 @@ mod tests {
             assert_eq!(got.1, expected.field_mask);
             assert_eq!(got.2, expected.field_tfs);
         }
+    }
+
+    #[test]
+    fn first_doc_id_agrees_with_full_decoding_at_every_bit_width() {
+        for bits in 0_u32..=32 {
+            let first = u32::try_from((1_u64 << bits) - 1).unwrap();
+            let first = DocId(first.min(u32::MAX - 1));
+            let posting = |doc_id: DocId| PostingInput {
+                doc_id,
+                field_mask: 1,
+                field_tfs: vec![1],
+                score: 1.0,
+            };
+            let (bytes, _, _) =
+                encode_posting_list(&[posting(first), posting(DocId(first.as_u32() + 1))]).unwrap();
+            let header = BlockHeader::decode(&bytes).unwrap();
+            let payload = &bytes[BLOCK_HEADER_SIZE..];
+            let mut decoded = DecodedBlock::default();
+            decode_block(header, payload, None, &mut decoded).unwrap();
+            assert_eq!(first_doc_id(payload).unwrap(), decoded.doc_ids[0], "{bits}");
+        }
+        assert!(first_doc_id(&[]).is_err());
+        assert!(first_doc_id(&[33, 0, 0, 0, 0, 0]).is_err());
+        assert!(first_doc_id(&[9, 0]).is_err());
     }
 
     #[test]

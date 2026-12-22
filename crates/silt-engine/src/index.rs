@@ -32,7 +32,7 @@ use crate::geo::{
 };
 use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
-    HighlightNode, HighlightPlan, SnippetNode, parse_snippet_attribute_spec,
+    HighlightNode, HighlightPlan, PartialMatches, SnippetNode, parse_snippet_attribute_spec,
 };
 use crate::infix::{KanaInfixDictionary, is_kana_infix_token};
 use crate::language::{apply_stop_word_removal, expand_plural_and_variant_forms};
@@ -269,7 +269,14 @@ struct ExpandedTermItem {
     field_mask: u16,
 }
 
-type ExpandedGroup = (String, Vec<ExpandedTermItem>);
+/// Vocabulary terms matched by one query token.
+#[derive(Debug, Clone)]
+struct ExpandedGroup {
+    query_term: String,
+    /// Whether the token also matches the start of longer terms (`query_type`).
+    allow_prefix: bool,
+    terms: Vec<ExpandedTermItem>,
+}
 
 /// Resolved query text execution plan after applying `restrict_searchable_attributes`,
 /// `typo_tolerance`, `query_type`, `match_all_terms`, `optional_words`, and
@@ -1145,7 +1152,7 @@ impl Index {
                 let matched = self.collect_matched_doc_ids(&text_plan.expanded_groups, scratch)?;
                 self.apply_filters_to_bitmap(matched, filters, excluded_bm)?
             };
-            let cursors = self.build_group_cursors(&text_plan.expanded_groups, stats)?;
+            let cursors = self.build_group_cursors(&text_plan.expanded_groups)?;
             let want_term_details = query.explain || query.get_ranking_info;
             let raw = score_bitmap_docs(cursors, &eligible, self, want_term_details, stats)?;
             if let Some(strictness) = applied_relevancy_strictness
@@ -1563,7 +1570,7 @@ impl Index {
             {
                 let item = ExpandedTermItem {
                     matched: ExpandedVocabMatch {
-                        term: tok.clone(),
+                        term: Some(tok.clone()),
                         term_id,
                         kind: MatchKind::Exact,
                         matched_chars: None,
@@ -1626,7 +1633,7 @@ impl Index {
             term_ids.push(term_id);
             let item = ExpandedTermItem {
                 matched: ExpandedVocabMatch {
-                    term: tok.clone(),
+                    term: Some(tok.clone()),
                     term_id,
                     kind: MatchKind::Exact,
                     matched_chars: None,
@@ -1717,7 +1724,7 @@ impl Index {
         eligible: &RoaringBitmap,
         stats: &mut WandStats,
     ) -> Result<RoaringBitmap> {
-        let cursors = self.build_group_cursors(expanded_groups, stats)?;
+        let cursors = self.build_group_cursors(expanded_groups)?;
         let scored = score_bitmap_docs(cursors, eligible, self, true, stats)?;
         let mut min_typos = u32::MAX;
         let mut doc_typos: Vec<(u32, u32)> = Vec::with_capacity(scored.len());
@@ -1819,7 +1826,13 @@ impl Index {
                 && is_kana_infix_token(token)
                 && let Some(dictionary) = self.kana_infix_dictionary()?
             {
-                dictionary.extend_matches(&fst_map, token, expand_options, &mut matches)?;
+                dictionary.extend_matches(
+                    &fst_map,
+                    token,
+                    expand_options,
+                    query.explain,
+                    &mut matches,
+                )?;
             }
 
             let mut with_entries = Vec::with_capacity(matches.len());
@@ -1843,7 +1856,11 @@ impl Index {
                 && (token_spec.from_phrase || !optional_set.contains(token.as_str()));
             total_expanded_terms = total_expanded_terms.saturating_add(with_entries.len());
             if !with_entries.is_empty() || is_required {
-                expanded_groups.push((token.clone(), with_entries));
+                expanded_groups.push(ExpandedGroup {
+                    query_term: token.clone(),
+                    allow_prefix,
+                    terms: with_entries,
+                });
                 per_group_required.push(is_required);
             }
         }
@@ -1923,7 +1940,7 @@ impl Index {
         } else {
             let single_df = expanded_groups
                 .first()
-                .and_then(|(_, list)| list.first())
+                .and_then(|group| group.terms.first())
                 .map_or(0, |item| u64::from(item.entry.df));
             (
                 single_df,
@@ -2000,7 +2017,7 @@ impl Index {
                 candidates: Vec::new(),
             });
         }
-        let cursors = self.build_group_cursors(&text_plan.expanded_groups, stats)?;
+        let cursors = self.build_group_cursors(&text_plan.expanded_groups)?;
         let want_term_details = query.explain || query.get_ranking_info;
         let scored = score_bitmap_docs(cursors, &matched, self, want_term_details, stats)?;
         let (filtered_bm, candidates) = filter_wand_hits_by_strictness(scored, strictness)?;
@@ -2032,7 +2049,7 @@ impl Index {
         stats: &mut WandStats,
     ) -> Result<Vec<WandHit>> {
         if geo_primary_sort && let Some(matched) = wand_bitmap {
-            let cursors = self.build_group_cursors(expanded_groups, stats)?;
+            let cursors = self.build_group_cursors(expanded_groups)?;
             return score_bitmap_docs(cursors, matched, self, want_term_details, stats);
         }
         if fast_field_primary_sort && let Some(matched) = wand_bitmap {
@@ -2046,7 +2063,7 @@ impl Index {
                 stats,
             );
         }
-        let group_cursors = self.build_group_cursors(expanded_groups, stats)?;
+        let group_cursors = self.build_group_cursors(expanded_groups)?;
         let doc_filter = BitmapFilter {
             allowed_bitmap: wand_bitmap,
         };
@@ -2337,8 +2354,7 @@ impl Index {
         let (text_score, term_explains) = if expanded_groups.is_empty() {
             (0.0, Vec::new())
         } else {
-            let mut dummy_stats = WandStats::default();
-            let cursors = self.build_group_cursors(expanded_groups, &mut dummy_stats)?;
+            let cursors = self.build_group_cursors(expanded_groups)?;
             score_single_doc(cursors, doc_id, self, want_term_details)?
         };
         let business_boost = self.compute_business_boost(doc_id, &query.boost)?;
@@ -2401,14 +2417,13 @@ impl Index {
 
     fn build_group_cursors<'a>(
         &'a self,
-        expanded_groups: &[ExpandedGroup],
-        stats: &mut WandStats,
+        expanded_groups: &'a [ExpandedGroup],
     ) -> Result<Vec<GroupCursor<'a>>> {
         let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
         let mut group_cursors = Vec::with_capacity(expanded_groups.len());
-        for (query_pos, (query_term, entries)) in expanded_groups.iter().enumerate() {
-            let mut term_cursors = Vec::with_capacity(entries.len());
-            for item in entries {
+        for (query_pos, group) in expanded_groups.iter().enumerate() {
+            let mut term_cursors = Vec::with_capacity(group.terms.len());
+            for item in &group.terms {
                 let rel = ByteRange::from_offset_len(
                     item.entry.posting_offset,
                     u64::from(item.entry.posting_len),
@@ -2416,19 +2431,18 @@ impl Index {
                 )?;
                 let pbytes = rel.slice(postings_sec)?;
                 let tc = TermCursor::new(
-                    item.matched.term.clone(),
+                    item.matched.term.as_deref(),
                     item.matched.kind,
                     item.entry,
                     pbytes,
                     self.header.doc_count,
-                    stats,
                 )?
                 .with_allowed_field_mask(item.field_mask);
                 term_cursors.push(tc);
             }
             group_cursors.push(GroupCursor::new(
                 query_pos,
-                query_term.clone(),
+                group.query_term.clone(),
                 term_cursors,
             ));
         }
@@ -3117,8 +3131,8 @@ impl Index {
     ) -> Result<RoaringBitmap> {
         let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
         let mut union_bm = RoaringBitmap::new();
-        for (_, entries) in expanded_groups {
-            union_bm |= Self::collect_group_doc_ids(entries, postings_sec, scratch)?;
+        for group in expanded_groups {
+            union_bm |= Self::collect_group_doc_ids(&group.terms, postings_sec, scratch)?;
         }
         Ok(union_bm)
     }
@@ -3137,14 +3151,14 @@ impl Index {
 
         let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
         let mut intersected: Option<RoaringBitmap> = None;
-        for ((_, entries), &is_req) in expanded_groups.iter().zip(per_group_required.iter()) {
+        for (group, &is_req) in expanded_groups.iter().zip(per_group_required.iter()) {
             if !is_req {
                 continue;
             }
-            if entries.is_empty() {
+            if group.terms.is_empty() {
                 return Ok(None);
             }
-            let group_bm = Self::collect_group_doc_ids(entries, postings_sec, scratch)?;
+            let group_bm = Self::collect_group_doc_ids(&group.terms, postings_sec, scratch)?;
             if group_bm.is_empty() {
                 return Ok(None);
             }
@@ -3493,7 +3507,7 @@ impl Index {
         // multiply the cost of a token that expands to thousands of terms.
         let selected_bitmap: RoaringBitmap =
             selected.iter().map(|doc_id| doc_id.as_u32()).collect();
-        let cursors = self.build_group_cursors(expanded_groups, stats)?;
+        let cursors = self.build_group_cursors(expanded_groups)?;
         let mut scored: HashMap<DocId, WandHit> =
             score_bitmap_docs(cursors, &selected_bitmap, self, want_explain, stats)?
                 .into_iter()
@@ -4301,13 +4315,21 @@ fn build_highlight_plan(
 ) -> HighlightPlan {
     let unique_query_tokens: BTreeSet<&str> = query_tokens.iter().map(String::as_str).collect();
     let mut plan = HighlightPlan::with_total_query_tokens(unique_query_tokens.len());
-    for (query_term, matches) in expanded_groups {
+    for group in expanded_groups {
+        let query_term = group.query_term.as_str();
         let mut exact_terms = Vec::new();
         let mut has_prefix_match = false;
-        let mut partial_terms = HashMap::new();
-        for item in matches {
+        let mut partial = PartialMatches::default();
+        for item in &group.terms {
+            if item.matched.kind == MatchKind::Infix {
+                partial.infix_prefix = Some(group.allow_prefix);
+                continue;
+            }
+            let Some(term) = &item.matched.term else {
+                continue;
+            };
             if let Some(span) = item.matched.matched_chars {
-                partial_terms.insert(item.matched.term.clone(), span);
+                partial.typo_terms.insert(term.clone(), span);
                 continue;
             }
             match item.matched.kind {
@@ -4319,12 +4341,12 @@ fn build_highlight_plan(
                 | MatchKind::Typo2
                 | MatchKind::Synonym
                 | MatchKind::Infix => {
-                    exact_terms.push(item.matched.term.clone());
+                    exact_terms.push(term.clone());
                 }
             }
         }
-        let prefix = (has_prefix_match && !query_term.is_empty()).then_some(query_term.as_str());
-        plan.add_group(query_term, exact_terms, prefix, partial_terms);
+        let prefix = (has_prefix_match && !query_term.is_empty()).then_some(query_term);
+        plan.add_group(query_term, exact_terms, prefix, partial);
     }
     plan
 }

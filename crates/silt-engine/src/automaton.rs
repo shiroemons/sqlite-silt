@@ -300,14 +300,15 @@ impl Automaton for DamerauLevenshteinAutomaton {
 /// Single FST-expanded vocabulary match for a query token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandedVocabMatch {
-    /// Matched normalized UTF-8 vocabulary term.
-    pub term: String,
+    /// Matched normalized UTF-8 vocabulary term; `None` for kana infix matches collected without
+    /// their text ([`crate::infix::KanaInfixDictionary::extend_matches`]).
+    pub term: Option<String>,
     /// Term identifier mapped in the FST.
     pub term_id: TermId,
     /// Best match kind (highest decay) achieved for this vocabulary term.
     pub kind: MatchKind,
     /// Matched characters inside `term` when only an inner part of it matched
-    /// (kana infix matches); `None` when the whole term or its prefix matched.
+    /// (kana infix matches); `None` when the whole term or its prefix matched, or `term` is `None`.
     pub matched_chars: Option<CharSpan>,
 }
 
@@ -460,7 +461,7 @@ pub fn expand_fst_token_with_variants(
     Ok(best_by_term
         .into_iter()
         .map(|(term, (term_id, kind))| ExpandedVocabMatch {
-            term,
+            term: Some(term),
             term_id,
             kind,
             matched_chars: None,
@@ -608,19 +609,22 @@ mod tests {
 
         // Prefix test
         let prefix_hits = expand_fst_token(&map, "まぐか", true, &empty_syns, term_count).unwrap();
-        let prefix_terms: BTreeSet<&str> = prefix_hits.iter().map(|m| m.term.as_str()).collect();
+        let prefix_terms: BTreeSet<&str> = prefix_hits
+            .iter()
+            .filter_map(|m| m.term.as_deref())
+            .collect();
         assert_eq!(prefix_terms, BTreeSet::from(["まぐかっぷ", "まぐかばー"]));
         assert!(prefix_hits.iter().all(|m| m.kind == MatchKind::Prefix));
 
         // Adjacent swap dist 1 (ASCII + JA)
         let typo_en = expand_fst_token(&map, "mabcook", false, &empty_syns, term_count).unwrap();
         assert_eq!(typo_en.len(), 1);
-        assert_eq!(typo_en[0].term, "macbook");
+        assert_eq!(typo_en[0].term.as_deref(), Some("macbook"));
         assert_eq!(typo_en[0].kind, MatchKind::Typo1);
 
         let typo_ja = expand_fst_token(&map, "まぐかっぶ", false, &empty_syns, term_count).unwrap();
         assert_eq!(typo_ja.len(), 1);
-        assert_eq!(typo_ja[0].term, "まぐかっぷ");
+        assert_eq!(typo_ja[0].term.as_deref(), Some("まぐかっぷ"));
         assert_eq!(typo_ja[0].kind, MatchKind::Typo1);
 
         // Dist 2 on 8+ char token
@@ -628,12 +632,12 @@ mod tests {
         assert!(
             typo_2
                 .iter()
-                .any(|m| m.term == "wh-1000xm5" && m.kind == MatchKind::Typo1)
+                .any(|m| m.term.as_deref() == Some("wh-1000xm5") && m.kind == MatchKind::Typo1)
         );
         assert!(
             typo_2
                 .iter()
-                .any(|m| m.term == "wf-1000xm5" && m.kind == MatchKind::Typo2)
+                .any(|m| m.term.as_deref() == Some("wf-1000xm5") && m.kind == MatchKind::Typo2)
         );
 
         // Synonym expansion test
@@ -641,7 +645,7 @@ mod tests {
         syns.insert("らっぷとっぷ".to_owned(), vec!["macbook".to_owned()]);
         let syn_hits = expand_fst_token(&map, "らっぷとっぷ", false, &syns, term_count).unwrap();
         assert_eq!(syn_hits.len(), 1);
-        assert_eq!(syn_hits[0].term, "macbook");
+        assert_eq!(syn_hits[0].term.as_deref(), Some("macbook"));
         assert_eq!(syn_hits[0].kind, MatchKind::Synonym);
 
         // Compare DamerauLevenshteinAutomaton against brute-force on every vocab term

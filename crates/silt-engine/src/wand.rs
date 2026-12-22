@@ -11,7 +11,7 @@ use roaring::RoaringBitmap;
 
 use crate::error::{Result, SiltError};
 use crate::format::TermTableEntry;
-use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, DecodedBlock, decode_block};
+use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, DecodedBlock, decode_block, first_doc_id};
 use crate::query::{MatchKind, TermExplain};
 use crate::types::DocId;
 
@@ -168,7 +168,8 @@ where
 /// Single-term compressed posting list cursor supporting shallow block skipping and lazy decoding.
 #[derive(Debug)]
 pub struct TermCursor<'a> {
-    matched_term: String,
+    /// Present only when the query reports matched terms.
+    matched_term: Option<&'a str>,
     match_kind: MatchKind,
     decay: f64,
     idf: f64,
@@ -190,15 +191,17 @@ pub struct TermCursor<'a> {
 impl<'a> TermCursor<'a> {
     /// Initializes a cursor positioned at the first document of a term's posting list.
     ///
+    /// Only the first document ID is read. The block is decoded when a document in it is scored, so
+    /// terms that cannot reach the Top-K never pay for it.
+    ///
     /// # Errors
     /// Returns [`SiltError::InvalidFormat`] if the first block is malformed.
     pub fn new(
-        matched_term: String,
+        matched_term: Option<&'a str>,
         match_kind: MatchKind,
         entry: TermTableEntry,
         posting_bytes: &'a [u8],
         doc_count: u32,
-        stats: &mut WandStats,
     ) -> Result<Self> {
         let decay = match_kind.decay();
         let n = f64::from(doc_count);
@@ -237,7 +240,9 @@ impl<'a> TermCursor<'a> {
         }
 
         cursor.load_block_header(0, 0, None)?;
-        cursor.decode_current_block(stats)?;
+        if let Some(header) = cursor.cur_header {
+            cursor.cur_doc_id = first_doc_id(cursor.block_payload(header)?)?.as_u32();
+        }
         Ok(cursor)
     }
 
@@ -299,6 +304,16 @@ impl<'a> TermCursor<'a> {
         Ok(())
     }
 
+    /// Returns the compressed payload of the current block, whose header is `header`.
+    fn block_payload(&self, header: BlockHeader) -> Result<&'a [u8]> {
+        let start = self.cur_block_offset.saturating_add(BLOCK_HEADER_SIZE);
+        let len = usize::try_from(header.byte_len)
+            .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
+        self.posting_bytes
+            .get(start..start.saturating_add(len))
+            .ok_or_else(|| SiltError::InvalidFormat("truncated block payload".to_owned()))
+    }
+
     fn decode_current_block(&mut self, stats: &mut WandStats) -> Result<()> {
         let Some(header) = self.cur_header else {
             self.cur_doc_id = EXHAUSTED_DOC;
@@ -308,13 +323,7 @@ impl<'a> TermCursor<'a> {
             return Ok(());
         }
 
-        let start = self.cur_block_offset.saturating_add(BLOCK_HEADER_SIZE);
-        let len = usize::try_from(header.byte_len)
-            .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
-        let payload = self
-            .posting_bytes
-            .get(start..start.saturating_add(len))
-            .ok_or_else(|| SiltError::InvalidFormat("truncated block payload".to_owned()))?;
+        let payload = self.block_payload(header)?;
         decode_block(header, payload, self.prev_block_last, &mut self.decoded)?;
         self.block_decoded = true;
         self.pos_in_block = 0;
@@ -370,6 +379,7 @@ impl<'a> TermCursor<'a> {
         Ok((0.0, EXHAUSTED_DOC))
     }
 
+    #[inline]
     fn seek_within_decoded_block(&mut self, target: u32) {
         if let Some(&cur) = self.decoded.doc_ids.get(self.pos_in_block)
             && cur.as_u32() >= target
@@ -424,15 +434,13 @@ impl<'a> TermCursor<'a> {
         if self.cur_doc_id == EXHAUSTED_DOC {
             return Ok(());
         }
-        if self.block_decoded
-            && let Some(header) = self.cur_header
-        {
+        if let Some(header) = self.cur_header {
             let bmax = f64::from(header.max_block_score) * self.decay;
             if bmax + WAND_EPS >= min_score {
                 if self.cur_doc_id >= target {
                     return Ok(());
                 }
-                if target <= header.last_doc_id.as_u32() {
+                if self.block_decoded && target <= header.last_doc_id.as_u32() {
                     self.seek_within_decoded_block(target);
                     return Ok(());
                 }
@@ -494,7 +502,9 @@ impl<'a> TermCursor<'a> {
         Ok(())
     }
 
-    /// Computes exact BM25F score if this cursor is positioned on `doc_id`.
+    /// Computes exact BM25F score if this cursor is positioned on `doc_id`, whose block the caller has
+    /// decoded ([`Self::decode_current_block`]).
+    #[inline]
     fn score_at<S: PostingScorer>(&self, doc_id: DocId, scorer: &S) -> Result<Option<(f64, f64)>> {
         if self.cur_doc_id != doc_id.as_u32() {
             return Ok(None);
@@ -539,13 +549,20 @@ struct RetrievalContext<'a, S, F> {
     filter: &'a F,
 }
 
-/// Best-scoring term of one document inside a [`ScoreWindow`].
+/// Best-scoring term of a group for one document. Terms are visited in ascending order and only a
+/// higher contribution replaces the current best, so ties keep the lexicographically smallest term.
 #[derive(Debug, Clone, Copy)]
-struct WindowDoc {
-    doc_id: DocId,
+struct BestTerm {
     term_idx: usize,
     bm25f: f64,
     contribution: f64,
+}
+
+/// One document of a [`ScoreWindow`].
+#[derive(Debug, Clone, Copy)]
+struct WindowDoc {
+    doc_id: DocId,
+    best: BestTerm,
 }
 
 /// Documents of a wide group within the current doc-id window, ordered by ascending `doc_id`.
@@ -568,7 +585,7 @@ impl ScoreWindow {
     /// Moves to the first remaining document `>= target` that can still reach `min_score`.
     fn seek(&mut self, target: u32, min_score: f64) -> Option<u32> {
         while let Some(doc) = self.docs.get(self.pos) {
-            if doc.doc_id.as_u32() >= target && doc.contribution + WAND_EPS >= min_score {
+            if doc.doc_id.as_u32() >= target && doc.best.contribution + WAND_EPS >= min_score {
                 return Some(doc.doc_id.as_u32());
             }
             self.pos = self.pos.saturating_add(1);
@@ -587,7 +604,7 @@ impl ScoreWindow {
         let remaining = self.docs.get(self.pos..).unwrap_or(&[]);
         let next = remaining.partition_point(|doc| doc.doc_id.as_u32() < target);
         match remaining.get(next) {
-            Some(doc) if doc.doc_id.as_u32() == target => (doc.contribution, target),
+            Some(doc) if doc.doc_id.as_u32() == target => (doc.best.contribution, target),
             Some(doc) => (0.0, doc.doc_id.as_u32().saturating_sub(1)),
             None => (upper_bound, EXHAUSTED_DOC),
         }
@@ -610,15 +627,18 @@ impl ScoreWindow {
         for (term_idx, tc) in terms.iter_mut().enumerate() {
             while tc.doc_id() < end {
                 let doc_id = DocId(tc.doc_id());
-                if ctx.filter.allows(doc_id)?
-                    && let Some((bm25f, contribution)) = tc.score_at(doc_id, ctx.scorer)?
-                {
-                    self.docs.push(WindowDoc {
-                        doc_id,
-                        term_idx,
-                        bm25f,
-                        contribution,
-                    });
+                if ctx.filter.allows(doc_id)? {
+                    tc.decode_current_block(stats)?;
+                    if let Some((bm25f, contribution)) = tc.score_at(doc_id, ctx.scorer)? {
+                        self.docs.push(WindowDoc {
+                            doc_id,
+                            best: BestTerm {
+                                term_idx,
+                                bm25f,
+                                contribution,
+                            },
+                        });
+                    }
                 }
                 tc.advance_to(
                     doc_id.as_u32().saturating_add(1),
@@ -634,23 +654,13 @@ impl ScoreWindow {
             if next.doc_id != best.doc_id {
                 return false;
             }
-            let term = |doc: &WindowDoc| {
-                terms
-                    .get(doc.term_idx)
-                    .map_or("", |tc| tc.matched_term.as_str())
-            };
-            if is_better_match(next.contribution, term(next), best.contribution, term(best)) {
+            if next.best.contribution > best.best.contribution {
                 *best = *next;
             }
             true
         });
         Ok(())
     }
-}
-
-/// Prefers the higher contribution, then the lexicographically smaller matched term.
-fn is_better_match(contribution: f64, term: &str, best: f64, best_term: &str) -> bool {
-    contribution > best || ((contribution - best).abs() <= f64::EPSILON && term < best_term)
 }
 
 /// Cursor representing one query token group (combining exact/prefix/typo expansions via `max`).
@@ -666,7 +676,7 @@ pub struct GroupCursor<'a> {
 }
 
 impl<'a> GroupCursor<'a> {
-    /// Creates a query-token group cursor from its expanded [`TermCursor`]s.
+    /// Creates a query-token group cursor from its expanded [`TermCursor`]s, in ascending term order.
     #[must_use]
     pub fn new(query_pos: usize, query_term: String, terms: Vec<TermCursor<'a>>) -> Self {
         let mut upper = 0.0_f64;
@@ -693,13 +703,21 @@ impl<'a> GroupCursor<'a> {
         self.term_upper_bound
     }
 
-    /// Switches a wide group to windowed scoring before a retrieval that visits many documents.
-    fn open_window<S: PostingScorer, F: DocFilter>(
+    /// Readies the group for a retrieval that visits many documents. A wide group switches to windowed
+    /// scoring, which decodes blocks as it reaches them; any other group decodes the current block of
+    /// every term, so that scoring only reads.
+    fn prepare<S: PostingScorer, F: DocFilter>(
         &mut self,
         ctx: &RetrievalContext<'_, S, F>,
         stats: &mut WandStats,
     ) -> Result<()> {
-        if self.terms.len() < WIDE_GROUP_TERMS || self.window.is_some() {
+        if self.window.is_some() {
+            return Ok(());
+        }
+        if self.terms.len() < WIDE_GROUP_TERMS {
+            for tc in &mut self.terms {
+                tc.decode_current_block(stats)?;
+            }
             return Ok(());
         }
         self.window = Some(Box::new(ScoreWindow::new()));
@@ -783,34 +801,39 @@ impl<'a> GroupCursor<'a> {
         Ok(())
     }
 
-    /// Returns `(bm25f, contribution, term)` of the best-scoring term for `doc_id`.
+    /// Decodes the blocks needed to score document `target` in a group that was not [prepared].
+    ///
+    /// [prepared]: Self::prepare
+    fn decode_terms_at(&mut self, target: u32, stats: &mut WandStats) -> Result<()> {
+        for tc in &mut self.terms {
+            if tc.doc_id() == target {
+                tc.decode_current_block(stats)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the best-scoring term for `doc_id`.
     #[inline]
     fn best_term_at<S: PostingScorer>(
         &self,
         doc_id: DocId,
         scorer: &S,
-    ) -> Result<Option<(f64, f64, &TermCursor<'a>)>> {
+    ) -> Result<Option<BestTerm>> {
         if let Some(window) = &self.window {
-            return Ok(window.current(doc_id).and_then(|doc| {
-                let term = self.terms.get(doc.term_idx)?;
-                Some((doc.bm25f, doc.contribution, term))
-            }));
+            return Ok(window.current(doc_id).map(|doc| doc.best));
         }
-        let mut best: Option<(f64, f64, &TermCursor<'a>)> = None;
-        for tc in &self.terms {
+        let mut best: Option<BestTerm> = None;
+        for (term_idx, tc) in self.terms.iter().enumerate() {
             let Some((bm25f, contribution)) = tc.score_at(doc_id, scorer)? else {
                 continue;
             };
-            let is_better = best.is_none_or(|(_, prev_contrib, prev_tc)| {
-                is_better_match(
+            if best.is_none_or(|prev| contribution > prev.contribution) {
+                best = Some(BestTerm {
+                    term_idx,
+                    bm25f,
                     contribution,
-                    &tc.matched_term,
-                    prev_contrib,
-                    &prev_tc.matched_term,
-                )
-            });
-            if is_better {
-                best = Some((bm25f, contribution, tc));
+                });
             }
         }
         Ok(best)
@@ -825,18 +848,22 @@ impl<'a> GroupCursor<'a> {
         if self.cur_doc_id != doc_id.as_u32() {
             return Ok(None);
         }
-        let Some((bm25f, contribution, chosen)) = self.best_term_at(doc_id, scorer)? else {
+        let Some(best) = self.best_term_at(doc_id, scorer)? else {
             return Ok(None);
         };
-        let explain = want_explain.then(|| TermExplain {
-            query_term: self.query_term.clone(),
-            matched_term: chosen.matched_term.clone(),
-            match_kind: chosen.match_kind,
-            decay: chosen.decay,
-            bm25f,
-            contribution,
-        });
-        Ok(Some((contribution, explain)))
+        let explain = if want_explain {
+            self.terms.get(best.term_idx).map(|chosen| TermExplain {
+                query_term: self.query_term.clone(),
+                matched_term: chosen.matched_term.unwrap_or_default().to_owned(),
+                match_kind: chosen.match_kind,
+                decay: chosen.decay,
+                bm25f: best.bm25f,
+                contribution: best.contribution,
+            })
+        } else {
+            None
+        };
+        Ok(Some((best.contribution, explain)))
     }
 }
 
@@ -893,7 +920,7 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
     let ctx = RetrievalContext { scorer, filter };
-    open_windows(&mut groups, &ctx, stats)?;
+    prepare_groups(&mut groups, &ctx, stats)?;
     groups.retain(|g| g.doc_id() != EXHAUSTED_DOC);
     if top_k == 0 || groups.is_empty() {
         return Ok(Vec::new());
@@ -1002,13 +1029,13 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
     Ok(results)
 }
 
-fn open_windows<S: PostingScorer, F: DocFilter>(
+fn prepare_groups<S: PostingScorer, F: DocFilter>(
     groups: &mut [GroupCursor<'_>],
     ctx: &RetrievalContext<'_, S, F>,
     stats: &mut WandStats,
 ) -> Result<()> {
     for group in groups {
-        group.open_window(ctx, stats)?;
+        group.prepare(ctx, stats)?;
     }
     Ok(())
 }
@@ -1157,6 +1184,7 @@ pub fn score_single_doc<S: PostingScorer>(
 
     for group in &mut groups {
         group.advance_to(target, 0.0, &ctx, &mut stats)?;
+        group.decode_terms_at(target, &mut stats)?;
         if let Some((contrib, maybe_exp)) = group.score_at(doc_id, scorer, want_explain)? {
             total_score += contrib;
             if let Some(exp) = maybe_exp {
@@ -1191,7 +1219,7 @@ pub fn score_bitmap_docs<S: PostingScorer>(
         scorer,
         filter: &filter,
     };
-    open_windows(&mut groups, &ctx, stats)?;
+    prepare_groups(&mut groups, &ctx, stats)?;
     let cap = usize::try_from(matched.len()).unwrap_or(0).min(65_536);
     let mut hits = Vec::with_capacity(cap);
 
