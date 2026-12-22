@@ -127,7 +127,7 @@ jobs:
       - name: Build Wasm bundle, SQLite extension, and silt CLI
         run: |
           cargo build -p silt-wasm --target wasm32-unknown-unknown --profile release-wasm
-          wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --out-dir sdks/wasm/pkg
+          wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --remove-name-section --out-dir sdks/wasm/pkg
           cargo build -p silt-sqlite -p silt-cli
       - name: Run Wasm, SQLite Wasm, and tri-mode InstantSearch E2E tests
         run: |

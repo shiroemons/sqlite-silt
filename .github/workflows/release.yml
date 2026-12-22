@@ -471,7 +471,7 @@ jobs:
       - name: Build and verify WebAssembly bundle
         run: |
           cargo build -p silt-wasm --target wasm32-unknown-unknown --profile release-wasm --locked
-          wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --out-dir sdks/wasm/pkg
+          wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --remove-name-section --out-dir sdks/wasm/pkg
           cargo build -p silt-cli --locked
           node --test sdks/wasm/test/silt_wasm.test.mjs
 

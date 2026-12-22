@@ -24,7 +24,7 @@ build-ext:
 # Build WebAssembly package into sdks/wasm/pkg (requires wasm32-unknown-unknown + wasm-bindgen-cli)
 build-wasm:
 	cargo build -p silt-wasm --target wasm32-unknown-unknown --profile release-wasm
-	wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --out-dir sdks/wasm/pkg
+	wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --remove-name-section --out-dir sdks/wasm/pkg
 
 # Build Apple XCFramework (iOS, iPadOS, macOS) into sdks/swift/Artifacts/SiltFFI.xcframework (requires macOS + Xcode)
 build-xcframework:
