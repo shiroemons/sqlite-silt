@@ -5,8 +5,10 @@
 //! transitions inside `fst::Map` with stack-allocated states (zero per-transition heap allocation).
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use fst::raw::Fst;
 use fst::{Automaton, IntoStreamer, Map, Streamer};
 
 use crate::error::{Result, SiltError};
@@ -300,8 +302,8 @@ impl Automaton for DamerauLevenshteinAutomaton {
 /// Single FST-expanded vocabulary match for a query token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandedVocabMatch {
-    /// Matched normalized UTF-8 vocabulary term; `None` for kana infix matches collected without
-    /// their text ([`crate::infix::KanaInfixDictionary::extend_matches`]).
+    /// Matched normalized UTF-8 vocabulary term; `None` for prefix and kana infix matches collected
+    /// without their text ([`crate::infix::KanaInfixDictionary::extend_matches`]).
     pub term: Option<String>,
     /// Term identifier mapped in the FST.
     pub term_id: TermId,
@@ -381,45 +383,56 @@ pub fn expand_fst_token_with_variants(
     extra_exact_variants: &[String],
     term_count: u32,
 ) -> Result<Vec<ExpandedVocabMatch>> {
-    let mut best_by_term: BTreeMap<String, (TermId, MatchKind)> = BTreeMap::new();
+    expand_vocabulary(
+        fst_map,
+        token,
+        options,
+        synonyms,
+        extra_exact_variants,
+        term_count,
+        true,
+    )
+}
+
+/// Same as [`expand_fst_token_with_variants`], but leaves `term` empty for prefix matches unless
+/// `resolve_prefix_terms` is set. A short prefix covers tens of thousands of terms, and only
+/// `explain` output ever reads their text.
+pub(crate) fn expand_vocabulary(
+    fst_map: &Map<&[u8]>,
+    token: &str,
+    options: TokenExpandOptions,
+    synonyms: &BTreeMap<String, Vec<String>>,
+    extra_exact_variants: &[String],
+    term_count: u32,
+    resolve_prefix_terms: bool,
+) -> Result<Vec<ExpandedVocabMatch>> {
+    let mut matches: Vec<ExpandedVocabMatch> = Vec::new();
+    let mut add = |term: Option<String>, term_id: TermId, kind: MatchKind| {
+        matches.push(ExpandedVocabMatch {
+            term,
+            term_id,
+            kind,
+            matched_chars: None,
+        });
+    };
 
     // 1. Exact lookup (original token + any exact-decay language variants)
-    let exact_opt = catch_unwind(AssertUnwindSafe(|| fst_map.get(token)))
-        .map_err(|_| SiltError::InvalidFormat("corrupted FST traversal state".to_owned()))?;
-    if let Some(raw_id) = exact_opt {
-        let term_id = validate_term_id(raw_id, term_count)?;
-        insert_best(
-            &mut best_by_term,
-            token.to_owned(),
-            term_id,
-            MatchKind::Exact,
-        );
-    }
-    for variant in extra_exact_variants {
-        let var_opt = catch_unwind(AssertUnwindSafe(|| fst_map.get(variant)))
-            .map_err(|_| SiltError::InvalidFormat("corrupted FST traversal state".to_owned()))?;
-        if let Some(raw_id) = var_opt {
-            let term_id = validate_term_id(raw_id, term_count)?;
-            insert_best(
-                &mut best_by_term,
-                variant.clone(),
-                term_id,
-                MatchKind::Exact,
-            );
+    let exact_forms = std::iter::once(token).chain(extra_exact_variants.iter().map(String::as_str));
+    for form in exact_forms {
+        if let Some(term_id) = lookup_term(fst_map, form, term_count)? {
+            add(Some(form.to_owned()), term_id, MatchKind::Exact);
         }
     }
 
     // 2. Prefix search (when allowed by `QueryType`)
-    if options.allow_prefix {
-        let auto = PrefixAutomaton::new(token);
-        let matches = collect_fst_matches(fst_map, auto, term_count)?;
-        for (term, term_id) in matches {
-            let kind = if term == token {
-                MatchKind::Exact
-            } else {
-                MatchKind::Prefix
-            };
-            insert_best(&mut best_by_term, term, term_id, kind);
+    if options.allow_prefix && resolve_prefix_terms {
+        let automaton = PrefixAutomaton::new(token);
+        for (term, term_id) in collect_fst_matches(fst_map, automaton, term_count)? {
+            add(Some(term), term_id, MatchKind::Prefix);
+        }
+    } else if options.allow_prefix {
+        for term_id in prefix_term_ids(fst_map.as_fst(), token, term_count)? {
+            add(None, TermId(term_id), MatchKind::Prefix);
         }
     }
 
@@ -428,17 +441,16 @@ pub fn expand_fst_token_with_variants(
     if max_dist > 0 {
         let max_dist_u8 = u8::try_from(max_dist).unwrap_or(2);
         if let Some(dfa) = DamerauLevenshteinAutomaton::new(token, max_dist_u8) {
-            let matches = collect_fst_matches(fst_map, dfa, term_count)?;
-            for (term, term_id) in matches {
+            for (term, term_id) in collect_fst_matches(fst_map, dfa, term_count)? {
                 if let Some(kind) = classify_typo_kind(token, &term, max_dist) {
-                    insert_best(&mut best_by_term, term, term_id, kind);
+                    add(Some(term), term_id, kind);
                 }
             }
         } else {
             // Long token fallback (> 31 chars): stream FST linearly.
-            let matches = collect_long_typo_fallback(fst_map, token, max_dist, term_count)?;
-            for (term, term_id, kind) in matches {
-                insert_best(&mut best_by_term, term, term_id, kind);
+            let long_matches = collect_long_typo_fallback(fst_map, token, max_dist, term_count)?;
+            for (term, term_id, kind) in long_matches {
+                add(Some(term), term_id, kind);
             }
         }
     }
@@ -448,25 +460,77 @@ pub fn expand_fst_token_with_variants(
         && let Some(syns) = synonyms.get(token)
     {
         for syn in syns {
-            let syn_opt = catch_unwind(AssertUnwindSafe(|| fst_map.get(syn))).map_err(|_| {
-                SiltError::InvalidFormat("corrupted FST traversal state".to_owned())
-            })?;
-            if let Some(raw_id) = syn_opt {
-                let term_id = validate_term_id(raw_id, term_count)?;
-                insert_best(&mut best_by_term, syn.clone(), term_id, MatchKind::Synonym);
+            if let Some(term_id) = lookup_term(fst_map, syn, term_count)? {
+                add(Some(syn.clone()), term_id, MatchKind::Synonym);
             }
         }
     }
 
-    Ok(best_by_term
-        .into_iter()
-        .map(|(term, (term_id, kind))| ExpandedVocabMatch {
-            term: Some(term),
-            term_id,
-            kind,
-            matched_chars: None,
-        })
-        .collect())
+    // Keep the highest decay per term. Ids follow the term order, so the result is ordered by term
+    // too. The sort is stable, which lets the earlier source win on equal decay.
+    matches.sort_by(|a, b| {
+        a.term_id
+            .cmp(&b.term_id)
+            .then_with(|| b.kind.decay().total_cmp(&a.kind.decay()))
+    });
+    matches.dedup_by_key(|m| m.term_id);
+    Ok(matches)
+}
+
+/// Runs an FST traversal, converting a panic on corrupted bytes into an error.
+fn guard_fst<T>(traverse: impl FnOnce() -> T) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(traverse))
+        .map_err(|_| SiltError::InvalidFormat("corrupted FST traversal state".to_owned()))
+}
+
+fn lookup_term(fst_map: &Map<&[u8]>, term: &str, term_count: u32) -> Result<Option<TermId>> {
+    guard_fst(|| fst_map.get(term))?
+        .map(|raw_id| validate_term_id(raw_id, term_count))
+        .transpose()
+}
+
+/// Returns the ids of all terms starting with `prefix`.
+///
+/// Ids are assigned in ascending term order, so these terms own one contiguous range, and finding its
+/// two ends costs `O(term length)` no matter how many terms are in between.
+fn prefix_term_ids(fst: &Fst<&[u8]>, prefix: &str, term_count: u32) -> Result<Range<u32>> {
+    let Some((first, last)) = guard_fst(|| prefix_value_bounds(fst, prefix.as_bytes()))? else {
+        return Ok(0..0);
+    };
+    let first = validate_term_id(first, term_count)?.as_u32();
+    let last = validate_term_id(last, term_count)?.as_u32();
+    Ok(first..last.saturating_add(1))
+}
+
+/// Returns the values of the first and last key starting with `prefix`.
+fn prefix_value_bounds(fst: &Fst<&[u8]>, prefix: &[u8]) -> Option<(u64, u64)> {
+    let mut node = fst.root();
+    let mut output = 0_u64;
+    for &byte in prefix {
+        let transition = node.transition(node.find_input(byte)?);
+        output = output.saturating_add(transition.out.value());
+        node = fst.node(transition.addr);
+    }
+
+    let mut first_node = node;
+    let mut first = output;
+    while !first_node.is_final() {
+        if first_node.is_empty() {
+            return None;
+        }
+        let transition = first_node.transition(0);
+        first = first.saturating_add(transition.out.value());
+        first_node = fst.node(transition.addr);
+    }
+    first = first.saturating_add(first_node.final_output().value());
+
+    let mut last = output;
+    while let Some(last_transition) = node.len().checked_sub(1) {
+        let transition = node.transition(last_transition);
+        last = last.saturating_add(transition.out.value());
+        node = fst.node(transition.addr);
+    }
+    Some((first, last.saturating_add(node.final_output().value())))
 }
 
 fn collect_fst_matches<A: Automaton>(
@@ -546,21 +610,6 @@ fn validate_term_id(raw_id: u64, term_count: u32) -> Result<TermId> {
         )));
     }
     Ok(TermId(id))
-}
-
-fn insert_best(
-    map: &mut BTreeMap<String, (TermId, MatchKind)>,
-    term: String,
-    term_id: TermId,
-    kind: MatchKind,
-) {
-    if let Some(existing) = map.get_mut(&term) {
-        if kind.decay() > existing.1.decay() {
-            existing.1 = kind;
-        }
-    } else {
-        map.insert(term, (term_id, kind));
-    }
 }
 
 #[cfg(test)]
@@ -671,5 +720,57 @@ mod tests {
                 .collect();
             assert_eq!(got, expected, "DFA mismatch for query `{query}`");
         }
+    }
+
+    #[test]
+    fn prefix_id_range_matches_a_scan_of_the_vocabulary() {
+        let vocab = [
+            "a",
+            "ab",
+            "abc",
+            "abd",
+            "b",
+            "ba",
+            "かっぷ",
+            "かば",
+            "かばん",
+            "鍋",
+            "鍋敷き",
+        ];
+        let owned_map = build_test_fst(&vocab);
+        let map = Map::new(owned_map.as_fst().as_bytes()).unwrap();
+        let term_count = u32::try_from(vocab.len()).unwrap();
+        let options = TokenExpandOptions {
+            allow_prefix: true,
+            max_typo_dist: 0,
+            enable_synonyms: false,
+        };
+
+        for prefix in [
+            "", "a", "ab", "abc", "abcd", "ac", "b", "か", "かば", "鍋", "鍋敷", "z",
+        ] {
+            let expected: Vec<u32> = (0..term_count)
+                .zip(vocab)
+                .filter_map(|(id, term)| term.starts_with(prefix).then_some(id))
+                .collect();
+            let range = prefix_term_ids(map.as_fst(), prefix, term_count).unwrap();
+            assert_eq!(range.collect::<Vec<u32>>(), expected, "prefix `{prefix}`");
+
+            let expand = |resolve| {
+                let synonyms = BTreeMap::new();
+                expand_vocabulary(&map, prefix, options, &synonyms, &[], term_count, resolve)
+                    .unwrap()
+            };
+            let (named, unnamed) = (expand(true), expand(false));
+            let ids_and_kinds = |matches: &[ExpandedVocabMatch]| -> Vec<(TermId, MatchKind)> {
+                matches.iter().map(|m| (m.term_id, m.kind)).collect()
+            };
+            assert_eq!(ids_and_kinds(&named), ids_and_kinds(&unnamed));
+            assert!(named.iter().all(|m| m.term.is_some()));
+        }
+        assert!(
+            prefix_term_ids(map.as_fst(), "鍋", 3).is_err(),
+            "ids beyond the term table are rejected"
+        );
     }
 }

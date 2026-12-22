@@ -13,7 +13,7 @@
 | :--- | :--- | :--- |
 | `0x0000` | **Header (64 bytes)** | Magic, version, flags, doc_count, term_count, toc_offset, header_crc32c |
 | aligned | **Metadata & Schema** | Canonical JSON schema, field definitions, avg field lengths, optional `facet_dictionaries` (string facets), optional `hierarchical_facets` (`name`, `attributes`, `separator`), optional `stored_fields`, default rules/synonyms |
-| aligned | **Vocabulary (FST)** | `fst::Map` mapping normalized UTF-8 term -> `u64` `TermId` |
+| aligned | **Vocabulary (FST)** | `fst::Map` mapping normalized UTF-8 term -> `u64` `TermId`. Ids are `0..term_count` in ascending byte order of the terms, so every prefix covers one contiguous id range |
 | aligned | **Term Table** | Fixed-size array indexed by `TermId(u32)`: `(df, posting_offset, posting_len, max_score_q16)` |
 | aligned | **Postings Section** | 128-doc blocks: block header `(last_doc_id, max_tf, max_block_score, byte_len)` + delta/bitpacked `(doc_id_delta, tf, field_mask)` |
 | aligned | **Roaring Facet Store** | Directory `(field_id, value_key) -> (offset, len)` + serialized portable Roaring Bitmaps (integer facets, dictionary-encoded string facets, and multi-value array facets) |

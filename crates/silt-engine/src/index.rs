@@ -15,7 +15,7 @@ use fst::Map;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use crate::automaton::{ExpandedVocabMatch, TokenExpandOptions, expand_fst_token_with_variants};
+use crate::automaton::{ExpandedVocabMatch, TokenExpandOptions, expand_vocabulary};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
 use crate::facets::FacetStore;
@@ -1818,13 +1818,14 @@ impl Index {
                 max_typo_dist,
                 enable_synonyms,
             };
-            let mut matches = expand_fst_token_with_variants(
+            let mut matches = expand_vocabulary(
                 &fst_map,
                 token,
                 expand_options,
                 &self.metadata.synonyms,
                 &extra_variants,
                 self.header.term_count,
+                query.explain,
             )?;
             if !token_spec.exact_only
                 && is_kana_infix_token(token)
@@ -4395,28 +4396,26 @@ fn build_highlight_plan(
         let mut has_prefix_match = false;
         let mut partial = PartialMatches::default();
         for item in &group.terms {
-            if item.matched.kind == MatchKind::Infix {
-                partial.infix_prefix = Some(group.allow_prefix);
-                continue;
+            // Prefix and infix matches are highlighted through the query term itself, and usually
+            // carry no term text.
+            match item.matched.kind {
+                MatchKind::Infix => {
+                    partial.infix_prefix = Some(group.allow_prefix);
+                    continue;
+                }
+                MatchKind::Prefix => {
+                    has_prefix_match = true;
+                    continue;
+                }
+                MatchKind::Exact | MatchKind::Typo1 | MatchKind::Typo2 | MatchKind::Synonym => {}
             }
             let Some(term) = &item.matched.term else {
                 continue;
             };
             if let Some(span) = item.matched.matched_chars {
                 partial.typo_terms.insert(term.clone(), span);
-                continue;
-            }
-            match item.matched.kind {
-                MatchKind::Prefix => {
-                    has_prefix_match = true;
-                }
-                MatchKind::Exact
-                | MatchKind::Typo1
-                | MatchKind::Typo2
-                | MatchKind::Synonym
-                | MatchKind::Infix => {
-                    exact_terms.push(term.clone());
-                }
+            } else {
+                exact_terms.push(term.clone());
             }
         }
         let prefix = (has_prefix_match && !query_term.is_empty()).then_some(query_term);
