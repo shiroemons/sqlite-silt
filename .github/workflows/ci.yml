@@ -135,14 +135,19 @@ jobs:
           SILT_REQUIRE_WASM=1 node --test sdks/instantsearch/test/instantsearch.test.mjs
 
   swift-macos:
-    name: Swift SDK E2E (macOS / iOS-compatible C ABI)
+    name: macOS CLI & Swift SDK E2E
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Clippy silt-cli on macOS
+        run: cargo clippy -p silt-cli --all-targets -- -D warnings
+      - name: Run silt-cli test suite on macOS
+        run: cargo test -p silt-cli
       - name: Build silt-ffi staticlib and silt CLI
         run: cargo build -p silt-ffi -p silt-cli
       - name: Verify C11 header syntax
@@ -152,3 +157,38 @@ jobs:
           cd sdks/swift
           swift test
           swift run SiltSmokeTest
+
+  cli-windows:
+    name: Windows CLI & Engine E2E
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy core crates and CLI on Windows
+        run: cargo clippy -p silt-engine -p silt-builder -p silt-cli -p silt-sqlite --all-targets -- -D warnings
+      - name: Run silt-builder and silt-cli tests on Windows
+        run: |
+          cargo test -p silt-builder --lib
+          cargo test -p silt-cli
+      - name: Build static-CRT release CLI and run Windows smoke test
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --locked -p silt-cli
+          $silt = Join-Path (Get-Location) "target\release\silt.exe"
+          $smoke = Join-Path $env:TEMP "silt_ci_smoke.silt"
+          & $silt --version
+          & $silt sample --preset 100 --out $smoke
+          & $silt inspect --verify $smoke
+          '{"q":"まぐかっぷ","limit":3}' | & $silt query $smoke -
+          & $silt bench --preset 100 --iterations 2
+          Remove-Item -Force -ErrorAction SilentlyContinue $smoke

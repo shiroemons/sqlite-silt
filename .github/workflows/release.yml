@@ -98,15 +98,201 @@ jobs:
             silt-${{ matrix.target_label }}.tar.gz
             silt-${{ matrix.target_label }}.tar.gz.sha256
 
+  build-macos-binaries:
+    name: Build Release Artifacts (macos-arm64 & macos-amd64)
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_packages != true
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS CLI and SQLite extension (arm64 + amd64)
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "${target}" -p silt-cli
+            cargo build --profile release-ext --locked --target "${target}" -p silt-sqlite
+          done
+
+      - name: Verify Mach-O architectures, system-only linkage, and arm64 smoke test
+        run: |
+          set -euo pipefail
+          check_macho() {
+            local target="$1"
+            local expected_arch="$2"
+            local cli="target/${target}/release/silt"
+            local ext="target/${target}/release-ext/libsilt.dylib"
+
+            [ "$(lipo -archs "${cli}")" = "${expected_arch}" ] || {
+              echo "unexpected arch for ${cli}: $(lipo -archs "${cli}")" >&2
+              exit 1
+            }
+            [ "$(lipo -archs "${ext}")" = "${expected_arch}" ] || {
+              echo "unexpected arch for ${ext}: $(lipo -archs "${ext}")" >&2
+              exit 1
+            }
+
+            local bad_cli
+            bad_cli="$(otool -L "${cli}" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
+            if [ -n "${bad_cli}" ]; then
+              echo "unexpected non-system dylib dependency in ${cli}: ${bad_cli}" >&2
+              exit 1
+            fi
+
+            local bad_ext
+            bad_ext="$(otool -L "${ext}" | tail -n +3 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
+            if [ -n "${bad_ext}" ]; then
+              echo "unexpected non-system dylib dependency in ${ext}: ${bad_ext}" >&2
+              exit 1
+            fi
+          }
+
+          check_macho aarch64-apple-darwin arm64
+          check_macho x86_64-apple-darwin x86_64
+
+          smoke_file="$(mktemp /tmp/silt_macos_smoke.XXXXXX.silt)"
+          trap 'rm -f "${smoke_file}"' EXIT
+          target/aarch64-apple-darwin/release/silt --version
+          target/aarch64-apple-darwin/release/silt sample --preset 100 --out "${smoke_file}"
+          target/aarch64-apple-darwin/release/silt inspect --verify "${smoke_file}"
+          printf '{"q":"まぐかっぷ","limit":3}\n' | target/aarch64-apple-darwin/release/silt query "${smoke_file}" -
+
+      - name: Package macOS release tarballs & SHA256
+        run: |
+          set -euo pipefail
+          package_target() {
+            local target="$1"
+            local label="$2"
+            local stage="dist-${label}"
+            rm -rf "${stage}"
+            mkdir -p "${stage}"
+            cp "target/${target}/release/silt" "${stage}/silt"
+            cp "target/${target}/release-ext/libsilt.dylib" "${stage}/libsilt.dylib"
+            chmod 0755 "${stage}/silt" "${stage}/libsilt.dylib"
+            install_name_tool -id @rpath/libsilt.dylib "${stage}/libsilt.dylib"
+            codesign --force --sign - "${stage}/libsilt.dylib"
+            tar -C "${stage}" -czf "silt-${label}.tar.gz" silt libsilt.dylib
+            shasum -a 256 "silt-${label}.tar.gz" > "silt-${label}.tar.gz.sha256"
+          }
+
+          package_target aarch64-apple-darwin macos-arm64
+          package_target x86_64-apple-darwin macos-amd64
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: silt-macos-arm64
+          path: |
+            silt-macos-arm64.tar.gz
+            silt-macos-arm64.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: silt-macos-amd64
+          path: |
+            silt-macos-amd64.tar.gz
+            silt-macos-amd64.tar.gz.sha256
+
+  build-windows-binaries:
+    name: Build Release Artifacts (${{ matrix.target_label }})
+    if: github.event_name != 'workflow_dispatch' || inputs.publish_packages != true
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_label: windows-amd64
+            rust_target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target_label: windows-arm64
+            rust_target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static-CRT Windows CLI
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --target "${{ matrix.rust_target }}" -p silt-cli
+
+      - name: Build Windows SQLite extension DLL
+        run: cargo build --profile release-ext --locked --target "${{ matrix.rust_target }}" -p silt-sqlite
+
+      - name: Verify static CRT linkage and run Windows smoke test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $cli = "target\${{ matrix.rust_target }}\release\silt.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -property installationPath
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($dumpbin) {
+                $deps = & $dumpbin.FullName /dependents $cli | Out-String
+                Write-Host $deps
+                if ($deps -match 'VCRUNTIME140') {
+                  throw "silt.exe unexpectedly depends on VCRUNTIME140.dll"
+                }
+              }
+            }
+          }
+
+          $smoke = Join-Path $env:TEMP "silt_release_smoke.silt"
+          & $cli --version
+          & $cli sample --preset 100 --out $smoke
+          & $cli inspect --verify $smoke
+          '{"q":"まぐかっぷ","limit":3}' | & $cli query $smoke -
+          & $cli bench --preset 100 --iterations 2
+          Remove-Item -Force -ErrorAction SilentlyContinue $smoke
+
+      - name: Package Windows release zip & SHA256
+        run: |
+          $label = "${{ matrix.target_label }}"
+          $target = "${{ matrix.rust_target }}"
+          $stage = "dist-$label"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\$target\release\silt.exe" "$stage\silt.exe"
+          Copy-Item "target\$target\release-ext\silt.dll" "$stage\silt.dll"
+          $zipName = "silt-$label.zip"
+          Compress-Archive -Path "$stage\silt.exe", "$stage\silt.dll" -DestinationPath $zipName -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipName).Hash.ToLowerInvariant()
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$zipName.sha256"), "$hash  $zipName`n", $utf8NoBom)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: silt-${{ matrix.target_label }}
+          path: |
+            silt-${{ matrix.target_label }}.zip
+            silt-${{ matrix.target_label }}.zip.sha256
+
   publish-github-release:
     name: Publish GitHub Release
-    needs: [build-binaries]
+    needs: [build-binaries, build-macos-binaries, build-windows-binaries]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: silt-linux-*
+          pattern: silt-*
           path: artifacts
           merge-multiple: true
 
