@@ -2,6 +2,7 @@
 # Source: https://download.geonames.org/export/dump/JP.zip (CC BY 4.0 — GeoNames)
 
 store_positions = true
+kana_infix = true
 
 [source]
 id_column = "geonameid"

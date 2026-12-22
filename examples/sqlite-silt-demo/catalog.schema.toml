@@ -1,0 +1,61 @@
+# Silt schema for the 50,000-item EC catalog demo (Tab 2: SQLite Wasm live JOIN)
+# Matches `BuildSchema::default_ec_catalog()` with `kana_infix = true` enabled.
+
+kana_infix = true
+
+[source]
+query = "SELECT id, title, brand_name, description, category_id, brand_id, color_id, condition_id, price_yen, sales_30d, freshness, rating_x10 FROM items WHERE is_deleted = 0 ORDER BY id ASC"
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 3.0
+
+[[fields.text]]
+name = "brand_name"
+weight = 2.0
+
+[[fields.text]]
+name = "description"
+weight = 1.0
+
+[[fields.facet]]
+name = "category_id"
+type = "u32"
+
+[[fields.facet]]
+name = "brand_id"
+type = "u32"
+
+[[fields.facet]]
+name = "color_id"
+type = "u32"
+
+[[fields.facet]]
+name = "condition_id"
+type = "u32"
+
+[[fields.fast]]
+name = "price_yen"
+type = "i64"
+
+[[fields.fast]]
+name = "sales_30d"
+type = "f32"
+boost_norm = "log1p"
+
+[[fields.fast]]
+name = "freshness"
+type = "f32"
+boost_norm = "linear"
+
+[[fields.fast]]
+name = "rating_x10"
+type = "u32"
+
+[synonyms]
+"まぐかっぷ" = ["かっぷ"]
+"ノートパソコン" = ["ラップトップ", "macbook"]

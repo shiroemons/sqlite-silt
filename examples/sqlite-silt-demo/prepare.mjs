@@ -219,31 +219,50 @@ export async function prepareDemo(opts = {}) {
   ensureGzipAsset(placesOut, opts.force);
 
   // 2. Build `data/catalog.silt.gz`, `data/app.sqlite.gz`, and `data/catalog_meta.json`
+  //    Generate `app.sqlite` via `silt sample`, then compile `catalog.silt` with `--kana-infix`
+  //    so kana compound infix queries (e.g. `カップ` -> `マグカップ`) work in Tab 2 too.
   const catalogSilt = path.join(dataDir, "catalog.silt");
   const catalogSqlite = path.join(dataDir, "app.sqlite");
   const catalogMeta = path.join(dataDir, "catalog_meta.json");
+  const catalogSchema = path.join(demoDir, "catalog.schema.toml");
   if (
     !fs.existsSync(`${catalogSilt}.gz`) ||
     !fs.existsSync(`${catalogSqlite}.gz`) ||
     !fs.existsSync(catalogMeta) ||
     opts.force
   ) {
-    const raw = execFileSync(
+    const sampleRaw = execFileSync(
       siltBin,
       ["sample", "--preset", preset, "--sqlite", catalogSqlite, "--out", catalogSilt],
       { encoding: "utf8" },
     );
-    const stats = JSON.parse(raw);
+    const sampleStats = JSON.parse(sampleRaw);
+    const buildRaw = execFileSync(
+      siltBin,
+      [
+        "build",
+        "--no-encrypt",
+        "--kana-infix",
+        "--config",
+        catalogSchema,
+        "--source",
+        catalogSqlite,
+        "--out",
+        catalogSilt,
+      ],
+      { encoding: "utf8" },
+    );
+    const buildStats = JSON.parse(buildRaw);
     fs.writeFileSync(
       catalogMeta,
       JSON.stringify(
         {
           preset,
-          doc_count: stats.doc_count,
-          term_count: stats.term_count,
-          silt_bytes: stats.silt_bytes,
-          sqlite_bytes: stats.sqlite_bytes,
-          build_ms: stats.elapsed_ms,
+          doc_count: buildStats.doc_count,
+          term_count: buildStats.term_count,
+          silt_bytes: buildStats.file_bytes,
+          sqlite_bytes: sampleStats.sqlite_bytes,
+          build_ms: buildStats.elapsed_ms,
           categories: CATEGORIES,
           brands: BRANDS,
         },
