@@ -990,7 +990,8 @@ mod tests {
 
     #[test]
     fn dispatches_playground_health_search_sort_highlight_and_reload() -> Result<()> {
-        let silt_path = std::env::temp_dir().join("silt_serve_unit_test.silt");
+        let silt_path =
+            std::env::temp_dir().join(format!("silt_serve_unit_test_{}.silt", std::process::id()));
         let _ = export_synthetic_dataset_with_options(
             CatalogPreset::Custom(30),
             None,
@@ -1085,13 +1086,17 @@ mod tests {
         );
         assert_eq!(not_found.status, 404);
 
+        drop(reg);
         let _ = std::fs::remove_file(&silt_path);
         Ok(())
     }
 
     #[test]
     fn dispatches_algolia_instantsearch_queries_and_facet_values() -> Result<()> {
-        let silt_path = std::env::temp_dir().join("silt_serve_algolia_unit_test.silt");
+        let silt_path = std::env::temp_dir().join(format!(
+            "silt_serve_algolia_unit_test_{}.silt",
+            std::process::id()
+        ));
         let _ = export_synthetic_dataset_with_options(
             CatalogPreset::Custom(30),
             None,
@@ -1188,6 +1193,7 @@ mod tests {
                 .is_some_and(|arr| !arr.is_empty())
         );
 
+        drop(reg);
         let _ = std::fs::remove_file(&silt_path);
         Ok(())
     }
@@ -1314,6 +1320,7 @@ separator = " > "
             Some(1)
         );
 
+        drop(reg);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -1428,6 +1435,7 @@ separator = " > "
         reload_ok.api_key_header = Some("admin-secret-999".to_owned());
         assert_eq!(dispatch_request(&reload_ok, &reg, &cfg).status, 200);
 
+        drop(reg);
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }

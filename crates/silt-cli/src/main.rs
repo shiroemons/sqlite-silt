@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::Arc;
@@ -108,8 +108,11 @@ enum Command {
     Query {
         /// Path to `.silt` file.
         index: PathBuf,
-        /// Query JSON string.
-        query_json: String,
+        /// Query JSON string, or `-` to read JSON from stdin (omit when using `--query-file`).
+        query_json: Option<String>,
+        /// Read query JSON from a UTF-8 file (or `-` for stdin; avoids shell quoting on Windows).
+        #[arg(short = 'f', long)]
+        query_file: Option<PathBuf>,
         /// Decryption key options for encrypted `.silt` snapshots.
         #[command(flatten)]
         key: KeyArgs,
@@ -181,8 +184,15 @@ fn main() -> Result<()> {
         Command::Query {
             index,
             query_json,
+            query_file,
             key,
-        } => cmd_query(&index, &query_json, &key, &mut out)?,
+        } => {
+            let resolved_query = {
+                let mut stdin = io::stdin().lock();
+                resolve_query_json_input(query_json.as_deref(), query_file.as_deref(), &mut stdin)?
+            };
+            cmd_query(&index, &resolved_query, &key, &mut out)?;
+        }
         Command::Inspect { index, verify, key } => cmd_inspect(&index, verify, &key, &mut out)?,
         Command::Sample {
             preset,
@@ -497,6 +507,36 @@ fn open_index_with_optional_key(index_path: &Path, key_args: &KeyArgs) -> Result
         None => Index::open(index_path)?,
     };
     Ok(index)
+}
+
+fn resolve_query_json_input(
+    query_json: Option<&str>,
+    query_file: Option<&Path>,
+    stdin: &mut impl Read,
+) -> Result<String> {
+    if query_json.is_some() && query_file.is_some() {
+        anyhow::bail!("cannot specify both positional <QUERY_JSON> and `--query-file`");
+    }
+
+    let raw = match (query_json, query_file) {
+        (Some("-"), None) => read_utf8_reader(stdin)?,
+        (None, Some(path)) if path == Path::new("-") => read_utf8_reader(stdin)?,
+        (None, Some(path)) => fs::read_to_string(path)?,
+        (Some(inline), None) => inline.to_owned(),
+        _ => {
+            anyhow::bail!(
+                "missing query JSON: pass an inline JSON string, `-` to read from stdin, or `--query-file <PATH>`"
+            );
+        }
+    };
+
+    Ok(raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_owned())
+}
+
+fn read_utf8_reader(reader: &mut impl Read) -> Result<String> {
+    let mut buf = String::new();
+    reader.read_to_string(&mut buf)?;
+    Ok(buf)
 }
 
 fn cmd_query(
@@ -1013,6 +1053,7 @@ fn duration_ms(dur: Duration) -> f64 {
 }
 
 fn current_process_rss_mb() -> Option<f64> {
+    #[cfg(target_os = "linux")]
     if let Ok(status) = fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("RssAnon:")
@@ -1024,14 +1065,61 @@ fn current_process_rss_mb() -> Option<f64> {
         }
     }
 
-    let pid = std::process::id().to_string();
-    let output = ProcessCommand::new("ps")
-        .args(["-o", "rss=", "-p", &pid])
-        .output()
-        .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    let kb = text.trim().parse::<u64>().ok()?;
-    Some((u64_to_f64(kb) / 1024.0 * 100.0).round() / 100.0)
+    #[cfg(unix)]
+    {
+        let pid = std::process::id().to_string();
+        let output = ProcessCommand::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        let kb = text.trim().parse::<u64>().ok()?;
+        Some((u64_to_f64(kb) / 1024.0 * 100.0).round() / 100.0)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let filter = format!("PID eq {}", std::process::id());
+        let output = ProcessCommand::new("tasklist")
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let kb = parse_tasklist_csv_rss_kb(&text)?;
+        Some((u64_to_f64(kb) / 1024.0 * 100.0).round() / 100.0)
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Parses the 5th CSV column (`Mem Usage`, reported in KiB) from `tasklist /FO CSV /NH`.
+#[cfg(any(target_os = "windows", test))]
+fn parse_tasklist_csv_rss_kb(output: &str) -> Option<u64> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('"') {
+            continue;
+        }
+        // `tasklist /FO CSV /NH` emits 5 double-quoted fields:
+        // "Image Name","PID","Session Name","Session#","Mem Usage"
+        let mem_field = trimmed
+            .strip_prefix('"')?
+            .strip_suffix('"')?
+            .split("\",\"")
+            .nth(4)?;
+        let digits: String = mem_field.chars().filter(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        return digits.parse::<u64>().ok();
+    }
+    None
 }
 
 fn temp_bench_path() -> PathBuf {
@@ -1054,4 +1142,66 @@ fn u64_to_f64(value: u64) -> f64 {
         },
         f64::from,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_windows_tasklist_csv_memory_across_locales() {
+        assert_eq!(
+            parse_tasklist_csv_rss_kb("\"silt.exe\",\"4242\",\"Console\",\"1\",\"18,432 K\"\r\n"),
+            Some(18_432)
+        );
+        assert_eq!(
+            parse_tasklist_csv_rss_kb("\"silt.exe\",\"4242\",\"Console\",\"1\",\"18.432 K\"\r\n"),
+            Some(18_432)
+        );
+        assert_eq!(
+            parse_tasklist_csv_rss_kb(
+                "\"silt.exe\",\"4242\",\"Console\",\"1\",\"18\u{a0}432 Ko\"\r\n"
+            ),
+            Some(18_432)
+        );
+        assert_eq!(
+            parse_tasklist_csv_rss_kb(
+                "INFO: No tasks are running which match the specified criteria.\r\n"
+            ),
+            None
+        );
+        assert_eq!(parse_tasklist_csv_rss_kb(""), None);
+    }
+
+    #[test]
+    fn resolves_query_json_from_inline_stdin_and_file_with_bom() -> Result<()> {
+        let mut empty_stdin = io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(
+            resolve_query_json_input(Some(r#"{"q":"mug"}"#), None, &mut empty_stdin)?,
+            r#"{"q":"mug"}"#
+        );
+
+        let mut bom_stdin = io::Cursor::new("\u{feff}{\"q\":\"まぐかっぷ\"}\r\n".as_bytes());
+        assert_eq!(
+            resolve_query_json_input(Some("-"), None, &mut bom_stdin)?.trim(),
+            r#"{"q":"まぐかっぷ"}"#
+        );
+
+        let mut dash_file_stdin = io::Cursor::new(br#"{"q":"tea"}"#);
+        assert_eq!(
+            resolve_query_json_input(None, Some(Path::new("-")), &mut dash_file_stdin)?,
+            r#"{"q":"tea"}"#
+        );
+
+        let query_path =
+            std::env::temp_dir().join(format!("silt_cli_query_input_{}.json", std::process::id()));
+        fs::write(&query_path, "\u{feff}{\"q\":\"陶器\",\"limit\":5}\r\n")?;
+        let from_file = resolve_query_json_input(None, Some(&query_path), &mut empty_stdin)?;
+        let _ = fs::remove_file(&query_path);
+        assert_eq!(from_file.trim(), r#"{"q":"陶器","limit":5}"#);
+
+        assert!(resolve_query_json_input(None, None, &mut empty_stdin).is_err());
+        assert!(resolve_query_json_input(Some("{}"), Some(&query_path), &mut empty_stdin).is_err());
+        Ok(())
+    }
 }

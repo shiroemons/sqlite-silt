@@ -2,8 +2,9 @@
 //! End-to-end CLI tests for `silt build`, `silt inspect --verify`, and `silt query`.
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -257,4 +258,116 @@ fn cli_bench_compare_encrypted_reports_all_three_modes() {
     );
     assert_eq!(json["encrypted_argon2id"]["kdf"], "argon2id");
     assert!(json["encrypted_argon2id"]["cold_open_ms"].is_number());
+}
+
+#[test]
+fn cli_query_supports_query_file_stdin_and_bom_crlf_inputs() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let schema_path = temp_path("bom_schema", "toml");
+    let jsonl_path = temp_path("bom_items", "jsonl");
+    let index_path = temp_path("bom_catalog", "silt");
+    let query_file_path = temp_path("bom_query", "json");
+    let bom_key_path = temp_path("bom_key", "key");
+
+    let schema_crlf = format!(
+        "\u{feff}{}",
+        include_str!("../../../docker/examples/schema.toml").replace('\n', "\r\n")
+    );
+    fs::write(&schema_path, schema_crlf)?;
+    fs::write(
+        &jsonl_path,
+        concat!(
+            "\u{feff}",
+            r#"{"id":2001,"title":"美濃焼 陶器 マグカップ 300ml","brand_name":"ハリオ","description":"日本製マグカップ"}"#,
+            "\r\n",
+            r#"{"id":2002,"title":"ソニー WH-1000XM5 ワイヤレス ヘッドホン","brand_name":"ソニー","description":"ノイズキャンセリング"}"#,
+            "\r\n",
+        ),
+    )?;
+    fs::write(
+        &query_file_path,
+        "\u{feff}{\"q\":\"まぐかっぷ\",\"limit\":5}\r\n",
+    )?;
+
+    let idx_s = index_path.to_str().unwrap_or("");
+    let schema_s = schema_path.to_str().unwrap_or("");
+    let jsonl_s = jsonl_path.to_str().unwrap_or("");
+    let query_file_s = query_file_path.to_str().unwrap_or("");
+
+    let build_json = run_silt_json(
+        bin,
+        &[
+            "build", "--config", schema_s, "--source", jsonl_s, "--out", idx_s,
+        ],
+    )?;
+    assert_eq!(build_json["doc_count"], 2);
+    let key_file_str = build_json["key_file"].as_str().unwrap_or("").to_owned();
+    let key_path = PathBuf::from(&key_file_str);
+
+    // Save a UTF-8 BOM + CRLF copy of the hex key file (common on Windows editors).
+    let raw_key_hex = fs::read_to_string(&key_path)?;
+    fs::write(&bom_key_path, format!("\u{feff}{}\r\n", raw_key_hex.trim()))?;
+    let bom_key_s = bom_key_path.to_str().unwrap_or("");
+
+    // 1. Query via `--query-file` (BOM + CRLF) and BOM key file.
+    let from_file = run_silt_json(
+        bin,
+        &[
+            "query",
+            idx_s,
+            "--query-file",
+            query_file_s,
+            "--key-file",
+            bom_key_s,
+        ],
+    )?;
+    assert_eq!(from_file["total_hits"], 1);
+    assert_eq!(from_file["hits"][0]["external_id"], 2001);
+
+    // 2. Query via stdin (`-`) with UTF-8 BOM + CRLF.
+    let mut child = Command::new(bin)
+        .args(["query", idx_s, "-", "--key-file", bom_key_s])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all("\u{feff}{\"q\":\"wh-1000xm5\"}\r\n".as_bytes())?;
+    }
+    let stdin_out = child.wait_with_output()?;
+    anyhow::ensure!(
+        stdin_out.status.success(),
+        "silt query via stdin failed: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let from_stdin: Value = serde_json::from_slice(&stdin_out.stdout)?;
+    assert_eq!(from_stdin["total_hits"], 1);
+    assert_eq!(from_stdin["hits"][0]["external_id"], 2002);
+
+    // 3. Missing or conflicting query inputs must fail cleanly.
+    let missing = Command::new(bin)
+        .args(["query", idx_s, "--key-file", bom_key_s])
+        .output()?;
+    assert!(!missing.status.success());
+
+    let conflict = Command::new(bin)
+        .args([
+            "query",
+            idx_s,
+            r#"{"q":"test"}"#,
+            "--query-file",
+            query_file_s,
+            "--key-file",
+            bom_key_s,
+        ])
+        .output()?;
+    assert!(!conflict.status.success());
+
+    let _ = fs::remove_file(&schema_path);
+    let _ = fs::remove_file(&jsonl_path);
+    let _ = fs::remove_file(&index_path);
+    let _ = fs::remove_file(&key_path);
+    let _ = fs::remove_file(&query_file_path);
+    let _ = fs::remove_file(&bom_key_path);
+    Ok(())
 }
