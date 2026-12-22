@@ -61,7 +61,7 @@ use crate::text::{
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
 use crate::wand::{
     BitmapFilter, GroupCursor, PostingScorer, TermCursor, WandHit, WandStats, block_max_wand,
-    first_by_score_with_ties, score_bitmap_docs, score_single_doc,
+    first_by_score_with_ties, idf, score_bitmap_docs, score_single_doc,
 };
 use crate::{FOOTER_SIZE, HEADER_SIZE};
 
@@ -2509,6 +2509,8 @@ impl Index {
     ) -> Result<Vec<GroupCursor<'a>>> {
         let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
         let mut group_cursors = Vec::with_capacity(expanded_groups.len());
+        // Terms of a broad token mostly share a handful of frequencies, often the same in a row.
+        let mut last_idf = (0_u32, 0.0_f64);
         for (query_pos, group) in expanded_groups.iter().enumerate() {
             let mut term_cursors = Vec::with_capacity(group.terms.len());
             for item in &group.terms {
@@ -2518,12 +2520,15 @@ impl Index {
                     postings_sec.len(),
                 )?;
                 let pbytes = rel.slice(postings_sec)?;
+                if item.entry.df != last_idf.0 {
+                    last_idf = (item.entry.df, idf(item.entry.df, self.header.doc_count));
+                }
                 let tc = TermCursor::open(
                     Cow::Borrowed(item.matched.term.as_deref().unwrap_or_default()),
                     item.matched.kind,
                     item.entry,
                     pbytes,
-                    self.header.doc_count,
+                    last_idf.1,
                 )?
                 .with_allowed_field_mask(item.field_mask);
                 term_cursors.push(tc);

@@ -244,6 +244,15 @@ pub struct TermCursor<'a> {
     allowed_field_mask: u16,
 }
 
+/// Inverse document frequency of a term that occurs in `df` of `doc_count` documents.
+pub(crate) fn idf(df: u32, doc_count: u32) -> f64 {
+    if df == 0 {
+        return 0.0;
+    }
+    let (df, doc_count) = (f64::from(df), f64::from(doc_count));
+    ((doc_count - df + 0.5) / (df + 0.5)).ln_1p()
+}
+
 impl<'a> TermCursor<'a> {
     /// Initializes a cursor positioned at the first document of a term's posting list.
     ///
@@ -260,10 +269,12 @@ impl<'a> TermCursor<'a> {
         _stats: &mut WandStats,
     ) -> Result<Self> {
         let matched_term = Cow::Owned(matched_term);
-        Self::open(matched_term, match_kind, entry, posting_bytes, doc_count)
+        let idf = idf(entry.df, doc_count);
+        Self::open(matched_term, match_kind, entry, posting_bytes, idf)
     }
 
-    /// Same as [`Self::new`] for a borrowed term, which is empty unless the caller reports it.
+    /// Same as [`Self::new`] for a borrowed term, which is empty unless the caller reports it, and
+    /// its [`idf`].
     ///
     /// Only the first document ID is read. The block is decoded when a document in it is scored, so
     /// terms that cannot reach the Top-K never pay for it.
@@ -272,16 +283,9 @@ impl<'a> TermCursor<'a> {
         match_kind: MatchKind,
         entry: TermTableEntry,
         posting_bytes: &'a [u8],
-        doc_count: u32,
+        idf: f64,
     ) -> Result<Self> {
         let decay = match_kind.decay();
-        let n = f64::from(doc_count);
-        let df = f64::from(entry.df);
-        let idf = if entry.df > 0 {
-            ((n - df + 0.5) / (df + 0.5)).ln_1p()
-        } else {
-            0.0
-        };
         // `max_score_q16` is quantized with ceiling (`score * 256`), so adding 1/256 guarantees
         // a strict upper bound even under float rounding.
         let term_upper_bound = (f64::from(entry.max_score_q16) + 1.0) / 256.0 * decay;
@@ -312,7 +316,12 @@ impl<'a> TermCursor<'a> {
 
         cursor.load_block_header(0, 0, None)?;
         if let Some(header) = cursor.cur_header {
-            cursor.cur_doc_id = first_doc_id(cursor.block_payload(header)?)?.as_u32();
+            let first = if header.doc_count == 1 {
+                header.last_doc_id
+            } else {
+                first_doc_id(cursor.block_payload(header)?)?
+            };
+            cursor.cur_doc_id = first.as_u32();
         }
         Ok(cursor)
     }

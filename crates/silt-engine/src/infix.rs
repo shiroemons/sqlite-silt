@@ -510,7 +510,7 @@ impl<'a> KanaInfixDictionary<'a> {
     }
 
     /// Returns the terms with an ASCII suffix that equals `token`, or starts with it when
-    /// `allow_prefix` is set. The ids may repeat.
+    /// `allow_prefix` is set, in ascending order.
     fn ascii_term_ids(
         &self,
         token: &str,
@@ -540,6 +540,9 @@ impl<'a> KanaInfixDictionary<'a> {
         for (_, offset) in self.search_prefix(&sought)? {
             term_ids.extend(self.term_ids_at(offset)?);
         }
+        // Sorting bare ids is much cheaper than sorting the candidates made from them.
+        term_ids.sort_unstable();
+        term_ids.dedup();
         Ok(term_ids)
     }
 

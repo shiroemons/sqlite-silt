@@ -230,10 +230,137 @@ impl Buffers {
     }
 }
 
+/// Terms of one query token.
+///
+/// A short token can match thousands of terms that occur in a document or two. Looking at all their
+/// cursors again for every window would cost more than scoring them, so the terms of a wide group
+/// wait until a window reaches their first document.
+struct WindowGroup<'a> {
+    terms: Vec<TermCursor<'a>>,
+    /// Indices of the terms that the windows have reached and that can still give a score.
+    active: Vec<usize>,
+    /// The other terms by ascending first document, starting at `next_waiting`.
+    waiting: Vec<WaitingTerm>,
+    next_waiting: usize,
+}
+
+#[derive(Clone, Copy)]
+struct WaitingTerm {
+    term_idx: usize,
+    first_doc: u32,
+    upper_bound: f64,
+    /// Highest upper bound of this and all later terms.
+    rest_upper_bound: f64,
+}
+
+impl<'a> WindowGroup<'a> {
+    fn new(terms: Vec<TermCursor<'a>>) -> Self {
+        let mut group = Self {
+            active: Vec::new(),
+            waiting: Vec::new(),
+            next_waiting: 0,
+            terms,
+        };
+        if group.terms.len() < WIDE_GROUP_TERMS {
+            group.active.extend(0..group.terms.len());
+            return group;
+        }
+        let terms = group.terms.iter().enumerate();
+        let mut waiting: Vec<WaitingTerm> = terms
+            .filter(|(_, tc)| tc.cur_header.is_some())
+            .map(|(term_idx, tc)| WaitingTerm {
+                term_idx,
+                first_doc: tc.doc_id(),
+                upper_bound: tc.term_upper_bound,
+                rest_upper_bound: 0.0,
+            })
+            .collect();
+        waiting.sort_unstable_by_key(|term| term.first_doc);
+        let mut rest = 0.0_f64;
+        for term in waiting.iter_mut().rev() {
+            rest = rest.max(term.upper_bound);
+            term.rest_upper_bound = rest;
+        }
+        group.waiting = waiting;
+        group
+    }
+
+    const fn is_wide(&self) -> bool {
+        self.active.len() >= WIDE_GROUP_TERMS
+    }
+
+    fn first_waiting(&self) -> Option<&WaitingTerm> {
+        self.waiting.get(self.next_waiting)
+    }
+
+    fn active_terms(&self) -> impl Iterator<Item = &TermCursor<'a>> {
+        self.active.iter().filter_map(|&idx| self.terms.get(idx))
+    }
+
+    fn for_each_active(
+        &mut self,
+        mut visit: impl FnMut(&mut TermCursor<'a>) -> Result<()>,
+    ) -> Result<()> {
+        for &idx in &self.active {
+            if let Some(tc) = self.terms.get_mut(idx) {
+                visit(tc)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops terms without postings left and returns the highest score the others can still give.
+    fn drop_finished(&mut self) -> f64 {
+        let waiting = self.first_waiting().map_or(0.0, |t| t.rest_upper_bound);
+        let mut upper_bound = waiting;
+        let terms = &self.terms;
+        self.active.retain(|&idx| {
+            let Some(tc) = terms.get(idx).filter(|tc| tc.cur_header.is_some()) else {
+                return false;
+            };
+            upper_bound = upper_bound.max(tc.term_upper_bound);
+            true
+        });
+        upper_bound
+    }
+
+    /// Drops terms that cannot give a document `min_score`, as far as they are next in line, and
+    /// returns the lowest document that the others can score.
+    fn drop_weak(&mut self, min_score: f64) -> u32 {
+        let is_strong = |upper_bound: f64| upper_bound + WAND_EPS >= min_score;
+        while (self.first_waiting()).is_some_and(|t| !is_strong(t.upper_bound)) {
+            self.next_waiting = self.next_waiting.saturating_add(1);
+        }
+        let mut next_doc = self.first_waiting().map_or(EXHAUSTED_DOC, |t| t.first_doc);
+        let terms = &self.terms;
+        self.active.retain(|&idx| {
+            let term = terms.get(idx);
+            let Some(tc) = term.filter(|tc| is_strong(tc.term_upper_bound)) else {
+                return false;
+            };
+            next_doc = next_doc.min(tc.doc_id());
+            true
+        });
+        next_doc
+    }
+
+    /// Activates the terms that start before `end`, except those that cannot give `min_score`.
+    fn activate_before(&mut self, end: u32, min_score: f64) {
+        while let Some(term) = self.first_waiting().copied()
+            && term.first_doc < end
+        {
+            if term.upper_bound + WAND_EPS >= min_score {
+                self.active.push(term.term_idx);
+            }
+            self.next_waiting = self.next_waiting.saturating_add(1);
+        }
+    }
+}
+
 struct WindowScorer<'r, 'a, S, F> {
     ctx: &'r RetrievalContext<'r, S, F>,
     /// In query order, because summing in that order keeps scores identical to the other paths.
-    groups: Vec<GroupCursor<'a>>,
+    groups: Vec<WindowGroup<'a>>,
     /// Highest score each group can still give a document.
     uppers: Vec<f64>,
     /// Group indices by descending upper bound.
@@ -249,7 +376,12 @@ struct WindowScorer<'r, 'a, S, F> {
 impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
     fn new(mut groups: Vec<GroupCursor<'a>>, ctx: &'r RetrievalContext<'r, S, F>) -> Self {
         groups.sort_by_key(GroupCursor::query_pos);
-        let max_span = max_span(groups.len(), groups.iter().any(is_wide));
+        let any_wide = (groups.iter()).any(|group| group.terms.len() >= WIDE_GROUP_TERMS);
+        let max_span = max_span(groups.len(), any_wide);
+        let groups: Vec<WindowGroup<'a>> = groups
+            .into_iter()
+            .map(|group| WindowGroup::new(group.terms))
+            .collect();
         Self {
             ctx,
             uppers: vec![0.0; groups.len()],
@@ -276,8 +408,8 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
                 self.score_groups(window, total_upper, threshold, sink.ceiling(), stats)?;
                 self.emit(window, sink, stats)?;
             }
-            for tc in self.groups.iter_mut().flat_map(|group| &mut group.terms) {
-                tc.skip_blocks_before(window.end, stats)?;
+            for group in &mut self.groups {
+                group.for_each_active(|tc| tc.skip_blocks_before(window.end, stats))?;
             }
         }
         Ok(())
@@ -286,9 +418,7 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
     /// Returns the next window from `resume` on that can hold a hit, or `None` when there is none.
     fn next_window(&mut self, resume: u32, threshold: f64) -> Result<Option<DocWindow>> {
         for (group, upper) in self.groups.iter_mut().zip(&mut self.uppers) {
-            group.terms.retain(|tc| tc.cur_header.is_some());
-            let bounds = group.terms.iter().map(|tc| tc.term_upper_bound);
-            *upper = bounds.fold(0.0, f64::max);
+            *upper = group.drop_finished();
         }
         let total_upper: f64 = self.uppers.iter().sum();
         if total_upper + WAND_EPS < threshold {
@@ -297,15 +427,7 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
         let mut next_doc = EXHAUSTED_DOC;
         for (group, upper) in self.groups.iter_mut().zip(&self.uppers) {
             // The threshold only rises, so a term that is too weak now stays so.
-            let min_score = threshold - (total_upper - upper);
-            group
-                .terms
-                .retain(|tc| tc.term_upper_bound + WAND_EPS >= min_score);
-            next_doc = group
-                .terms
-                .iter()
-                .map(TermCursor::doc_id)
-                .fold(next_doc, u32::min);
+            next_doc = next_doc.min(group.drop_weak(threshold - (total_upper - upper)));
         }
         if next_doc == EXHAUSTED_DOC {
             return Ok(None);
@@ -322,6 +444,9 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
         };
         let end = base.saturating_add(self.span);
         self.span = self.span.saturating_mul(2).min(self.max_span);
+        for (group, upper) in self.groups.iter_mut().zip(&self.uppers) {
+            group.activate_before(end, threshold - (total_upper - upper));
+        }
         Ok(Some(DocWindow { base, end }))
     }
 
@@ -329,9 +454,9 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
     /// looking at the blocks of every term costs more than it saves.
     fn tighten_uppers(&mut self, window: DocWindow) -> Result<()> {
         for (group, upper) in self.groups.iter().zip(&mut self.uppers) {
-            if !is_wide(group) {
+            if !group.is_wide() {
                 *upper = 0.0;
-                for tc in &group.terms {
+                for tc in group.active_terms() {
                     *upper = upper.max(tc.window_upper_bound(window)?);
                 }
             }
@@ -368,31 +493,33 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
                 if left == 0 {
                     return Ok(());
                 }
-                if !is_wide(group) && left < window.docs() / SEEK_RATIO {
+                if !group.is_wide() && left < window.docs() / SEEK_RATIO {
                     let mut buffers = self.buffers.group(idx);
-                    for tc in &mut group.terms {
-                        tc.score_seen(window, min_score, self.ctx.scorer, &mut buffers, stats)?;
-                    }
+                    group.for_each_active(|tc| {
+                        tc.score_seen(window, min_score, self.ctx.scorer, &mut buffers, stats)
+                    })?;
                     remaining -= upper;
                     continue;
                 }
                 let Buffers { allowed, seen, .. } = &mut self.buffers;
                 allowed.copy_from_slice(seen);
             }
-            let wide = is_wide(group);
+            let wide = group.is_wide();
             let mut buffers = self.buffers.group(idx);
-            for tc in &mut group.terms {
+            let spare = &mut self.spare;
+            group.for_each_active(|tc| {
                 if !tc.block_decoded {
-                    std::mem::swap(&mut tc.decoded, &mut self.spare);
+                    std::mem::swap(&mut tc.decoded, spare);
                 }
                 tc.score_window(window, min_score, self.ctx.scorer, &mut buffers, stats)?;
                 // Most terms of a wide group are rare, so their block reaches into the next window.
                 // Decoding it again there is cheaper than a set of buffers for each of the terms.
                 tc.block_decoded &= !wide;
                 if !tc.block_decoded {
-                    std::mem::swap(&mut tc.decoded, &mut self.spare);
+                    std::mem::swap(&mut tc.decoded, spare);
                 }
-            }
+                Ok(())
+            })?;
             remaining -= upper;
             let scored = rank.saturating_add(1);
             if ceiling < f64::INFINITY
@@ -412,23 +539,43 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
         sink: &mut K,
         stats: &mut WandStats,
     ) -> Result<()> {
-        let filter = self.ctx.filter;
         let buffers = &self.buffers;
-        for_each_bit(&buffers.seen, |slot| {
+        let scored: u64 = (buffers.seen.iter())
+            .map(|word| u64::from(word.count_ones()))
+            .sum();
+        stats.docs_scored = stats.docs_scored.saturating_add(scored);
+        // Most queries are a single word, which leaves nothing to add up.
+        if let [_] = self.groups.as_slice() {
+            let score = |slot| buffers.scores.get(to_index(slot)).copied().unwrap_or(0.0);
+            self.offer(window, score, sink)?;
+        } else {
+            let group_count = self.groups.len();
+            self.offer(window, |slot| buffers.total(0..group_count, slot), sink)?;
+        }
+        self.buffers.clear(window.docs());
+        Ok(())
+    }
+
+    fn offer<K: HitSink>(
+        &self,
+        window: DocWindow,
+        total_at: impl Fn(u32) -> f64,
+        sink: &mut K,
+    ) -> Result<()> {
+        let filter = self.ctx.filter;
+        let (mut floor, mut ceiling) = (sink.floor(), sink.ceiling());
+        for_each_bit(&self.buffers.seen, |slot| {
+            let total = total_at(slot);
             let doc_id = DocId(window.base.saturating_add(slot));
-            let total = buffers.total(0..self.groups.len(), slot);
-            stats.docs_scored = stats.docs_scored.saturating_add(1);
             if total > 0.0
-                && total >= sink.floor()
-                && total <= sink.ceiling()
+                && (floor..=ceiling).contains(&total)
                 && (filter.next_allowed_is_exact() || filter.allows(doc_id)?)
             {
                 sink.push(doc_id, total);
+                (floor, ceiling) = (sink.floor(), sink.ceiling());
             }
             Ok(())
-        })?;
-        self.buffers.clear(window.docs());
-        Ok(())
+        })
     }
 }
 
@@ -628,10 +775,6 @@ fn max_span(group_count: usize, any_wide: bool) -> u32 {
         .clamp(FIRST_SPAN, WIDE_SPAN)
 }
 
-const fn is_wide(group: &GroupCursor<'_>) -> bool {
-    group.terms.len() >= WIDE_GROUP_TERMS
-}
-
 fn to_index(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
@@ -664,9 +807,13 @@ fn for_each_bit(words: &[u64], mut visit: impl FnMut(u32) -> Result<()>) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::super::AllowAllFilter;
+    use std::collections::BTreeMap;
+
+    use roaring::RoaringBitmap;
+
+    use super::super::{AllowAllFilter, BitmapFilter, idf};
     use super::*;
-    use crate::format::TermTableEntry;
+    use crate::format::{TermTableEntry, quantize_max_score_q16};
     use crate::postings::{PostingInput, encode_posting_list};
     use crate::query::{MatchKind, SortOrder};
     use crate::types::ByteOffset;
@@ -738,7 +885,8 @@ mod tests {
             max_score_q16: 3 * 256,
             reserved: 0,
         };
-        let term = TermCursor::open("".into(), MatchKind::Exact, entry, bytes, doc_count)?;
+        let idf = idf(entry.df, doc_count);
+        let term = TermCursor::open("".into(), MatchKind::Exact, entry, bytes, idf)?;
         let groups = vec![GroupCursor::new(0, String::new(), vec![term])];
         assert!(pays_off(&groups, doc_count, u64::MAX));
         let ctx = RetrievalContext {
@@ -749,6 +897,165 @@ mod tests {
         let mut hits = first_hits(groups, first, &ctx, &mut WandStats::default())?;
         hits.sort_unstable_by_key(|hit| hit.doc_id);
         Ok(hits.iter().map(|hit| hit.doc_id.as_u32()).collect())
+    }
+
+    /// A posting list with the kind its term matched by.
+    struct TestTerm {
+        kind: MatchKind,
+        bytes: Vec<u8>,
+        entry: TermTableEntry,
+        /// Score before decay per document.
+        scores: BTreeMap<u32, f64>,
+    }
+
+    impl TestTerm {
+        fn new(kind: MatchKind, frequencies: BTreeMap<u32, u32>) -> Self {
+            let postings: Vec<PostingInput> = frequencies
+                .iter()
+                .map(|(&doc_id, &tf)| PostingInput {
+                    doc_id: DocId(doc_id),
+                    field_mask: 1,
+                    field_tfs: vec![tf],
+                    score: f64::from(tf),
+                })
+                .collect();
+            let (bytes, block_count, max_score) = encode_posting_list(&postings).unwrap();
+            let entry = TermTableEntry {
+                posting_offset: ByteOffset(0),
+                posting_len: 0,
+                df: u32::try_from(postings.len()).unwrap(),
+                block_count,
+                max_score_q16: quantize_max_score_q16(max_score),
+                reserved: 0,
+            };
+            let scores = frequencies.into_iter().map(|(doc, tf)| (doc, tf.into()));
+            Self {
+                kind,
+                bytes,
+                entry,
+                scores: scores.collect(),
+            }
+        }
+    }
+
+    fn cursors<'a>(groups: &'a [Vec<TestTerm>], doc_count: u32) -> Vec<GroupCursor<'a>> {
+        let open = |term: &'a TestTerm| {
+            let idf = idf(term.entry.df, doc_count);
+            TermCursor::open("".into(), term.kind, term.entry, &term.bytes, idf).unwrap()
+        };
+        (0..)
+            .zip(groups)
+            .map(|(pos, terms)| {
+                GroupCursor::new(pos, String::new(), terms.iter().map(open).collect())
+            })
+            .collect()
+    }
+
+    /// Adds up the best term of every group for each allowed document.
+    fn scan(groups: &[Vec<TestTerm>], allowed: &RoaringBitmap) -> BTreeMap<u32, f64> {
+        let mut totals = BTreeMap::new();
+        for terms in groups {
+            let mut best: BTreeMap<u32, f64> = BTreeMap::new();
+            for term in terms {
+                for (&doc_id, score) in &term.scores {
+                    let slot = best.entry(doc_id).or_default();
+                    *slot = slot.max(score * term.kind.decay());
+                }
+            }
+            for (doc_id, score) in best {
+                if allowed.contains(doc_id) {
+                    *totals.entry(doc_id).or_default() += score;
+                }
+            }
+        }
+        totals
+    }
+
+    /// Most terms of a broad token wait for the window that holds their first document. Whatever the
+    /// mix of rare and frequent terms is, no document may be missed or scored differently.
+    #[test]
+    fn rare_terms_are_scored_like_in_a_scan_of_all_postings() {
+        const DOC_COUNT: u32 = 200_000;
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            u32::try_from(seed % u64::from(bound)).unwrap()
+        };
+        let kinds = [MatchKind::Prefix, MatchKind::Infix, MatchKind::Typo1];
+        let mut group = |rare: usize, frequent: usize| -> Vec<TestTerm> {
+            let mut terms = Vec::new();
+            for (idx, kind) in (0..rare + frequent).zip(kinds.iter().cycle()) {
+                let docs = if idx < rare { 1 + next(5) } else { 4_000 };
+                let frequencies = (0..docs).map(|_| (next(DOC_COUNT), 1 + next(9)));
+                terms.push(TestTerm::new(*kind, frequencies.collect()));
+            }
+            terms
+        };
+        // One term per document leaves no gap at the edges of a window. The scores go up and down
+        // while they rise overall, so the best terms are among the last ones.
+        let staircase = (66_000..75_000).map(|doc_id| {
+            let tf = 1 + doc_id * 31 % 40 + (doc_id - 66_000) / 200;
+            TestTerm::new(MatchKind::Prefix, BTreeMap::from([(doc_id, tf)]))
+        });
+        let queries = [
+            vec![group(2_000, 0)],
+            vec![group(1_500, 3)],
+            vec![group(1_500, 2), group(0, 2)],
+            vec![group(31, 2), group(1_000, 0), group(3, 1)],
+            vec![staircase.collect()],
+        ];
+        let everything: RoaringBitmap = (0..DOC_COUNT).collect();
+        let some: RoaringBitmap = (0..DOC_COUNT).filter(|doc| doc % 7 < 3).collect();
+        // Leaves out whole windows, among them the first one.
+        let ranges: RoaringBitmap = (70_000..75_000).chain(190_000..199_000).collect();
+
+        for (query, groups) in queries.iter().enumerate() {
+            for (filter_idx, allowed) in [&everything, &some, &ranges].into_iter().enumerate() {
+                let filter = BitmapFilter {
+                    allowed_bitmap: (filter_idx > 0).then_some(allowed),
+                };
+                let ctx = RetrievalContext {
+                    scorer: &TfScorer(DOC_COUNT),
+                    filter: &filter,
+                };
+                let totals = scan(groups, allowed);
+                let label = format!("query {query}, filter {filter_idx}");
+
+                let all = all_hits(cursors(groups, DOC_COUNT), &ctx, &mut WandStats::default());
+                let all = all.unwrap().into_iter();
+                let all: BTreeMap<u32, f64> =
+                    all.map(|hit| (hit.doc_id.as_u32(), hit.score)).collect();
+                assert_eq!(all, totals, "{label}");
+
+                for (order, top_k) in [
+                    (SortOrder::Desc, 1),
+                    (SortOrder::Desc, 20),
+                    (SortOrder::Desc, 900),
+                    (SortOrder::Asc, 20),
+                ] {
+                    let mut expected: Vec<(u32, f64)> =
+                        totals.iter().map(|(&doc, &score)| (doc, score)).collect();
+                    expected.sort_by(|a, b| match order {
+                        SortOrder::Desc => b.1.total_cmp(&a.1),
+                        SortOrder::Asc => a.1.total_cmp(&b.1),
+                    });
+                    expected.truncate(top_k);
+                    expected.sort_by_key(|&(doc_id, _)| doc_id);
+
+                    let first = FirstHits::new(order, top_k, false);
+                    let groups = cursors(groups, DOC_COUNT);
+                    let mut got = first_hits(groups, first, &ctx, &mut WandStats::default())
+                        .unwrap()
+                        .iter()
+                        .map(|hit| (hit.doc_id.as_u32(), hit.score))
+                        .collect::<Vec<_>>();
+                    got.sort_by_key(|&(doc_id, _)| doc_id);
+                    assert_eq!(got, expected, "{label}, {order:?} {top_k}");
+                }
+            }
+        }
     }
 
     #[test]

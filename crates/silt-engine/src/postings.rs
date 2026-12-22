@@ -340,6 +340,15 @@ pub fn decode_block_doc_ids(
         )));
     }
 
+    // Most terms of a large vocabulary occur in one document only.
+    if header.doc_count == 1 && prev_last_doc_id.is_none() {
+        if first_doc_id(payload)? != header.last_doc_id {
+            return Err(last_doc_id_mismatch());
+        }
+        out_doc_ids.push(header.last_doc_id.as_u32());
+        return Ok(());
+    }
+
     let count = usize::from(header.doc_count);
     let _consumed = unpack_u32_stream(payload, count, raw_scratch)?;
     deltas_to_doc_ids(raw_scratch, prev_last_doc_id, header.last_doc_id)?;
@@ -363,11 +372,13 @@ fn deltas_to_doc_ids(
     // Ids only grow, so a correct last id proves that none of them left the `u32` range.
     let expected = u64::from(last_doc_id.as_u32()).saturating_add(1);
     if values.is_empty() || next_min != expected {
-        return Err(SiltError::InvalidFormat(
-            "decoded block last_doc_id does not match block header".to_owned(),
-        ));
+        return Err(last_doc_id_mismatch());
     }
     Ok(())
+}
+
+fn last_doc_id_mismatch() -> SiltError {
+    SiltError::InvalidFormat("decoded block last_doc_id does not match block header".to_owned())
 }
 
 /// Decodes [`DocId`]s from a compressed posting block whose `field_mask` intersects
