@@ -114,7 +114,7 @@ impl ReferenceSchema {
             rules: Vec::new(),
             attribute_for_distinct: None,
             rendering_content: None,
-            kana_infix: false,
+            kana_infix: true,
         }
     }
 }

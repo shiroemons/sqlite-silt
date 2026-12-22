@@ -272,6 +272,8 @@ fn optional_filters_max_and_sum_modes_match_reference_on_10k() -> silt_builder::
 }
 
 const RICH_SCHEMA_TOML: &str = r#"
+kana_infix = false
+
 [source]
 id_column = "id"
 

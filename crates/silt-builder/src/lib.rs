@@ -101,10 +101,14 @@ pub struct SchemaConfig {
     /// When `true`, emit the optional `SectionKind::Positions` (`8`) section for fast exact `"phrase"` search.
     #[serde(default)]
     pub store_positions: bool,
-    /// When `true`, emit the optional `SectionKind::KanaInfix` (`9`) dictionary so queries match inside
-    /// kana compounds (`カップ` -> `マグカップ`).
-    #[serde(default)]
+    /// When `true` (default), emit the `SectionKind::KanaInfix` (`9`) dictionary so queries match inside
+    /// kana compounds (`カップ` -> `マグカップ`). Vocabularies without kana compounds omit the section.
+    #[serde(default = "default_kana_infix")]
     pub kana_infix: bool,
+}
+
+const fn default_kana_infix() -> bool {
+    true
 }
 
 /// Source database or tabular file extraction configuration.

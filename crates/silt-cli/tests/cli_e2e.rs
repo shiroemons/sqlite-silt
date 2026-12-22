@@ -128,14 +128,15 @@ fn query_ids(bin: &str, index: &str, query: &str) -> anyhow::Result<Vec<i64>> {
 }
 
 #[test]
-fn cli_kana_infix_matches_inside_compounds_only_when_enabled() -> anyhow::Result<()> {
+fn cli_kana_infix_matches_inside_compounds_unless_disabled() -> anyhow::Result<()> {
     let bin = env!("CARGO_BIN_EXE_silt");
     let jsonl_path = temp_path("infix_items", "jsonl");
+    let schema_default_path = temp_path("infix_default", "toml");
     let schema_off_path = temp_path("infix_off", "toml");
-    let schema_on_path = temp_path("infix_on", "toml");
-    let off_path = temp_path("infix_off", "silt");
-    let flag_path = temp_path("infix_flag", "silt");
-    let toml_path = temp_path("infix_toml", "silt");
+    let default_path = temp_path("infix_default", "silt");
+    let forced_on_path = temp_path("infix_forced_on", "silt");
+    let flag_off_path = temp_path("infix_flag_off", "silt");
+    let toml_off_path = temp_path("infix_toml_off", "silt");
 
     fs::write(
         &jsonl_path,
@@ -155,8 +156,8 @@ fn cli_kana_infix_matches_inside_compounds_only_when_enabled() -> anyhow::Result
         "[tokenizer]\npreset = \"ja_en_default\"\n",
         "[[fields.text]]\nname = \"title\"\nweight = 1.0\nstore = true\n",
     );
-    fs::write(&schema_off_path, schema)?;
-    fs::write(&schema_on_path, format!("kana_infix = true\n{schema}"))?;
+    fs::write(&schema_default_path, schema)?;
+    fs::write(&schema_off_path, format!("kana_infix = false\n{schema}"))?;
 
     let jsonl_s = jsonl_path.to_str().unwrap_or("");
     let build = |schema_path: &PathBuf, out: &PathBuf, extra: &[&str]| {
@@ -166,18 +167,21 @@ fn cli_kana_infix_matches_inside_compounds_only_when_enabled() -> anyhow::Result
         args.extend(extra);
         run_silt_json(bin, &args)
     };
-    build(&schema_off_path, &off_path, &[])?;
-    build(&schema_off_path, &flag_path, &["--kana-infix"])?;
-    build(&schema_on_path, &toml_path, &[])?;
+    build(&schema_default_path, &default_path, &[])?;
+    build(&schema_off_path, &forced_on_path, &["--kana-infix"])?;
+    build(&schema_default_path, &flag_off_path, &["--no-kana-infix"])?;
+    build(&schema_off_path, &toml_off_path, &[])?;
 
-    let off_s = off_path.to_str().unwrap_or("");
-    assert_eq!(
-        query_ids(bin, off_s, r#"{"q":"カップ"}"#)?,
-        Vec::<i64>::new()
-    );
-    assert_eq!(query_ids(bin, off_s, r#"{"q":"まぐかっぷ"}"#)?, [101, 102]);
+    for index_path in [&flag_off_path, &toml_off_path] {
+        let idx_s = index_path.to_str().unwrap_or("");
+        assert_eq!(
+            query_ids(bin, idx_s, r#"{"q":"カップ"}"#)?,
+            Vec::<i64>::new()
+        );
+        assert_eq!(query_ids(bin, idx_s, r#"{"q":"まぐかっぷ"}"#)?, [101, 102]);
+    }
 
-    for index_path in [&flag_path, &toml_path] {
+    for index_path in [&default_path, &forced_on_path] {
         let idx_s = index_path.to_str().unwrap_or("");
         let inspected = run_silt_json(bin, &["inspect", idx_s, "--verify"])?;
         assert_eq!(inspected["verified"], true);
@@ -211,11 +215,12 @@ fn cli_kana_infix_matches_inside_compounds_only_when_enabled() -> anyhow::Result
 
     for path in [
         &jsonl_path,
+        &schema_default_path,
         &schema_off_path,
-        &schema_on_path,
-        &off_path,
-        &flag_path,
-        &toml_path,
+        &default_path,
+        &forced_on_path,
+        &flag_off_path,
+        &toml_off_path,
     ] {
         let _ = fs::remove_file(path);
     }

@@ -21,7 +21,7 @@ use silt_engine::format::{
     field_length_column_name, quantize_max_score_q16,
 };
 use silt_engine::geo::{GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoPoint};
-use silt_engine::infix::encode_kana_infix_section;
+use silt_engine::infix::{encode_kana_infix_section, kana_infix_suffixes};
 use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
 use silt_engine::positions::{PositionEntryInput, encode_positions_section, encode_term_positions};
 use silt_engine::postings::{PostingInput, encode_posting_list};
@@ -373,8 +373,8 @@ pub struct BuildSchema {
     /// When `true`, emit optional positional postings (`SectionKind::Positions = 8`) for fast
     /// exact `"phrase"` search (`advancedSyntax`).
     pub store_positions: bool,
-    /// When `true`, emit the optional kana infix dictionary (`SectionKind::KanaInfix = 9`) so queries
-    /// match inside kana compounds (`カップ` -> `マグカップ`).
+    /// When `true`, emit the kana infix dictionary (`SectionKind::KanaInfix = 9`) so queries match
+    /// inside kana compounds (`カップ` -> `マグカップ`). Vocabularies without kana compounds omit it.
     pub kana_infix: bool,
 }
 
@@ -592,7 +592,7 @@ impl BuildSchema {
             attribute_for_distinct: None,
             rendering_content: None,
             store_positions: false,
-            kana_infix: false,
+            kana_infix: true,
         }
     }
 
@@ -1801,7 +1801,14 @@ fn encode_vocab_and_postings_parallel(
         store_positions,
     )?;
 
-    let kana_infix_bytes = if schema.kana_infix {
+    // Readers up to v0.6.0 reject the section, so indexes that cannot use it (no kana compounds)
+    // omit it and stay byte-for-byte identical to indexes built with the option disabled.
+    let has_kana_compounds = || {
+        encoded_terms
+            .iter()
+            .any(|t| kana_infix_suffixes(&t.term).next().is_some())
+    };
+    let kana_infix_bytes = if schema.kana_infix && has_kana_compounds() {
         Some(encode_kana_infix_section(
             encoded_terms.iter().map(|t| t.term.as_str()),
         )?)

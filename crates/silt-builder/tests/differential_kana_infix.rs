@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Differential verification of the optional kana infix dictionary (`SectionKind::KanaInfix = 9`).
+//! Differential verification of the kana infix dictionary (`SectionKind::KanaInfix = 9`).
 //!
 //! - Verifies 100% agreement between `Index` and the brute-force `ReferenceEngine` on hits, scores,
 //!   facets, and `explain` for kana compounds across every matching control.
@@ -272,9 +272,34 @@ fn ranking_of_unrelated_queries_is_unchanged() {
     }
 }
 
-const STORED_SCHEMA_TOML: &str = r#"
-kana_infix = true
+/// The dictionary is on by default, so data that cannot use it must not pay for it: the file stays
+/// identical to one built without the option and opens in readers that reject the section.
+#[test]
+fn vocabulary_without_kana_compounds_omits_the_section() {
+    let build = |kana_infix: bool, title: &str| {
+        let mut item = compound_catalog().into_iter().next().unwrap();
+        title.clone_into(&mut item.title);
+        item.brand_name = "HARIO".to_owned();
+        item.description = "V60 coffee dripper".to_owned();
+        let schema = BuildSchema {
+            kana_infix,
+            ..BuildSchema::default_ec_catalog()
+        };
+        build_to_bytes(&schema, &[BuildDocument::from_synthetic(&item)])
+            .unwrap()
+            .0
+    };
+    // `カップ` itself is a kana term but has no proper suffix of three or more characters.
+    for title in ["Wireless headphones", "陶器 カップ"] {
+        let enabled = build(true, title);
+        assert_eq!(enabled, build(false, title), "{title}");
+        assert!(!Index::from_bytes(enabled).unwrap().has_kana_infix());
+    }
+    let compound = Index::from_bytes(build(true, "陶器 マグカップ")).unwrap();
+    assert!(compound.has_kana_infix());
+}
 
+const STORED_SCHEMA_TOML: &str = r#"
 [source]
 id_column = "id"
 

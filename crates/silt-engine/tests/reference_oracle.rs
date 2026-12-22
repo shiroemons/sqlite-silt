@@ -126,7 +126,7 @@ fn model_number_and_kanji_queries_match_showcase_items() {
 }
 
 #[test]
-fn typo_tolerance_and_prefix_decay_work_as_specified() {
+fn typo_prefix_and_infix_decay_work_as_specified() {
     let q_typo = Query {
         q: "mabcook".to_owned(),
         explain: true,
@@ -143,11 +143,17 @@ fn typo_tolerance_and_prefix_decay_work_as_specified() {
         explain: true,
         ..Query::default()
     };
+    // `耐熱ガラス製のまぐかっぷ` joins the particle to the noun, so only `のまぐかっぷ` is a term.
     let r_prefix = ENGINE_10K.search(&q_prefix).unwrap();
-    assert_ne!(r_prefix.hits.len(), 0);
-    let prefix_explain = r_prefix.hits[0].explain.as_ref().unwrap();
-    assert_eq!(prefix_explain.terms[0].match_kind, MatchKind::Prefix);
-    assert!((prefix_explain.terms[0].decay - 0.85).abs() <= f64::EPSILON);
+    for (kind, decay) in [(MatchKind::Prefix, 0.85), (MatchKind::Infix, 0.75)] {
+        let term = r_prefix
+            .hits
+            .iter()
+            .filter_map(|hit| hit.explain.as_ref()?.terms.first())
+            .find(|term| term.match_kind == kind)
+            .unwrap();
+        assert!((term.decay - decay).abs() <= f64::EPSILON, "{kind:?}");
+    }
 }
 
 #[test]

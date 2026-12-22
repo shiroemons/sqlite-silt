@@ -217,11 +217,24 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Command-line override for the `kana_infix` schema setting (enabled by default).
 #[derive(Debug, clap::Args)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "CLI build flags map one-to-one to independent output options"
-)]
+struct KanaInfixArgs {
+    /// Match inside kana compounds (`カップ` -> `マグカップ`) even when the schema sets `kana_infix = false`.
+    #[arg(long, conflicts_with = "no_kana_infix")]
+    kana_infix: bool,
+    /// Omit the kana infix dictionary (`SectionKind::KanaInfix = 9`) for a smaller file or readers up to v0.6.0.
+    #[arg(long)]
+    no_kana_infix: bool,
+}
+
+impl KanaInfixArgs {
+    const fn resolve(&self, configured: bool) -> bool {
+        (configured || self.kana_infix) && !self.no_kana_infix
+    }
+}
+
+#[derive(Debug, clap::Args)]
 struct BuildArgs {
     /// Path to `schema.toml` (optional: when omitted, schema is auto-inferred from `--source`).
     #[arg(long)]
@@ -247,9 +260,9 @@ struct BuildArgs {
     /// Emit optional positional postings (`SectionKind::Positions = 8`) for exact `"phrase"` search.
     #[arg(long)]
     positions: bool,
-    /// Emit the optional kana infix dictionary (`SectionKind::KanaInfix = 9`) so `カップ` matches `マグカップ`.
-    #[arg(long)]
-    kana_infix: bool,
+    /// Kana infix dictionary override.
+    #[command(flatten)]
+    kana_infix: KanaInfixArgs,
     /// Disable default XChaCha20-Poly1305 encryption and write a plaintext `.silt` v1 file.
     #[arg(long)]
     no_encrypt: bool,
@@ -460,9 +473,7 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
     if args.positions {
         config.store_positions = true;
     }
-    if args.kana_infix {
-        config.kana_infix = true;
-    }
+    config.kana_infix = args.kana_infix.resolve(config.kana_infix);
 
     let format = SourceFormat::from_path(&args.source);
     let mut stats = build_from_path(&config, &args.source, &options, &args.out)?;
@@ -678,9 +689,9 @@ struct BenchArgs {
     /// Number of measured iterations per query class.
     #[arg(long, default_value_t = 100)]
     iterations: usize,
-    /// Build the benchmark index with the optional kana infix dictionary (`SectionKind::KanaInfix`).
-    #[arg(long)]
-    kana_infix: bool,
+    /// Kana infix dictionary override for the generated benchmark index.
+    #[command(flatten)]
+    kana_infix: KanaInfixArgs,
     /// Encrypt the generated benchmark index with XChaCha20-Poly1305 before benchmarking.
     #[arg(long)]
     encrypt: bool,
@@ -715,10 +726,8 @@ fn cmd_bench(args: BenchArgs, out: &mut impl Write) -> Result<()> {
                 raw_bytes.saturating_add(u64::try_from(item.approx_byte_len()).unwrap_or(0));
             BuildDocument::from_synthetic(&item)
         });
-        let schema = BuildSchema {
-            kana_infix: args.kana_infix,
-            ..BuildSchema::default_ec_catalog()
-        };
+        let mut schema = BuildSchema::default_ec_catalog();
+        schema.kana_infix = args.kana_infix.resolve(schema.kana_infix);
         let stats = build_iter_to_file(&schema, docs_iter, &dest)?;
         let build_ms = duration_ms(build_start.elapsed());
         let size_ratio = if raw_bytes > 0 {
