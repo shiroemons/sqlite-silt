@@ -206,6 +206,16 @@ fn candidate_limit_keeps_the_first_documents_in_sort_order() -> Result<(), Strin
             ("rating_x10", SortOrder::Asc),
             ("sales_30d", SortOrder::Desc),
         ],
+        vec![
+            ("rating_x10", SortOrder::Desc),
+            ("sales_30d", SortOrder::Asc),
+            ("price_yen", SortOrder::Desc),
+        ],
+        vec![
+            ("sales_30d", SortOrder::Asc),
+            ("rating_x10", SortOrder::Desc),
+            ("_score", SortOrder::Asc),
+        ],
         vec![("_score", SortOrder::Desc)],
         vec![("_score", SortOrder::Asc)],
         vec![("_score", SortOrder::Desc), ("price_yen", SortOrder::Asc)],

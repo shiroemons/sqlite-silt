@@ -5,6 +5,7 @@
 //! facets, numeric Fast Field range filters, Block-Max WAND Top-K retrieval, and full
 //! merchandising (business boosts, affinity, rules, diversity, pinning, and explain).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -3987,6 +3988,9 @@ impl Index {
     }
 
     /// Selects the Top-K documents by the leading sort clauses that do not depend on scores.
+    ///
+    /// Each clause only decides between the documents that the clauses before it left tied at the cut,
+    /// so memory grows with `top_k` and those ties instead of with all matches.
     fn select_top_k_by_fast_sort(
         &self,
         query: &Query,
@@ -4008,35 +4012,84 @@ impl Index {
             })
             .copied()
             .collect();
-        if let [only] = fast_only.as_slice() {
-            return self.select_top_k_by_single_key(query, matched, *only, top_k, collect_ties);
+        if let [] | [_] = fast_only.as_slice() {
+            let undecided = ResolvedSort::Score(SortOrder::Desc);
+            let spec = fast_only.first().copied().unwrap_or(undecided);
+            return self.select_top_k_by_single_key(query, matched, spec, top_k, collect_ties);
         }
 
-        let mut keys = Vec::new();
-        let mut order: Vec<(usize, DocId)> = Vec::new();
-        for (row, raw_id) in matched.iter().enumerate() {
-            let doc_id = DocId(raw_id);
-            self.append_sort_keys(query, doc_id, 0.0, &fast_only, &mut keys)?;
-            order.push((row, doc_id));
-        }
-        let compare = |a: &(usize, DocId), b: &(usize, DocId)| {
-            compare_sort_rows(&keys, a.0, b.0, &fast_only).then_with(|| a.1.cmp(&b.1))
-        };
-        let mut tied = Vec::new();
-        if top_k < order.len() {
-            order.select_nth_unstable_by(top_k, compare);
-            let rejected = order.split_off(top_k);
-            if collect_ties && let Some(&(last, _)) = order.iter().max_by(|a, b| compare(a, b)) {
-                let is_tied = |row: usize| compare_sort_rows(&keys, row, last, &fast_only).is_eq();
-                let equal = rejected.into_iter().filter(|&(row, _)| is_tied(row));
-                tied = equal.map(|(_, doc_id)| doc_id).collect();
+        let mut selection = SortSelection::default();
+        if usize::try_from(matched.len()).is_ok_and(|total| total <= top_k) {
+            selection.chosen.extend(matched.iter().map(DocId));
+        } else {
+            let mut undecided = Cow::Borrowed(matched);
+            let mut specs = fast_only.iter().peekable();
+            while let Some(&spec) = specs.next() {
+                let is_last = specs.peek().is_none();
+                let room = top_k.saturating_sub(selection.chosen.len());
+                let mut step = self.select_top_k_by_single_key(
+                    query,
+                    &undecided,
+                    spec,
+                    room,
+                    collect_ties || !is_last,
+                )?;
+                if is_last || step.tied.is_empty() {
+                    selection.chosen.append(&mut step.chosen);
+                    selection.tied = step.tied;
+                    break;
+                }
+                let at_cut = self.split_off_ties_with_last(query, &mut step.chosen, spec)?;
+                selection.chosen.append(&mut step.chosen);
+                let doc_ids = at_cut
+                    .iter()
+                    .chain(&step.tied)
+                    .map(|doc_id| doc_id.as_u32());
+                let ties = RoaringBitmap::from_sorted_iter(doc_ids)
+                    .map_err(|_| SiltError::InvalidFormat("unsorted tied doc_ids".to_owned()))?;
+                undecided = Cow::Owned(ties);
             }
         }
-        order.sort_unstable_by(compare);
-        Ok(SortSelection {
-            chosen: order.into_iter().map(|(_, doc_id)| doc_id).collect(),
-            tied,
-        })
+        self.sort_by_fast_keys(query, &mut selection.chosen, &fast_only)?;
+        Ok(selection)
+    }
+
+    /// Splits off the documents of the sorted, non-empty `chosen` that `spec` ranks equal to the last.
+    fn split_off_ties_with_last(
+        &self,
+        query: &Query,
+        chosen: &mut Vec<DocId>,
+        spec: ResolvedSort,
+    ) -> Result<Vec<DocId>> {
+        let mut keys = Vec::with_capacity(chosen.len());
+        for &doc_id in chosen.iter() {
+            self.append_sort_keys(query, doc_id, 0.0, &[spec], &mut keys)?;
+        }
+        let last = chosen.len().saturating_sub(1);
+        let first_tie = (0..last)
+            .find(|&row| compare_sort_rows(&keys, row, last, &[spec]).is_eq())
+            .unwrap_or(last);
+        Ok(chosen.split_off(first_tie))
+    }
+
+    /// Sorts `doc_ids` by clauses that do not depend on scores, with ties broken by document id.
+    fn sort_by_fast_keys(
+        &self,
+        query: &Query,
+        doc_ids: &mut Vec<DocId>,
+        sorts: &[ResolvedSort],
+    ) -> Result<()> {
+        let mut keys = Vec::with_capacity(doc_ids.len().saturating_mul(sorts.len()));
+        for &doc_id in doc_ids.iter() {
+            self.append_sort_keys(query, doc_id, 0.0, sorts, &mut keys)?;
+        }
+        let mut order: Vec<(usize, DocId)> = doc_ids.iter().copied().enumerate().collect();
+        order.sort_unstable_by(|a, b| {
+            compare_sort_rows(&keys, a.0, b.0, sorts).then_with(|| a.1.cmp(&b.1))
+        });
+        doc_ids.clear();
+        doc_ids.extend(order.into_iter().map(|(_, doc_id)| doc_id));
+        Ok(())
     }
 
     /// Selects the Top-K documents for one sort clause while holding only `O(top_k)` entries.
