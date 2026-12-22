@@ -4044,6 +4044,10 @@ impl Index {
 }
 
 impl PostingScorer for Index {
+    fn doc_count(&self) -> u32 {
+        self.header.doc_count
+    }
+
     fn score_posting(
         &self,
         doc_id: DocId,

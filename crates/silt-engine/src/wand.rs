@@ -4,6 +4,8 @@
 //! Skips entire 128-doc blocks whose `max_block_score` upper bound cannot beat the current K-th
 //! threshold while preserving 100% exact Top-K hits and tie-breaking (`score DESC, DocId ASC`).
 
+mod windows;
+
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -63,6 +65,13 @@ pub trait PostingScorer {
         }
         self.score_posting(doc_id, field_mask, field_tfs, idf)
     }
+
+    /// Returns the number of documents in the index, or `u32::MAX` when it is unknown. Without it,
+    /// retrieval cannot tell how dense the postings are and visits one document at a time.
+    #[must_use]
+    fn doc_count(&self) -> u32 {
+        u32::MAX
+    }
 }
 
 /// Callback predicate determining whether a candidate [`DocId`] passes query filters.
@@ -83,6 +92,36 @@ pub trait DocFilter {
     #[must_use]
     fn next_allowed_is_exact(&self) -> bool {
         false
+    }
+
+    /// Returns an upper bound on the number of allowed documents.
+    #[must_use]
+    fn max_allowed(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Sets bit `i` of `words` when document `base + i` may be allowed and clears it otherwise.
+    /// Callers still ask [`Self::allows`] unless [`Self::next_allowed_is_exact`] holds.
+    fn fill_window(&self, _base: u32, words: &mut [u64]) {
+        words.fill(u64::MAX);
+    }
+}
+
+fn fill_window_from_bitmap(bitmap: Option<&RoaringBitmap>, base: u32, words: &mut [u64]) {
+    let Some(bitmap) = bitmap else {
+        words.fill(u64::MAX);
+        return;
+    };
+    words.fill(0);
+    let bits = u64::try_from(words.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(64);
+    let last = u64::from(base).saturating_add(bits).saturating_sub(1);
+    for doc_id in bitmap.range(base..=u32::try_from(last).unwrap_or(u32::MAX)) {
+        let slot = doc_id.saturating_sub(base);
+        if let Some(word) = words.get_mut(usize::try_from(slot >> 6).unwrap_or(usize::MAX)) {
+            *word |= 1_u64 << (slot & 63);
+        }
     }
 }
 
@@ -112,6 +151,14 @@ impl DocFilter for BitmapFilter<'_> {
 
     fn next_allowed_is_exact(&self) -> bool {
         true
+    }
+
+    fn max_allowed(&self) -> u64 {
+        self.allowed_bitmap.map_or(u64::MAX, RoaringBitmap::len)
+    }
+
+    fn fill_window(&self, base: u32, words: &mut [u64]) {
+        fill_window_from_bitmap(self.allowed_bitmap, base, words);
     }
 }
 
@@ -162,6 +209,14 @@ where
                 bm.range(target..).next()
             }
         })
+    }
+
+    fn max_allowed(&self) -> u64 {
+        self.allowed_bitmap.map_or(u64::MAX, RoaringBitmap::len)
+    }
+
+    fn fill_window(&self, base: u32, words: &mut [u64]) {
+        fill_window_from_bitmap(self.allowed_bitmap, base, words);
     }
 }
 
@@ -304,6 +359,23 @@ impl<'a> TermCursor<'a> {
         Ok(())
     }
 
+    /// Moves on from the current block, whose header is `header`.
+    fn load_next_block_header(&mut self, header: BlockHeader) -> Result<()> {
+        let offset = Self::offset_after(self.cur_block_offset, header)?;
+        let block_idx = self.cur_block_idx.saturating_add(1);
+        self.load_block_header(block_idx, offset, Some(header.last_doc_id))
+    }
+
+    /// Returns where the block after the one at `offset` starts.
+    fn offset_after(offset: usize, header: BlockHeader) -> Result<usize> {
+        let payload_len = usize::try_from(header.byte_len)
+            .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
+        offset
+            .checked_add(BLOCK_HEADER_SIZE)
+            .and_then(|v| v.checked_add(payload_len))
+            .ok_or_else(|| SiltError::InvalidFormat("block offset overflow".to_owned()))
+    }
+
     /// Returns the compressed payload of the current block, whose header is `header`.
     fn block_payload(&self, header: BlockHeader) -> Result<&'a [u8]> {
         let start = self.cur_block_offset.saturating_add(BLOCK_HEADER_SIZE);
@@ -360,12 +432,7 @@ impl<'a> TermCursor<'a> {
                     header.last_doc_id.as_u32(),
                 ));
             }
-            let payload_len = usize::try_from(header.byte_len)
-                .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
-            offset = offset
-                .checked_add(BLOCK_HEADER_SIZE)
-                .and_then(|v| v.checked_add(payload_len))
-                .ok_or_else(|| SiltError::InvalidFormat("block offset overflow".to_owned()))?;
+            offset = Self::offset_after(offset, header)?;
             block_idx = block_idx.saturating_add(1);
             if block_idx >= self.block_count {
                 return Ok((0.0, EXHAUSTED_DOC));
@@ -478,15 +545,7 @@ impl<'a> TermCursor<'a> {
                 self.cur_doc_id = EXHAUSTED_DOC;
                 return Ok(());
             }
-            let payload_len = usize::try_from(header.byte_len)
-                .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
-            let next_offset = self
-                .cur_block_offset
-                .checked_add(BLOCK_HEADER_SIZE)
-                .and_then(|v| v.checked_add(payload_len))
-                .ok_or_else(|| SiltError::InvalidFormat("block offset overflow".to_owned()))?;
-            let next_idx = self.cur_block_idx.saturating_add(1);
-            self.load_block_header(next_idx, next_offset, Some(header.last_doc_id))?;
+            self.load_next_block_header(header)?;
         }
 
         if self.cur_header.is_none() {
@@ -912,7 +971,7 @@ impl Ord for WorstFirstHit {
 /// # Errors
 /// Returns [`SiltError::InvalidFormat`] if any posting block or Fast Field is malformed.
 pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
-    mut groups: Vec<GroupCursor<'_>>,
+    groups: Vec<GroupCursor<'_>>,
     top_k: usize,
     scorer: &S,
     filter: &F,
@@ -920,7 +979,26 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
     let ctx = RetrievalContext { scorer, filter };
-    prepare_groups(&mut groups, &ctx, stats)?;
+    if top_k > 0
+        && !want_explain
+        && windows::pays_off(&groups, scorer.doc_count(), filter.max_allowed())
+    {
+        return windows::top_k_hits(groups, top_k, &ctx, stats);
+    }
+    visit_documents(groups, top_k, &ctx, want_explain, stats)
+}
+
+/// Retrieves the Top-K one document at a time, which is best when few documents are visited and is
+/// the only way to explain them.
+fn visit_documents<S: PostingScorer, F: DocFilter>(
+    mut groups: Vec<GroupCursor<'_>>,
+    top_k: usize,
+    ctx: &RetrievalContext<'_, S, F>,
+    want_explain: bool,
+    stats: &mut WandStats,
+) -> Result<Vec<WandHit>> {
+    let RetrievalContext { scorer, filter } = *ctx;
+    prepare_groups(&mut groups, ctx, stats)?;
     groups.retain(|g| g.doc_id() != EXHAUSTED_DOC);
     if top_k == 0 || groups.is_empty() {
         return Ok(Vec::new());
@@ -949,7 +1027,7 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
                     next_ok,
                     threshold,
                     total_upper,
-                    &ctx,
+                    ctx,
                     stats,
                 )?;
                 continue;
@@ -976,7 +1054,7 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
                 skip_target,
                 threshold,
                 total_upper,
-                &ctx,
+                ctx,
                 stats,
             )?;
             continue;
@@ -1004,7 +1082,7 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
                 pivot_doc.saturating_add(1),
                 new_threshold,
                 total_upper,
-                &ctx,
+                ctx,
                 stats,
             )?;
         } else {
@@ -1014,7 +1092,7 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
                 pivot_doc,
                 threshold,
                 total_upper,
-                &ctx,
+                ctx,
                 stats,
             )?;
         }
@@ -1219,6 +1297,9 @@ pub fn score_bitmap_docs<S: PostingScorer>(
         scorer,
         filter: &filter,
     };
+    if !want_explain && windows::pays_off(&groups, scorer.doc_count(), matched.len()) {
+        return windows::all_hits(groups, &ctx, stats);
+    }
     prepare_groups(&mut groups, &ctx, stats)?;
     let cap = usize::try_from(matched.len()).unwrap_or(0).min(65_536);
     let mut hits = Vec::with_capacity(cap);
