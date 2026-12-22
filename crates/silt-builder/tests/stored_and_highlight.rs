@@ -2,8 +2,10 @@
 //! End-to-end tests for optional `StoredDocs` field retrieval (`attributes_to_retrieve`) and
 //! Japanese/ASCII match highlighting (`highlight`, custom tags, kana folding, typo matches).
 
-use silt_builder::{SchemaConfig, build_from_jsonl};
-use silt_engine::{Index, Query, SearchPolicy};
+use silt_builder::{
+    BuildDocument, BuildSchema, SchemaConfig, build_from_jsonl, build_iter_to_bytes,
+};
+use silt_engine::{CatalogPreset, Index, Query, SearchPolicy, SyntheticCatalogIter};
 
 const STORED_SCHEMA: &str = r#"
 [source]
@@ -257,4 +259,34 @@ fn highlights_only_matched_prefix_and_halfwidth_kana_without_false_substrings() 
     let _ = std::fs::remove_file(&jsonl_path);
     let _ = std::fs::remove_file(&silt_path);
     Ok(())
+}
+
+#[test]
+fn fields_read_for_highlighting_are_not_returned() {
+    let documents = SyntheticCatalogIter::with_default_seed(CatalogPreset::Custom(200))
+        .map(|item| BuildDocument::from_synthetic_with_stored(&item));
+    let (bytes, _) =
+        build_iter_to_bytes(&BuildSchema::default_ec_catalog_with_stored(), documents).unwrap();
+    let index = Index::from_bytes(bytes).unwrap();
+    let query = Query::from_json_str(
+        r#"{"q":"マグカップ","attributes_to_retrieve":["price_yen"],"highlight":true,
+            "attributes_to_highlight":["title"],"attributes_to_snippet":["description:3"]}"#,
+    )
+    .unwrap();
+    let response = index.search(&query).unwrap();
+    assert!(response.total_hits > 0);
+    for hit in response.hits {
+        assert_eq!(
+            hit.fields.unwrap().into_keys().collect::<Vec<_>>(),
+            ["price_yen"]
+        );
+        assert_eq!(
+            hit.highlights.unwrap().into_keys().collect::<Vec<_>>(),
+            ["title"]
+        );
+        assert_eq!(
+            hit.snippet_result.unwrap().into_keys().collect::<Vec<_>>(),
+            ["description"]
+        );
+    }
 }

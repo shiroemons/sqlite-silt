@@ -52,6 +52,7 @@ use crate::query::{
     SearchPolicy, SearchResponse, SortOrder, TypoToleranceMode, attach_geo_ranking_info,
     build_ranking_info, generate_query_id, relevancy_score_threshold,
 };
+use crate::stored::{StoredDocsReader, parse_stored_fields};
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
     QueryTokenSpec, max_typo_distance_with_thresholds, normalize_text, parse_advanced_query,
@@ -543,7 +544,7 @@ impl Index {
         let facets_range = sections.get(&SectionKind::RoaringFacets).copied();
         let stored_docs_range = sections.get(&SectionKind::StoredDocs).copied();
         if let Some(range) = stored_docs_range {
-            validate_stored_docs_header(bytes, range, header.doc_count)?;
+            StoredDocsReader::new(range.slice(bytes)?, header.doc_count)?;
         }
         let positions_range = sections.get(&SectionKind::Positions).copied();
         if let Some(range) = positions_range {
@@ -1715,8 +1716,8 @@ impl Index {
         // Backward-compatible fallback for v1 indexes without `SectionKind::Positions`:
         // verify exact adjacency on StoredDocs if all allowed text fields are stored,
         // otherwise fall back safely to exact token co-occurrence.
-        if self.stored_docs_range.is_some()
-            && self.all_allowed_text_fields_stored(allowed_field_mask)
+        if self.all_allowed_text_fields_stored(allowed_field_mask)
+            && let Some(stored) = self.stored_docs_reader()?
         {
             let allowed_names: Vec<&str> = self
                 .metadata
@@ -1727,16 +1728,15 @@ impl Index {
                 .collect();
             let mut kept = Vec::new();
             for raw_id in &candidate_bm {
-                if let Some(doc_map) = self.read_stored_doc(DocId(raw_id))? {
-                    let matched = allowed_names.iter().any(|&name| {
-                        doc_map
-                            .get(name)
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|text| text_contains_exact_phrase(text, phrase))
-                    });
-                    if matched {
-                        kept.push(raw_id);
-                    }
+                let doc_map = parse_stored_fields(stored.json(DocId(raw_id))?, |name| {
+                    allowed_names.contains(&name)
+                })?;
+                let matched = allowed_names
+                    .iter()
+                    .filter_map(|&name| doc_map.get(name)?.as_str())
+                    .any(|text| text_contains_exact_phrase(text, phrase));
+                if matched {
+                    kept.push(raw_id);
                 }
             }
             return RoaringBitmap::from_sorted_iter(kept).map_err(|_| {
@@ -3710,7 +3710,7 @@ impl Index {
         facets
     }
 
-    /// Reads the stored field map for `doc_id` from the optional `StoredDocs` section.
+    /// Reads the stored field map for `doc_id` from the optional stored documents section.
     ///
     /// Returns `Ok(None)` when the index was built without stored fields.
     ///
@@ -3720,7 +3720,7 @@ impl Index {
         &self,
         doc_id: DocId,
     ) -> Result<Option<BTreeMap<String, serde_json::Value>>> {
-        let Some(range) = self.stored_docs_range else {
+        let Some(stored) = self.stored_docs_reader()? else {
             return Ok(None);
         };
         if doc_id.as_u32() >= self.header.doc_count {
@@ -3729,43 +3729,15 @@ impl Index {
                 doc_id.as_u32()
             )));
         }
-        let sec = range.slice(self.backing.as_bytes())?;
-        let table_entries = usize::try_from(self.header.doc_count)
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| SiltError::InvalidFormat("stored_docs table overflow".to_owned()))?;
-        let payload_base = table_entries.checked_mul(8).ok_or_else(|| {
-            SiltError::InvalidFormat("stored_docs table byte overflow".to_owned())
-        })?;
-        let off_pos = doc_id
-            .as_usize()
-            .checked_mul(8)
-            .ok_or_else(|| SiltError::InvalidFormat("stored_docs offset overflow".to_owned()))?;
+        parse_stored_fields(stored.json(doc_id)?, |_| true).map(Some)
+    }
 
-        let rel_start = usize::try_from(read_u64_le(sec, off_pos)?)
-            .map_err(|_| SiltError::InvalidFormat("stored_docs start exceeds usize".to_owned()))?;
-        let rel_end = usize::try_from(read_u64_le(sec, off_pos.saturating_add(8))?)
-            .map_err(|_| SiltError::InvalidFormat("stored_docs end exceeds usize".to_owned()))?;
-        if rel_start > rel_end {
-            return Err(SiltError::InvalidFormat(
-                "stored_docs offsets are non-monotonic".to_owned(),
-            ));
-        }
-        let abs_start = payload_base
-            .checked_add(rel_start)
-            .ok_or_else(|| SiltError::InvalidFormat("stored_docs start overflow".to_owned()))?;
-        let abs_end = payload_base
-            .checked_add(rel_end)
-            .ok_or_else(|| SiltError::InvalidFormat("stored_docs end overflow".to_owned()))?;
-        let doc_bytes = sec.get(abs_start..abs_end).ok_or_else(|| {
-            SiltError::InvalidFormat("stored_docs slice out of bounds".to_owned())
-        })?;
-        if doc_bytes.is_empty() {
-            return Ok(Some(BTreeMap::new()));
-        }
-        let map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(doc_bytes)
-            .map_err(|err| SiltError::InvalidFormat(format!("invalid stored doc JSON: {err}")))?;
-        Ok(Some(map))
+    fn stored_docs_reader(&self) -> Result<Option<StoredDocsReader<'_>>> {
+        self.stored_docs_range
+            .map(|range| {
+                StoredDocsReader::new(range.slice(self.backing.as_bytes())?, self.header.doc_count)
+            })
+            .transpose()
     }
 
     fn populate_stored_and_highlights(
@@ -3775,9 +3747,12 @@ impl Index {
         expanded_groups: &[ExpandedGroup],
         hits: &mut [SearchHit],
     ) -> Result<()> {
-        if self.stored_docs_range.is_none() || hits.is_empty() {
+        if hits.is_empty() {
             return Ok(());
         }
+        let Some(stored) = self.stored_docs_reader()? else {
+            return Ok(());
+        };
         let pre_tag = query
             .highlight_pre_tag
             .as_deref()
@@ -3813,10 +3788,27 @@ impl Index {
             .map(AttributeSelector::parse)
             .or_else(|| retrieve_spec.clone());
 
+        let retrieves = |name: &str| {
+            retrieve_spec
+                .as_ref()
+                .is_some_and(|spec| spec.includes_top_level(name))
+        };
+        let highlights = |name: &str| {
+            query.highlight
+                && highlight_spec
+                    .as_ref()
+                    .is_none_or(|spec| spec.reads_field(name))
+        };
+        let snippets = |name: &str| {
+            snippet_spec
+                .as_ref()
+                .is_some_and(|spec| spec.reads_field(name))
+        };
+
         for hit in hits {
-            let Some(doc_map) = self.read_stored_doc(hit.doc_id)? else {
-                continue;
-            };
+            let mut doc_map = parse_stored_fields(stored.json(hit.doc_id)?, |name| {
+                retrieves(name) || highlights(name) || snippets(name)
+            })?;
             if query.highlight {
                 let (highlighted, highlight_result) = build_hit_highlights(
                     &doc_map,
@@ -3838,19 +3830,11 @@ impl Index {
                     ellipsis,
                 ));
             }
-            if let Some(ref spec) = retrieve_spec {
-                let selected = if spec.is_empty_explicit() {
-                    BTreeMap::new()
-                } else {
-                    let mut filtered = BTreeMap::new();
-                    for (name, val) in &doc_map {
-                        if spec.includes_top_level(name) {
-                            filtered.insert(name.clone(), val.clone());
-                        }
-                    }
-                    filtered
-                };
-                hit.fields = Some(selected);
+            if retrieve_spec.is_some() {
+                if query.highlight || snippet_spec.is_some() {
+                    doc_map.retain(|name, _| retrieves(name));
+                }
+                hit.fields = Some(doc_map);
             }
         }
         Ok(())
@@ -4274,39 +4258,6 @@ fn parse_kana_infix_section(
     }))
 }
 
-fn validate_stored_docs_header(bytes: &[u8], range: ByteRange, doc_count: u32) -> Result<()> {
-    let sec = range.slice(bytes)?;
-    let table_entries = usize::try_from(doc_count)
-        .ok()
-        .and_then(|n| n.checked_add(1))
-        .ok_or_else(|| SiltError::InvalidFormat("stored_docs doc_count overflow".to_owned()))?;
-    let table_bytes = table_entries
-        .checked_mul(8)
-        .ok_or_else(|| SiltError::InvalidFormat("stored_docs table size overflow".to_owned()))?;
-    if sec.len() < table_bytes {
-        return Err(SiltError::InvalidFormat(format!(
-            "stored_docs section too small: {} bytes (need at least {table_bytes})",
-            sec.len()
-        )));
-    }
-    let last_offset_pos = usize::try_from(doc_count)
-        .ok()
-        .and_then(|n| n.checked_mul(8))
-        .ok_or_else(|| SiltError::InvalidFormat("stored_docs offset overflow".to_owned()))?;
-    let total_payload = usize::try_from(read_u64_le(sec, last_offset_pos)?)
-        .map_err(|_| SiltError::InvalidFormat("stored_docs payload size overflow".to_owned()))?;
-    let required = table_bytes
-        .checked_add(total_payload)
-        .ok_or_else(|| SiltError::InvalidFormat("stored_docs size overflow".to_owned()))?;
-    if required > sec.len() {
-        return Err(SiltError::InvalidFormat(format!(
-            "stored_docs payload length {required} exceeds section length {}",
-            sec.len()
-        )));
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone)]
 struct AttributeSelector {
     explicit_empty: bool,
@@ -4373,6 +4324,12 @@ impl AttributeSelector {
             return false;
         }
         self.select_all || self.includes.contains(field)
+    }
+
+    /// Returns `true` when this selector reads any part of `field`.
+    fn reads_field(&self, field: &str) -> bool {
+        self.includes_top_level(field)
+            || (self.nested_includes.contains_key(field) && !self.excludes.contains(field))
     }
 
     fn nested_paths_for(&self, field: &str) -> Option<Vec<&str>> {
@@ -4558,6 +4515,12 @@ impl SnippetSelector {
             return None;
         }
         self.includes.get(field).copied().or(self.wildcard_words)
+    }
+
+    /// Returns `true` when this selector reads any part of `field`.
+    fn reads_field(&self, field: &str) -> bool {
+        self.words_for_top_level(field).is_some()
+            || (self.nested_includes.contains_key(field) && !self.excludes.contains(field))
     }
 
     fn nested_paths_for(&self, field: &str) -> Option<Vec<(&str, usize)>> {

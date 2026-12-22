@@ -21,6 +21,7 @@ pub mod positions;
 pub mod postings;
 pub mod query;
 pub mod reference;
+pub mod stored;
 pub mod synth;
 pub mod text;
 pub mod types;
