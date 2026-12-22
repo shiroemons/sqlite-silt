@@ -30,29 +30,30 @@ just example-scale 100k
 
 Comparing plaintext `mmap` (`--no-encrypt`) against default **XChaCha20-Poly1305** 64 KiB STREAM encryption with both **HKDF-SHA256** (32-byte key / Keychain & Android Keystore) and **Argon2id** (`m=19 MiB, t=2, p=1` passphrase):
 
-### 100K Docs (Mobile-Typical Snapshot — 9.11 MiB `.silt` / 43.1 MiB raw)
+### 100K Docs (Mobile-Typical Snapshot — 6.38 MiB `.silt` / 43.1 MiB raw)
 
 | Metric | Plaintext (`mmap`) | Encrypted (`HKDF-SHA256`) | Encrypted (`Argon2id`) |
 | :--- | :--- | :--- | :--- |
-| `.silt` file size | 9,554,304 B | 9,556,704 B (**+2.4 KB / +0.025%**) | 9,556,704 B (**+2.4 KB / +0.025%**) |
-| Encrypt time (`silt build` add-on) | — | **15.3 ms** (`597 MiB/s`) | **28.4 ms** (incl. Argon2id KDF) |
-| Cold open (+ decrypt & verify) | **0.22 ms** | **17.7 ms** (`516 MiB/s`) | **29.3 ms** (incl. Argon2id KDF) |
+| `.silt` file size | 6,693,264 B | 6,694,976 B (**+1.7 KB / +0.026%**) | 6,694,976 B (**+1.7 KB / +0.026%**) |
+| Encrypt time (`silt build` add-on) | — | **10.7 ms** (`599 MiB/s`) | **23.9 ms** (incl. Argon2id KDF) |
+| Cold open (+ decrypt & verify) | **0.22 ms** | **12.6 ms** (`505 MiB/s`) | **24.3 ms** (incl. Argon2id KDF) |
 | Simple + filter + 3 facets (p50 / p99) | 0.18 ms / 0.26 ms | **0.17 ms / 0.27 ms** | **0.17 ms / 0.27 ms** |
 | Typo dist 1–2 (p50 / p99) | 0.11 ms / 0.14 ms | **0.10 ms / 0.17 ms** | **0.10 ms / 0.11 ms** |
-| Decrypted RAM footprint (`Zeroizing`) | OS page cache (`mmap`) | ~9.1 MiB (wiped on close) | ~9.1 MiB (wiped on close) |
+| Decrypted RAM footprint (`Zeroizing`) | OS page cache (`mmap`) | ~6.4 MiB (wiped on close) | ~6.4 MiB (wiped on close) |
 
-### 1M Docs (90.4 MiB `.silt` / 431.2 MiB raw, `silt build` = 3.83s)
+### 1M Docs (63.1 MiB `.silt` / 431.2 MiB raw, `silt build` = 3.83s)
 
 | Metric | Plaintext (`mmap`) | Encrypted (`HKDF-SHA256`) | Encrypted (`Argon2id`) |
 | :--- | :--- | :--- | :--- |
-| `.silt` file size | 94,782,672 B (0.21x raw) | 94,805,888 B (**+23.2 KB / +0.025%**) | 94,805,888 B (**+23.2 KB / +0.025%**) |
-| Encrypt time (`silt build` add-on) | — | **151.4 ms** (`597 MiB/s`) | **154.9 ms** (incl. Argon2id KDF) |
-| Cold open (+ decrypt & verify) | **0.13 ms** | **172.1 ms** (`525 MiB/s`) | **186.6 ms** (incl. Argon2id KDF) |
+| `.silt` file size | 66,143,776 B (0.15x raw) | 66,160,000 B (**+16.2 KB / +0.025%**) | 66,160,000 B (**+16.2 KB / +0.025%**) |
+| Encrypt time (`silt build` add-on) | — | **105.8 ms** (`596 MiB/s`) | **114.2 ms** (incl. Argon2id KDF) |
+| Cold open (+ decrypt & verify) | **0.13 ms** | **122.3 ms** (`516 MiB/s`) | **134.5 ms** (incl. Argon2id KDF) |
 | Simple + filter + 3 facets (p50 / p99) | 1.91 ms / 2.30 ms | **1.85 ms / 2.20 ms** | **1.89 ms / 2.28 ms** |
 | Typo dist 1–2 (p50 / p99) | 0.76 ms / 1.01 ms | **0.76 ms / 1.09 ms** | **0.76 ms / 0.99 ms** |
-| Decrypted RAM footprint (`Zeroizing`) | ~9 MB private (`mmap`) | ~90.4 MiB (wiped on close) | ~90.4 MiB (wiped on close) |
+| Decrypted RAM footprint (`Zeroizing`) | ~8.5 MB private (`mmap`) | ~63.1 MiB (wiped on close) | ~63.1 MiB (wiped on close) |
 
 **Takeaways**:
 - **Zero query latency overhead**: Once opened, encrypted indexes query at identical (or slightly lower) latency than `mmap` because the verified plaintext sits in contiguous `Zeroizing<Vec<u8>>` memory.
 - **Negligible file-size overhead**: 64-byte `SILTENC\0` header + 16-byte Poly1305 tag per 64 KiB chunk adds only **~0.025%**.
+- **File size depends on the vocabulary**: Terms with equal posting lists share one. The synthetic catalog has only 556 terms, many of which always occur together, so it shrinks far more (30%) than the open-data indexes in `examples/open-data` (1–2%).
 - **Choose the right mode**: Use default **encrypted `.silt`** for mobile/macOS bundles and untrusted storage; pass `--no-encrypt` for scale-to-zero containers (e.g., Cloud Run with disk-level KMS encryption) that need sub-millisecond O(1) `mmap` cold start and minimal private RSS.
