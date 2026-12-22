@@ -96,13 +96,13 @@ codegen-units = 1
 strip = "symbols"
 opt-level = 3
 
+# Both distribution profiles keep `opt-level = 3`: `"z"` saved at most 20% of the download but doubled
+# query latency.
 [profile.release-ext]
 inherits = "release"
-opt-level = "z"
 panic = "unwind"
 
 [profile.release-wasm]
 inherits = "release"
-opt-level = "z"
 lto = true
 strip = false
