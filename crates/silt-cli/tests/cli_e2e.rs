@@ -271,7 +271,9 @@ fn cli_query_supports_query_file_stdin_and_bom_crlf_inputs() -> anyhow::Result<(
 
     let schema_crlf = format!(
         "\u{feff}{}",
-        include_str!("../../../docker/examples/schema.toml").replace('\n', "\r\n")
+        include_str!("../../../docker/examples/schema.toml")
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n")
     );
     fs::write(&schema_path, schema_crlf)?;
     fs::write(

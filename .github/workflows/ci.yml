@@ -175,8 +175,21 @@ jobs:
         run: cargo clippy -p silt-engine -p silt-builder -p silt-cli -p silt-sqlite --all-targets -- -D warnings
       - name: Run silt-builder and silt-cli tests on Windows
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test -p silt-builder --lib
           cargo test -p silt-cli
+          $tokens = $null
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts\install.ps1").Path,
+            [ref]$tokens,
+            [ref]$parseErrors
+          )
+          if ($parseErrors.Count -gt 0) {
+            $parseErrors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
       - name: Build static-CRT release CLI and run Windows smoke test
         env:
           RUSTFLAGS: -C target-feature=+crt-static

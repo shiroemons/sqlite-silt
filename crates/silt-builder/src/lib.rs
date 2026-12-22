@@ -1084,7 +1084,10 @@ mod tests {
     #[test]
     fn parses_schema_toml_with_utf8_bom_and_crlf() -> Result<()> {
         let raw = include_str!("../../../docker/examples/schema.toml");
-        let with_bom = format!("\u{feff}{}", raw.replace('\n', "\r\n"));
+        let with_bom = format!(
+            "\u{feff}{}",
+            raw.replace("\r\n", "\n").replace('\n', "\r\n")
+        );
         let parsed = SchemaConfig::from_toml_str(&with_bom)?;
         assert_eq!(parsed.source.id_column, "id");
         assert_eq!(parsed.fields.text.len(), 3);
