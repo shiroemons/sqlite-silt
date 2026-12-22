@@ -17,7 +17,7 @@ use roaring::RoaringBitmap;
 
 use crate::error::{Result, SiltError};
 use crate::format::{read_i64_le, read_u16_le, read_u32_le, read_u64_le};
-use crate::types::FieldId;
+use crate::types::{DocId, FieldId};
 
 /// Fixed byte length of the `RoaringFacets` section header.
 pub const FACET_HEADER_SIZE: usize = 8;
@@ -59,8 +59,59 @@ impl FacetEntry {
     }
 }
 
-/// Marks a document without a value in an ordinal column.
-pub(crate) const NO_ORDINAL: u16 = u16::MAX;
+/// Facet entry index of every document of a field with at most one value per document.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ordinals {
+    /// One byte per document, for fields with at most 255 values.
+    Narrow(Vec<u8>),
+    Wide(Vec<u16>),
+}
+
+impl Ordinals {
+    /// Heap bytes per document of a column for `values` values, or `None` if there are too many.
+    const fn width(values: usize) -> Option<u64> {
+        match values {
+            0..=0xFF => Some(1),
+            0x100..=0xFFFF => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Returns the entry index of `doc_id`, which is out of range for documents without a value.
+    pub(crate) fn entry_of(&self, doc_id: DocId) -> usize {
+        match self {
+            Self::Narrow(column) => entry_at(column, doc_id.as_u32()),
+            Self::Wide(column) => entry_at(column, doc_id.as_u32()),
+        }
+    }
+
+    /// Counts the documents of `matched` per entry index below `values`.
+    pub(crate) fn count(&self, matched: &RoaringBitmap, values: usize) -> Vec<u64> {
+        match self {
+            Self::Narrow(column) => count_entries(column, matched, values),
+            Self::Wide(column) => count_entries(column, matched, values),
+        }
+    }
+}
+
+fn entry_at<T: Copy + Into<usize>>(column: &[T], raw_id: u32) -> usize {
+    let row = usize::try_from(raw_id).unwrap_or(usize::MAX);
+    column.get(row).map_or(usize::MAX, |&entry| entry.into())
+}
+
+fn count_entries<T: Copy + Into<usize>>(
+    column: &[T],
+    matched: &RoaringBitmap,
+    values: usize,
+) -> Vec<u64> {
+    let mut counts = vec![0_u64; values];
+    for raw_id in matched {
+        if let Some(count) = counts.get_mut(entry_at(column, raw_id)) {
+            *count = count.saturating_add(1);
+        }
+    }
+    counts
+}
 
 /// Heap limit for all ordinal columns of one index, which keeps large indexes on a small memory budget.
 const MAX_ORDINAL_BYTES: u64 = 32 * 1_024 * 1_024;
@@ -73,7 +124,7 @@ const ORDINAL_BUILD_READS_PER_DOC: u64 = 2;
 struct FieldFacets {
     entries: Vec<FacetEntry>,
     /// Entry index per document, or `None` when the field cannot have such a column.
-    ordinals: OnceLock<Option<Vec<u16>>>,
+    ordinals: OnceLock<Option<Ordinals>>,
     /// Document reads that an ordinal column would have saved so far.
     missed_savings: AtomicU64,
 }
@@ -189,7 +240,7 @@ impl FacetStore {
         field_id: FieldId,
         doc_count: u32,
         saving: u64,
-    ) -> Option<&[u16]> {
+    ) -> Option<&Ordinals> {
         let field = self.by_field.get(&field_id)?;
         if field.ordinals.get().is_none() {
             let build_cost = u64::from(doc_count).saturating_mul(ORDINAL_BUILD_READS_PER_DOC);
@@ -201,15 +252,24 @@ impl FacetStore {
         field
             .ordinals
             .get_or_init(|| {
-                let bytes = u64::from(doc_count).saturating_mul(2);
+                let width = Ordinals::width(field.entries.len())?;
+                let bytes = u64::from(doc_count).saturating_mul(width);
                 let used = self.ordinal_bytes.fetch_add(bytes, Ordering::Relaxed);
-                if used.saturating_add(bytes) > MAX_ORDINAL_BYTES {
+                let built = if used.saturating_add(bytes) > MAX_ORDINAL_BYTES {
+                    None
+                } else if width == 1 {
+                    build_ordinals(&field.entries, section_bytes, doc_count, u8::MAX)
+                        .map(Ordinals::Narrow)
+                } else {
+                    build_ordinals(&field.entries, section_bytes, doc_count, u16::MAX)
+                        .map(Ordinals::Wide)
+                };
+                if built.is_none() {
                     self.ordinal_bytes.fetch_sub(bytes, Ordering::Relaxed);
-                    return None;
                 }
-                build_ordinals(&field.entries, section_bytes, doc_count)
+                built
             })
-            .as_deref()
+            .as_ref()
     }
 
     /// Looks up the cached [`RoaringBitmap`] for `(field_id, value_key)`.
@@ -233,22 +293,21 @@ impl FacetStore {
     }
 }
 
-/// Builds the entry index of every document, or returns `None` when a document has several values,
-/// there are too many values, or a bitmap is corrupted. Callers then read the bitmaps, which reports
-/// the corruption.
-fn build_ordinals(
+/// Builds the entry index of every document, with `none` for documents without a value. Returns
+/// `None` when a document has several values, `T` is too small, or a bitmap is corrupted. Callers
+/// then read the bitmaps, which reports the corruption.
+fn build_ordinals<T: Copy + PartialEq + TryFrom<usize>>(
     entries: &[FacetEntry],
     section_bytes: &[u8],
     doc_count: u32,
-) -> Option<Vec<u16>> {
-    if entries.len() >= usize::from(NO_ORDINAL) {
-        return None;
-    }
-    let mut column = vec![NO_ORDINAL; usize::try_from(doc_count).ok()?];
-    for (ordinal, entry) in (0_u16..).zip(entries) {
+    none: T,
+) -> Option<Vec<T>> {
+    let mut column = vec![none; usize::try_from(doc_count).ok()?];
+    for (idx, entry) in entries.iter().enumerate() {
+        let ordinal = T::try_from(idx).ok().filter(|&ordinal| ordinal != none)?;
         for doc_id in entry.bitmap(section_bytes).ok()? {
             let slot = column.get_mut(usize::try_from(doc_id).ok()?)?;
-            if *slot != NO_ORDINAL {
+            if *slot != none {
                 return None;
             }
             *slot = ordinal;
@@ -370,17 +429,39 @@ mod tests {
         let build_cost = 7 * ORDINAL_BUILD_READS_PER_DOC;
 
         assert_eq!(store.ordinals(&bytes, FieldId(0), 7, build_cost - 1), None);
-        let expected = [1, 0, 2, NO_ORDINAL, 0, 2, NO_ORDINAL];
-        assert_eq!(
-            store.ordinals(&bytes, FieldId(0), 7, 1),
-            Some(&expected[..])
-        );
+        let expected = Ordinals::Narrow(vec![1, 0, 2, u8::MAX, 0, 2, u8::MAX]);
+        assert_eq!(store.ordinals(&bytes, FieldId(0), 7, 1), Some(&expected));
         assert_eq!(
             store.ordinals(&bytes, FieldId(0), 7, 0),
-            Some(&expected[..]),
+            Some(&expected),
             "a built column is always available"
         );
         assert_eq!(store.ordinals(&bytes, FieldId(1), 7, u64::MAX), None);
+    }
+
+    #[test]
+    fn ordinals_take_one_byte_per_document_up_to_255_values() {
+        for (values, narrow) in [(255_u32, true), (256, false)] {
+            let bitmaps = (0..values)
+                .map(|value| (i64::from(value), RoaringBitmap::from_iter([value + 1])))
+                .collect();
+            let bytes = encode_facet_store(&BTreeMap::from([(FieldId(0), bitmaps)])).unwrap();
+            let store = FacetStore::parse(&bytes).unwrap();
+            let doc_count = values + 1;
+            let ordinals = store
+                .ordinals(&bytes, FieldId(0), doc_count, u64::MAX)
+                .unwrap();
+            let value_count = usize::try_from(values).unwrap();
+
+            assert_eq!(matches!(ordinals, Ordinals::Narrow(_)), narrow);
+            assert!(ordinals.entry_of(DocId(0)) >= value_count, "no value");
+            assert_eq!(ordinals.entry_of(DocId(values)), value_count - 1);
+            let matched = RoaringBitmap::from_iter([0, 2, values]);
+            let mut expected = vec![0; value_count];
+            expected[1] = 1;
+            expected[value_count - 1] = 1;
+            assert_eq!(ordinals.count(&matched, value_count), expected);
+        }
     }
 
     #[test]
@@ -407,7 +488,7 @@ mod tests {
         ]))
         .unwrap();
         let store = FacetStore::parse(&encoded).unwrap();
-        let more_than_half = u32::try_from(MAX_ORDINAL_BYTES / 4 + 1).unwrap();
+        let more_than_half = u32::try_from(MAX_ORDINAL_BYTES / 2 + 1).unwrap();
 
         let built = |field| {
             store

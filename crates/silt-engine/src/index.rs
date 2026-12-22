@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::automaton::{ExpandedVocabMatch, TokenExpandOptions, expand_vocabulary};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
-use crate::facets::{FacetStore, NO_ORDINAL};
+use crate::facets::FacetStore;
 use crate::filter::{FilterExpr, FilterValue, OptionalFilterGroup, parse_algolia_filters};
 use crate::format::{
     EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
@@ -1264,7 +1264,7 @@ impl Index {
                 let mut counts = vec![0_usize; entries.len()];
                 ranked.retain(|cand| {
                     counts
-                        .get_mut(ordinal_of(ordinals, cand.doc_id))
+                        .get_mut(ordinals.entry_of(cand.doc_id))
                         .is_none_or(|count| admit_to_group(count, distinct_max))
                 });
             } else {
@@ -3015,7 +3015,7 @@ impl Index {
                 .ordinals(facets_sec, field_id, self.header.doc_count, saving)
         {
             return Ok(entries
-                .get(ordinal_of(ordinals, doc_id))
+                .get(ordinals.entry_of(doc_id))
                 .map(|entry| entry.value_key));
         }
         let target = doc_id.as_u32();
@@ -3390,13 +3390,7 @@ impl Index {
         else {
             return Ok(None);
         };
-        let mut counts = vec![0_u64; values];
-        for raw_id in matched {
-            if let Some(count) = counts.get_mut(ordinal_of(ordinals, DocId(raw_id))) {
-                *count = count.saturating_add(1);
-            }
-        }
-        Ok(Some(counts))
+        Ok(Some(ordinals.count(matched, values)))
     }
 
     fn compute_facets(
@@ -5360,16 +5354,6 @@ fn sort_facet_buckets(buckets: &mut [FacetBucket], sort_by: FacetSortOrder) {
             });
         }
     }
-}
-
-/// Returns the facet entry index of `doc_id`, which is out of range for documents without a value.
-fn ordinal_of(ordinals: &[u16], doc_id: DocId) -> usize {
-    usize::from(
-        ordinals
-            .get(doc_id.as_usize())
-            .copied()
-            .unwrap_or(NO_ORDINAL),
-    )
 }
 
 /// Counts one more document of a group, or returns `false` if the group already has `max` of them.
