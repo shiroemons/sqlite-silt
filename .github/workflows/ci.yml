@@ -134,30 +134,6 @@ jobs:
           node --test sdks/wasm/test/silt_wasm.test.mjs
           SILT_REQUIRE_WASM=1 node --test sdks/instantsearch/test/instantsearch.test.mjs
 
-  swift-macos:
-    name: macOS CLI & Swift SDK E2E
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.100.1
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Clippy silt-cli on macOS
-        run: cargo clippy -p silt-cli --all-targets -- -D warnings
-      - name: Run silt-cli test suite on macOS
-        run: cargo test -p silt-cli
-      - name: Build silt-ffi staticlib and silt CLI
-        run: cargo build -p silt-ffi -p silt-cli
-      - name: Verify C11 header syntax
-        run: clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/silt-ffi/include/silt.h
-      - name: Run Swift XCTest and smoke test
-        run: |
-          cd sdks/swift
-          swift test
-          swift run SiltSmokeTest
-
   cli-windows:
     name: Windows CLI & Engine E2E
     runs-on: windows-latest

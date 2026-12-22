@@ -1,0 +1,65 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/silt-engine/**'
+      - 'crates/silt-builder/**'
+      - 'crates/silt-cli/**'
+      - 'crates/silt-ffi/**'
+      - 'crates/silt-sqlite/**'
+      - 'sdks/swift/**'
+      - 'scripts/install.sh'
+      - '.github/workflows/ci-macos.yml'
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/silt-engine/**'
+      - 'crates/silt-builder/**'
+      - 'crates/silt-cli/**'
+      - 'crates/silt-ffi/**'
+      - 'crates/silt-sqlite/**'
+      - 'sdks/swift/**'
+      - 'scripts/install.sh'
+      - '.github/workflows/ci-macos.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-cli-swift:
+    name: macOS CLI & Swift SDK E2E
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check install.sh POSIX syntax
+        run: sh -n scripts/install.sh
+      - name: Clippy silt-cli on macOS
+        run: cargo clippy -p silt-cli --all-targets -- -D warnings
+      - name: Run silt-cli test suite on macOS
+        run: cargo test -p silt-cli
+      - name: Build silt-ffi staticlib and silt CLI
+        run: cargo build -p silt-ffi -p silt-cli
+      - name: Verify C11 header syntax
+        run: clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only crates/silt-ffi/include/silt.h
+      - name: Run Swift XCTest and smoke test
+        run: |
+          cd sdks/swift
+          swift test
+          swift run SiltSmokeTest
