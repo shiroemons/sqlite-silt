@@ -6,7 +6,7 @@
     <title>sqlite-silt Interactive Playground — Browser Wasm & SQLite Live JOIN</title>
     <meta
       name="description"
-      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン sqlite-silt のインタラクティブデモ。50,000件の日本地名 InstantSearch UI（GeoSearch・フレーズ/除外検索・RelevantSort）と SQLite Wasm ライブ在庫 JOIN を体験できます。"
+      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン sqlite-silt のインタラクティブデモ。約10万件の日本地名 InstantSearch UI（GeoSearch・フレーズ/除外検索・RelevantSort）と SQLite Wasm ライブ在庫 JOIN を体験できます。"
     />
     <link rel="canonical" href="https://sqlite-silt.shiroemons.workers.dev/" />
     <meta property="og:type" content="website" />
@@ -19,9 +19,9 @@
     />
     <meta
       property="og:description"
-      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン。50,000件の日本地名 InstantSearch UI（GeoSearch・フレーズ/除外検索・RelevantSort）と SQLite Wasm ライブ在庫 JOIN を体験できます。"
+      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン。約10万件の日本地名 InstantSearch UI（GeoSearch・フレーズ/除外検索・RelevantSort）と SQLite Wasm ライブ在庫 JOIN を体験できます。"
     />
-    <meta property="og:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.8.0-1" />
+    <meta property="og:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.8.0-2" />
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
@@ -36,17 +36,17 @@
     />
     <meta
       name="twitter:description"
-      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン。50,000件の InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験。"
+      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン。約10万件の InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験。"
     />
-    <meta name="twitter:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.8.0-1" />
+    <meta name="twitter:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.8.0-2" />
     <meta
       name="twitter:image:alt"
       content="sqlite-silt — Sub-10ms Japanese & English Search in Browser Wasm"
     />
     <meta name="theme-color" content="#2563eb" />
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.8.0-1" as="fetch" crossorigin />
-    <link rel="preload" href="./data/places_jp.silt.gz?v=0.8.0-1" as="fetch" crossorigin />
+    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.8.0-2" as="fetch" crossorigin />
+    <link rel="preload" href="./data/places_jp.silt.gz?v=0.8.0-2" as="fetch" crossorigin />
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css"
@@ -752,7 +752,7 @@
             aria-controls="panel-instantsearch"
           >
             1. Algolia InstantSearch UI
-            <span class="tab-sub">日本の地名 50,000 件</span>
+            <span class="tab-sub">日本の地名 約 10 万件</span>
           </button>
           <button
             id="tab-btn-sqlite"
@@ -773,7 +773,7 @@
       <div id="error-banner" class="error-banner" role="alert"></div>
 
       <!-- =================================================================== -->
-      <!-- TAB 1: Algolia InstantSearch.js x Browser Wasm (50,000 Japan Places) -->
+      <!-- TAB 1: Algolia InstantSearch.js x Browser Wasm (~104,000 Japan Places) -->
       <!-- =================================================================== -->
       <section
         id="panel-instantsearch"
@@ -784,7 +784,7 @@
         <div class="info-banner">
           <div>
             <strong>Algolia InstantSearch.js × <code>@shiroemons/silt-instantsearch</code></strong> —
-            全国 47 都道府県の <strong>50,000 件</strong>（<code>places_jp.silt</code>）をブラウザだけでタイポ許容・<strong>かな複合語の中間一致 (<code>kana_infix</code>)</strong>・<strong>周辺距離検索 (<code>geoSearch</code>)</strong>・<strong>フレーズ / <code>-除外</code> (<code>advancedSyntax</code>)</strong>・<strong><code>relevantSort</code></strong>・階層ファセット検索します。
+            全国 47 都道府県の <strong>約 10 万件</strong>（<code>places_jp.silt</code>）をブラウザだけでタイポ許容・<strong>かな複合語の中間一致 (<code>kana_infix</code>)</strong>・<strong>周辺距離検索 (<code>geoSearch</code>)</strong>・<strong>フレーズ / <code>-除外</code> (<code>advancedSyntax</code>)</strong>・<strong><code>relevantSort</code></strong>・階層ファセット検索します。
           </div>
           <span id="is-status-badge" class="status-badge">読込中...</span>
         </div>
@@ -873,7 +873,7 @@
             </div>
             <div id="is-hits">
               <div class="panel loading-box">
-                <code>places_jp.silt.gz</code> (50,000 件) を読み込んでいます...
+                <code>places_jp.silt.gz</code> (約 10 万件・約 23 MB) を読み込んでいます...
               </div>
             </div>
             <div id="is-pagination"></div>
@@ -1001,19 +1001,19 @@
       defer
     ></script>
     <script type="module">
-      import * as wasmBindings from "./sdk/wasm/pkg/silt_wasm.js?v=0.8.0-1";
+      import * as wasmBindings from "./sdk/wasm/pkg/silt_wasm.js?v=0.8.0-2";
       import {
         SiltWasm,
         extensionVersion,
         initSiltWasm,
         registerWithSqlJs,
-      } from "./sdk/wasm/src/index.mjs?v=0.8.0-1";
+      } from "./sdk/wasm/src/index.mjs?v=0.8.0-2";
       import {
         createSiltWasmSearchClient,
         getHierarchicalFacets,
-      } from "./sdk/instantsearch/src/index.mjs?v=0.8.0-1";
+      } from "./sdk/instantsearch/src/index.mjs?v=0.8.0-2";
 
-      const ASSET_VERSION = "0.8.0-1";
+      const ASSET_VERSION = "0.8.0-2";
 
       const errorBanner = document.getElementById("error-banner");
       const globalWasmBadge = document.getElementById("global-wasm-badge");
@@ -1110,7 +1110,7 @@
       tabButtons.sqlite.addEventListener("click", () => activateTab("sqlite"));
 
       // =====================================================================
-      // TAB 1: Algolia InstantSearch.js + Browser Wasm (50,000 Japan Places)
+      // TAB 1: Algolia InstantSearch.js + Browser Wasm (~104,000 Japan Places)
       // =====================================================================
       let isBootPromise = null;
       let instantSearchInstance = null;

@@ -16,7 +16,7 @@ just example-playground-demo
 # Open http://127.0.0.1:4175/
 ```
 
-To rebuild all static assets (`data/` & `sdk/`) with the 50,000-place GeoNames Japan dataset + 50,000-item EC catalog (`.gz`-only binary assets staying well under Cloudflare's 25 MiB per-file limit):
+To rebuild all static assets (`data/` & `sdk/`) with the full GeoNames Japan dataset (~104,000 places) + 50,000-item EC catalog (`.gz`-only binary assets staying under Cloudflare's 25 MiB per-file limit):
 
 ```bash
 just build-wasm
@@ -28,7 +28,7 @@ node examples/sqlite-silt-demo/prepare.mjs --download --force
 
 ## Deploy to Cloudflare Workers Static Assets
 
-`data/` and `sdk/` are gitignored generated artifacts populated by `prepare.mjs` (emitting `.gz`-only binary assets decompressed in-browser via `DecompressionStream("gzip")` so every static file stays well under Cloudflare's 25 MiB per-file limit). After running `prepare.mjs`, stage the static files (`index.html`, `_headers`, `ogp.png`, `data/`, `sdk/`) and deploy with `cf deploy`:
+`data/` and `sdk/` are gitignored generated artifacts populated by `prepare.mjs` (emitting `.gz`-only binary assets decompressed in-browser via `DecompressionStream("gzip")` so every static file stays under Cloudflare's 25 MiB per-file limit). After running `prepare.mjs`, stage the static files (`index.html`, `_headers`, `ogp.png`, `data/`, `sdk/`) and deploy with `cf deploy`:
 
 ```bash
 node examples/sqlite-silt-demo/prepare.mjs

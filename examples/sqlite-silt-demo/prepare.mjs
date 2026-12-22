@@ -1,6 +1,6 @@
 /**
  * Prepares the static 100%-browser WebAssembly bundle inside `examples/sqlite-silt-demo/`:
- * - `data/places_jp.silt.gz` (up to 50,000 curated GeoNames Japan places with `area.lvl0..lvl2`
+ * - `data/places_jp.silt.gz` (all ~104,000 GeoNames Japan places with `area.lvl0..lvl2`
  *   hierarchical facets, `[fields.geo]`, and `SectionKind::Positions`, falling back to the bundled 40-place sample when offline)
  * - `data/catalog.silt.gz`, `data/app.sqlite.gz`, `data/catalog_meta.json` (50,000 EC items for sql.js JOIN)
  * - `sdk/wasm/{pkg,src}` and `sdk/instantsearch/src/index.mjs`
@@ -30,7 +30,6 @@ export const demoDir = __dirname;
 export const dataDir = path.join(demoDir, "data");
 export const sdkDir = path.join(demoDir, "sdk");
 
-const MAX_PLACES_DOCS = 50_000;
 const CLOUDFLARE_MAX_ASSET_BYTES = 24 * 1024 * 1024;
 const NOTABLE_FEATURE_CODES = new Set([
   "AIRP",
@@ -85,6 +84,11 @@ function ensureGzipAsset(srcPath, force = false) {
   const compressed = zlib.gzipSync(fs.readFileSync(srcPath), {
     level: zlib.constants.Z_BEST_COMPRESSION,
   });
+  if (compressed.length > CLOUDFLARE_MAX_ASSET_BYTES) {
+    throw new Error(
+      `${path.basename(gzPath)} is ${compressed.length} bytes, too close to the 25 MiB per-file limit of Cloudflare`,
+    );
+  }
   fs.writeFileSync(gzPath, compressed);
   // Remove uncompressed binary siblings so Cloudflare Workers Static Assets / Pages stays
   // strictly under the 25 MiB per-file limit (the browser decompresses `.gz` via DecompressionStream).
@@ -127,18 +131,14 @@ export function syncSdkFiles() {
 }
 
 /**
- * Selects up to `MAX_PLACES_DOCS` notable rows from a full GeoNames TSV so the browser Wasm
- * `.silt` snapshot stays compact (~8–9 MB) while preserving airports, stations, hot springs,
- * mountains, temples, shrines, and populated cities across all 47 prefectures.
+ * Orders every GeoNames row by prominence: capitals and prefectures first, then airports, castles,
+ * hot springs, temples, and shrines, stations, and the remaining places by population and elevation.
+ * Document order breaks ties, so the unfiltered list and equally relevant hits start with places
+ * that visitors recognize.
  */
-function buildCuratedPlacesTsv(fullTsvPath, outTsvPath) {
+function writePlacesByProminence(fullTsvPath, outTsvPath) {
   const raw = fs.readFileSync(fullTsvPath, "utf8");
   const lines = raw.split("\n").filter(Boolean);
-  if (lines.length <= MAX_PLACES_DOCS + 1) {
-    fs.copyFileSync(fullTsvPath, outTsvPath);
-    return lines.length - 1;
-  }
-
   const header = lines[0];
   const scored = [];
   for (let i = 1; i < lines.length; i += 1) {
@@ -161,9 +161,9 @@ function buildCuratedPlacesTsv(fullTsvPath, outTsvPath) {
   }
 
   scored.sort((a, b) => b.priority - a.priority);
-  const selected = scored.slice(0, MAX_PLACES_DOCS).map((s) => s.line);
-  fs.writeFileSync(outTsvPath, [header, ...selected].join("\n"), "utf8");
-  return selected.length;
+  const ordered = scored.map((s) => s.line);
+  fs.writeFileSync(outTsvPath, [header, ...ordered].join("\n"), "utf8");
+  return ordered.length;
 }
 
 /**
@@ -192,10 +192,10 @@ export async function prepareDemo(opts = {}) {
         download: true,
         force: opts.download && opts.force,
       });
-      const curatedTsv = path.join(openDataWorkDir, "places_jp_demo_50k.tsv");
-      const count = buildCuratedPlacesTsv(prepared.sourcePath, curatedTsv);
-      console.log(`Selected ${count.toLocaleString("en-US")} curated places -> ${curatedTsv}`);
-      sourceTsv = curatedTsv;
+      const orderedTsv = path.join(openDataWorkDir, "places_jp_demo.tsv");
+      const count = writePlacesByProminence(prepared.sourcePath, orderedTsv);
+      console.log(`Ordered ${count.toLocaleString("en-US")} places -> ${orderedTsv}`);
+      sourceTsv = orderedTsv;
     } else {
       sourceTsv = path.join(repoRoot, "examples", "open-data", "data", "sample_jp_places.tsv");
     }
