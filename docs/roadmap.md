@@ -91,6 +91,8 @@ Backward-compatible `.silt` v1 format additions (optional sections and reserved 
   - Support `relevancyStrictness` (`0..=100`) relevance-threshold pruning and response `appliedRelevancyStrictness` on virtual replica sorted queries (consistent across `nbHits`, `facets`, `facets_stats`, and `distinct`).
 - [x] **Language-aware query processing**
   - Configurable `removeStopWords` and `ignorePlurals` (plus `queryLanguages`) per query/locale for English (`en`) and Japanese (`ja`) stop-word removal, singular/plural forms, and Japanese kana/kanji orthographic variants.
+- [x] **Matching inside kana compounds**
+  - Add an optional kana infix dictionary (`SectionKind::KanaInfix = 9`, enabled via `kana_infix = true` or `silt build --kana-infix`) so `カップ` matches `マグカップ`, with partial highlighting and unchanged ranking and latency for queries without infix matches.
 
 ---
 

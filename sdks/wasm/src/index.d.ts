@@ -138,7 +138,7 @@ export interface SiltQuery {
   query_languages?: string[];
 }
 
-export type MatchKind = "exact" | "prefix" | "typo1" | "typo2" | "synonym";
+export type MatchKind = "exact" | "prefix" | "infix" | "typo1" | "typo2" | "synonym";
 
 export interface TermExplain {
   query_term: string;
@@ -245,6 +245,7 @@ export interface InfoResponse {
     fast_fields?: string[];
     has_geo?: boolean;
     has_positions?: boolean;
+    has_kana_infix?: boolean;
   };
 }
 

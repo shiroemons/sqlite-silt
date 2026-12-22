@@ -162,7 +162,7 @@ LIMIT 20;
 ### Stored Attributes, Match Highlighting & Snippets
 - `attributes_to_retrieve`: Optional list of stored field names (`["*"]` for all stored fields; prefix entries with `"-field"` to exclude specific attributes, e.g. `["*", "-secret"]`) returned in `hit.fields` when the `.silt` index was built with `store = true` or `fields.stored`.
 - `attributes_to_highlight`: Optional list of stored field names or dot paths (e.g. `["title", "tags", "author.bio"]`, `["*"]`, `[]`, or `"-field"` exclusions) controlling which fields are highlighted.
-- `highlight`: When `true`, highlights matched query terms (exact, prefix, typo, synonym, and Japanese kana/width-folded matches) in `hit.highlights` (flat top-level strings) and `hit.highlight_result` (structured Algolia-compatible `_highlightResult` tree supporting strings, `string[]`, and nested objects with per-field `matchedWords`, `matchLevel` (`"full"` / `"partial"` / `"none"`), `fullyHighlighted`, and HTML escaping safety), wrapped with `highlight_pre_tag` (default `"<em>"`) and `highlight_post_tag` (default `"</em>"`).
+- `highlight`: When `true`, highlights matched query terms (exact, prefix, infix, typo, synonym, and Japanese kana/width-folded matches) in `hit.highlights` (flat top-level strings) and `hit.highlight_result` (structured Algolia-compatible `_highlightResult` tree supporting strings, `string[]`, and nested objects with per-field `matchedWords`, `matchLevel` (`"full"` / `"partial"` / `"none"`), `fullyHighlighted`, and HTML escaping safety), wrapped with `highlight_pre_tag` (default `"<em>"`) and `highlight_post_tag` (default `"</em>"`).
 - `attributes_to_snippet` & `snippet_ellipsis_text`: Extracts match-centered token windows (e.g. `["description:20", "author.bio:12"]`, default 10 words when `:N` is omitted) from short-to-medium stored fields into `hit.snippet_result` (Algolia `_snippetResult`) with HTML-escaped text and ellipsis (default `"…"`) and `SearchPolicy::allowed_attributes` enforcement.
 
 ### Embedded HTTP API (`silt serve`)
@@ -188,9 +188,18 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
 Match kind decay multipliers:
 - Exact: `1.00`
 - Prefix: `0.85`
+- Infix (inside a kana compound): `0.75`
 - Typo (dist 1): `0.70`
 - Typo (dist 2): `0.50`
 - Synonym: `0.60`
+
+### Matching Inside Kana Compounds (`Infix`)
+Kana runs have no word boundaries, so `マグカップ` is one term and by default is reachable only from its first character. Indexes built with `kana_infix = true` (or `silt build --kana-infix`) also match from the middle of the term (`カップ` -> `マグカップ`, `ヘッドホン` -> `ワイヤレスヘッドホン`):
+- Applies to all-kana query tokens of 3 or more characters. Suffixes starting with small kana, `ー`, or `ん` and terms longer than 64 characters are not covered.
+- Any token matches the end of a compound (`カップ 陶器` finds `マグカップ`). Tokens with prefix matching enabled by `query_type` also match in the middle (`カップ` finds `マグカップホルダー`).
+- Typos inside a compound (`ヘッドポン`) are tried only when the token has no other match, and are reported as `Typo1` / `Typo2`.
+- Quoted tokens and `-term` exclusions stay exact. `highlight` marks only the matched part (`マグ<em>カップ</em>`).
+- Scores of documents matched in other ways do not change, because suffixes are kept outside the vocabulary and postings.
 
 ## Scoring & Merchandising Order
 1. **Text Relevance**: `text_score = sum(BM25F(term) * match_decay)` (configurable per-field weights, default `k1 = 1.2`, `b = 0.75`).

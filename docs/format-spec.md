@@ -20,6 +20,7 @@
 | aligned | **Fast Fields (Columnar)** | Fixed-width dense arrays indexed by internal `DocId(0..doc_count)`: `external_id: i64`, field-length columns `__dl_<field_id>: u32`, optional geo columns `__geo_lat: f64` / `__geo_lng: f64` (`NaN` when absent), and user numeric/enum attributes |
 | aligned | **StoredDocs (Optional, Kind `7`)** | Omitted unless `store = true` or `fields.stored` is configured. Contains `(doc_count + 1) * 8` LE `u64` byte offsets into concatenated compact UTF-8 JSON payloads (one object per `DocId`) |
 | aligned | **Positions (Optional, Kind `8`)** | Omitted unless `store_positions = true` or `silt build --positions` is enabled. Contains `(term_count + 1) * 8` LE `u64` byte offsets into per-`TermId` bitpacked `(doc_id_deltas, field_ids, pos_counts_minus_one, pos_deltas)` streams for exact phrase matching |
+| aligned | **KanaInfix (Optional, Kind `9`)** | Omitted unless `kana_infix = true` or `silt build --kana-infix` is enabled. Contains `fst_len: u64`, an `fst::Map` of `fst_len` bytes mapping each proper suffix (3+ characters) of an all-kana term to a byte offset, then the term lists those offsets point into: LEB128 `count` (`>= 1`) followed by `count` LEB128 values (first `TermId` absolute, later ones strictly positive deltas) |
 | aligned | **TOC** | Section directory table listing `(section_kind, offset, len, crc32c)` |
 | EOF-16 | **Footer (16 bytes)** | `payload_crc32c: u32`, `toc_offset: u64`, `magic_end: [u8; 4]` (`"TLIS"`) |
 
@@ -45,8 +46,9 @@
 6. Fast Field array byte lengths strictly equal `doc_count * element_size`.
 7. When `StoredDocs` (section kind `7`) is present, its offset table has exactly `doc_count + 1` monotonically non-decreasing `u64` entries bounded by the payload byte length, and every document slice is validated on read.
 8. When `Positions` (section kind `8`) is present, its offset table has exactly `term_count + 1` monotonically non-decreasing `u64` entries bounded by the section payload byte length; when absent (existing `.silt` v1 files), the engine opens cleanly and falls back safely for phrase queries.
-9. Optional geographic coordinates are stored as reserved `F64` Fast Field columns `__geo_lat` and `__geo_lng` (`f64::NAN` for documents without coordinates), preserving 100% `.silt` v1 backward compatibility without changing the header or section layout.
-10. Full payload checksum verification is run in `silt inspect --verify` (and optional strict mode on open).
+9. When `KanaInfix` (section kind `9`) is present, the section is at least 8 bytes long. To keep opening O(1), its CRC32C is verified once on first use, and FST offsets, list lengths, and `TermId` bounds are checked on every read. Suffixes are never stored as vocabulary terms, so `df`, postings, and field lengths are identical with and without the section. Readers up to v0.6.0 reject indexes containing it as an unknown section kind; indexes built without it are unaffected.
+10. Optional geographic coordinates are stored as reserved `F64` Fast Field columns `__geo_lat` and `__geo_lng` (`f64::NAN` for documents without coordinates), preserving 100% `.silt` v1 backward compatibility without changing the header or section layout.
+11. Full payload checksum verification is run in `silt inspect --verify` (and optional strict mode on open).
 
 ---
 
