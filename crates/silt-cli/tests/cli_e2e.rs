@@ -113,6 +113,115 @@ fn cli_build_inspect_and_query_jsonl_roundtrip() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Runs a query and returns the matched external ids in ascending order.
+fn query_ids(bin: &str, index: &str, query: &str) -> anyhow::Result<Vec<i64>> {
+    let response = run_silt_json(bin, &["query", index, query])?;
+    let mut ids: Vec<i64> = response
+        .get("hits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|hit| hit.get("external_id")?.as_i64())
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+#[test]
+fn cli_kana_infix_matches_inside_compounds_only_when_enabled() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let jsonl_path = temp_path("infix_items", "jsonl");
+    let schema_off_path = temp_path("infix_off", "toml");
+    let schema_on_path = temp_path("infix_on", "toml");
+    let off_path = temp_path("infix_off", "silt");
+    let flag_path = temp_path("infix_flag", "silt");
+    let toml_path = temp_path("infix_toml", "silt");
+
+    fs::write(
+        &jsonl_path,
+        concat!(
+            r#"{"id":101,"title":"陶器 マグカップ 300ml"}"#,
+            "\n",
+            r#"{"id":102,"title":"耐熱 ガラス まぐかっぷ 350ml"}"#,
+            "\n",
+            r#"{"id":106,"title":"ソニー ワイヤレスヘッドホン"}"#,
+            "\n",
+            r#"{"id":111,"title":"有田焼 コーヒーカップ ソーサー付"}"#,
+            "\n"
+        ),
+    )?;
+    let schema = concat!(
+        "[source]\nid_column = \"id\"\n",
+        "[tokenizer]\npreset = \"ja_en_default\"\n",
+        "[[fields.text]]\nname = \"title\"\nweight = 1.0\nstore = true\n",
+    );
+    fs::write(&schema_off_path, schema)?;
+    fs::write(&schema_on_path, format!("kana_infix = true\n{schema}"))?;
+
+    let jsonl_s = jsonl_path.to_str().unwrap_or("");
+    let build = |schema_path: &PathBuf, out: &PathBuf, extra: &[&str]| {
+        let mut args = vec!["build", "--no-encrypt", "--source", jsonl_s];
+        args.extend(["--config", schema_path.to_str().unwrap_or("")]);
+        args.extend(["--out", out.to_str().unwrap_or("")]);
+        args.extend(extra);
+        run_silt_json(bin, &args)
+    };
+    build(&schema_off_path, &off_path, &[])?;
+    build(&schema_off_path, &flag_path, &["--kana-infix"])?;
+    build(&schema_on_path, &toml_path, &[])?;
+
+    let off_s = off_path.to_str().unwrap_or("");
+    assert_eq!(
+        query_ids(bin, off_s, r#"{"q":"カップ"}"#)?,
+        Vec::<i64>::new()
+    );
+    assert_eq!(query_ids(bin, off_s, r#"{"q":"まぐかっぷ"}"#)?, [101, 102]);
+
+    for index_path in [&flag_path, &toml_path] {
+        let idx_s = index_path.to_str().unwrap_or("");
+        let inspected = run_silt_json(bin, &["inspect", idx_s, "--verify"])?;
+        assert_eq!(inspected["verified"], true);
+
+        for (query, expected) in [
+            (r#"{"q":"カップ"}"#, vec![101, 102, 111]),
+            (r#"{"q":"かっぷ"}"#, vec![101, 102, 111]),
+            (r#"{"q":"ｶｯﾌﾟ"}"#, vec![101, 102, 111]),
+            (r#"{"q":"ヘッドホン"}"#, vec![106]),
+            // One typo inside the compound.
+            (r#"{"q":"へっどぽん"}"#, vec![106]),
+            // Shorter than the three-character minimum.
+            (r#"{"q":"ホン"}"#, vec![]),
+        ] {
+            assert_eq!(query_ids(bin, idx_s, query)?, expected, "{query}");
+        }
+
+        let highlighted =
+            run_silt_json(bin, &["query", idx_s, r#"{"q":"カップ","highlight":true}"#])?;
+        let titles: Vec<&str> = highlighted["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|hit| hit["highlights"]["title"].as_str())
+            .collect();
+        assert!(
+            titles.contains(&"陶器 マグ<em>カップ</em> 300ml"),
+            "{titles:?}"
+        );
+    }
+
+    for path in [
+        &jsonl_path,
+        &schema_off_path,
+        &schema_on_path,
+        &off_path,
+        &flag_path,
+        &toml_path,
+    ] {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
 #[test]
 fn cli_zero_config_build_and_init_for_csv_and_tsv() {
     let bin = env!("CARGO_BIN_EXE_silt");
