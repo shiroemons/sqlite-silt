@@ -1263,6 +1263,13 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
     }
     if (Object.keys(facetsStats).length > 0) {
       result.facets_stats = facetsStats;
+      // Ensure every field reported in `facets_stats` also has a key in `facets` (even `{}`) so
+      // `algoliasearch-helper` attaches `stats` to `disjunctiveFacets` for `rangeInput` / `rangeSlider`.
+      for (const field of Object.keys(facetsStats)) {
+        if (!(field in result.facets)) {
+          result.facets[field] = {};
+        }
+      }
     }
   } else if (nbHits > 0 && meta.fastFieldBounds && typeof meta.fastFieldBounds === "object") {
     const requested = meta.requestedFacets ?? [];
@@ -1281,6 +1288,11 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
     }
     if (Object.keys(facetsStats).length > 0) {
       result.facets_stats = facetsStats;
+      for (const field of Object.keys(facetsStats)) {
+        if (!(field in result.facets)) {
+          result.facets[field] = {};
+        }
+      }
     }
   }
 

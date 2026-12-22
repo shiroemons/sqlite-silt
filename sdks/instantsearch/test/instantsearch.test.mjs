@@ -142,7 +142,9 @@ test("parseIndexNameAndSort & translateAlgoliaRequestToSiltQuery", () => {
   assert.equal(formatted.nbHits, 1);
   assert.equal(formatted.hits[0].objectID, "1");
   assert.equal(formatted.hits[0]._highlightResult.name.matchLevel, "full");
-  assert.deepEqual(formatted.facets, { prefecture: { 静岡県: 1 } });
+  // algoliasearch-helper requires `facets[field]` (even `{}`) alongside `facets_stats[field]`
+  // so `rangeInput` / `rangeSlider` widgets receive dynamic min/max bounds.
+  assert.deepEqual(formatted.facets, { prefecture: { 静岡県: 1 }, elevation_m: {} });
   assert.equal(formatted.facets_stats.elevation_m.max, 3776);
 });
 

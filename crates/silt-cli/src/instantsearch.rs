@@ -1209,6 +1209,14 @@ fn format_algolia_response(
         explicit_sort_facets,
     );
 
+    // Ensure every field reported in `facets_stats` also has a key in `facets` (even `{}`) so
+    // `algoliasearch-helper` attaches `stats` to `disjunctiveFacets` for `rangeInput` / `rangeSlider`.
+    for field in facets_stats.keys() {
+        facets
+            .entry(field.clone())
+            .or_insert_with(|| OrderedCountMap(Vec::new()));
+    }
+
     let applied_rules = (!resp.applied_rules.is_empty()).then(|| {
         resp.applied_rules
             .iter()
