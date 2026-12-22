@@ -287,6 +287,9 @@ pub(crate) struct HighlightPlan {
     groups: Vec<HighlightGroup>,
 }
 
+/// Merged match spans, matched query tokens, and whether the spans cover every token.
+type SpanAnalysis = (Vec<(usize, usize)>, Vec<String>, bool);
+
 impl HighlightPlan {
     /// Creates an empty highlight plan.
     #[must_use]
@@ -389,15 +392,21 @@ impl HighlightPlan {
         self.groups.is_empty()
     }
 
-    /// Highlights matched tokens and prefixes inside `original`, wrapping merged spans with
-    /// `pre_tag` and `post_tag` without HTML escaping (legacy `SearchHit::highlights` format).
+    /// Highlights `original` for both result formats while analyzing it only once: the unescaped
+    /// text of `SearchHit::highlights` and the field returned by [`Self::highlight_field`].
     #[must_use]
-    pub(crate) fn highlight(&self, original: &str, pre_tag: &str, post_tag: &str) -> String {
-        if original.is_empty() || self.is_empty() {
-            return original.to_owned();
-        }
-        let (merged, _, _) = self.analyze_spans(original);
-        render_merged_spans(original, &merged, pre_tag, post_tag, false)
+    pub(crate) fn highlight_text_and_field(
+        &self,
+        original: &str,
+        pre_tag: &str,
+        post_tag: &str,
+    ) -> (String, HighlightField) {
+        let analysis = self.analyze_spans(original);
+        let text = render_merged_spans(original, &analysis.0, pre_tag, post_tag, false);
+        (
+            text,
+            self.render_field(original, analysis, pre_tag, post_tag),
+        )
     }
 
     /// Highlights `original` with HTML escaping safety and returns full Algolia-compatible
@@ -409,16 +418,16 @@ impl HighlightPlan {
         pre_tag: &str,
         post_tag: &str,
     ) -> HighlightField {
-        if original.is_empty() || self.is_empty() {
-            return HighlightField {
-                value: escape_html(original),
-                match_level: HighlightMatchLevel::None,
-                matched_words: Vec::new(),
-                fully_highlighted: None,
-            };
-        }
+        self.render_field(original, self.analyze_spans(original), pre_tag, post_tag)
+    }
 
-        let (merged, matched_words, fully_highlighted) = self.analyze_spans(original);
+    fn render_field(
+        &self,
+        original: &str,
+        (merged, matched_words, fully_highlighted): SpanAnalysis,
+        pre_tag: &str,
+        post_tag: &str,
+    ) -> HighlightField {
         let match_level = if matched_words.is_empty() {
             HighlightMatchLevel::None
         } else if self.total_query_tokens > 0 && matched_words.len() >= self.total_query_tokens {
@@ -426,10 +435,8 @@ impl HighlightPlan {
         } else {
             HighlightMatchLevel::Partial
         };
-
-        let value = render_merged_spans(original, &merged, pre_tag, post_tag, true);
         HighlightField {
-            value,
+            value: render_merged_spans(original, &merged, pre_tag, post_tag, true),
             match_level,
             matched_words,
             fully_highlighted: (match_level != HighlightMatchLevel::None)
@@ -622,15 +629,15 @@ impl HighlightPlan {
         }
     }
 
-    fn analyze_spans(&self, original: &str) -> (Vec<(usize, usize)>, Vec<String>, bool) {
+    fn analyze_spans(&self, original: &str) -> SpanAnalysis {
+        if original.is_empty() || self.is_empty() {
+            return (Vec::new(), Vec::new(), false);
+        }
         let runs = tokenize_with_spans(original);
         self.analyze_spans_with_runs(&runs)
     }
 
-    fn analyze_spans_with_runs(
-        &self,
-        runs: &[TokenRun],
-    ) -> (Vec<(usize, usize)>, Vec<String>, bool) {
+    fn analyze_spans_with_runs(&self, runs: &[TokenRun]) -> SpanAnalysis {
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut matched_groups = vec![false; self.groups.len()];
 
@@ -912,6 +919,12 @@ fn render_merged_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl HighlightPlan {
+        fn highlight(&self, original: &str, pre_tag: &str, post_tag: &str) -> String {
+            self.highlight_text_and_field(original, pre_tag, post_tag).0
+        }
+    }
 
     #[test]
     fn highlights_kana_folded_and_ascii_typo_terms() {

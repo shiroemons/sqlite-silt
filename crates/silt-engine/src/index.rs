@@ -4412,12 +4412,11 @@ fn build_hit_highlights(
             }
         }
         if let Some(raw_str) = val.as_str() {
-            highlighted.insert(
-                field.clone(),
-                highlight_plan.highlight(raw_str, pre_tag, post_tag),
-            );
-        }
-        if let Some(node) = highlight_plan.highlight_json_value(val, pre_tag, post_tag) {
+            let (text, result) =
+                highlight_plan.highlight_text_and_field(raw_str, pre_tag, post_tag);
+            highlighted.insert(field.clone(), text);
+            highlight_result.insert(field.clone(), HighlightNode::Field(result));
+        } else if let Some(node) = highlight_plan.highlight_json_value(val, pre_tag, post_tag) {
             highlight_result.insert(field.clone(), node);
         }
     }
