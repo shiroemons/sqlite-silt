@@ -19,6 +19,17 @@ fn unique_temp_path(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("silt_rusqlite_{label}_{pid}_{nanos}.silt"))
 }
 
+/// Fails the calling test when the extension is missing: returning early would report an
+/// unverified extension as a passing test.
+fn built_extension_path() -> PathBuf {
+    let lib_path = resolve_library_path(None);
+    assert!(
+        lib_path.is_ok(),
+        "SQLite extension library not found; run `cargo build -p silt-sqlite` first"
+    );
+    lib_path.unwrap_or_default()
+}
+
 fn sample_doc(ext_id: i64, title: &str, desc: &str, price: i64) -> BuildDocument {
     BuildDocument {
         external_id: ext_id,
@@ -42,10 +53,7 @@ fn sample_doc(ext_id: i64, title: &str, desc: &str, price: i64) -> BuildDocument
 
 #[test]
 fn rusqlite_load_silt_hybrid_join_and_reload_e2e() {
-    let Ok(lib_path) = resolve_library_path(None) else {
-        // Ensure `just check` / `cargo build -p silt-sqlite` builds the cdylib before running.
-        return;
-    };
+    let lib_path = built_extension_path();
 
     let v1_path = unique_temp_path("v1");
     let v2_path = unique_temp_path("v2");
@@ -152,9 +160,7 @@ fn rusqlite_load_silt_hybrid_join_and_reload_e2e() {
 
 #[test]
 fn rusqlite_encrypted_hkdf_and_passphrase_e2e() {
-    let Ok(lib_path) = resolve_library_path(None) else {
-        return;
-    };
+    let lib_path = built_extension_path();
 
     let enc_path = unique_temp_path("enc");
     let pass_path = unique_temp_path("pass");

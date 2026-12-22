@@ -390,12 +390,13 @@ SELECT silt_close('catalog');
 
 #[test]
 fn real_sqlite_load_extension_hybrid_join_and_reload() {
-    let Some(sqlite3_bin) = find_loadable_sqlite3() else {
-        return;
-    };
-    let Some(cdylib_path) = find_cdylib_path() else {
-        return;
-    };
+    // Returning early here would report an unverified extension as a passing test.
+    let sqlite3_bin = find_loadable_sqlite3().expect(
+        "no `sqlite3` CLI with `.load` support found; install SQLite \
+         (macOS: `brew install sqlite`, Debian/Ubuntu: `apt-get install sqlite3`)",
+    );
+    let cdylib_path = find_cdylib_path()
+        .expect("SQLite extension library not found; run `cargo build -p silt-sqlite` first");
 
     let v1_path = temp_path("sql_v1", "silt");
     let v2_path = temp_path("sql_v2", "silt");

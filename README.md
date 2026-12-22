@@ -130,6 +130,8 @@ just test-wasm    # Build silt-wasm + SQLite Wasm adapter E2E tests
 just test-docker  # Locked-down distroless/cc container E2E test
 ```
 
+`just check` loads the built extension into a real `sqlite3` CLI, so it needs one with `.load` support. The one bundled with macOS lacks it: run `brew install sqlite`.
+
 ## License
 
 Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
