@@ -67,6 +67,15 @@ impl ByteOffset {
     }
 }
 
+/// Character range inside a single normalized vocabulary term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CharSpan {
+    /// Zero-based index of the first character.
+    pub start: usize,
+    /// Number of characters.
+    pub len: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

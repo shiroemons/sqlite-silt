@@ -11,11 +11,12 @@
 //! nested objects, accurate per-field `matchedWords` / `matchLevel` / `fullyHighlighted`, and
 //! HTML escaping safety.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::text::{normalize_text, normalize_with_char_spans, tokenize_with_spans};
+use crate::text::{TokenRun, normalize_text, normalize_with_char_spans, tokenize_with_spans};
+use crate::types::CharSpan;
 
 /// Default opening highlight tag when `Query::highlight_pre_tag` is omitted.
 pub const DEFAULT_HIGHLIGHT_PRE_TAG: &str = "<em>";
@@ -135,6 +136,19 @@ struct HighlightGroup {
     query_token: String,
     exact_terms: HashSet<String>,
     prefix: Option<PrefixEntry>,
+    /// Matched characters per kana compound term that matched only in part.
+    partial_terms: HashMap<String, CharSpan>,
+}
+
+impl HighlightGroup {
+    /// Returns the original byte span of the matched part when `run` is a partially matched compound.
+    fn partial_match_span(&self, run: &TokenRun) -> Option<(usize, usize)> {
+        let span = self.partial_terms.get(run.text.as_str())?;
+        let last = span.start.saturating_add(span.len).checked_sub(1)?;
+        let &(orig_start, _) = run.char_spans.get(span.start)?;
+        let &(_, orig_end) = run.char_spans.get(last)?;
+        (orig_start < orig_end).then_some((orig_start, orig_end))
+    }
 }
 
 /// Precomputed token-aware highlight plan derived once per query from expanded match groups.
@@ -147,6 +161,8 @@ struct HighlightGroup {
 /// - Short non-prefix tokens do not highlight unrelated substrings inside other tokens (e.g.
 ///   `"10"` does not highlight inside `"8140100"`).
 /// - Kanji runs of 3+ characters also match indexed 2-grams identically to `tokenize_document`.
+/// - Kana infix matches highlight only the matched part of the compound (e.g. `"カップ"` on
+///   `"マグカップ"` -> `"マグ<em>カップ</em>"`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HighlightPlan {
     total_query_tokens: usize,
@@ -169,12 +185,14 @@ impl HighlightPlan {
         }
     }
 
-    /// Appends a per-query-token match group (exact/typo/synonym terms plus optional trailing prefix).
+    /// Appends a per-query-token match group (exact/typo/synonym terms, optional trailing prefix,
+    /// and the matched characters of partially matched kana compounds).
     pub(crate) fn add_group(
         &mut self,
         query_token: &str,
         exact_terms: impl IntoIterator<Item = String>,
         prefix: Option<&str>,
+        partial_terms: HashMap<String, CharSpan>,
     ) {
         let norm_token = normalize_text(query_token);
         if norm_token.is_empty() {
@@ -199,13 +217,14 @@ impl HighlightPlan {
                 })
             }
         });
-        if exact_set.is_empty() && prefix_entry.is_none() {
+        if exact_set.is_empty() && prefix_entry.is_none() && partial_terms.is_empty() {
             return;
         }
         self.groups.push(HighlightGroup {
             query_token: norm_token,
             exact_terms: exact_set,
             prefix: prefix_entry,
+            partial_terms,
         });
         if self.total_query_tokens < self.groups.len() {
             self.total_query_tokens = self.groups.len();
@@ -215,13 +234,13 @@ impl HighlightPlan {
     /// Registers a standalone full-token normalized term (convenience helper for unit tests).
     #[cfg(test)]
     pub(crate) fn add_exact_term(&mut self, term: &str) {
-        self.add_group(term, [term.to_owned()], None);
+        self.add_group(term, [term.to_owned()], None, HashMap::new());
     }
 
     /// Registers a standalone trailing-token normalized prefix (convenience helper for unit tests).
     #[cfg(test)]
     pub(crate) fn add_prefix(&mut self, prefix: &str) {
-        self.add_group(prefix, std::iter::empty(), Some(prefix));
+        self.add_group(prefix, std::iter::empty(), Some(prefix), HashMap::new());
     }
 
     /// Returns `true` when no highlight targets were registered.
@@ -470,7 +489,7 @@ impl HighlightPlan {
 
     fn analyze_spans_with_runs(
         &self,
-        runs: &[crate::text::TokenRun],
+        runs: &[TokenRun],
     ) -> (Vec<(usize, usize)>, Vec<String>, bool) {
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut matched_groups = vec![false; self.groups.len()];
@@ -505,7 +524,15 @@ impl HighlightPlan {
                     }
                 }
 
-                // 3. Indexed Kanji 2-gram matches for Kanji runs of 3+ characters.
+                // 3. Kana infix match (highlight only the matched part of the compound).
+                if let Some(span) = group.partial_match_span(run) {
+                    spans.push(span);
+                    if let Some(slot) = matched_groups.get_mut(g_idx) {
+                        *slot = true;
+                    }
+                }
+
+                // 4. Indexed Kanji 2-gram matches for Kanji runs of 3+ characters.
                 if run.is_kanji && run.char_spans.len() >= 3 {
                     let char_byte_starts: Vec<usize> =
                         run.text.char_indices().map(|(idx, _)| idx).collect();
@@ -937,8 +964,8 @@ mod tests {
     #[test]
     fn highlight_field_reports_partial_full_none_fully_highlighted_and_escapes_html() {
         let mut plan = HighlightPlan::with_total_query_tokens(2);
-        plan.add_group("macbook", ["macbook".to_owned()], None);
-        plan.add_group("pro", ["pro".to_owned()], None);
+        plan.add_group("macbook", ["macbook".to_owned()], None, HashMap::new());
+        plan.add_group("pro", ["pro".to_owned()], None, HashMap::new());
 
         let full = plan.highlight_field("MacBook Pro", "<em>", "</em>");
         assert_eq!(full.value, "<em>MacBook</em> <em>Pro</em>");
@@ -965,7 +992,7 @@ mod tests {
     #[test]
     fn snippet_field_centers_matches_handles_japanese_and_escapes_html() {
         let mut plan = HighlightPlan::with_total_query_tokens(1);
-        plan.add_group("macbook", ["macbook".to_owned()], None);
+        plan.add_group("macbook", ["macbook".to_owned()], None, HashMap::new());
 
         let long_en = "One two three four five six <b>MacBook & Pro</b> seven eight nine ten";
         let snip = plan.snippet_field(long_en, 5, "<em>", "</em>", "...");
@@ -988,7 +1015,12 @@ mod tests {
 
         // Japanese snippet with kana folding
         let mut ja_plan = HighlightPlan::with_total_query_tokens(1);
-        ja_plan.add_group("まぐかっぷ", ["まぐかっぷ".to_owned()], None);
+        ja_plan.add_group(
+            "まぐかっぷ",
+            ["まぐかっぷ".to_owned()],
+            None,
+            HashMap::new(),
+        );
         let ja_text = "毎日 コーヒータイム 彩る 高品質 陶器 マグカップ 保温性 優れています";
         let ja_snip = ja_plan.snippet_field(ja_text, 4, "<mark>", "</mark>", "…");
         assert_eq!(ja_snip.match_level, HighlightMatchLevel::Full);

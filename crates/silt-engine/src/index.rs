@@ -34,6 +34,7 @@ use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
     HighlightNode, HighlightPlan, SnippetNode, parse_snippet_attribute_spec,
 };
+use crate::infix::{KanaInfixDictionary, is_kana_infix_token};
 use crate::language::{apply_stop_word_removal, expand_plural_and_variant_forms};
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options,
@@ -116,6 +117,17 @@ impl ByteRange {
             .get(self.start..self.end)
             .ok_or_else(|| SiltError::InvalidFormat("byte range out of bounds".to_owned()))
     }
+}
+
+/// Optional [`SectionKind::KanaInfix`] section.
+///
+/// Its checksum is computed on first use instead of on open, so cold opens stay O(1) and queries
+/// that never need the dictionary never pay for it.
+#[derive(Debug)]
+struct KanaInfixSection {
+    range: ByteRange,
+    expected_crc32c: u32,
+    actual_crc32c: OnceLock<u32>,
 }
 
 /// Validated per-text-field runtime descriptor for fast BM25F scoring.
@@ -272,6 +284,10 @@ struct ResolvedTextPlan {
 
 /// Diagnostic summary returned by [`Index::info`] (and `silt inspect`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag reports one independent optional capability in the info JSON"
+)]
 pub struct IndexInfo {
     /// Format major version.
     pub format_major: u16,
@@ -321,6 +337,9 @@ pub struct IndexInfo {
     /// `true` when this index includes optional positional postings (`SectionKind::Positions = 8`).
     #[serde(default)]
     pub has_positions: bool,
+    /// `true` when this index includes the optional kana infix dictionary (`SectionKind::KanaInfix = 9`).
+    #[serde(default)]
+    pub has_kana_infix: bool,
     /// `true` when this index was decrypted from a `SILTENC\0` encrypted envelope.
     #[serde(default)]
     pub encrypted: bool,
@@ -365,6 +384,7 @@ pub struct Index {
     facets_range: Option<ByteRange>,
     stored_docs_range: Option<ByteRange>,
     positions_range: Option<ByteRange>,
+    kana_infix: Option<KanaInfixSection>,
     facet_store: FacetStore,
     facet_name_to_id: HashMap<String, FieldId>,
     facet_label_to_id: HashMap<String, HashMap<String, i64>>,
@@ -486,6 +506,7 @@ impl Index {
         if let Some(range) = positions_range {
             validate_positions_section(range.slice(bytes)?, header.term_count)?;
         }
+        let kana_infix = parse_kana_infix_section(bytes, &toc, &sections, header.term_count)?;
 
         let meta_bytes = meta_range.slice(bytes)?;
         if compute_schema_hash(meta_bytes) != header.schema_hash {
@@ -540,6 +561,7 @@ impl Index {
             facets_range,
             stored_docs_range,
             positions_range,
+            kana_infix,
             facet_store,
             facet_name_to_id,
             facet_label_to_id,
@@ -614,6 +636,7 @@ impl Index {
             sections: self.toc.clone(),
             has_geo: self.has_geo(),
             has_positions: self.has_positions(),
+            has_kana_infix: self.has_kana_infix(),
             encrypted: self.backing.is_decrypted(),
         }
     }
@@ -629,6 +652,28 @@ impl Index {
     #[must_use]
     pub const fn has_positions(&self) -> bool {
         self.positions_range.is_some()
+    }
+
+    /// Returns `true` when this index contains the optional kana infix dictionary
+    /// (`SectionKind::KanaInfix = 9`).
+    #[must_use]
+    pub const fn has_kana_infix(&self) -> bool {
+        self.kana_infix.is_some()
+    }
+
+    fn kana_infix_dictionary(&self) -> Result<Option<KanaInfixDictionary<'_>>> {
+        let Some(section) = &self.kana_infix else {
+            return Ok(None);
+        };
+        let bytes = section.range.slice(self.backing.as_bytes())?;
+        let actual = *section.actual_crc32c.get_or_init(|| crc32c(bytes));
+        if actual != section.expected_crc32c {
+            return Err(SiltError::ChecksumMismatch {
+                expected: section.expected_crc32c,
+                actual,
+            });
+        }
+        KanaInfixDictionary::parse(bytes, self.header.term_count).map(Some)
     }
 
     /// Returns the total number of indexed documents.
@@ -1521,6 +1566,7 @@ impl Index {
                         term: tok.clone(),
                         term_id,
                         kind: MatchKind::Exact,
+                        matched_chars: None,
                     },
                     entry,
                     field_mask: allowed_field_mask,
@@ -1583,6 +1629,7 @@ impl Index {
                     term: tok.clone(),
                     term_id,
                     kind: MatchKind::Exact,
+                    matched_chars: None,
                 },
                 entry,
                 field_mask: allowed_field_mask,
@@ -1755,18 +1802,25 @@ impl Index {
                 Vec::new()
             };
 
-            let matches = expand_fst_token_with_variants(
+            let expand_options = TokenExpandOptions {
+                allow_prefix,
+                max_typo_dist,
+                enable_synonyms,
+            };
+            let mut matches = expand_fst_token_with_variants(
                 &fst_map,
                 token,
-                TokenExpandOptions {
-                    allow_prefix,
-                    max_typo_dist,
-                    enable_synonyms,
-                },
+                expand_options,
                 &self.metadata.synonyms,
                 &extra_variants,
                 self.header.term_count,
             )?;
+            if !token_spec.exact_only
+                && is_kana_infix_token(token)
+                && let Some(dictionary) = self.kana_infix_dictionary()?
+            {
+                dictionary.extend_matches(&fst_map, token, expand_options, &mut matches)?;
+            }
 
             let mut with_entries = Vec::with_capacity(matches.len());
             for m in matches {
@@ -3864,6 +3918,26 @@ impl PostingScorer for Index {
     }
 }
 
+fn parse_kana_infix_section(
+    bytes: &[u8],
+    toc: &[TocEntry],
+    sections: &BTreeMap<SectionKind, ByteRange>,
+    term_count: u32,
+) -> Result<Option<KanaInfixSection>> {
+    let Some((&range, entry)) = sections
+        .get(&SectionKind::KanaInfix)
+        .zip(toc.iter().find(|e| e.kind == SectionKind::KanaInfix))
+    else {
+        return Ok(None);
+    };
+    KanaInfixDictionary::parse(range.slice(bytes)?, term_count)?;
+    Ok(Some(KanaInfixSection {
+        range,
+        expected_crc32c: entry.crc32c,
+        actual_crc32c: OnceLock::new(),
+    }))
+}
+
 fn validate_stored_docs_header(bytes: &[u8], range: ByteRange, doc_count: u32) -> Result<()> {
     let sec = range.slice(bytes)?;
     let table_entries = usize::try_from(doc_count)
@@ -4221,18 +4295,27 @@ fn build_highlight_plan(
     for (query_term, matches) in expanded_groups {
         let mut exact_terms = Vec::new();
         let mut has_prefix_match = false;
+        let mut partial_terms = HashMap::new();
         for item in matches {
+            if let Some(span) = item.matched.matched_chars {
+                partial_terms.insert(item.matched.term.clone(), span);
+                continue;
+            }
             match item.matched.kind {
                 MatchKind::Prefix => {
                     has_prefix_match = true;
                 }
-                MatchKind::Exact | MatchKind::Typo1 | MatchKind::Typo2 | MatchKind::Synonym => {
+                MatchKind::Exact
+                | MatchKind::Typo1
+                | MatchKind::Typo2
+                | MatchKind::Synonym
+                | MatchKind::Infix => {
                     exact_terms.push(item.matched.term.clone());
                 }
             }
         }
         let prefix = (has_prefix_match && !query_term.is_empty()).then_some(query_term.as_str());
-        plan.add_group(query_term, exact_terms, prefix);
+        plan.add_group(query_term, exact_terms, prefix, partial_terms);
     }
     plan
 }
@@ -4244,7 +4327,9 @@ const fn effective_term_field_mask(
 ) -> u16 {
     match kind {
         MatchKind::Typo1 | MatchKind::Typo2 => allowed_field_mask & !disable_typo_field_mask,
-        MatchKind::Exact | MatchKind::Prefix | MatchKind::Synonym => allowed_field_mask,
+        MatchKind::Exact | MatchKind::Prefix | MatchKind::Synonym | MatchKind::Infix => {
+            allowed_field_mask
+        }
     }
 }
 

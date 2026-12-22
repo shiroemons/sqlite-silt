@@ -1,0 +1,678 @@
+#![forbid(unsafe_code)]
+//! Optional kana infix dictionary (`SectionKind::KanaInfix = 9`) for matching inside kana compounds
+//! (`カップ` -> `マグカップ`, `ヘッドホン` -> `ワイヤレスヘッドホン`).
+//!
+//! Kana runs carry no word boundaries, so `マグカップ` is indexed as one term and only reachable
+//! from its first character. Indexing every suffix as an ordinary term would fix recall but inflate
+//! postings and document lengths (hurting latency and BM25F ranking). This section instead maps
+//! `suffix -> TermId`s, leaving postings, term statistics, and field lengths untouched: a query
+//! resolves to the original compound terms and reads only their existing posting lists.
+//!
+//! Wire layout (Little-Endian, 8-byte aligned section start, CRC32C protected in TOC & Footer):
+//! - `fst_len: u64`
+//! - `fst_len` bytes: `fst::Map` of normalized suffix -> `u64` byte offset into the term lists.
+//! - Term lists: LEB128 `count` (`>= 1`), then `count` LEB128 values (first `TermId` is absolute,
+//!   subsequent ones are strictly positive deltas).
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use fst::raw::{Fst, Node};
+use fst::{Automaton, IntoStreamer, Map, MapBuilder, Streamer};
+
+use crate::automaton::{
+    DamerauLevenshteinAutomaton, ExpandedVocabMatch, PrefixAutomaton, TokenExpandOptions,
+    classify_typo_kind,
+};
+use crate::error::{Result, SiltError};
+use crate::format::read_u64_le;
+use crate::query::MatchKind;
+use crate::text::is_kana_char;
+use crate::types::{ByteOffset, CharSpan, TermId};
+
+/// Minimum characters in a query token (and in an indexed suffix) for kana infix matching.
+///
+/// Two-character kana fragments (`いす` in `あいすくりーむ`) are mostly accidental matches.
+pub const MIN_KANA_INFIX_CHARS: usize = 3;
+
+/// Maximum characters in a vocabulary term whose suffixes are indexed.
+///
+/// Suffix storage grows quadratically with term length, so unpunctuated kana prose is left out.
+pub const MAX_KANA_INFIX_TERM_CHARS: usize = 64;
+
+const FST_LEN_BYTES: usize = 8;
+
+/// Longest term the reader follows, bounding the traversal of corrupted FST nodes.
+const MAX_TERM_BYTES: usize = 65_535;
+
+/// Maximum LEB128 byte length of a `u32`.
+const MAX_VARINT_BYTES: usize = 5;
+
+/// Returns `true` when `token` is eligible for kana infix matching.
+#[must_use]
+pub fn is_kana_infix_token(token: &str) -> bool {
+    token.chars().count() >= MIN_KANA_INFIX_CHARS && token.chars().all(is_kana_char)
+}
+
+/// Yields every indexed proper suffix of a normalized vocabulary `term`, longest first.
+///
+/// Yields nothing for non-kana terms. Suffixes that start with a character that cannot begin a
+/// Japanese word (small kana, `ー`, `ん`) are skipped.
+pub fn kana_infix_suffixes(term: &str) -> impl Iterator<Item = &str> {
+    let char_count = term.chars().count();
+    let eligible = char_count <= MAX_KANA_INFIX_TERM_CHARS && term.chars().all(is_kana_char);
+    let suffix_count = if eligible {
+        char_count.saturating_sub(MIN_KANA_INFIX_CHARS)
+    } else {
+        0
+    };
+    term.char_indices()
+        .skip(1)
+        .take(suffix_count)
+        .filter(|&(_, ch)| can_start_kana_word(ch))
+        .filter_map(|(byte_idx, _)| term.get(byte_idx..))
+}
+
+const fn can_start_kana_word(ch: char) -> bool {
+    !matches!(
+        ch,
+        'ー' | 'ん'
+            | 'っ'
+            | 'ゃ'
+            | 'ゅ'
+            | 'ょ'
+            | 'ゎ'
+            | 'ぁ'
+            | 'ぃ'
+            | 'ぅ'
+            | 'ぇ'
+            | 'ぉ'
+            | 'ゕ'
+            | 'ゖ'
+    )
+}
+
+/// Encodes the `SectionKind::KanaInfix` section for `terms`, where `terms[i]` has `TermId(i)`.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if the vocabulary exceeds `u32` or FST construction fails.
+pub fn encode_kana_infix_section<'a>(terms: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
+    let mut pairs: Vec<(&str, TermId)> = Vec::new();
+    for (idx, term) in terms.into_iter().enumerate() {
+        let term_id = u32::try_from(idx).map(TermId).map_err(|_| {
+            SiltError::InvalidFormat("kana infix TermId exceeds u32::MAX".to_owned())
+        })?;
+        pairs.extend(kana_infix_suffixes(term).map(|suffix| (suffix, term_id)));
+    }
+    pairs.sort_unstable();
+
+    let mut fst_builder = MapBuilder::memory();
+    let mut term_lists = Vec::new();
+    for group in pairs.chunk_by(|a, b| a.0 == b.0) {
+        let Some(&(suffix, _)) = group.first() else {
+            continue;
+        };
+        let offset = u64::try_from(term_lists.len()).map_err(|_| {
+            SiltError::InvalidFormat("kana infix term lists exceed u64::MAX".to_owned())
+        })?;
+        fst_builder
+            .insert(suffix, offset)
+            .map_err(|err| SiltError::InvalidFormat(format!("kana infix FST build: {err}")))?;
+
+        let count = u32::try_from(group.len()).map_err(|_| {
+            SiltError::InvalidFormat("kana infix term list exceeds u32::MAX".to_owned())
+        })?;
+        write_varint(count, &mut term_lists);
+        let mut prev = 0_u32;
+        for &(_, term_id) in group {
+            let id = term_id.as_u32();
+            write_varint(id.saturating_sub(prev), &mut term_lists);
+            prev = id;
+        }
+    }
+    let fst_bytes = fst_builder
+        .into_inner()
+        .map_err(|err| SiltError::InvalidFormat(format!("kana infix FST build: {err}")))?;
+    let fst_len = u64::try_from(fst_bytes.len())
+        .map_err(|_| SiltError::InvalidFormat("kana infix FST exceeds u64::MAX".to_owned()))?;
+
+    let mut out = Vec::with_capacity(
+        FST_LEN_BYTES
+            .saturating_add(fst_bytes.len())
+            .saturating_add(term_lists.len()),
+    );
+    out.extend_from_slice(&fst_len.to_le_bytes());
+    out.extend_from_slice(&fst_bytes);
+    out.extend_from_slice(&term_lists);
+    Ok(out)
+}
+
+/// Zero-copy reader over a `SectionKind::KanaInfix` section.
+pub struct KanaInfixDictionary<'a> {
+    suffixes: Map<&'a [u8]>,
+    term_lists: &'a [u8],
+    term_count: u32,
+}
+
+impl std::fmt::Debug for KanaInfixDictionary<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KanaInfixDictionary")
+            .field("suffix_count", &self.suffixes.len())
+            .field("term_count", &self.term_count)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Best infix match found so far for a single vocabulary term.
+#[derive(Debug, Clone, Copy)]
+struct InfixCandidate {
+    term_id: TermId,
+    kind: MatchKind,
+    /// UTF-8 length of the matched suffix, which locates it at the end of the term.
+    suffix_bytes: usize,
+    /// Characters matched from the start of the suffix.
+    matched_chars: usize,
+}
+
+impl<'a> KanaInfixDictionary<'a> {
+    /// Validates the section layout in O(1) and returns a reader; term lists are validated on read.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] if the section is truncated or its FST is malformed.
+    pub fn parse(section: &'a [u8], term_count: u32) -> Result<Self> {
+        let fst_len = usize::try_from(read_u64_le(section, 0)?)
+            .map_err(|_| SiltError::InvalidFormat("kana infix FST length overflow".to_owned()))?;
+        let body = section.get(FST_LEN_BYTES..).unwrap_or(&[]);
+        let (fst_bytes, term_lists) = body.split_at_checked(fst_len).ok_or_else(|| {
+            SiltError::InvalidFormat("kana infix FST length out of bounds".to_owned())
+        })?;
+        let suffixes = Map::new(fst_bytes)
+            .map_err(|err| SiltError::InvalidFormat(format!("invalid kana infix FST: {err}")))?;
+        Ok(Self {
+            suffixes,
+            term_lists,
+            term_count,
+        })
+    }
+
+    /// Adds kana infix matches for `token` to `matches`, keeping one entry per term with the
+    /// highest-decay [`MatchKind`] and preserving ascending term order.
+    ///
+    /// A suffix is treated as a word of its own: it matches when equal to `token`, or when it
+    /// starts with `token` and prefix matching is allowed. Typo matching against suffixes runs only
+    /// when nothing else matched, so tokens that already have results never pay for it.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] if the dictionary or vocabulary bytes are corrupted.
+    pub fn extend_matches(
+        &self,
+        vocabulary: &Map<&[u8]>,
+        token: &str,
+        options: TokenExpandOptions,
+        matches: &mut Vec<ExpandedVocabMatch>,
+    ) -> Result<()> {
+        if !is_kana_infix_token(token) {
+            return Ok(());
+        }
+        let token_chars = token.chars().count();
+        let mut candidates = Vec::new();
+
+        if options.allow_prefix {
+            for (suffix, offset) in self.search(PrefixAutomaton::new(token))? {
+                let kind = MatchKind::Infix;
+                self.add_candidates(&mut candidates, &suffix, offset, kind, token_chars)?;
+            }
+        } else if let Some(offset) = guard_fst(|| self.suffixes.get(token))? {
+            let kind = MatchKind::Infix;
+            self.add_candidates(
+                &mut candidates,
+                token,
+                ByteOffset(offset),
+                kind,
+                token_chars,
+            )?;
+        }
+
+        if matches.is_empty() && candidates.is_empty() {
+            for (suffix, offset, kind) in self.search_typos(token, options.max_typo_dist.min(2))? {
+                let suffix_chars = suffix.chars().count();
+                self.add_candidates(&mut candidates, &suffix, offset, kind, suffix_chars)?;
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // Keep one candidate per term: the highest decay, then the longest suffix, i.e. the
+        // leftmost occurrence.
+        candidates.sort_unstable_by(|a, b| {
+            a.term_id
+                .cmp(&b.term_id)
+                .then_with(|| b.kind.decay().total_cmp(&a.kind.decay()))
+                .then_with(|| b.suffix_bytes.cmp(&a.suffix_bytes))
+        });
+        candidates.dedup_by_key(|candidate| candidate.term_id);
+
+        // Prefix matches can number in the thousands, so matched candidates are marked and skipped
+        // instead of being removed one by one.
+        let mut already_matched = vec![false; candidates.len()];
+        for existing in matches.iter_mut() {
+            let Ok(at) = candidates.binary_search_by_key(&existing.term_id, |c| c.term_id) else {
+                continue;
+            };
+            if let (Some(candidate), Some(seen)) = (candidates.get(at), already_matched.get_mut(at))
+            {
+                *seen = true;
+                if candidate.kind.decay() > existing.kind.decay() {
+                    existing.matched_chars = Some(candidate.char_span(&existing.term)?);
+                    existing.kind = candidate.kind;
+                }
+            }
+        }
+        let mut terms = TermReader::new(vocabulary.as_fst(), self.term_count);
+        matches.reserve(candidates.len());
+        for (candidate, seen) in candidates.into_iter().zip(already_matched) {
+            if seen {
+                continue;
+            }
+            let term = terms.read(candidate.term_id)?;
+            matches.push(ExpandedVocabMatch {
+                matched_chars: Some(candidate.char_span(&term)?),
+                term,
+                term_id: candidate.term_id,
+                kind: candidate.kind,
+            });
+        }
+        // Ids are assigned in ascending term order.
+        matches.sort_unstable_by_key(|m| m.term_id);
+        Ok(())
+    }
+
+    fn search(&self, automaton: impl Automaton) -> Result<Vec<(String, ByteOffset)>> {
+        let raw = guard_fst(|| {
+            let mut stream = self.suffixes.search(automaton).into_stream();
+            let mut out = Vec::new();
+            while let Some((key, offset)) = stream.next() {
+                out.push((key.to_vec(), offset));
+            }
+            out
+        })?;
+        raw.into_iter()
+            .map(|(key, offset)| Ok((utf8_key(key)?, ByteOffset(offset))))
+            .collect()
+    }
+
+    fn search_typos(
+        &self,
+        token: &str,
+        max_dist: usize,
+    ) -> Result<Vec<(String, ByteOffset, MatchKind)>> {
+        if max_dist == 0 {
+            return Ok(Vec::new());
+        }
+        let max_dist_u8 = u8::try_from(max_dist).unwrap_or(2);
+        // Tokens beyond the stack-allocated DFA limit are verified against every suffix instead.
+        let found = match DamerauLevenshteinAutomaton::new(token, max_dist_u8) {
+            Some(dfa) => self.search(dfa)?,
+            None => self.search(PrefixAutomaton::new(""))?,
+        };
+        Ok(found
+            .into_iter()
+            .filter_map(|(suffix, offset)| {
+                let kind = classify_typo_kind(token, &suffix, max_dist)?;
+                Some((suffix, offset, kind))
+            })
+            .collect())
+    }
+
+    fn add_candidates(
+        &self,
+        candidates: &mut Vec<InfixCandidate>,
+        suffix: &str,
+        offset: ByteOffset,
+        kind: MatchKind,
+        matched_chars: usize,
+    ) -> Result<()> {
+        let term_ids = self.term_ids_at(offset)?;
+        candidates.extend(term_ids.into_iter().map(|term_id| InfixCandidate {
+            term_id,
+            kind,
+            suffix_bytes: suffix.len(),
+            matched_chars,
+        }));
+        Ok(())
+    }
+
+    fn term_ids_at(&self, offset: ByteOffset) -> Result<Vec<TermId>> {
+        let mut rest = usize::try_from(offset.as_u64())
+            .ok()
+            .and_then(|start| self.term_lists.get(start..))
+            .ok_or_else(|| {
+                SiltError::InvalidFormat("kana infix term list offset out of bounds".to_owned())
+            })?;
+        let count = usize::try_from(read_varint(&mut rest)?).unwrap_or(usize::MAX);
+        // Every entry takes at least one byte, which bounds the allocation below.
+        if count == 0 || count > rest.len() {
+            return Err(SiltError::InvalidFormat(
+                "invalid kana infix term list length".to_owned(),
+            ));
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut prev: Option<u32> = None;
+        for _ in 0..count {
+            let value = read_varint(&mut rest)?;
+            let id = match prev {
+                None => Some(value),
+                Some(p) if value > 0 => p.checked_add(value),
+                Some(_) => None,
+            }
+            .filter(|&id| id < self.term_count)
+            .ok_or_else(|| {
+                SiltError::InvalidFormat("invalid kana infix TermId sequence".to_owned())
+            })?;
+            prev = Some(id);
+            out.push(TermId(id));
+        }
+        Ok(out)
+    }
+}
+
+impl InfixCandidate {
+    /// Returns the matched characters inside `term`.
+    fn char_span(&self, term: &str) -> Result<CharSpan> {
+        let head = term
+            .len()
+            .checked_sub(self.suffix_bytes)
+            .and_then(|head_bytes| term.get(..head_bytes))
+            .ok_or_else(|| {
+                SiltError::InvalidFormat("kana infix suffix does not belong to its term".to_owned())
+            })?;
+        Ok(CharSpan {
+            start: head.chars().count(),
+            len: self.matched_chars,
+        })
+    }
+}
+
+/// Recovers vocabulary terms from `TermId`s.
+///
+/// Ids are assigned in ascending term order, so every FST node covers one contiguous id range. The
+/// path of the previous term is kept because neighbouring ids share most of it, which matters when
+/// a short token matches tens of thousands of terms.
+struct TermReader<'f> {
+    fst: &'f Fst<&'f [u8]>,
+    path: Vec<PathNode<'f>>,
+    key: Vec<u8>,
+}
+
+struct PathNode<'f> {
+    node: Node<'f>,
+    first_id: u64,
+    end_id: u64,
+}
+
+impl<'f> TermReader<'f> {
+    fn new(fst: &'f Fst<&'f [u8]>, term_count: u32) -> Self {
+        let root = PathNode {
+            node: fst.root(),
+            first_id: 0,
+            end_id: u64::from(term_count),
+        };
+        Self {
+            fst,
+            path: vec![root],
+            key: Vec::new(),
+        }
+    }
+
+    fn read(&mut self, term_id: TermId) -> Result<String> {
+        let id = u64::from(term_id.as_u32());
+        while self.path.len() > 1
+            && self
+                .path
+                .last()
+                .is_some_and(|last| id < last.first_id || id >= last.end_id)
+        {
+            self.path.pop();
+        }
+        self.key.truncate(self.path.len().saturating_sub(1));
+        guard_fst(|| self.descend(id))?
+            .ok_or_else(|| SiltError::InvalidFormat("kana infix TermId has no term".to_owned()))?;
+        utf8_key(self.key.clone())
+    }
+
+    /// Walks from the last kept node to the term `id`, extending `path` and `key`.
+    fn descend(&mut self, id: u64) -> Option<()> {
+        loop {
+            let current = self.path.last()?;
+            let node = &current.node;
+            if current.first_id == id && node.is_final() {
+                return Some(());
+            }
+            if self.key.len() >= MAX_TERM_BYTES {
+                return None;
+            }
+            let relative_id = id.checked_sub(current.first_id)?;
+            let mut child_idx = 0_usize;
+            let mut end = node.len();
+            while child_idx < end {
+                let mid = child_idx.midpoint(end);
+                if node.transition(mid).out.value() <= relative_id {
+                    child_idx = mid.saturating_add(1);
+                } else {
+                    end = mid;
+                }
+            }
+            let end_id = if child_idx < node.len() {
+                let sibling = node.transition(child_idx).out.value();
+                current.first_id.checked_add(sibling)?
+            } else {
+                current.end_id
+            };
+            let child = node.transition(child_idx.checked_sub(1)?);
+            let first_id = current.first_id.checked_add(child.out.value())?;
+            self.key.push(child.inp);
+            self.path.push(PathNode {
+                node: self.fst.node(child.addr),
+                first_id,
+                end_id,
+            });
+        }
+    }
+}
+
+/// Runs an FST traversal, converting panics on corrupted node bytes into structured errors.
+fn guard_fst<T>(traverse: impl FnOnce() -> T) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(traverse))
+        .map_err(|_| SiltError::InvalidFormat("corrupted FST traversal state".to_owned()))
+}
+
+fn utf8_key(key: Vec<u8>) -> Result<String> {
+    String::from_utf8(key).map_err(|_| SiltError::InvalidFormat("non-UTF-8 key in FST".to_owned()))
+}
+
+fn write_varint(mut value: u32, out: &mut Vec<u8>) {
+    loop {
+        let low = u8::try_from(value & 0x7F).unwrap_or(0);
+        value >>= 7;
+        if value == 0 {
+            out.push(low);
+            return;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+fn read_varint(input: &mut &[u8]) -> Result<u32> {
+    let mut value = 0_u64;
+    for (idx, &byte) in input.iter().take(MAX_VARINT_BYTES).enumerate() {
+        value |= u64::from(byte & 0x7F) << idx.saturating_mul(7);
+        if byte & 0x80 == 0 {
+            *input = input.get(idx.saturating_add(1)..).unwrap_or(&[]);
+            return u32::try_from(value)
+                .map_err(|_| SiltError::InvalidFormat("kana infix varint overflow".to_owned()));
+        }
+    }
+    Err(SiltError::InvalidFormat(
+        "truncated kana infix varint".to_owned(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TERMS: [&str; 6] = [
+        "かっぷ",
+        "こーひーかっぷ",
+        "まぐかっぷ",
+        "まぐかっぷほるだー",
+        "わいやれすへっどほん",
+        "陶器",
+    ];
+
+    fn vocabulary() -> Vec<u8> {
+        let mut builder = MapBuilder::memory();
+        for (id, term) in TERMS.iter().enumerate() {
+            builder.insert(term, u64::try_from(id).unwrap()).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn expand(token: &str, allow_prefix: bool, max_typo_dist: usize) -> Vec<ExpandedVocabMatch> {
+        let vocab_bytes = vocabulary();
+        let vocab = Map::new(vocab_bytes.as_slice()).unwrap();
+        let section = encode_kana_infix_section(TERMS).unwrap();
+        let dict = KanaInfixDictionary::parse(&section, 6).unwrap();
+        let mut matches = Vec::new();
+        let options = TokenExpandOptions {
+            allow_prefix,
+            max_typo_dist,
+            enable_synonyms: true,
+        };
+        dict.extend_matches(&vocab, token, options, &mut matches)
+            .unwrap();
+        matches
+    }
+
+    fn terms(matches: &[ExpandedVocabMatch]) -> Vec<&str> {
+        matches.iter().map(|m| m.term.as_str()).collect()
+    }
+
+    #[test]
+    fn suffixes_skip_unusable_starts_and_non_kana_terms() {
+        let suffixes: Vec<&str> = kana_infix_suffixes("こーひーかっぷ").collect();
+        assert_eq!(suffixes, vec!["ひーかっぷ", "かっぷ"]);
+        assert_eq!(kana_infix_suffixes("かっぷ").count(), 0);
+        assert_eq!(kana_infix_suffixes("陶器").count(), 0);
+        assert_eq!(kana_infix_suffixes("wh-1000xm5").count(), 0);
+        assert_eq!(kana_infix_suffixes(&"あ".repeat(64)).count(), 61);
+        assert_eq!(kana_infix_suffixes(&"あ".repeat(65)).count(), 0);
+    }
+
+    #[test]
+    fn trailing_tokens_match_anywhere_and_other_tokens_only_word_endings() {
+        let trailing = expand("かっぷ", true, 0);
+        assert_eq!(
+            terms(&trailing),
+            vec!["こーひーかっぷ", "まぐかっぷ", "まぐかっぷほるだー"]
+        );
+        assert!(trailing.iter().all(|m| m.kind == MatchKind::Infix));
+        assert_eq!(
+            trailing[0].matched_chars,
+            Some(CharSpan { start: 4, len: 3 })
+        );
+        assert_eq!(
+            trailing[2].matched_chars,
+            Some(CharSpan { start: 2, len: 3 })
+        );
+
+        assert_eq!(
+            terms(&expand("かっぷ", false, 0)),
+            vec!["こーひーかっぷ", "まぐかっぷ"]
+        );
+    }
+
+    #[test]
+    fn typo_matches_are_a_fallback_and_cover_the_whole_suffix() {
+        let hits = expand("へっどぽん", true, 1);
+        assert_eq!(terms(&hits), vec!["わいやれすへっどほん"]);
+        assert_eq!(hits[0].kind, MatchKind::Typo1);
+        assert_eq!(hits[0].matched_chars, Some(CharSpan { start: 5, len: 5 }));
+        assert_eq!(terms(&expand("へっどぽん", true, 0)), [""; 0]);
+        assert_eq!(terms(&expand("ほん", true, 2)), [""; 0]);
+    }
+
+    #[test]
+    fn corrupted_sections_return_errors_without_panicking() {
+        let vocab_bytes = vocabulary();
+        let vocab = Map::new(vocab_bytes.as_slice()).unwrap();
+        let section = encode_kana_infix_section(TERMS).unwrap();
+        let options = TokenExpandOptions {
+            allow_prefix: true,
+            max_typo_dist: 1,
+            enable_synonyms: true,
+        };
+        for len in 0..section.len() {
+            if let Ok(dict) = KanaInfixDictionary::parse(&section[..len], 6) {
+                let _ = dict.extend_matches(&vocab, "かっぷ", options, &mut Vec::new());
+            }
+        }
+        for idx in 0..section.len() {
+            for flip in [0x01, 0x80, 0xFF] {
+                let mut bad = section.clone();
+                bad[idx] ^= flip;
+                if let Ok(dict) = KanaInfixDictionary::parse(&bad, 6) {
+                    let _ = dict.extend_matches(&vocab, "かっぷ", options, &mut Vec::new());
+                    let _ = dict.extend_matches(&vocab, "へっどぽん", options, &mut Vec::new());
+                }
+            }
+        }
+        // Valid layout whose term ids exceed the vocabulary must be rejected on read.
+        let dict = KanaInfixDictionary::parse(&section, 1).unwrap();
+        assert!(
+            dict.extend_matches(&vocab, "かっぷ", options, &mut Vec::new())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn term_reader_recovers_every_term_in_any_order() {
+        let words = [
+            "a",
+            "ab",
+            "abc",
+            "b",
+            "かっぷ",
+            "かっぷる",
+            "まぐ",
+            "まぐかっぷ",
+            "まぐろ",
+            "陶器",
+        ];
+        let bytes = Map::from_iter(words.iter().copied().zip(0_u64..))
+            .unwrap()
+            .into_fst()
+            .into_inner();
+        let vocabulary = Map::new(bytes.as_slice()).unwrap();
+        let mut reader = TermReader::new(vocabulary.as_fst(), 10);
+        let ids = (0..10_u32).chain((0..10).rev()).chain([7, 0, 7, 3, 9, 5]);
+        for id in ids {
+            let expected = words[usize::try_from(id).unwrap()];
+            assert_eq!(reader.read(TermId(id)).unwrap(), expected);
+        }
+        assert!(reader.read(TermId(10)).is_err());
+        assert_eq!(reader.read(TermId(4)).unwrap(), "かっぷ");
+    }
+
+    #[test]
+    fn varints_round_trip_and_reject_overflow() {
+        for value in [0, 1, 127, 128, 16_384, u32::MAX] {
+            let mut buf = Vec::new();
+            write_varint(value, &mut buf);
+            let mut slice = buf.as_slice();
+            assert_eq!(read_varint(&mut slice).unwrap(), value);
+            assert_eq!(slice.len(), 0);
+        }
+        assert!(read_varint(&mut [0xFF, 0xFF, 0xFF, 0xFF, 0x7F].as_slice()).is_err());
+        assert!(read_varint(&mut [0x80].as_slice()).is_err());
+    }
+}

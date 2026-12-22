@@ -146,6 +146,8 @@ pub enum SectionKind {
     StoredDocs = 7,
     /// Optional per-term positional postings for exact `"phrase"` search (`advancedSyntax`).
     Positions = 8,
+    /// Optional kana suffix dictionary for matching inside kana compounds (`カップ` -> `マグカップ`).
+    KanaInfix = 9,
 }
 
 impl SectionKind {
@@ -163,6 +165,7 @@ impl SectionKind {
             6 => Ok(Self::FastFields),
             7 => Ok(Self::StoredDocs),
             8 => Ok(Self::Positions),
+            9 => Ok(Self::KanaInfix),
             other => Err(SiltError::InvalidFormat(format!(
                 "unknown TOC section kind: {other}"
             ))),

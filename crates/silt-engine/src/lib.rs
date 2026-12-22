@@ -12,6 +12,7 @@ pub mod format;
 pub mod geo;
 pub mod highlight;
 pub mod index;
+pub mod infix;
 pub mod language;
 pub mod merchandising;
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
@@ -72,7 +73,7 @@ pub use reference::{
     ReferenceTextField,
 };
 pub use synth::{CatalogPreset, SyntheticCatalogIter, SyntheticItem};
-pub use types::{ByteOffset, DocId, FieldId, TermId};
+pub use types::{ByteOffset, CharSpan, DocId, FieldId, TermId};
 pub use wand::WandStats;
 
 /// Magic bytes at the start of every `.silt` v1 file.

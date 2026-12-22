@@ -12,7 +12,7 @@ use fst::{Automaton, IntoStreamer, Map, Streamer};
 use crate::error::{Result, SiltError};
 use crate::query::MatchKind;
 use crate::text::{damerau_levenshtein_within, max_typo_distance};
-use crate::types::TermId;
+use crate::types::{CharSpan, TermId};
 
 /// Maximum Unicode character length supported by the stack-allocated DFA state.
 const MAX_DFA_CHARS: usize = 31;
@@ -306,6 +306,9 @@ pub struct ExpandedVocabMatch {
     pub term_id: TermId,
     /// Best match kind (highest decay) achieved for this vocabulary term.
     pub kind: MatchKind,
+    /// Matched characters inside `term` when only an inner part of it matched
+    /// (kana infix matches); `None` when the whole term or its prefix matched.
+    pub matched_chars: Option<CharSpan>,
 }
 
 /// Per-token expansion controls for [`expand_fst_token_with_options`].
@@ -460,6 +463,7 @@ pub fn expand_fst_token_with_variants(
             term,
             term_id,
             kind,
+            matched_chars: None,
         })
         .collect())
 }
@@ -517,7 +521,11 @@ fn collect_long_typo_fallback(
     Ok(out)
 }
 
-fn classify_typo_kind(token: &str, candidate: &str, max_dist: usize) -> Option<MatchKind> {
+pub(crate) fn classify_typo_kind(
+    token: &str,
+    candidate: &str,
+    max_dist: usize,
+) -> Option<MatchKind> {
     if candidate == token {
         return Some(MatchKind::Exact);
     }

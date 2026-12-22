@@ -437,6 +437,7 @@ fn phase2_reference_schema() -> ReferenceSchema {
         rules,
         attribute_for_distinct: Some("product_group".to_owned()),
         rendering_content: Some(rendering_content),
+        kana_infix: false,
     }
 }
 

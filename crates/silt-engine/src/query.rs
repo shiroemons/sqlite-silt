@@ -79,6 +79,8 @@ pub enum MatchKind {
     Typo2,
     /// Configured synonym expansion (`decay = 0.60`).
     Synonym,
+    /// Match inside a kana compound via the optional kana infix dictionary (`decay = 0.75`).
+    Infix,
 }
 
 impl MatchKind {
@@ -91,6 +93,7 @@ impl MatchKind {
             Self::Typo1 => 0.70,
             Self::Typo2 => 0.50,
             Self::Synonym => 0.60,
+            Self::Infix => 0.75,
         }
     }
 
@@ -98,7 +101,7 @@ impl MatchKind {
     #[must_use]
     pub const fn typo_distance(self) -> u32 {
         match self {
-            Self::Exact | Self::Prefix | Self::Synonym => 0,
+            Self::Exact | Self::Prefix | Self::Synonym | Self::Infix => 0,
             Self::Typo1 => 1,
             Self::Typo2 => 2,
         }

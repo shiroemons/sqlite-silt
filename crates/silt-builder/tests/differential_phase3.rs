@@ -301,6 +301,7 @@ fn build_fixture() -> silt_builder::Result<(Index, ReferenceEngine)> {
         rules: Vec::new(),
         attribute_for_distinct: Some("brand".to_owned()),
         rendering_content: None,
+        kana_infix: false,
     };
     let reference = ReferenceEngine::new(ref_schema, ref_docs);
 

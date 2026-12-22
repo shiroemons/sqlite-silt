@@ -42,10 +42,15 @@ pub const fn fold_katakana_to_hiragana(ch: char) -> char {
     ch
 }
 
+/// Returns `true` for normalized kana (Hiragana after Katakana folding, or the long vowel mark `ー`).
+pub(crate) const fn is_kana_char(ch: char) -> bool {
+    matches!(ch, '\u{3041}'..='\u{3096}' | '\u{30FC}')
+}
+
 fn classify_char(ch: char) -> CharClass {
     if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
         CharClass::AsciiAlnum
-    } else if matches!(ch, '\u{3041}'..='\u{3096}' | '\u{30FC}') {
+    } else if is_kana_char(ch) {
         CharClass::Hiragana
     } else if matches!(
         ch,
