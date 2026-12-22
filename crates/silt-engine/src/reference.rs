@@ -514,11 +514,9 @@ impl ReferenceEngine {
 
         if let Some(div) = &query.diversity {
             organic = apply_organic_diversity(organic, div, |cand| {
-                Ok(self
-                    .docs
-                    .get(cand.doc_idx)
-                    .and_then(|doc| doc.facet_fields.get(&div.field))
-                    .copied())
+                Ok(self.docs.get(cand.doc_idx).and_then(|doc| {
+                    lookup_reference_facet_value(doc, &div.field, &self.string_facet_label_to_id)
+                }))
             })?;
         }
 
@@ -1661,22 +1659,30 @@ enum DistinctGroupKey {
     Fast(u64),
 }
 
+/// Returns the facet value `doc` is grouped by: the smallest one when the field holds several.
+fn lookup_reference_facet_value(
+    doc: &IndexedDoc,
+    field: &str,
+    string_label_to_id: &BTreeMap<String, HashMap<String, i64>>,
+) -> Option<i64> {
+    if let Some(labels) = doc.string_facets.get(field)
+        && let Some(label_map) = string_label_to_id.get(field)
+    {
+        return labels
+            .iter()
+            .filter_map(|label| label_map.get(label).copied())
+            .min();
+    }
+    doc.facet_fields.get(field).copied()
+}
+
 fn lookup_reference_distinct_key(
     doc: &IndexedDoc,
     field: &str,
     string_label_to_id: &BTreeMap<String, HashMap<String, i64>>,
 ) -> Option<DistinctGroupKey> {
-    if let Some(labels) = doc.string_facets.get(field)
-        && let Some(label_map) = string_label_to_id.get(field)
-    {
-        let min_id = labels
-            .iter()
-            .filter_map(|lbl| label_map.get(lbl).copied())
-            .min();
-        return min_id.map(DistinctGroupKey::Facet);
-    }
-    if let Some(&val) = doc.facet_fields.get(field) {
-        return Some(DistinctGroupKey::Facet(val));
+    if let Some(value) = lookup_reference_facet_value(doc, field, string_label_to_id) {
+        return Some(DistinctGroupKey::Facet(value));
     }
     if let Some(&val) = doc.fast_fields.get(field) {
         let bits = if val == 0.0 {

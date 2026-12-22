@@ -675,18 +675,10 @@ fn repeated_distinct_and_diversity_queries_match_reference() -> silt_builder::Re
             ("unique values", distinct("", "city", 1)),
             ("few values", distinct("product", "brand", 2)),
             ("several values", distinct("", "_tags", 1)),
+            ("diverse labels", diverse("product", "status")),
+            ("diverse browse", diverse("", "brand")),
+            ("diverse several values", diverse("product", "_tags")),
         ],
     )?;
-
-    // The reference applies diversity to integer facets only. The first answer still reads the
-    // bitmaps, so later ones have to equal it.
-    for field in ["status", "_tags"] {
-        let query = diverse("product", field);
-        let first = index.search(&query)?;
-        for round in 1..40 {
-            let label = format!("diverse {field} (round {round})");
-            assert_phase1_agreement(&label, &index.search(&query)?, &first);
-        }
-    }
     Ok(())
 }
