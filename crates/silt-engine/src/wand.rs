@@ -523,6 +523,136 @@ impl<'a> TermCursor<'a> {
     }
 }
 
+/// Groups expanding to at least this many terms are scored window by window, because checking every
+/// term cursor again for each candidate document would cost `O(documents * terms)`.
+const WIDE_GROUP_TERMS: usize = 32;
+
+/// First window span in documents; kept small so a Top-K threshold is available early.
+const MIN_WINDOW_DOCS: u32 = 4_096;
+
+/// Largest window span in documents, bounding the memory held by one wide group.
+const MAX_WINDOW_DOCS: u32 = 65_536;
+
+/// Scorer and document filter shared by every cursor movement of one retrieval.
+struct RetrievalContext<'a, S, F> {
+    scorer: &'a S,
+    filter: &'a F,
+}
+
+/// Best-scoring term of one document inside a [`ScoreWindow`].
+#[derive(Debug, Clone, Copy)]
+struct WindowDoc {
+    doc_id: DocId,
+    term_idx: usize,
+    bm25f: f64,
+    contribution: f64,
+}
+
+/// Documents of a wide group within the current doc-id window, ordered by ascending `doc_id`.
+#[derive(Debug)]
+struct ScoreWindow {
+    docs: Vec<WindowDoc>,
+    pos: usize,
+    span: u32,
+}
+
+impl ScoreWindow {
+    const fn new() -> Self {
+        Self {
+            docs: Vec::new(),
+            pos: 0,
+            span: MIN_WINDOW_DOCS,
+        }
+    }
+
+    /// Moves to the first remaining document `>= target` that can still reach `min_score`.
+    fn seek(&mut self, target: u32, min_score: f64) -> Option<u32> {
+        while let Some(doc) = self.docs.get(self.pos) {
+            if doc.doc_id.as_u32() >= target && doc.contribution + WAND_EPS >= min_score {
+                return Some(doc.doc_id.as_u32());
+            }
+            self.pos = self.pos.saturating_add(1);
+        }
+        None
+    }
+
+    /// Returns the scored document at the current position when it is `doc_id`.
+    fn current(&self, doc_id: DocId) -> Option<&WindowDoc> {
+        self.docs.get(self.pos).filter(|doc| doc.doc_id == doc_id)
+    }
+
+    /// Returns `(score_bound, valid_until_doc_id)` at `target`, using `upper_bound` past the window.
+    #[inline(never)]
+    fn score_bound_at(&self, target: u32, upper_bound: f64) -> (f64, u32) {
+        let remaining = self.docs.get(self.pos..).unwrap_or(&[]);
+        let next = remaining.partition_point(|doc| doc.doc_id.as_u32() < target);
+        match remaining.get(next) {
+            Some(doc) if doc.doc_id.as_u32() == target => (doc.contribution, target),
+            Some(doc) => (0.0, doc.doc_id.as_u32().saturating_sub(1)),
+            None => (upper_bound, EXHAUSTED_DOC),
+        }
+    }
+
+    /// Scores every posting of `terms` in the window starting at `start` and keeps the best term per
+    /// document. Postings are folded in term order, exactly like [`GroupCursor::score_at`].
+    fn fill<S: PostingScorer, F: DocFilter>(
+        &mut self,
+        terms: &mut [TermCursor<'_>],
+        start: u32,
+        min_score: f64,
+        ctx: &RetrievalContext<'_, S, F>,
+        stats: &mut WandStats,
+    ) -> Result<()> {
+        let end = start.saturating_add(self.span);
+        self.span = self.span.saturating_mul(2).min(MAX_WINDOW_DOCS);
+        self.pos = 0;
+        self.docs.clear();
+        for (term_idx, tc) in terms.iter_mut().enumerate() {
+            while tc.doc_id() < end {
+                let doc_id = DocId(tc.doc_id());
+                if ctx.filter.allows(doc_id)?
+                    && let Some((bm25f, contribution)) = tc.score_at(doc_id, ctx.scorer)?
+                {
+                    self.docs.push(WindowDoc {
+                        doc_id,
+                        term_idx,
+                        bm25f,
+                        contribution,
+                    });
+                }
+                tc.advance_to(
+                    doc_id.as_u32().saturating_add(1),
+                    min_score,
+                    ctx.filter,
+                    stats,
+                )?;
+            }
+        }
+        // The sort must be stable so equal documents stay in term order for the fold below.
+        self.docs.sort_by_key(|doc| doc.doc_id);
+        self.docs.dedup_by(|next, best| {
+            if next.doc_id != best.doc_id {
+                return false;
+            }
+            let term = |doc: &WindowDoc| {
+                terms
+                    .get(doc.term_idx)
+                    .map_or("", |tc| tc.matched_term.as_str())
+            };
+            if is_better_match(next.contribution, term(next), best.contribution, term(best)) {
+                *best = *next;
+            }
+            true
+        });
+        Ok(())
+    }
+}
+
+/// Prefers the higher contribution, then the lexicographically smaller matched term.
+fn is_better_match(contribution: f64, term: &str, best: f64, best_term: &str) -> bool {
+    contribution > best || ((contribution - best).abs() <= f64::EPSILON && term < best_term)
+}
+
 /// Cursor representing one query token group (combining exact/prefix/typo expansions via `max`).
 #[derive(Debug)]
 pub struct GroupCursor<'a> {
@@ -531,6 +661,8 @@ pub struct GroupCursor<'a> {
     terms: Vec<TermCursor<'a>>,
     term_upper_bound: f64,
     cur_doc_id: u32,
+    /// Boxed because groups are re-sorted for every candidate and few of them have a window.
+    window: Option<Box<ScoreWindow>>,
 }
 
 impl<'a> GroupCursor<'a> {
@@ -549,6 +681,7 @@ impl<'a> GroupCursor<'a> {
             terms,
             term_upper_bound: upper,
             cur_doc_id: min_doc,
+            window: None,
         }
     }
 
@@ -560,9 +693,25 @@ impl<'a> GroupCursor<'a> {
         self.term_upper_bound
     }
 
+    /// Switches a wide group to windowed scoring before a retrieval that visits many documents.
+    fn open_window<S: PostingScorer, F: DocFilter>(
+        &mut self,
+        ctx: &RetrievalContext<'_, S, F>,
+        stats: &mut WandStats,
+    ) -> Result<()> {
+        if self.terms.len() < WIDE_GROUP_TERMS || self.window.is_some() {
+            return Ok(());
+        }
+        self.window = Some(Box::new(ScoreWindow::new()));
+        self.advance_to(0, 0.0, ctx, stats)
+    }
+
     fn shallow_block_max_at(&self, target: u32) -> Result<(f64, u32)> {
         if self.cur_doc_id == EXHAUSTED_DOC {
             return Ok((0.0, EXHAUSTED_DOC));
+        }
+        if let Some(window) = &self.window {
+            return Ok(window.score_bound_at(target, self.term_upper_bound));
         }
         let mut max_score = 0.0_f64;
         let mut min_valid_until = EXHAUSTED_DOC;
@@ -577,16 +726,29 @@ impl<'a> GroupCursor<'a> {
         Ok((max_score, min_valid_until))
     }
 
-    fn advance_to<F: DocFilter>(
+    fn advance_to<S: PostingScorer, F: DocFilter>(
+        &mut self,
+        target: u32,
+        min_score: f64,
+        ctx: &RetrievalContext<'_, S, F>,
+        stats: &mut WandStats,
+    ) -> Result<()> {
+        if self.cur_doc_id == EXHAUSTED_DOC {
+            return Ok(());
+        }
+        if self.window.is_some() {
+            return self.advance_window(target, min_score, ctx, stats);
+        }
+        self.advance_terms(target, min_score, ctx.filter, stats)
+    }
+
+    fn advance_terms<F: DocFilter>(
         &mut self,
         target: u32,
         min_score: f64,
         filter: &F,
         stats: &mut WandStats,
     ) -> Result<()> {
-        if self.cur_doc_id == EXHAUSTED_DOC {
-            return Ok(());
-        }
         let mut min_doc = EXHAUSTED_DOC;
         for tc in &mut self.terms {
             tc.advance_to(target, min_score, filter, stats)?;
@@ -594,6 +756,64 @@ impl<'a> GroupCursor<'a> {
         }
         self.cur_doc_id = min_doc;
         Ok(())
+    }
+
+    /// Kept out of line so groups with few terms stay on the short path above.
+    #[inline(never)]
+    fn advance_window<S: PostingScorer, F: DocFilter>(
+        &mut self,
+        target: u32,
+        min_score: f64,
+        ctx: &RetrievalContext<'_, S, F>,
+        stats: &mut WandStats,
+    ) -> Result<()> {
+        while let Some(window) = self.window.as_mut() {
+            if let Some(doc) = window.seek(target, min_score) {
+                self.cur_doc_id = doc;
+                return Ok(());
+            }
+            self.advance_terms(target, min_score, ctx.filter, stats)?;
+            if self.cur_doc_id == EXHAUSTED_DOC {
+                return Ok(());
+            }
+            if let Some(window) = self.window.as_mut() {
+                window.fill(&mut self.terms, self.cur_doc_id, min_score, ctx, stats)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `(bm25f, contribution, term)` of the best-scoring term for `doc_id`.
+    #[inline]
+    fn best_term_at<S: PostingScorer>(
+        &self,
+        doc_id: DocId,
+        scorer: &S,
+    ) -> Result<Option<(f64, f64, &TermCursor<'a>)>> {
+        if let Some(window) = &self.window {
+            return Ok(window.current(doc_id).and_then(|doc| {
+                let term = self.terms.get(doc.term_idx)?;
+                Some((doc.bm25f, doc.contribution, term))
+            }));
+        }
+        let mut best: Option<(f64, f64, &TermCursor<'a>)> = None;
+        for tc in &self.terms {
+            let Some((bm25f, contribution)) = tc.score_at(doc_id, scorer)? else {
+                continue;
+            };
+            let is_better = best.is_none_or(|(_, prev_contrib, prev_tc)| {
+                is_better_match(
+                    contribution,
+                    &tc.matched_term,
+                    prev_contrib,
+                    &prev_tc.matched_term,
+                )
+            });
+            if is_better {
+                best = Some((bm25f, contribution, tc));
+            }
+        }
+        Ok(best)
     }
 
     fn score_at<S: PostingScorer>(
@@ -605,21 +825,7 @@ impl<'a> GroupCursor<'a> {
         if self.cur_doc_id != doc_id.as_u32() {
             return Ok(None);
         }
-        let mut best: Option<(f64, f64, &TermCursor<'a>)> = None;
-        for tc in &self.terms {
-            let Some((bm25f, contribution)) = tc.score_at(doc_id, scorer)? else {
-                continue;
-            };
-            let is_better = best.is_none_or(|(_, prev_contrib, prev_tc)| {
-                contribution > prev_contrib
-                    || ((contribution - prev_contrib).abs() <= f64::EPSILON
-                        && tc.matched_term < prev_tc.matched_term)
-            });
-            if is_better {
-                best = Some((bm25f, contribution, tc));
-            }
-        }
-        let Some((bm25f, contribution, chosen)) = best else {
+        let Some((bm25f, contribution, chosen)) = self.best_term_at(doc_id, scorer)? else {
             return Ok(None);
         };
         let explain = want_explain.then(|| TermExplain {
@@ -686,6 +892,8 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
     want_explain: bool,
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
+    let ctx = RetrievalContext { scorer, filter };
+    open_windows(&mut groups, &ctx, stats)?;
     groups.retain(|g| g.doc_id() != EXHAUSTED_DOC);
     if top_k == 0 || groups.is_empty() {
         return Ok(Vec::new());
@@ -714,7 +922,7 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
                     next_ok,
                     threshold,
                     total_upper,
-                    filter,
+                    &ctx,
                     stats,
                 )?;
                 continue;
@@ -741,7 +949,7 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
                 skip_target,
                 threshold,
                 total_upper,
-                filter,
+                &ctx,
                 stats,
             )?;
             continue;
@@ -769,7 +977,7 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
                 pivot_doc.saturating_add(1),
                 new_threshold,
                 total_upper,
-                filter,
+                &ctx,
                 stats,
             )?;
         } else {
@@ -779,7 +987,7 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
                 pivot_doc,
                 threshold,
                 total_upper,
-                filter,
+                &ctx,
                 stats,
             )?;
         }
@@ -792,6 +1000,17 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
             .then_with(|| a.doc_id.cmp(&b.doc_id))
     });
     Ok(results)
+}
+
+fn open_windows<S: PostingScorer, F: DocFilter>(
+    groups: &mut [GroupCursor<'_>],
+    ctx: &RetrievalContext<'_, S, F>,
+    stats: &mut WandStats,
+) -> Result<()> {
+    for group in groups {
+        group.open_window(ctx, stats)?;
+    }
+    Ok(())
 }
 
 fn find_pivot(groups: &[GroupCursor<'_>], threshold: f64) -> Option<(usize, u32)> {
@@ -833,18 +1052,18 @@ fn compute_block_upper(
     Ok((sum, min_end))
 }
 
-fn advance_prefix<F: DocFilter>(
+fn advance_prefix<S: PostingScorer, F: DocFilter>(
     groups: &mut [GroupCursor<'_>],
     count: usize,
     target: u32,
     threshold: f64,
     total_upper: f64,
-    filter: &F,
+    ctx: &RetrievalContext<'_, S, F>,
     stats: &mut WandStats,
 ) -> Result<()> {
     for group in groups.iter_mut().take(count) {
         let min_s = (threshold - (total_upper - group.term_upper_bound())).max(0.0);
-        group.advance_to(target, min_s, filter, stats)?;
+        group.advance_to(target, min_s, ctx, stats)?;
     }
     Ok(())
 }
@@ -926,7 +1145,10 @@ pub fn score_single_doc<S: PostingScorer>(
     want_explain: bool,
 ) -> Result<(f64, Vec<TermExplain>)> {
     let mut stats = WandStats::default();
-    let allow_all = AllowAllFilter;
+    let ctx = RetrievalContext {
+        scorer,
+        filter: &AllowAllFilter,
+    };
     let target = doc_id.as_u32();
 
     groups.sort_by_key(|g| g.query_pos);
@@ -934,7 +1156,7 @@ pub fn score_single_doc<S: PostingScorer>(
     let mut explains = Vec::new();
 
     for group in &mut groups {
-        group.advance_to(target, 0.0, &allow_all, &mut stats)?;
+        group.advance_to(target, 0.0, &ctx, &mut stats)?;
         if let Some((contrib, maybe_exp)) = group.score_at(doc_id, scorer, want_explain)? {
             total_score += contrib;
             if let Some(exp) = maybe_exp {
@@ -965,6 +1187,11 @@ pub fn score_bitmap_docs<S: PostingScorer>(
     let filter = BitmapFilter {
         allowed_bitmap: Some(matched),
     };
+    let ctx = RetrievalContext {
+        scorer,
+        filter: &filter,
+    };
+    open_windows(&mut groups, &ctx, stats)?;
     let cap = usize::try_from(matched.len()).unwrap_or(0).min(65_536);
     let mut hits = Vec::with_capacity(cap);
 
@@ -975,7 +1202,7 @@ pub fn score_bitmap_docs<S: PostingScorer>(
 
         for group in &mut groups {
             if group.doc_id() < raw_id {
-                group.advance_to(raw_id, 0.0, &filter, stats)?;
+                group.advance_to(raw_id, 0.0, &ctx, stats)?;
             }
             if group.doc_id() == raw_id
                 && let Some((contrib, maybe_exp)) = group.score_at(doc_id, scorer, want_explain)?

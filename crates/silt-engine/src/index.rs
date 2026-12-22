@@ -326,6 +326,9 @@ pub struct IndexInfo {
     pub encrypted: bool,
 }
 
+/// Document ids gathered from short posting lists before they are merged into a bitmap.
+const SHORT_LIST_BATCH_DOCS: usize = 65_536;
+
 /// Reusable scratch buffers for low-allocation hot query execution.
 #[derive(Debug, Default)]
 pub struct SearchScratch {
@@ -2988,6 +2991,7 @@ impl Index {
         scratch: &mut SearchScratch,
     ) -> Result<RoaringBitmap> {
         let mut group_bm = RoaringBitmap::new();
+        let mut short_lists: Vec<u32> = Vec::new();
         for item in entries {
             let rel = ByteRange::from_offset_len(
                 item.entry.posting_offset,
@@ -3030,12 +3034,25 @@ impl Index {
                 prev_last = Some(header.last_doc_id);
             }
 
+            if item.entry.block_count <= 1 {
+                if !scratch.doc_ids.is_sorted_by(|a, b| a < b) {
+                    return Err(SiltError::InvalidFormat(
+                        "non-monotonic doc_ids in posting list".to_owned(),
+                    ));
+                }
+                short_lists.extend_from_slice(&scratch.doc_ids);
+                if short_lists.len() >= SHORT_LIST_BATCH_DOCS {
+                    merge_doc_ids(&mut group_bm, &mut short_lists)?;
+                }
+                continue;
+            }
             let term_bm = RoaringBitmap::from_sorted_iter(scratch.doc_ids.iter().copied())
                 .map_err(|_| {
                     SiltError::InvalidFormat("non-monotonic doc_ids in posting list".to_owned())
                 })?;
             group_bm |= term_bm;
         }
+        merge_doc_ids(&mut group_bm, &mut short_lists)?;
         Ok(group_bm)
     }
 
@@ -4360,6 +4377,16 @@ fn compare_sort_key_slices(
         }
     }
     std::cmp::Ordering::Equal
+}
+
+/// Merges gathered `doc_ids` into `target` at once and clears them. A broad prefix expands to
+/// thousands of terms with a few documents each, and one bitmap union per term dominates there.
+fn merge_doc_ids(target: &mut RoaringBitmap, doc_ids: &mut Vec<u32>) -> Result<()> {
+    doc_ids.sort_unstable();
+    doc_ids.dedup();
+    *target |= RoaringBitmap::from_sorted_iter(doc_ids.drain(..))
+        .map_err(|_| SiltError::InvalidFormat("unsorted merged doc_ids".to_owned()))?;
+    Ok(())
 }
 
 fn compute_retrieval_top_k(query: &Query, total_hits: u64, needs_rerank: bool) -> usize {

@@ -22,7 +22,7 @@ Silt separates **offline index compilation** from **online read-only querying** 
 1. **Normalize & Tokenize**: NFKC, lowercase, full/half-width folding, Katakana-to-Hiragana folding, ASCII/alphanumeric protection, character-class + 2-gram fallback for CJK (optional morphological analyzer behind a Cargo feature flag).
 2. **Term Expansion (FST)**: Exact match, trailing-token prefix match, staged Damerau-Levenshtein DFA (distance 0/1/2), and synonym expansion with decay weights.
 3. **Filter & Facet (Roaring Bitmap)**: Build `AllowedBitmap` via bitmap AND/OR; compute facet counts via `and_cardinality`.
-4. **Candidate Retrieval (BM25F + Block-Max WAND)**: Retrieve top-K (default 500–1,000) candidates while skipping 128-doc blocks that cannot beat the current K-th threshold.
+4. **Candidate Retrieval (BM25F + Block-Max WAND)**: Retrieve top-K (default 500–1,000) candidates while skipping 128-doc blocks that cannot beat the current K-th threshold. Tokens that expand to 32 or more terms are scored in doc-id windows, so cost follows the postings read instead of `documents * terms`.
 5. **Merchandising & Re-ranking (Top-K only)**: Combine BM25F, typo factor, Fast Fields business metrics, query-time user affinity, and rules (boost/demote/exclude).
 6. **Diversity, Pinning & Explain**: Enforce top-window slot diversity (e.g., max N per brand), insert pinned IDs, and optionally emit full score breakdown (`explain`).
 
