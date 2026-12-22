@@ -100,11 +100,11 @@ Measured on Apple Silicon (`--release`, deterministic JA + ASCII synthetic e-com
 | `silt build` | <= 30s | **3.83s** | **3.98s** (+151ms encrypt, `597 MiB/s`) | **19.89s** |
 | `.silt` file size (vs raw) | <= 1.5x | **94.8 MB (0.21x)** | **94.8 MB (+23 KB / +0.025%)** | **473.6 MB (0.21x)** |
 | Cold `silt_open` | < 10ms (`mmap`) | **0.13ms** (O(1) `mmap`) | **172ms** (`HKDF`, `525 MiB/s`) / **187ms** (`Argon2id`) | **0.08–0.48ms** |
-| Simple + filter + 3 facets (p99) | < 10ms | **3.97ms** (p50 3.54ms) | **3.81ms** (p50 3.47ms) | **19.38ms** (p50 18.08ms) |
-| Typo dist 1–2 (p99) | < 15ms | **2.34ms** (p50 1.90ms) | **2.09ms** (p50 1.77ms) | **10.15ms** (p50 9.04ms) |
-| Query-only Memory Footprint | <= 128MB | **7.0 MB** private (`mmap`) | **~90.4 MB** (`Zeroizing` RAM) | **25.5 MB** private (`mmap`) |
+| Simple + filter + 3 facets (p99) | < 10ms | **2.30ms** (p50 1.91ms) | **2.20ms** (p50 1.85ms) | **14.10ms** (p50 11.61ms) |
+| Typo dist 1–2 (p99) | < 15ms | **1.01ms** (p50 0.76ms) | **1.09ms** (p50 0.76ms) | **4.99ms** (p50 3.80ms) |
+| Query-only Memory Footprint | <= 128MB | **9.3 MB** private (`mmap`) | **~90.4 MB** (`Zeroizing` RAM) | **35.3 MB** private (`mmap`) |
 
-- **100K mobile-sized encrypted snapshot (9.1 MiB)**: Cold open + AEAD decrypt takes **17.7 ms** (`HKDF-SHA256`) / **29.3 ms** (`Argon2id`), with **0.38 ms p99** filter+facet queries and **0.26 ms p99** typo queries.
+- **100K mobile-sized encrypted snapshot (9.1 MiB)**: Cold open + AEAD decrypt takes **17.7 ms** (`HKDF-SHA256`) / **29.3 ms** (`Argon2id`), with **0.27 ms p99** filter+facet queries and **0.17 ms p99** typo queries.
 - Reproduce locally: `just bench-encrypted 1m`, `just bench-encrypted 100k`, `just bench-1m`, `just bench-5m`, or `just example-scale 100k` (SQLite `LIKE` vs Native vs Wasm). See [`benchmarks/README.md`](benchmarks/README.md) for the full breakdown.
 
 ## Documentation

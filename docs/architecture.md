@@ -20,9 +20,11 @@ Silt separates **offline index compilation** from **online read-only querying** 
 
 ## Query Pipeline (6 Stages)
 1. **Normalize & Tokenize**: NFKC, lowercase, full/half-width folding, Katakana-to-Hiragana folding, ASCII/alphanumeric protection, character-class + 2-gram fallback for CJK (optional morphological analyzer behind a Cargo feature flag).
-2. **Term Expansion (FST)**: Exact match, trailing-token prefix match, optional matching inside kana compounds, staged Damerau-Levenshtein DFA (distance 0/1/2), and synonym expansion with decay weights.
-3. **Filter & Facet (Roaring Bitmap)**: Build `AllowedBitmap` via bitmap AND/OR; compute facet counts via `and_cardinality`.
-4. **Candidate Retrieval (BM25F + Block-Max WAND)**: Retrieve top-K (default 500–1,000) candidates while skipping 128-doc blocks that cannot beat the current K-th threshold. Tokens that expand to 32 or more terms are scored in doc-id windows, so cost follows the postings read instead of `documents * terms`.
+2. **Term Expansion (FST)**: Exact match, trailing-token prefix match, optional matching inside kana compounds, staged Damerau-Levenshtein DFA (distance 0/1/2), and synonym expansion with decay weights. The FST walk asks the DFA before it decodes a node, and the DFA remembers its transitions per query character. Term IDs follow term order, so a prefix is resolved to one range of IDs.
+3. **Filter & Facet (Roaring Bitmap)**: Build `AllowedBitmap` via bitmap AND/OR. Wide numeric ranges scan the whole Fast Field column instead of reading it per document. Facet counts use `and_cardinality`; once a field has been counted often enough to pay for it, a value-per-document column (2 bytes per document, 32 MiB per index at most) replaces the bitmap intersections.
+4. **Candidate Retrieval (BM25F + Block-Max WAND)**: Retrieve top-K (default 500–1,000) candidates while skipping 128-doc blocks that cannot beat the current K-th threshold. There are two ways to visit documents, with identical hits and scores:
+   - **Document at a time** for sparse queries and for `explain`. Tokens that expand to 32 or more terms are scored in doc-id windows, so cost follows the postings read instead of `documents * terms`.
+   - **Window at a time** when at least 4,096 candidates, and one per 64 documents, are expected. Each token adds its scores for a whole window to a flat array, strongest token first; weaker tokens are only looked up for documents that can still reach the threshold.
 5. **Merchandising & Re-ranking (Top-K only)**: Combine BM25F, typo factor, Fast Fields business metrics, query-time user affinity, and rules (boost/demote/exclude).
 6. **Diversity, Pinning & Explain**: Enforce top-window slot diversity (e.g., max N per brand), insert pinned IDs, and optionally emit full score breakdown (`explain`).
 

@@ -96,7 +96,7 @@ codegen-units = 1
 strip = "symbols"
 opt-level = 3
 
-# Both distribution profiles keep `opt-level = 3`: `"z"` saved at most 20% of the download but doubled
+# Both distribution profiles keep `opt-level = 3`: `"z"` saved at most 20% of the file size but doubled
 # query latency.
 [profile.release-ext]
 inherits = "release"
