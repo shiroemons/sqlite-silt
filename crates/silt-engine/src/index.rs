@@ -60,7 +60,7 @@ use crate::text::{
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
 use crate::wand::{
     BitmapFilter, GroupCursor, PostingScorer, TermCursor, WandHit, WandStats, block_max_wand,
-    score_bitmap_docs, score_single_doc,
+    block_max_wand_with_ties, score_bitmap_docs, score_single_doc,
 };
 use crate::{FOOTER_SIZE, HEADER_SIZE};
 
@@ -1934,15 +1934,15 @@ impl Index {
             || filters.filter_expr.is_some()
             || filters.geo_filter.is_some()
             || !excluded_bm.is_empty()
-            || !follows_text_score(resolved_sorts);
+            || !leads_with_best_score(resolved_sorts);
         let need_matched_bitmap = restricts_candidates
             || !query.facets.is_empty()
             || !query.facet_stats.is_empty()
             || !query.rating_facets.is_empty()
+            || resolved_sorts.len() > 1
             || text_plan.total_expanded_terms > 1;
 
-        let (total_hits, facets, facets_stats, rating_facets, wand_bitmap) = if need_matched_bitmap
-        {
+        let (total_hits, facets, facets_stats, rating_facets, matched) = if need_matched_bitmap {
             let matched = if let Some(ref pre) = text_plan.precomputed_eligible {
                 pre.clone()
             } else {
@@ -1956,9 +1956,7 @@ impl Index {
                 agg.facets,
                 agg.facets_stats,
                 agg.rating_facets,
-                // Without restrictions this is the union of the very posting lists that are scored,
-                // so testing candidates against it could never reject one.
-                restricts_candidates.then_some(matched),
+                Some(matched),
             )
         } else {
             let single_df = expanded_groups
@@ -1993,7 +1991,8 @@ impl Index {
         let candidates = self.retrieve_scored_text_candidates(
             query,
             expanded_groups,
-            wand_bitmap.as_ref(),
+            matched.as_ref(),
+            restricts_candidates,
             resolved_sorts,
             modifies_scores,
             top_k,
@@ -2062,16 +2061,38 @@ impl Index {
         &self,
         query: &Query,
         expanded_groups: &[ExpandedGroup],
-        wand_bitmap: Option<&RoaringBitmap>,
+        matched: Option<&RoaringBitmap>,
+        restricts_candidates: bool,
         resolved_sorts: &[ResolvedSort],
         modifies_scores: bool,
         top_k: usize,
         want_term_details: bool,
         stats: &mut WandStats,
     ) -> Result<Vec<WandHit>> {
-        if !follows_text_score(resolved_sorts)
-            && let Some(matched) = wand_bitmap
+        let doc_filter = BitmapFilter {
+            // Without restrictions this is the union of the very posting lists that are scored, so
+            // testing candidates against it could never reject one.
+            allowed_bitmap: matched.filter(|_| restricts_candidates),
+        };
+        if let Some(matched) = matched
+            && !resolved_sorts.is_empty()
         {
+            let prunes = u64::try_from(top_k).is_ok_and(|top_k| top_k < matched.len());
+            if prunes && leads_with_best_score(resolved_sorts) {
+                let mut hits = block_max_wand_with_ties(
+                    self.build_group_cursors(expanded_groups)?,
+                    top_k,
+                    self,
+                    &doc_filter,
+                    want_term_details,
+                    stats,
+                )?;
+                // Otherwise some matches have no positive score, and only the path below ranks those.
+                if hits.len() >= top_k {
+                    self.truncate_in_sort_order(query, &mut hits, resolved_sorts, top_k)?;
+                    return Ok(hits);
+                }
+            }
             return self.score_sorted_candidates(
                 query,
                 matched,
@@ -2083,12 +2104,8 @@ impl Index {
                 stats,
             );
         }
-        let group_cursors = self.build_group_cursors(expanded_groups)?;
-        let doc_filter = BitmapFilter {
-            allowed_bitmap: wand_bitmap,
-        };
         block_max_wand(
-            group_cursors,
+            self.build_group_cursors(expanded_groups)?,
             top_k,
             self,
             &doc_filter,
@@ -5266,10 +5283,13 @@ fn modifies_scores(query: &Query, rules: &EvaluatedRules) -> bool {
         || rules.has_score_modifiers()
 }
 
-/// Returns whether the best text scores are also the first documents in the requested order, so that
-/// Block-Max WAND can choose the candidates.
-const fn follows_text_score(resolved_sorts: &[ResolvedSort]) -> bool {
-    matches!(resolved_sorts, [] | [ResolvedSort::Score(SortOrder::Desc)])
+/// Returns whether the documents with the best text scores come first in the requested order, so that
+/// Block-Max WAND can choose the candidates. Further clauses only decide between equal scores.
+const fn leads_with_best_score(resolved_sorts: &[ResolvedSort]) -> bool {
+    matches!(
+        resolved_sorts,
+        [] | [ResolvedSort::Score(SortOrder::Desc), ..]
+    )
 }
 
 /// Keeps the first `top_k` hits by score in the given order, and every hit tied with the last one.

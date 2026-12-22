@@ -54,24 +54,26 @@ pub(super) fn pays_off(groups: &[GroupCursor<'_>], doc_count: u32, max_allowed: 
         && candidates.saturating_mul(MAX_DOCS_PER_CANDIDATE) >= u64::from(doc_count)
 }
 
-/// Returns the best `top_k` documents, ordered by descending score and ascending `doc_id`.
-pub(super) fn top_k_hits<S: PostingScorer, F: DocFilter>(
+/// Returns the best `top_k` documents in no particular order, followed by those that score as much as
+/// the last one if `keep_ties` is set.
+pub(super) fn best_hits<S: PostingScorer, F: DocFilter>(
     groups: Vec<GroupCursor<'_>>,
     top_k: usize,
+    keep_ties: bool,
     ctx: &RetrievalContext<'_, S, F>,
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
-    let mut sink = TopKSink {
-        heap: BinaryHeap::new(),
-        top_k,
-        threshold: 0.0,
-    };
+    let mut sink = TopKSink::new(top_k, keep_ties);
     WindowScorer::new(groups, ctx).run(&mut sink, stats)?;
-    let best_first = sink.heap.into_sorted_vec().into_iter();
-    Ok(best_first
-        .map(|(inverted, doc_id)| WandHit {
+    let tied = sink.tied.unwrap_or_default().into_iter();
+    let tied = tied.map(|doc_id| (sink.threshold, doc_id));
+    let best = sink.heap.into_iter();
+    let best = best.map(|(inverted, doc_id)| (f64::from_bits(!inverted), doc_id));
+    Ok(best
+        .chain(tied)
+        .map(|(score, doc_id)| WandHit {
             doc_id: DocId(doc_id),
-            score: f64::from_bits(!inverted),
+            score,
             terms: Vec::new(),
         })
         .collect())
@@ -100,6 +102,19 @@ struct TopKSink {
     heap: BinaryHeap<(u64, u32)>,
     top_k: usize,
     threshold: f64,
+    /// On request, documents that score exactly `threshold` but are not among the best.
+    tied: Option<Vec<u32>>,
+}
+
+impl TopKSink {
+    fn new(top_k: usize, keep_ties: bool) -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            top_k,
+            threshold: 0.0,
+            tied: keep_ties.then(Vec::new),
+        }
+    }
 }
 
 impl HitSink for TopKSink {
@@ -109,19 +124,32 @@ impl HitSink for TopKSink {
 
     fn push(&mut self, doc_id: DocId, score: f64) {
         let entry = (!score.to_bits(), doc_id.as_u32());
-        if self.heap.len() < self.top_k {
+        let rejected = if self.heap.len() < self.top_k {
             self.heap.push(entry);
-        } else if let Some(mut worst) = self.heap.peek_mut()
-            && entry < *worst
-        {
-            *worst = entry;
+            None
         } else {
+            match self.heap.peek_mut() {
+                Some(mut worst) if entry < *worst => Some(std::mem::replace(&mut *worst, entry)),
+                _ => Some(entry),
+            }
+        };
+        let Some(&(inverted, _)) = self.heap.peek() else {
             return;
+        };
+        if self.heap.len() >= self.top_k {
+            let threshold = f64::from_bits(!inverted);
+            if threshold > self.threshold
+                && let Some(tied) = &mut self.tied
+            {
+                tied.clear();
+            }
+            self.threshold = threshold;
         }
-        if self.heap.len() >= self.top_k
-            && let Some(&(inverted, _)) = self.heap.peek()
+        if let Some(tied) = &mut self.tied
+            && let Some((score, doc_id)) = rejected
+            && score == inverted
         {
-            self.threshold = f64::from_bits(!inverted);
+            tied.push(doc_id);
         }
     }
 }
@@ -701,22 +729,32 @@ mod tests {
 
     #[test]
     fn top_k_sink_keeps_the_best_scores_and_the_first_of_equal_ones() {
-        let mut sink = TopKSink {
-            heap: BinaryHeap::new(),
-            top_k: 3,
-            threshold: 0.0,
+        let hits = [(1, 0.5), (2, 2.0), (3, 0.5), (4, 1.0), (5, 0.5), (6, 1.0)];
+        let best_and_tied = |top_k: usize, keep_ties: bool| {
+            let mut sink = TopKSink::new(top_k, keep_ties);
+            for (doc_id, score) in hits {
+                sink.push(DocId(doc_id), score);
+            }
+            let best = sink.heap.into_sorted_vec();
+            let best: Vec<u32> = best.iter().map(|&(_, doc_id)| doc_id).collect();
+            (sink.threshold, best, sink.tied)
         };
-        for (doc_id, score) in [(1, 0.5), (2, 2.0), (3, 0.5), (4, 1.0), (5, 0.5), (6, 1.0)] {
-            sink.push(DocId(doc_id), score);
+        let expected: [(usize, f64, &[u32], &[u32]); 6] = [
+            (1, 2.0, &[2], &[]),
+            // The ties at 0.5 are forgotten once the last place takes a score of 1.0.
+            (2, 1.0, &[2, 4], &[6]),
+            (3, 1.0, &[2, 4, 6], &[]),
+            (4, 0.5, &[2, 4, 6, 1], &[5, 3]),
+            (5, 0.5, &[2, 4, 6, 1, 3], &[5]),
+            (6, 0.5, &[2, 4, 6, 1, 3, 5], &[]),
+        ];
+        for (top_k, threshold, best, tied) in expected {
+            let (got_threshold, got_best, got_tied) = best_and_tied(top_k, true);
+            assert!((got_threshold - threshold).abs() < f64::EPSILON, "{top_k}");
+            assert_eq!(got_best, best, "{top_k}");
+            assert_eq!(got_tied.unwrap(), tied, "{top_k}");
+            assert_eq!(best_and_tied(top_k, false).1, best, "{top_k}");
         }
-        assert!((sink.threshold() - 1.0).abs() < f64::EPSILON);
-        let kept: Vec<u32> = sink
-            .heap
-            .into_sorted_vec()
-            .iter()
-            .map(|&(_, id)| id)
-            .collect();
-        assert_eq!(kept, [2, 4, 6]);
     }
 
     #[test]
@@ -759,7 +797,8 @@ mod tests {
             scorer: &TfScorer(doc_count),
             filter: &AllowAllFilter,
         };
-        let hits = top_k_hits(groups, 3, &ctx, &mut WandStats::default())?;
+        let mut hits = best_hits(groups, 3, false, &ctx, &mut WandStats::default())?;
+        hits.sort_unstable_by_key(|hit| hit.doc_id);
         Ok(hits.iter().map(|hit| hit.doc_id.as_u32()).collect())
     }
 

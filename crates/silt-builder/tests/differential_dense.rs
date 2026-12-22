@@ -246,3 +246,81 @@ fn dense_retrieval_with_other_features_matches_the_reference_engine_even_cases()
 fn dense_retrieval_with_other_features_matches_the_reference_engine_odd_cases() {
     assert_cases_agree(&combination_cases().unwrap(), |idx| !idx.is_multiple_of(2)).unwrap();
 }
+
+/// Many documents have the same score, so the limit falls between equal ones and later clauses have
+/// to choose among all of them.
+fn leading_score_cases() -> Result<Vec<(&'static str, Query)>> {
+    let mut cases = Vec::new();
+    for q in ["common", "common half", "fifth common", "mini"] {
+        for (order, candidate_limit) in [
+            ("price_yen:asc", 1),
+            ("rating_x10:desc", 40),
+            ("price_yen:desc", 500),
+        ] {
+            cases.push((
+                q,
+                Query {
+                    sort: vec![SortSpec::parse("_score:desc")?, SortSpec::parse(order)?],
+                    candidate_limit,
+                    limit: 500,
+                    ..query(q)
+                },
+            ));
+        }
+    }
+    Ok(cases)
+}
+
+#[test]
+fn dense_sorts_led_by_the_score_match_the_reference_engine_even_cases() {
+    let cases = leading_score_cases().unwrap();
+    assert_cases_agree(&cases, |idx| idx.is_multiple_of(2)).unwrap();
+}
+
+#[test]
+fn dense_sorts_led_by_the_score_match_the_reference_engine_odd_cases() {
+    let cases = leading_score_cases().unwrap();
+    assert_cases_agree(&cases, |idx| !idx.is_multiple_of(2)).unwrap();
+}
+
+/// Matches in a field without weight score nothing, so retrieval by score never sees them. A limited
+/// result still has to be the start of the complete one.
+#[test]
+fn sorts_led_by_the_score_include_matches_without_one() {
+    let mut schema = BuildSchema::default_ec_catalog();
+    for field in &mut schema.text_fields {
+        if field.name == "title" {
+            field.weight = 0.0;
+        }
+    }
+    let docs: Vec<BuildDocument> = catalog()
+        .iter()
+        .map(BuildDocument::from_synthetic)
+        .collect();
+    let (bytes, _) = build_to_bytes(&schema, &docs).unwrap();
+    let index = Index::from_bytes(bytes).unwrap();
+    // `late` is in titles only, and `common` in every title and a third of the descriptions.
+    for (q, candidate_limit) in [("late", 40), ("common", 2_000), ("common", 4_000)] {
+        let search = |candidate_limit: usize| {
+            let sort = ["_score:desc", "price_yen:asc"];
+            index
+                .search(&Query {
+                    sort: sort.map(|clause| SortSpec::parse(clause).unwrap()).into(),
+                    candidate_limit,
+                    limit: usize::try_from(DOC_COUNT).unwrap(),
+                    ..query(q)
+                })
+                .unwrap()
+        };
+        let ids = |response: &SearchResponse| -> Vec<i64> {
+            response.hits.iter().map(|hit| hit.external_id).collect()
+        };
+        let complete = search(0);
+        assert_eq!(complete.hits.len() as u64, complete.total_hits, "{q}");
+        assert_eq!(
+            ids(&search(candidate_limit)),
+            ids(&complete)[..candidate_limit],
+            "{q} up to {candidate_limit}"
+        );
+    }
+}

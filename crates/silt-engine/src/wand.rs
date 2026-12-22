@@ -979,13 +979,51 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
     let ctx = RetrievalContext { scorer, filter };
+    let mut hits = retrieve_best(groups, top_k, &ctx, want_explain, false, stats)?;
+    hits.sort_unstable_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
+    });
+    Ok(hits)
+}
+
+/// Like [`block_max_wand`], but also returns every further document that scores exactly as much as the
+/// last of the Top-`top_k`, so that the caller can decide between them. Hits are in `doc_id` order.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if any posting block or Fast Field is malformed.
+pub fn block_max_wand_with_ties<S: PostingScorer, F: DocFilter>(
+    groups: Vec<GroupCursor<'_>>,
+    top_k: usize,
+    scorer: &S,
+    filter: &F,
+    want_explain: bool,
+    stats: &mut WandStats,
+) -> Result<Vec<WandHit>> {
+    let ctx = RetrievalContext { scorer, filter };
+    let mut hits = retrieve_best(groups, top_k, &ctx, want_explain, true, stats)?;
+    hits.sort_unstable_by_key(|hit| hit.doc_id);
+    Ok(hits)
+}
+
+/// Retrieves the Top-K in no particular order, followed by the hits tied with the last one if
+/// `keep_ties` is set. Pruning never skips a document that can reach the threshold, so none is missed.
+fn retrieve_best<S: PostingScorer, F: DocFilter>(
+    groups: Vec<GroupCursor<'_>>,
+    top_k: usize,
+    ctx: &RetrievalContext<'_, S, F>,
+    want_explain: bool,
+    keep_ties: bool,
+    stats: &mut WandStats,
+) -> Result<Vec<WandHit>> {
     if top_k > 0
         && !want_explain
-        && windows::pays_off(&groups, scorer.doc_count(), filter.max_allowed())
+        && windows::pays_off(&groups, ctx.scorer.doc_count(), ctx.filter.max_allowed())
     {
-        return windows::top_k_hits(groups, top_k, &ctx, stats);
+        return windows::best_hits(groups, top_k, keep_ties, ctx, stats);
     }
-    visit_documents(groups, top_k, &ctx, want_explain, stats)
+    visit_documents(groups, top_k, ctx, want_explain, keep_ties, stats)
 }
 
 /// Retrieves the Top-K one document at a time, which is best when few documents are visited and is
@@ -995,6 +1033,7 @@ fn visit_documents<S: PostingScorer, F: DocFilter>(
     top_k: usize,
     ctx: &RetrievalContext<'_, S, F>,
     want_explain: bool,
+    keep_ties: bool,
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
     let RetrievalContext { scorer, filter } = *ctx;
@@ -1004,7 +1043,7 @@ fn visit_documents<S: PostingScorer, F: DocFilter>(
         return Ok(Vec::new());
     }
 
-    let mut heap: BinaryHeap<WorstFirstHit> = BinaryHeap::with_capacity(top_k.saturating_add(1));
+    let mut best = BestHits::new(top_k, keep_ties);
 
     loop {
         groups.retain(|g| g.doc_id() != EXHAUSTED_DOC);
@@ -1013,7 +1052,7 @@ fn visit_documents<S: PostingScorer, F: DocFilter>(
         }
         groups.sort_by_key(GroupCursor::doc_id);
 
-        let threshold = current_threshold(&heap, top_k);
+        let threshold = best.threshold();
         let total_upper: f64 = groups.iter().map(GroupCursor::term_upper_bound).sum();
         let Some((pivot_idx, pivot_doc)) = find_pivot(&groups, threshold) else {
             break;
@@ -1070,12 +1109,11 @@ fn visit_documents<S: PostingScorer, F: DocFilter>(
                     doc_id,
                     scorer,
                     want_explain,
-                    top_k,
-                    &mut heap,
+                    &mut best,
                     stats,
                 )?;
             }
-            let new_threshold = current_threshold(&heap, top_k);
+            let new_threshold = best.threshold();
             advance_prefix(
                 &mut groups,
                 aligned_end.saturating_add(1),
@@ -1098,13 +1136,7 @@ fn visit_documents<S: PostingScorer, F: DocFilter>(
         }
     }
 
-    let mut results: Vec<WandHit> = heap.into_iter().map(|w| w.0).collect();
-    results.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.doc_id.cmp(&b.doc_id))
-    });
-    Ok(results)
+    Ok(best.into_hits())
 }
 
 fn prepare_groups<S: PostingScorer, F: DocFilter>(
@@ -1173,18 +1205,13 @@ fn advance_prefix<S: PostingScorer, F: DocFilter>(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "scoring a WAND pivot passes the active cursor slice, scorer, heap, and stats without extra struct churn"
-)]
 fn score_and_insert<S: PostingScorer>(
     groups: &[GroupCursor<'_>],
     count: usize,
     doc_id: DocId,
     scorer: &S,
     want_explain: bool,
-    top_k: usize,
-    heap: &mut BinaryHeap<WorstFirstHit>,
+    best: &mut BestHits,
     stats: &mut WandStats,
 ) -> Result<()> {
     let mut total_score = 0.0_f64;
@@ -1225,15 +1252,11 @@ fn score_and_insert<S: PostingScorer>(
 
     stats.docs_scored = stats.docs_scored.saturating_add(1);
     if total_score > 0.0 {
-        push_top_k(
-            heap,
-            top_k,
-            WandHit {
-                doc_id,
-                score: total_score,
-                terms: term_explains,
-            },
-        );
+        best.push(WandHit {
+            doc_id,
+            score: total_score,
+            terms: term_explains,
+        });
     }
     Ok(())
 }
@@ -1336,22 +1359,56 @@ pub fn score_bitmap_docs<S: PostingScorer>(
     Ok(hits)
 }
 
-fn current_threshold(heap: &BinaryHeap<WorstFirstHit>, top_k: usize) -> f64 {
-    if heap.len() < top_k {
-        0.0
-    } else {
-        heap.peek().map_or(0.0, |worst| worst.0.score)
-    }
+/// The best `top_k` hits so far, and on request the hits that miss them only by their `doc_id`.
+struct BestHits {
+    heap: BinaryHeap<WorstFirstHit>,
+    top_k: usize,
+    /// Hits scoring exactly as much as the worst one in `heap`.
+    tied: Option<Vec<WandHit>>,
 }
 
-fn push_top_k(heap: &mut BinaryHeap<WorstFirstHit>, top_k: usize, candidate: WandHit) {
-    let wrapped = WorstFirstHit(candidate);
-    if heap.len() < top_k {
-        heap.push(wrapped);
-    } else if let Some(worst) = heap.peek()
-        && wrapped < *worst
-    {
-        let _ = heap.pop();
-        heap.push(wrapped);
+impl BestHits {
+    fn new(top_k: usize, keep_ties: bool) -> Self {
+        Self {
+            heap: BinaryHeap::with_capacity(top_k.saturating_add(1)),
+            top_k,
+            tied: keep_ties.then(Vec::new),
+        }
+    }
+
+    /// Lowest score that can still be kept.
+    fn threshold(&self) -> f64 {
+        if self.heap.len() < self.top_k {
+            0.0
+        } else {
+            self.heap.peek().map_or(0.0, |worst| worst.0.score)
+        }
+    }
+
+    fn push(&mut self, candidate: WandHit) {
+        let candidate = WorstFirstHit(candidate);
+        if self.heap.len() < self.top_k {
+            self.heap.push(candidate);
+            return;
+        }
+        let before = self.threshold();
+        let rejected = match self.heap.peek_mut() {
+            Some(mut worst) if candidate < *worst => std::mem::replace(&mut *worst, candidate),
+            _ => candidate,
+        };
+        let after = self.threshold();
+        if let Some(tied) = &mut self.tied {
+            if after > before {
+                tied.clear();
+            }
+            if rejected.0.score.total_cmp(&after).is_eq() {
+                tied.push(rejected.0);
+            }
+        }
+    }
+
+    fn into_hits(self) -> Vec<WandHit> {
+        let best = self.heap.into_iter().map(|worst| worst.0);
+        best.chain(self.tied.unwrap_or_default()).collect()
     }
 }
