@@ -926,7 +926,14 @@ fn parse_get_query_params(qs: &str) -> std::result::Result<Query, String> {
             }
             "highlight" => query.highlight = val == "true" || val == "1",
             "explain" => query.explain = val == "true" || val == "1",
-            _ => {}
+            // Dropping an unknown key such as `filter` would return unfiltered hits that look
+            // like a successful filtered search.
+            _ => {
+                return Err(format!(
+                    "unsupported query parameter `{key}` for GET search; \
+                     use POST with a JSON body for filters and other options"
+                ));
+            }
         }
     }
     query.validate().map_err(|e| e.to_string())?;
@@ -1085,6 +1092,56 @@ mod tests {
             &cfg,
         );
         assert_eq!(not_found.status, 404);
+
+        drop(reg);
+        let _ = std::fs::remove_file(&silt_path);
+        Ok(())
+    }
+
+    #[test]
+    fn get_search_rejects_parameters_it_does_not_support() -> Result<()> {
+        let silt_path = std::env::temp_dir().join(format!(
+            "silt_serve_get_params_unit_test_{}.silt",
+            std::process::id()
+        ));
+        let _ = export_synthetic_dataset_with_options(
+            CatalogPreset::Custom(30),
+            None,
+            &silt_path,
+            true,
+        )?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
+        let cfg = ServeConfig::default();
+        let get = |query_string: &str| {
+            dispatch_request(
+                &test_req("GET", "/indexes/default/search", query_string, Vec::new()),
+                &reg,
+                &cfg,
+            )
+        };
+
+        let supported = get(
+            "q=mabcook&limit=3&offset=0&facets=category&sort=price_yen:asc\
+             &attributes_to_retrieve=title&highlight=true&explain=1",
+        );
+        assert_eq!(supported.status, 200);
+        assert_eq!(get("").status, 200);
+
+        for (query_string, name) in [
+            (
+                "q=mabcook&filter=%7B%22category_id%22%3A%5B10%5D%7D",
+                "filter",
+            ),
+            ("q=mabcook&filters=category_id%3A10", "filters"),
+            ("category_id=10", "category_id"),
+            ("q=mabcook&Limit=3", "Limit"),
+        ] {
+            let rejected = get(query_string);
+            assert_eq!(rejected.status, 400, "{query_string}");
+            let body = String::from_utf8_lossy(&rejected.body);
+            assert!(body.contains(&format!("`{name}`")), "{body}");
+            assert!(body.contains("POST"), "{body}");
+        }
 
         drop(reg);
         let _ = std::fs::remove_file(&silt_path);
