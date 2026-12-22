@@ -101,7 +101,7 @@ jobs:
   build-macos-binaries:
     name: Build Release Artifacts (macos-arm64 & macos-amd64)
     if: github.event_name != 'workflow_dispatch' || inputs.publish_packages != true
-    runs-on: macos-15
+    runs-on: macos-15-intel
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     steps:
@@ -122,7 +122,7 @@ jobs:
             cargo build --profile release-ext --locked --target "${target}" -p silt-sqlite
           done
 
-      - name: Verify Mach-O architectures, system-only linkage, and arm64 smoke test
+      - name: Verify Mach-O architectures, system-only linkage, and amd64 smoke test
         run: |
           set -euo pipefail
           check_macho() {
@@ -160,10 +160,10 @@ jobs:
 
           smoke_file="$(mktemp /tmp/silt_macos_smoke.XXXXXX.silt)"
           trap 'rm -f "${smoke_file}"' EXIT
-          target/aarch64-apple-darwin/release/silt --version
-          target/aarch64-apple-darwin/release/silt sample --preset 100 --out "${smoke_file}"
-          target/aarch64-apple-darwin/release/silt inspect --verify "${smoke_file}"
-          printf '{"q":"まぐかっぷ","limit":3}\n' | target/aarch64-apple-darwin/release/silt query "${smoke_file}" -
+          target/x86_64-apple-darwin/release/silt --version
+          target/x86_64-apple-darwin/release/silt sample --preset 100 --out "${smoke_file}"
+          target/x86_64-apple-darwin/release/silt inspect --verify "${smoke_file}"
+          printf '{"q":"まぐかっぷ","limit":3}\n' | target/x86_64-apple-darwin/release/silt query "${smoke_file}" -
 
       - name: Package macOS release tarballs & SHA256
         run: |
