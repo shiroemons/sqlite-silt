@@ -283,44 +283,75 @@ fn dense_sorts_led_by_the_score_match_the_reference_engine_odd_cases() {
     assert_cases_agree(&cases, |idx| !idx.is_multiple_of(2)).unwrap();
 }
 
-/// Matches in a field without weight score nothing, so retrieval by score never sees them. A limited
-/// result still has to be the start of the complete one.
+/// A field without weight adds no score, so a document that matches only there is not a hit, whatever
+/// the order of the results. Phrases and exclusions still look at the field.
 #[test]
-fn sorts_led_by_the_score_include_matches_without_one() {
+fn fields_without_weight_do_not_make_a_document_a_hit() {
     let mut schema = BuildSchema::default_ec_catalog();
+    let mut reference_schema = ReferenceSchema::default_ec_catalog();
     for field in &mut schema.text_fields {
         if field.name == "title" {
             field.weight = 0.0;
         }
     }
-    let docs: Vec<BuildDocument> = catalog()
-        .iter()
-        .map(BuildDocument::from_synthetic)
-        .collect();
+    for field in &mut reference_schema.text_fields {
+        if field.name == "title" {
+            field.weight = 0.0;
+        }
+    }
+    let items = catalog();
+    let docs: Vec<BuildDocument> = items.iter().map(BuildDocument::from_synthetic).collect();
     let (bytes, _) = build_to_bytes(&schema, &docs).unwrap();
     let index = Index::from_bytes(bytes).unwrap();
+    let reference = ReferenceEngine::new(
+        reference_schema,
+        items.iter().map(ReferenceDocument::from_synthetic),
+    );
+
+    let sorted = |q: &str, clauses: &[&str]| Query {
+        sort: clauses
+            .iter()
+            .map(|clause| SortSpec::parse(clause).unwrap())
+            .collect(),
+        facets: vec!["category_id".to_owned()],
+        ..query(q)
+    };
+    let advanced = |q: &str| Query {
+        advanced_syntax: true,
+        ..query(q)
+    };
     // `late` is in titles only, and `common` in every title and a third of the descriptions.
-    for (q, candidate_limit) in [("late", 40), ("common", 2_000), ("common", 4_000)] {
-        let search = |candidate_limit: usize| {
-            let sort = ["_score:desc", "price_yen:asc"];
-            index
-                .search(&Query {
-                    sort: sort.map(|clause| SortSpec::parse(clause).unwrap()).into(),
-                    candidate_limit,
-                    limit: usize::try_from(DOC_COUNT).unwrap(),
-                    ..query(q)
-                })
-                .unwrap()
-        };
-        let ids = |response: &SearchResponse| -> Vec<i64> {
-            response.hits.iter().map(|hit| hit.external_id).collect()
-        };
-        let complete = search(0);
-        assert_eq!(complete.hits.len() as u64, complete.total_hits, "{q}");
-        assert_eq!(
-            ids(&search(candidate_limit)),
-            ids(&complete)[..candidate_limit],
-            "{q} up to {candidate_limit}"
-        );
+    let cases = [
+        ("no match counts", query("late"), false),
+        ("no match counts in facets", sorted("late", &[]), false),
+        (
+            "no sorted match counts",
+            sorted("late", &["price_yen:asc"]),
+            false,
+        ),
+        ("some matches count", sorted("common", &[]), true),
+        ("one term counts", sorted("late common", &[]), true),
+        ("by price", sorted("late common", &["price_yen:asc"]), true),
+        (
+            "by score",
+            sorted("common", &["_score:asc", "price_yen:asc"]),
+            true,
+        ),
+        ("intersection", all_terms("late common"), false),
+        ("phrase", advanced("\"common half\""), true),
+        ("exclusion", advanced("common -late"), true),
+        (
+            "restricted to the field",
+            Query {
+                restrict_searchable_attributes: Some(vec!["title".to_owned()]),
+                ..query("common")
+            },
+            false,
+        ),
+    ];
+    for (label, query, has_hits) in cases {
+        let actual = index.search(&query).unwrap();
+        assert_eq!(!actual.hits.is_empty(), has_hits, "{label}");
+        assert_same_hits(label, &actual, &reference.search(&query).unwrap(), 1e-5);
     }
 }

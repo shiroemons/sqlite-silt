@@ -1402,6 +1402,15 @@ impl Index {
         (allowed, disable_typo)
     }
 
+    /// Returns the fields in which a match counts. Fields without weight add nothing to the score, so
+    /// a document that matches only there is no hit. Phrases and exclusions still look at them.
+    fn scoring_field_mask(&self) -> u16 {
+        let fields = self.metadata.text_fields.iter();
+        fields
+            .filter(|field| field.weight <= 0.0)
+            .fold(u16::MAX, |mask, field| mask & !(1_u16 << field.id.as_u16()))
+    }
+
     fn resolve_text_plan(
         &self,
         query: &Query,
@@ -1423,7 +1432,8 @@ impl Index {
         }
         let active_strings: Vec<String> = query_tokens.iter().map(|t| t.text.clone()).collect();
         let (allowed_field_mask, disable_typo_field_mask) = self.resolve_text_field_masks(query);
-        let uses_field_mask = allowed_field_mask != u16::MAX || disable_typo_field_mask != 0;
+        let uses_field_mask = allowed_field_mask & self.scoring_field_mask() != u16::MAX
+            || disable_typo_field_mask != 0;
 
         if allowed_field_mask == 0 || prepared.is_none() {
             return Ok(ResolvedTextPlan {
@@ -1799,6 +1809,7 @@ impl Index {
             .min_word_size_for_2_typos
             .unwrap_or(DEFAULT_MIN_WORD_SIZE_2_TYPOS);
         let plural_langs = query.ignore_plurals.resolve(&query.query_languages);
+        let allowed_field_mask = allowed_field_mask & self.scoring_field_mask();
 
         let mut expanded_groups = Vec::with_capacity(query_tokens.len());
         let mut per_group_required = Vec::with_capacity(query_tokens.len());

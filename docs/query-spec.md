@@ -204,7 +204,7 @@ Kana runs have no word boundaries, so `マグカップ` is one term. Indexes mat
 - Scores of documents matched in other ways do not change, because suffixes are kept outside the vocabulary and postings.
 
 ## Scoring & Merchandising Order
-1. **Text Relevance**: `text_score = sum(BM25F(term) * match_decay)` (configurable per-field weights, default `k1 = 1.2`, `b = 0.75`).
+1. **Text Relevance**: `text_score = sum(BM25F(term) * match_decay)` (configurable per-field weights, default `k1 = 1.2`, `b = 0.75`). A field with weight `0` adds no score, so a document whose query terms match only there is not a hit. Quoted phrases and exclusions still look at it.
 2. **Re-ranking Score (Top-K)**:
    `final_score = text_score + business_boost + affinity_boost + optional_filter_boost + rule_boost - rule_penalty`
    - Numeric Fast Fields used in `boost` apply `log1p(max(0, v))` normalization unless configured linear.
