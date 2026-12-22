@@ -373,6 +373,12 @@ pub struct IndexInfo {
 /// Document ids gathered from short posting lists before they are merged into a bitmap.
 const SHORT_LIST_BATCH_DOCS: usize = 65_536;
 
+/// Fewest postings for which a flat bit array over all documents pays for being cleared.
+const DENSE_COLLECT_MIN_POSTINGS: u64 = 4_096;
+
+/// Sparsest group (documents per posting) that is still gathered in the flat bit array.
+const DENSE_COLLECT_DOCS_PER_POSTING: u64 = 256;
+
 /// Smallest buffer of [`select_top_k`], so that a tiny `top_k` does not trim after every few documents.
 const MIN_TOP_K_BUFFER: usize = 1_024;
 
@@ -388,6 +394,7 @@ pub struct SearchScratch {
     raw_deltas: Vec<u32>,
     mask_scratch: Vec<u32>,
     doc_ids: Vec<u32>,
+    dense_bits: Vec<u8>,
 }
 
 impl SearchScratch {
@@ -1585,7 +1592,6 @@ impl Index {
         if allowed_field_mask == 0 {
             return Ok(());
         }
-        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
         for tok in excluded_tokens {
             if let Some((term_id, entry)) = self.lookup_term(tok)?
                 && entry.df > 0
@@ -1601,11 +1607,7 @@ impl Index {
                     entry,
                     field_mask: allowed_field_mask,
                 };
-                *excluded_bm |= Self::collect_group_doc_ids(
-                    std::slice::from_ref(&item),
-                    postings_sec,
-                    scratch,
-                )?;
+                *excluded_bm |= self.collect_group_doc_ids(std::slice::from_ref(&item), scratch)?;
             }
         }
         for phrase in excluded_phrases {
@@ -1642,7 +1644,6 @@ impl Index {
         if phrase.is_empty() || allowed_field_mask == 0 {
             return Ok(RoaringBitmap::new());
         }
-        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
         let mut term_ids = Vec::with_capacity(phrase.len());
         let mut candidate: Option<RoaringBitmap> = scope.cloned();
 
@@ -1664,8 +1665,7 @@ impl Index {
                 entry,
                 field_mask: allowed_field_mask,
             };
-            let bm =
-                Self::collect_group_doc_ids(std::slice::from_ref(&item), postings_sec, scratch)?;
+            let bm = self.collect_group_doc_ids(std::slice::from_ref(&item), scratch)?;
             if let Some(acc) = candidate.as_mut() {
                 *acc &= &bm;
                 if acc.is_empty() {
@@ -1930,19 +1930,20 @@ impl Index {
             && resolved_sorts
                 .first()
                 .is_some_and(|s| matches!(s, ResolvedSort::GeoDistance(_)));
-        let need_matched_bitmap = text_plan.precomputed_eligible.is_some()
+        let restricts_candidates = text_plan.precomputed_eligible.is_some()
             || text_plan.uses_field_mask
-            || !query.facets.is_empty()
-            || !query.facet_stats.is_empty()
-            || !query.rating_facets.is_empty()
             || filters.facet_allowed.is_some()
             || !filters.range_filters.is_empty()
             || filters.filter_expr.is_some()
             || filters.geo_filter.is_some()
             || !excluded_bm.is_empty()
-            || text_plan.total_expanded_terms > 1
             || fast_field_primary_sort
             || geo_primary_sort;
+        let need_matched_bitmap = restricts_candidates
+            || !query.facets.is_empty()
+            || !query.facet_stats.is_empty()
+            || !query.rating_facets.is_empty()
+            || text_plan.total_expanded_terms > 1;
 
         let (total_hits, facets, facets_stats, rating_facets, wand_bitmap) = if need_matched_bitmap
         {
@@ -1959,7 +1960,9 @@ impl Index {
                 agg.facets,
                 agg.facets_stats,
                 agg.rating_facets,
-                Some(matched),
+                // Without restrictions this is the union of the very posting lists that are scored,
+                // so testing candidates against it could never reject one.
+                restricts_candidates.then_some(matched),
             )
         } else {
             let single_df = expanded_groups
@@ -3034,11 +3037,25 @@ impl Index {
             .and_then(|m| m.get(&external_id).copied()))
     }
 
+    /// Returns every document in the posting lists of `entries`.
     fn collect_group_doc_ids(
+        &self,
         entries: &[ExpandedTermItem],
-        postings_sec: &[u8],
         scratch: &mut SearchScratch,
     ) -> Result<RoaringBitmap> {
+        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
+        // Long lists are gathered in one flat bit array, because converting it once is cheaper than
+        // building and merging a compressed bitmap per term.
+        let postings: u64 = entries.iter().map(|item| u64::from(item.entry.df)).sum();
+        let doc_count = self.header.doc_count;
+        let dense = postings >= DENSE_COLLECT_MIN_POSTINGS
+            && postings.saturating_mul(DENSE_COLLECT_DOCS_PER_POSTING) >= u64::from(doc_count);
+        if dense {
+            let bytes = usize::try_from(doc_count.div_ceil(8)).unwrap_or(0);
+            scratch.dense_bits.clear();
+            scratch.dense_bits.resize(bytes, 0);
+        }
+
         let mut group_bm = RoaringBitmap::new();
         let mut short_lists: Vec<u32> = Vec::new();
         for item in entries {
@@ -3083,6 +3100,10 @@ impl Index {
                 prev_last = Some(header.last_doc_id);
             }
 
+            if dense {
+                set_bits(&mut scratch.dense_bits, &scratch.doc_ids)?;
+                continue;
+            }
             if item.entry.block_count <= 1 {
                 if !scratch.doc_ids.is_sorted_by(|a, b| a < b) {
                     return Err(SiltError::InvalidFormat(
@@ -3101,6 +3122,9 @@ impl Index {
                 })?;
             group_bm |= term_bm;
         }
+        if dense {
+            return Ok(RoaringBitmap::from_lsb0_bytes(0, &scratch.dense_bits));
+        }
         merge_doc_ids(&mut group_bm, &mut short_lists)?;
         Ok(group_bm)
     }
@@ -3110,10 +3134,9 @@ impl Index {
         expanded_groups: &[ExpandedGroup],
         scratch: &mut SearchScratch,
     ) -> Result<RoaringBitmap> {
-        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
         let mut union_bm = RoaringBitmap::new();
         for group in expanded_groups {
-            union_bm |= Self::collect_group_doc_ids(&group.terms, postings_sec, scratch)?;
+            union_bm |= self.collect_group_doc_ids(&group.terms, scratch)?;
         }
         Ok(union_bm)
     }
@@ -3130,7 +3153,6 @@ impl Index {
             return Ok((!union.is_empty()).then_some(union));
         }
 
-        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
         let mut intersected: Option<RoaringBitmap> = None;
         for (group, &is_req) in expanded_groups.iter().zip(per_group_required.iter()) {
             if !is_req {
@@ -3139,7 +3161,7 @@ impl Index {
             if group.terms.is_empty() {
                 return Ok(None);
             }
-            let group_bm = Self::collect_group_doc_ids(&group.terms, postings_sec, scratch)?;
+            let group_bm = self.collect_group_doc_ids(&group.terms, scratch)?;
             if group_bm.is_empty() {
                 return Ok(None);
             }
@@ -4721,6 +4743,18 @@ fn select_top_k(
     kept.sort_unstable();
     kept.truncate(top_k);
     Ok(kept.into_iter().map(|(_, raw_id)| DocId(raw_id)).collect())
+}
+
+/// Sets the bit of every document in `doc_ids`.
+fn set_bits(bits: &mut [u8], doc_ids: &[u32]) -> Result<()> {
+    for &doc_id in doc_ids {
+        let byte = usize::try_from(doc_id >> 3).unwrap_or(usize::MAX);
+        let slot = bits.get_mut(byte).ok_or_else(|| {
+            SiltError::InvalidFormat(format!("posting doc_id {doc_id} out of bounds"))
+        })?;
+        *slot |= 1_u8 << (doc_id & 7);
+    }
+    Ok(())
 }
 
 /// Merges gathered `doc_ids` into `target` at once and clears them. A broad prefix expands to
