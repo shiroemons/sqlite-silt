@@ -248,7 +248,7 @@ struct WindowScorer<'r, 'a, S, F> {
 
 impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
     fn new(mut groups: Vec<GroupCursor<'a>>, ctx: &'r RetrievalContext<'r, S, F>) -> Self {
-        groups.sort_by_key(|group| group.query_pos);
+        groups.sort_by_key(GroupCursor::query_pos);
         let max_span = max_span(groups.len(), groups.iter().any(is_wide));
         Self {
             ctx,

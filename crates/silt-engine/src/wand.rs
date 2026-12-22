@@ -770,6 +770,10 @@ impl<'a> GroupCursor<'a> {
         }
     }
 
+    const fn query_pos(&self) -> usize {
+        self.query_pos
+    }
+
     const fn doc_id(&self) -> u32 {
         self.cur_doc_id
     }
@@ -1270,7 +1274,7 @@ pub fn score_single_doc<S: PostingScorer>(
     };
     let target = doc_id.as_u32();
 
-    groups.sort_by_key(|g| g.query_pos);
+    groups.sort_by_key(GroupCursor::query_pos);
     let mut total_score = 0.0_f64;
     let mut explains = Vec::new();
 
@@ -1303,7 +1307,7 @@ pub fn score_bitmap_docs<S: PostingScorer>(
     if matched.is_empty() || groups.is_empty() {
         return Ok(Vec::new());
     }
-    groups.sort_by_key(|g| g.query_pos);
+    groups.sort_by_key(GroupCursor::query_pos);
     let filter = BitmapFilter {
         allowed_bitmap: Some(matched),
     };

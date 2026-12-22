@@ -5340,20 +5340,14 @@ fn empty_rating_facet_map(specs: &[RatingFacetSpec]) -> BTreeMap<String, Vec<Fac
 }
 
 fn sort_facet_buckets(buckets: &mut [FacetBucket], sort_by: FacetSortOrder) {
-    match sort_by {
-        FacetSortOrder::Count => {
-            buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
-        }
-        FacetSortOrder::Alpha => {
-            buckets.sort_by(|a, b| {
-                let ord = match (&a.label, &b.label) {
-                    (Some(la), Some(lb)) => la.cmp(lb),
-                    _ => a.value.to_string().cmp(&b.value.to_string()),
-                };
-                ord.then_with(|| a.value.cmp(&b.value))
-            });
-        }
-    }
+    buckets.sort_by(|a, b| {
+        let ord = match (sort_by, &a.label, &b.label) {
+            (FacetSortOrder::Count, _, _) => b.count.cmp(&a.count),
+            (FacetSortOrder::Alpha, Some(la), Some(lb)) => la.cmp(lb),
+            (FacetSortOrder::Alpha, _, _) => a.value.to_string().cmp(&b.value.to_string()),
+        };
+        ord.then_with(|| a.value.cmp(&b.value))
+    });
 }
 
 /// Counts one more document of a group, or returns `false` if the group already has `max` of them.

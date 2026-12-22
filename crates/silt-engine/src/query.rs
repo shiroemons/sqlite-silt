@@ -778,7 +778,7 @@ impl SearchPolicy {
     /// # Errors
     /// Returns [`SiltError::InvalidQuery`] if the JSON is malformed.
     pub fn from_json_str(input: &str) -> Result<Self> {
-        serde_json::from_str(input)
+        serde_json::from_slice(input.as_bytes())
             .map_err(|err| SiltError::InvalidQuery(format!("policy JSON parse error: {err}")))
     }
 
@@ -1354,7 +1354,9 @@ impl Query {
     /// # Errors
     /// Returns [`SiltError::InvalidQuery`] on JSON syntax errors or invalid parameter values.
     pub fn from_json_str(input: &str) -> Result<Self> {
-        let query: Self = serde_json::from_str(input)
+        // Index metadata is parsed from bytes and shares types with queries. Parsing both the same way
+        // compiles those types once.
+        let query: Self = serde_json::from_slice(input.as_bytes())
             .map_err(|err| SiltError::InvalidQuery(format!("JSON parse error: {err}")))?;
         query.validate()?;
         Ok(query)

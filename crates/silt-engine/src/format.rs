@@ -704,6 +704,14 @@ fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {
     }
 }
 
+/// Kept out of line because the reads below are inlined into every scan, where building the message
+/// would take more code than the read.
+#[cold]
+#[inline(never)]
+fn unexpected_eof(kind: &str) -> SiltError {
+    SiltError::InvalidFormat(format!("unexpected EOF reading {kind}"))
+}
+
 /// Reads a Little-Endian `u16` at `offset` without panicking.
 ///
 /// # Errors
@@ -711,7 +719,7 @@ fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {
 pub fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16> {
     let slice = buf
         .get(offset..offset.saturating_add(2))
-        .ok_or_else(|| SiltError::InvalidFormat("unexpected EOF reading u16".to_owned()))?;
+        .ok_or_else(|| unexpected_eof("u16"))?;
     let mut arr = [0_u8; 2];
     arr.copy_from_slice(slice);
     Ok(u16::from_le_bytes(arr))
@@ -724,7 +732,7 @@ pub fn read_u16_le(buf: &[u8], offset: usize) -> Result<u16> {
 pub fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32> {
     let slice = buf
         .get(offset..offset.saturating_add(4))
-        .ok_or_else(|| SiltError::InvalidFormat("unexpected EOF reading u32".to_owned()))?;
+        .ok_or_else(|| unexpected_eof("u32"))?;
     let mut arr = [0_u8; 4];
     arr.copy_from_slice(slice);
     Ok(u32::from_le_bytes(arr))
@@ -737,7 +745,7 @@ pub fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32> {
 pub fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64> {
     let slice = buf
         .get(offset..offset.saturating_add(8))
-        .ok_or_else(|| SiltError::InvalidFormat("unexpected EOF reading u64".to_owned()))?;
+        .ok_or_else(|| unexpected_eof("u64"))?;
     let mut arr = [0_u8; 8];
     arr.copy_from_slice(slice);
     Ok(u64::from_le_bytes(arr))
@@ -750,7 +758,7 @@ pub fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64> {
 pub fn read_i64_le(buf: &[u8], offset: usize) -> Result<i64> {
     let slice = buf
         .get(offset..offset.saturating_add(8))
-        .ok_or_else(|| SiltError::InvalidFormat("unexpected EOF reading i64".to_owned()))?;
+        .ok_or_else(|| unexpected_eof("i64"))?;
     let mut arr = [0_u8; 8];
     arr.copy_from_slice(slice);
     Ok(i64::from_le_bytes(arr))
@@ -763,7 +771,7 @@ pub fn read_i64_le(buf: &[u8], offset: usize) -> Result<i64> {
 pub fn read_f32_le(buf: &[u8], offset: usize) -> Result<f32> {
     let slice = buf
         .get(offset..offset.saturating_add(4))
-        .ok_or_else(|| SiltError::InvalidFormat("unexpected EOF reading f32".to_owned()))?;
+        .ok_or_else(|| unexpected_eof("f32"))?;
     let mut arr = [0_u8; 4];
     arr.copy_from_slice(slice);
     Ok(f32::from_le_bytes(arr))
