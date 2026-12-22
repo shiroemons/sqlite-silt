@@ -17,7 +17,7 @@ use fst::Map;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use crate::automaton::{ExpandedVocabMatch, TokenExpandOptions, expand_vocabulary};
+use crate::automaton::{TokenExpandOptions, VocabMatch, expand_vocabulary};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
 use crate::facets::FacetStore;
@@ -284,7 +284,7 @@ struct RankedStageResult {
 
 #[derive(Debug, Clone)]
 struct ExpandedTermItem {
-    matched: ExpandedVocabMatch,
+    matched: VocabMatch,
     entry: TermTableEntry,
     field_mask: u16,
 }
@@ -1612,7 +1612,7 @@ impl Index {
                 && entry.block_count > 0
             {
                 let item = ExpandedTermItem {
-                    matched: ExpandedVocabMatch {
+                    matched: VocabMatch {
                         term: Some(tok.clone()),
                         term_id,
                         kind: MatchKind::Exact,
@@ -1670,7 +1670,7 @@ impl Index {
             }
             term_ids.push(term_id);
             let item = ExpandedTermItem {
-                matched: ExpandedVocabMatch {
+                matched: VocabMatch {
                     term: Some(tok.clone()),
                     term_id,
                     kind: MatchKind::Exact,
@@ -1865,7 +1865,7 @@ impl Index {
                 && is_kana_infix_token(token)
                 && let Some(dictionary) = self.kana_infix_dictionary()?
             {
-                dictionary.extend_matches(
+                dictionary.extend_vocab_matches(
                     &fst_map,
                     token,
                     expand_options,
@@ -2452,8 +2452,8 @@ impl Index {
                     postings_sec.len(),
                 )?;
                 let pbytes = rel.slice(postings_sec)?;
-                let tc = TermCursor::new(
-                    item.matched.term.as_deref(),
+                let tc = TermCursor::open(
+                    Cow::Borrowed(item.matched.term.as_deref().unwrap_or_default()),
                     item.matched.kind,
                     item.entry,
                     pbytes,

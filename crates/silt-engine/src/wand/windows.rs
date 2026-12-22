@@ -738,7 +738,7 @@ mod tests {
             max_score_q16: 3 * 256,
             reserved: 0,
         };
-        let term = TermCursor::new(None, MatchKind::Exact, entry, bytes, doc_count)?;
+        let term = TermCursor::open("".into(), MatchKind::Exact, entry, bytes, doc_count)?;
         let groups = vec![GroupCursor::new(0, String::new(), vec![term])];
         assert!(pays_off(&groups, doc_count, u64::MAX));
         let ctx = RetrievalContext {

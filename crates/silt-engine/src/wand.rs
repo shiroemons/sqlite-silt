@@ -6,6 +6,7 @@
 
 mod windows;
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
@@ -224,7 +225,7 @@ where
 #[derive(Debug)]
 pub struct TermCursor<'a> {
     /// Present only when the query reports matched terms.
-    matched_term: Option<&'a str>,
+    matched_term: Cow<'a, str>,
     match_kind: MatchKind,
     decay: f64,
     idf: f64,
@@ -246,13 +247,28 @@ pub struct TermCursor<'a> {
 impl<'a> TermCursor<'a> {
     /// Initializes a cursor positioned at the first document of a term's posting list.
     ///
-    /// Only the first document ID is read. The block is decoded when a document in it is scored, so
-    /// terms that cannot reach the Top-K never pay for it.
+    /// The first block is decoded, and counted in `_stats`, once a document in it is scored.
     ///
     /// # Errors
     /// Returns [`SiltError::InvalidFormat`] if the first block is malformed.
     pub fn new(
-        matched_term: Option<&'a str>,
+        matched_term: String,
+        match_kind: MatchKind,
+        entry: TermTableEntry,
+        posting_bytes: &'a [u8],
+        doc_count: u32,
+        _stats: &mut WandStats,
+    ) -> Result<Self> {
+        let matched_term = Cow::Owned(matched_term);
+        Self::open(matched_term, match_kind, entry, posting_bytes, doc_count)
+    }
+
+    /// Same as [`Self::new`] for a borrowed term, which is empty unless the caller reports it.
+    ///
+    /// Only the first document ID is read. The block is decoded when a document in it is scored, so
+    /// terms that cannot reach the Top-K never pay for it.
+    pub(crate) fn open(
+        matched_term: Cow<'a, str>,
         match_kind: MatchKind,
         entry: TermTableEntry,
         posting_bytes: &'a [u8],
@@ -913,7 +929,7 @@ impl<'a> GroupCursor<'a> {
         let explain = if want_explain {
             self.terms.get(best.term_idx).map(|chosen| TermExplain {
                 query_term: self.query_term.clone(),
-                matched_term: chosen.matched_term.unwrap_or_default().to_owned(),
+                matched_term: chosen.matched_term.clone().into_owned(),
                 match_kind: chosen.match_kind,
                 decay: chosen.decay,
                 bm25f: best.bm25f,

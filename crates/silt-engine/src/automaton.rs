@@ -547,16 +547,54 @@ pub(crate) fn utf8_key(key: &[u8]) -> Result<&str> {
 /// Single FST-expanded vocabulary match for a query token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandedVocabMatch {
-    /// Matched normalized UTF-8 vocabulary term; `None` for prefix and kana infix matches collected
-    /// without their text ([`crate::infix::KanaInfixDictionary::extend_matches`]).
-    pub term: Option<String>,
+    /// Matched normalized UTF-8 vocabulary term.
+    pub term: String,
     /// Term identifier mapped in the FST.
     pub term_id: TermId,
     /// Best match kind (highest decay) achieved for this vocabulary term.
     pub kind: MatchKind,
     /// Matched characters inside `term` when only an inner part of it matched
-    /// (kana infix matches); `None` when the whole term or its prefix matched, or `term` is `None`.
+    /// (kana infix matches); `None` when the whole term or its prefix matched.
     pub matched_chars: Option<CharSpan>,
+}
+
+/// [`ExpandedVocabMatch`] whose text may be left out, because a short token matches tens of thousands
+/// of terms and only `explain` output ever reads their text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VocabMatch {
+    /// Matched term; `None` for prefix and kana infix matches collected without their text.
+    pub(crate) term: Option<String>,
+    pub(crate) term_id: TermId,
+    pub(crate) kind: MatchKind,
+    /// See [`ExpandedVocabMatch::matched_chars`]; also `None` when `term` is.
+    pub(crate) matched_chars: Option<CharSpan>,
+}
+
+impl From<ExpandedVocabMatch> for VocabMatch {
+    fn from(resolved: ExpandedVocabMatch) -> Self {
+        Self {
+            term: Some(resolved.term),
+            term_id: resolved.term_id,
+            kind: resolved.kind,
+            matched_chars: resolved.matched_chars,
+        }
+    }
+}
+
+/// Converts matches that were collected with their text.
+pub(crate) fn resolved_matches(matches: Vec<VocabMatch>) -> Result<Vec<ExpandedVocabMatch>> {
+    let resolved = matches.into_iter().map(|m| {
+        let term = m.term.ok_or_else(|| {
+            SiltError::InvalidFormat(format!("term {} has no text", m.term_id.as_u32()))
+        })?;
+        Ok(ExpandedVocabMatch {
+            term,
+            term_id: m.term_id,
+            kind: m.kind,
+            matched_chars: m.matched_chars,
+        })
+    });
+    resolved.collect()
 }
 
 /// Per-token expansion controls for [`expand_fst_token_with_options`].
@@ -628,7 +666,7 @@ pub fn expand_fst_token_with_variants(
     extra_exact_variants: &[String],
     term_count: u32,
 ) -> Result<Vec<ExpandedVocabMatch>> {
-    expand_vocabulary(
+    resolved_matches(expand_vocabulary(
         fst_map,
         token,
         options,
@@ -636,7 +674,7 @@ pub fn expand_fst_token_with_variants(
         extra_exact_variants,
         term_count,
         true,
-    )
+    )?)
 }
 
 /// Same as [`expand_fst_token_with_variants`], but leaves `term` empty for prefix matches unless
@@ -650,10 +688,10 @@ pub(crate) fn expand_vocabulary(
     extra_exact_variants: &[String],
     term_count: u32,
     resolve_prefix_terms: bool,
-) -> Result<Vec<ExpandedVocabMatch>> {
-    let mut matches: Vec<ExpandedVocabMatch> = Vec::new();
+) -> Result<Vec<VocabMatch>> {
+    let mut matches: Vec<VocabMatch> = Vec::new();
     let mut add = |term: Option<String>, term_id: TermId, kind: MatchKind| {
-        matches.push(ExpandedVocabMatch {
+        matches.push(VocabMatch {
             term,
             term_id,
             kind,
@@ -860,22 +898,19 @@ mod tests {
 
         // Prefix test
         let prefix_hits = expand_fst_token(&map, "まぐか", true, &empty_syns, term_count).unwrap();
-        let prefix_terms: BTreeSet<&str> = prefix_hits
-            .iter()
-            .filter_map(|m| m.term.as_deref())
-            .collect();
+        let prefix_terms: BTreeSet<&str> = prefix_hits.iter().map(|m| m.term.as_str()).collect();
         assert_eq!(prefix_terms, BTreeSet::from(["まぐかっぷ", "まぐかばー"]));
         assert!(prefix_hits.iter().all(|m| m.kind == MatchKind::Prefix));
 
         // Adjacent swap dist 1 (ASCII + JA)
         let typo_en = expand_fst_token(&map, "mabcook", false, &empty_syns, term_count).unwrap();
         assert_eq!(typo_en.len(), 1);
-        assert_eq!(typo_en[0].term.as_deref(), Some("macbook"));
+        assert_eq!(typo_en[0].term, "macbook");
         assert_eq!(typo_en[0].kind, MatchKind::Typo1);
 
         let typo_ja = expand_fst_token(&map, "まぐかっぶ", false, &empty_syns, term_count).unwrap();
         assert_eq!(typo_ja.len(), 1);
-        assert_eq!(typo_ja[0].term.as_deref(), Some("まぐかっぷ"));
+        assert_eq!(typo_ja[0].term, "まぐかっぷ");
         assert_eq!(typo_ja[0].kind, MatchKind::Typo1);
 
         // Dist 2 on 8+ char token
@@ -883,12 +918,12 @@ mod tests {
         assert!(
             typo_2
                 .iter()
-                .any(|m| m.term.as_deref() == Some("wh-1000xm5") && m.kind == MatchKind::Typo1)
+                .any(|m| m.term == "wh-1000xm5" && m.kind == MatchKind::Typo1)
         );
         assert!(
             typo_2
                 .iter()
-                .any(|m| m.term.as_deref() == Some("wf-1000xm5") && m.kind == MatchKind::Typo2)
+                .any(|m| m.term == "wf-1000xm5" && m.kind == MatchKind::Typo2)
         );
 
         // Synonym expansion test
@@ -896,7 +931,7 @@ mod tests {
         syns.insert("らっぷとっぷ".to_owned(), vec!["macbook".to_owned()]);
         let syn_hits = expand_fst_token(&map, "らっぷとっぷ", false, &syns, term_count).unwrap();
         assert_eq!(syn_hits.len(), 1);
-        assert_eq!(syn_hits[0].term.as_deref(), Some("macbook"));
+        assert_eq!(syn_hits[0].term, "macbook");
         assert_eq!(syn_hits[0].kind, MatchKind::Synonym);
 
         // Compare DamerauLevenshteinAutomaton against brute-force on every vocab term
@@ -964,7 +999,7 @@ mod tests {
                     .unwrap()
             };
             let (named, unnamed) = (expand(true), expand(false));
-            let ids_and_kinds = |matches: &[ExpandedVocabMatch]| -> Vec<(TermId, MatchKind)> {
+            let ids_and_kinds = |matches: &[VocabMatch]| -> Vec<(TermId, MatchKind)> {
                 matches.iter().map(|m| (m.term_id, m.kind)).collect()
             };
             assert_eq!(ids_and_kinds(&named), ids_and_kinds(&unnamed));
