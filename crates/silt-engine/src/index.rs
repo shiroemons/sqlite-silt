@@ -358,6 +358,9 @@ const SHORT_LIST_BATCH_DOCS: usize = 65_536;
 /// Smallest buffer of [`select_top_k`], so that a tiny `top_k` does not trim after every few documents.
 const MIN_TOP_K_BUFFER: usize = 1_024;
 
+/// Sparsest result set (documents per hit) for which numeric columns are scanned as a whole.
+const COLUMN_SCAN_DOCS_PER_HIT: u64 = 4;
+
 /// Reusable scratch buffers for low-allocation hot query execution.
 #[derive(Debug, Default)]
 pub struct SearchScratch {
@@ -1317,15 +1320,7 @@ impl Index {
             }
             (None, true, None) => all_docs_bitmap(self.header.doc_count),
             (None, false, expr_opt) => {
-                let mut matched = Vec::new();
-                for raw_id in 0..self.header.doc_count {
-                    if self.matches_ranges(DocId(raw_id), &filters.range_filters)? {
-                        matched.push(raw_id);
-                    }
-                }
-                let ranged = RoaringBitmap::from_sorted_iter(matched).map_err(|_| {
-                    SiltError::InvalidFormat("failed to build sorted RoaringBitmap".to_owned())
-                })?;
+                let ranged = self.scan_ranges(&filters.range_filters)?;
                 if let Some(expr) = expr_opt {
                     self.eval_filter_expr_scoped(expr, Some(&ranged))?
                 } else {
@@ -2860,44 +2855,23 @@ impl Index {
         let Some(&col) = self.fast_columns.get(field) else {
             return Ok(RoaringBitmap::new());
         };
-        let slice = col.range.slice(self.backing.as_bytes())?;
-        let elem = usize::try_from(col.kind.element_size()).unwrap_or(8);
-
-        let initial_cap = scope.map_or(0, |bm| usize::try_from(bm.len()).unwrap_or(0).min(65_536));
-        let mut kept = Vec::with_capacity(initial_cap);
-        let mut check_doc = |raw_id: u32| -> Result<()> {
-            if raw_id >= self.header.doc_count {
-                return Err(SiltError::InvalidFormat(format!(
-                    "doc_id {raw_id} out of bounds"
-                )));
-            }
-            let doc_usize = usize::try_from(raw_id)
-                .map_err(|_| SiltError::InvalidFormat("doc_id usize overflow".to_owned()))?;
-            let offset = doc_usize
-                .checked_mul(elem)
-                .ok_or_else(|| SiltError::InvalidFormat("fast field offset overflow".to_owned()))?;
-            let val = match col.kind {
-                FastFieldKind::I64 => i64_to_f64(read_i64_le(slice, offset)?),
-                FastFieldKind::U32 => f64::from(read_u32_le(slice, offset)?),
-                FastFieldKind::F32 => f64::from(read_f32_le(slice, offset)?),
-                FastFieldKind::F64 => f64::from_bits(read_u64_le(slice, offset)?),
-            };
-            if pred(val) {
-                kept.push(raw_id);
-            }
-            Ok(())
+        let Some(scope) = scope else {
+            let mut bits = self.all_docs_bits();
+            self.retain_column_matches(col, &mut bits, pred)?;
+            return Ok(RoaringBitmap::from_lsb0_bytes(0, &bits));
         };
-
-        if let Some(bm) = scope {
-            for raw_id in bm {
-                check_doc(raw_id)?;
-            }
-        } else {
-            for raw_id in 0..self.header.doc_count {
-                check_doc(raw_id)?;
-            }
+        if self.prefers_column_scan(scope.len()) {
+            let mut bits = self.all_docs_bits();
+            self.retain_column_matches(col, &mut bits, pred)?;
+            return Ok(RoaringBitmap::from_lsb0_bytes(0, &bits) & scope);
         }
 
+        let mut kept = Vec::with_capacity(usize::try_from(scope.len()).unwrap_or(0));
+        for raw_id in scope {
+            if pred(self.read_fast_value_f64(col, DocId(raw_id))?) {
+                kept.push(raw_id);
+            }
+        }
         RoaringBitmap::from_sorted_iter(kept)
             .map_err(|_| SiltError::InvalidFormat("failed to build filtered bitmap".to_owned()))
     }
@@ -3181,11 +3155,77 @@ impl Index {
         Ok(intersected.filter(|bm| !bm.is_empty()))
     }
 
+    /// Returns `true` when scanning a whole numeric column beats reading it for `docs` documents only.
+    fn prefers_column_scan(&self, docs: u64) -> bool {
+        docs.saturating_mul(COLUMN_SCAN_DOCS_PER_HIT) >= u64::from(self.header.doc_count)
+    }
+
+    /// Returns one set bit per document, ready to be narrowed by [`Self::retain_column_matches`].
+    fn all_docs_bits(&self) -> Vec<u8> {
+        let bytes = usize::try_from(self.header.doc_count.div_ceil(8)).unwrap_or(0);
+        vec![u8::MAX; bytes]
+    }
+
+    /// Clears the bit of every document whose value in `col` is not accepted.
+    ///
+    /// The value type is resolved once per column instead of once per document, which leaves a loop
+    /// the compiler can vectorize.
+    fn retain_column_matches(
+        &self,
+        col: RuntimeFastColumn,
+        bits: &mut [u8],
+        accepts: impl Fn(f64) -> bool,
+    ) -> Result<()> {
+        let column = col.range.slice(self.backing.as_bytes())?;
+        match col.kind {
+            FastFieldKind::I64 => retain_bits(column, bits, |raw| {
+                accepts(i64_to_f64(i64::from_le_bytes(raw)))
+            }),
+            FastFieldKind::U32 => retain_bits(column, bits, |raw| {
+                accepts(f64::from(u32::from_le_bytes(raw)))
+            }),
+            FastFieldKind::F32 => retain_bits(column, bits, |raw| {
+                accepts(f64::from(f32::from_le_bytes(raw)))
+            }),
+            FastFieldKind::F64 => {
+                retain_bits(column, bits, |raw| accepts(f64::from_le_bytes(raw)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns every document inside all `range_filters`.
+    fn scan_ranges(
+        &self,
+        range_filters: &[(RuntimeFastColumn, NumericRange)],
+    ) -> Result<RoaringBitmap> {
+        let mut bits = self.all_docs_bits();
+        for &(col, range) in range_filters {
+            // Comparisons with NaN are false, so an absent bound rejects nothing. Same result as
+            // `NumericRange::matches`, without a branch per bound.
+            let [gte, gt, lte, lt, ne] = [range.gte, range.gt, range.lte, range.lt, range.ne]
+                .map(|bound| bound.unwrap_or(f64::NAN));
+            self.retain_column_matches(col, &mut bits, |value| {
+                let rejected = u8::from(value < gte)
+                    | u8::from(value <= gt)
+                    | u8::from(value > lte)
+                    | u8::from(value >= lt)
+                    | (u8::from(value >= ne) & u8::from(value <= ne));
+                rejected == 0
+            })?;
+        }
+        Ok(RoaringBitmap::from_lsb0_bytes(0, &bits))
+    }
+
     fn filter_bitmap_by_ranges(
         &self,
         source: &RoaringBitmap,
         range_filters: &[(RuntimeFastColumn, NumericRange)],
     ) -> Result<RoaringBitmap> {
+        if self.prefers_column_scan(source.len()) {
+            return Ok(self.scan_ranges(range_filters)? & source);
+        }
+
         let bytes = self.backing.as_bytes();
         let mut prepared_cols = Vec::with_capacity(range_filters.len());
         for &(col, range) in range_filters {
@@ -4963,6 +5003,19 @@ fn detect_geo_columns(
             (Some(lat), Some(lng))
         }
         _ => (None, None),
+    }
+}
+
+/// Clears bit `i` of `bits` unless `accepts` holds for element `i` of `column`.
+fn retain_bits<const N: usize>(column: &[u8], bits: &mut [u8], accepts: impl Fn([u8; N]) -> bool) {
+    let (values, _) = column.as_chunks::<N>();
+    let mut groups = values.chunks(8);
+    for byte in bits {
+        let mut mask = 0_u8;
+        for (idx, &raw) in groups.next().unwrap_or(&[]).iter().enumerate() {
+            mask |= u8::from(accepts(raw)) << idx;
+        }
+        *byte &= mask;
     }
 }
 

@@ -3,7 +3,7 @@
 //! filters & `and_cardinality` facets, numeric Fast Field range filters, and Block-Max WAND
 //! pruning verified 100% against brute-force `ReferenceEngine` on 10K synthetic items.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use silt_builder::{BuildDocument, BuildSchema, build_to_bytes};
 use silt_engine::{
@@ -179,4 +179,128 @@ fn differential_10k_m2_typo_prefix_facets_and_wand_match_reference_100_percent()
         total_blocks_skipped > 0,
         "expected Block-Max WAND to skip at least one 128-doc block across 10K queries"
     );
+}
+
+/// Numeric filters read either the whole column or only the documents left by other filters. Both
+/// ways must agree with the reference for every bound and scope, also when the last group of eight
+/// documents is incomplete.
+fn assert_numeric_filters_agree(field: &str) -> silt_builder::Result<()> {
+    let items: Vec<SyntheticItem> =
+        SyntheticCatalogIter::with_default_seed(CatalogPreset::Small10k)
+            .take(2_997)
+            .collect();
+    let reference_docs: Vec<ReferenceDocument> = items
+        .iter()
+        .map(ReferenceDocument::from_synthetic)
+        .collect();
+    let build_docs: Vec<BuildDocument> = items.iter().map(BuildDocument::from_synthetic).collect();
+    let (bytes, _) = build_to_bytes(&BuildSchema::default_ec_catalog(), &build_docs)?;
+    let index = Index::from_bytes(bytes)?;
+
+    let categories: BTreeSet<i64> = reference_docs
+        .iter()
+        .filter_map(|doc| doc.facet_fields.get("category_id").copied())
+        .collect();
+    let narrow: Vec<i64> = categories.iter().copied().take(1).collect();
+    let broad: Vec<i64> = categories.iter().copied().skip(1).collect();
+
+    let mut cases = Vec::new();
+    let mut values: Vec<f64> = reference_docs
+        .iter()
+        .filter_map(|doc| doc.fast_fields.get(field).copied())
+        .collect();
+    values.sort_by(f64::total_cmp);
+    for position in [0, values.len() / 2, values.len().saturating_sub(1)] {
+        // A value that occurs in the index, so inclusive and exclusive bounds differ.
+        let Some(&bound) = values.get(position) else {
+            continue;
+        };
+        let ranges = [
+            (
+                ">=",
+                NumericRange {
+                    gte: Some(bound),
+                    ..NumericRange::default()
+                },
+            ),
+            (
+                ">",
+                NumericRange {
+                    gt: Some(bound),
+                    ..NumericRange::default()
+                },
+            ),
+            (
+                "<=",
+                NumericRange {
+                    lte: Some(bound),
+                    ..NumericRange::default()
+                },
+            ),
+            (
+                "<",
+                NumericRange {
+                    lt: Some(bound),
+                    ..NumericRange::default()
+                },
+            ),
+            (
+                "!=",
+                NumericRange {
+                    ne: Some(bound),
+                    ..NumericRange::default()
+                },
+            ),
+        ];
+        for (operator, range) in ranges {
+            for (scope, ids) in [("all", &[][..]), ("narrow", &narrow), ("broad", &broad)] {
+                let mut filter = BTreeMap::new();
+                if !ids.is_empty() {
+                    let category = FilterPredicate::In(ids.to_vec());
+                    filter.insert("category_id".to_owned(), category);
+                }
+                let by_expression = Query {
+                    filter: filter.clone(),
+                    filters: Some(format!("{field} {operator} {bound}")),
+                    ..make_query("", &["brand_id".to_owned()])
+                };
+                filter.insert(field.to_owned(), FilterPredicate::Range(range));
+                let by_range = Query {
+                    filter,
+                    ..make_query("", &["brand_id".to_owned()])
+                };
+                let label = format!("{field} {operator} {bound} in {scope}");
+                cases.push((format!("{label} (range)"), by_range));
+                cases.push((format!("{label} (expression)"), by_expression));
+            }
+        }
+    }
+
+    let reference = ReferenceEngine::new(ReferenceSchema::default_ec_catalog(), reference_docs);
+    for (label, query) in cases {
+        let actual = index.search(&query)?;
+        let expected = reference.search(&query)?;
+        assert_full_agreement(&label, &actual, &expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn i64_filters_match_reference_for_every_bound_and_scope() {
+    assert_numeric_filters_agree("price_yen").unwrap();
+}
+
+#[test]
+fn f32_filters_match_reference_for_every_bound_and_scope() {
+    assert_numeric_filters_agree("sales_30d").unwrap();
+}
+
+#[test]
+fn normalized_f32_filters_match_reference_for_every_bound_and_scope() {
+    assert_numeric_filters_agree("freshness").unwrap();
+}
+
+#[test]
+fn u32_filters_match_reference_for_every_bound_and_scope() {
+    assert_numeric_filters_agree("rating_x10").unwrap();
 }
