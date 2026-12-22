@@ -17,8 +17,11 @@ fn build_fixture_bytes() -> &'static [u8] {
         .get_or_init(|| {
             let docs = SyntheticCatalogIter::new(CatalogPreset::Custom(64), DEFAULT_SEED)
                 .map(|item| BuildDocument::from_synthetic(&item));
-            build_iter_to_bytes(&BuildSchema::default_ec_catalog(), docs)
-                .map_or_else(|_| Vec::new(), |(bytes, _)| bytes)
+            let schema = BuildSchema {
+                kana_infix: true,
+                ..BuildSchema::default_ec_catalog()
+            };
+            build_iter_to_bytes(&schema, docs).map_or_else(|_| Vec::new(), |(bytes, _)| bytes)
         })
         .as_slice()
 }
@@ -36,15 +39,18 @@ fn exercise_binary_fuzz_target(bytes: Vec<u8>) {
     };
     let _info = index.info();
     let _verified = index.verify_payload();
-    let probe = Query {
-        q: "まぐかっぷ".to_owned(),
-        facets: vec!["category_id".to_owned()],
-        limit: 10,
-        explain: true,
-        ..Query::default()
-    };
     let mut scratch = SearchScratch::new();
-    let _ = index.search_with_scratch(&probe, &mut scratch);
+    // `かっぷ` reads the kana infix dictionary, `へっどぽん` also runs its typo fallback.
+    for q in ["まぐかっぷ", "かっぷ", "へっどぽん"] {
+        let probe = Query {
+            q: q.to_owned(),
+            facets: vec!["category_id".to_owned()],
+            limit: 10,
+            explain: true,
+            ..Query::default()
+        };
+        let _ = index.search_with_scratch(&probe, &mut scratch);
+    }
 }
 
 fn exercise_query_json_fuzz_target(bytes: &[u8]) {

@@ -21,6 +21,7 @@ use silt_engine::format::{
     field_length_column_name, quantize_max_score_q16,
 };
 use silt_engine::geo::{GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoPoint};
+use silt_engine::infix::encode_kana_infix_section;
 use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
 use silt_engine::positions::{PositionEntryInput, encode_positions_section, encode_term_positions};
 use silt_engine::postings::{PostingInput, encode_posting_list};
@@ -372,6 +373,9 @@ pub struct BuildSchema {
     /// When `true`, emit optional positional postings (`SectionKind::Positions = 8`) for fast
     /// exact `"phrase"` search (`advancedSyntax`).
     pub store_positions: bool,
+    /// When `true`, emit the optional kana infix dictionary (`SectionKind::KanaInfix = 9`) so queries
+    /// match inside kana compounds (`カップ` -> `マグカップ`).
+    pub kana_infix: bool,
 }
 
 impl BuildSchema {
@@ -498,6 +502,7 @@ impl BuildSchema {
             attribute_for_distinct: config.attribute_for_distinct.clone(),
             rendering_content: config.rendering_content.clone(),
             store_positions: config.store_positions,
+            kana_infix: config.kana_infix,
         })
     }
 
@@ -587,6 +592,7 @@ impl BuildSchema {
             attribute_for_distinct: None,
             rendering_content: None,
             store_positions: false,
+            kana_infix: false,
         }
     }
 
@@ -1010,7 +1016,7 @@ pub fn build_iter_to_bytes(
 
     let term_count = u32::try_from(acc.inverted.len())
         .map_err(|_| BuildError::InvalidSchema("vocabulary exceeds u32::MAX".to_owned()))?;
-    let (vocab_bytes, term_table_bytes, postings_bytes, positions_bytes) =
+    let (vocab_bytes, term_table_bytes, postings_bytes, positions_bytes, kana_infix_bytes) =
         encode_vocab_and_postings_parallel(
             schema,
             &text_field_metas,
@@ -1060,6 +1066,7 @@ pub fn build_iter_to_bytes(
         &fast_fields_bytes,
         stored_docs_bytes.as_deref(),
         positions_bytes.as_deref(),
+        kana_infix_bytes.as_deref(),
     )?;
 
     let file_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
@@ -1767,7 +1774,7 @@ struct EncodedTermPostings {
     max_score_q16: u16,
 }
 
-type VocabPostingsOutput = (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+type VocabPostingsOutput = (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 fn encode_vocab_and_postings_parallel(
     schema: &BuildSchema,
@@ -1793,6 +1800,14 @@ fn encode_vocab_and_postings_parallel(
         b,
         store_positions,
     )?;
+
+    let kana_infix_bytes = if schema.kana_infix {
+        Some(encode_kana_infix_section(
+            encoded_terms.iter().map(|t| t.term.as_str()),
+        )?)
+    } else {
+        None
+    };
 
     let mut fst_builder = MapBuilder::memory();
     let mut term_table_bytes = Vec::with_capacity(encoded_terms.len().saturating_mul(24));
@@ -1843,6 +1858,7 @@ fn encode_vocab_and_postings_parallel(
         term_table_bytes,
         postings_bytes,
         positions_bytes,
+        kana_infix_bytes,
     ))
 }
 
@@ -1980,6 +1996,7 @@ fn assemble_file_image(
     fast_fields_bytes: &[u8],
     stored_docs_bytes: Option<&[u8]>,
     positions_bytes: Option<&[u8]>,
+    kana_infix_bytes: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let mut buf = vec![0_u8; HEADER_SIZE];
     let mut toc = Vec::with_capacity(8);
@@ -2000,6 +2017,9 @@ fn assemble_file_image(
     }
     if let Some(positions) = positions_bytes {
         append_section(&mut buf, &mut toc, SectionKind::Positions, positions)?;
+    }
+    if let Some(kana_infix) = kana_infix_bytes {
+        append_section(&mut buf, &mut toc, SectionKind::KanaInfix, kana_infix)?;
     }
 
     let toc_offset = pad_to_8(&mut buf)?;

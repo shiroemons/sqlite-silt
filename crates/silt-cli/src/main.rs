@@ -218,6 +218,10 @@ fn main() -> Result<()> {
 }
 
 #[derive(Debug, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI build flags map one-to-one to independent output options"
+)]
 struct BuildArgs {
     /// Path to `schema.toml` (optional: when omitted, schema is auto-inferred from `--source`).
     #[arg(long)]
@@ -243,6 +247,9 @@ struct BuildArgs {
     /// Emit optional positional postings (`SectionKind::Positions = 8`) for exact `"phrase"` search.
     #[arg(long)]
     positions: bool,
+    /// Emit the optional kana infix dictionary (`SectionKind::KanaInfix = 9`) so `カップ` matches `マグカップ`.
+    #[arg(long)]
+    kana_infix: bool,
     /// Disable default XChaCha20-Poly1305 encryption and write a plaintext `.silt` v1 file.
     #[arg(long)]
     no_encrypt: bool,
@@ -452,6 +459,9 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
     };
     if args.positions {
         config.store_positions = true;
+    }
+    if args.kana_infix {
+        config.kana_infix = true;
     }
 
     let format = SourceFormat::from_path(&args.source);
@@ -668,6 +678,9 @@ struct BenchArgs {
     /// Number of measured iterations per query class.
     #[arg(long, default_value_t = 100)]
     iterations: usize,
+    /// Build the benchmark index with the optional kana infix dictionary (`SectionKind::KanaInfix`).
+    #[arg(long)]
+    kana_infix: bool,
     /// Encrypt the generated benchmark index with XChaCha20-Poly1305 before benchmarking.
     #[arg(long)]
     encrypt: bool,
@@ -702,7 +715,11 @@ fn cmd_bench(args: BenchArgs, out: &mut impl Write) -> Result<()> {
                 raw_bytes.saturating_add(u64::try_from(item.approx_byte_len()).unwrap_or(0));
             BuildDocument::from_synthetic(&item)
         });
-        let stats = build_iter_to_file(&BuildSchema::default_ec_catalog(), docs_iter, &dest)?;
+        let schema = BuildSchema {
+            kana_infix: args.kana_infix,
+            ..BuildSchema::default_ec_catalog()
+        };
+        let stats = build_iter_to_file(&schema, docs_iter, &dest)?;
         let build_ms = duration_ms(build_start.elapsed());
         let size_ratio = if raw_bytes > 0 {
             u64_to_f64(stats.file_bytes) / u64_to_f64(raw_bytes)

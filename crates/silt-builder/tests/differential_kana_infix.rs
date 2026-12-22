@@ -1,0 +1,381 @@
+#![forbid(unsafe_code)]
+//! Differential verification of the optional kana infix dictionary (`SectionKind::KanaInfix = 9`).
+//!
+//! - Verifies 100% agreement between `Index` and the brute-force `ReferenceEngine` on hits, scores,
+//!   facets, and `explain` for kana compounds across every matching control.
+//! - Verifies that enabling the dictionary leaves results of queries without infix matches, term
+//!   statistics, and indexes built without it unchanged.
+//! - Verifies highlighting of the matched part and safe rejection of corrupted sections.
+
+use std::collections::BTreeMap;
+
+use serde_json::json;
+use silt_builder::{BuildDocument, BuildSchema, Result, SchemaConfig, build_to_bytes};
+use silt_engine::{
+    CatalogPreset, FilterPredicate, Index, MatchKind, Query, QueryType, ReferenceDocument,
+    ReferenceEngine, ReferenceSchema, SearchHit, SearchResponse, SectionKind, SiltError, SortSpec,
+    SyntheticCatalogIter, SyntheticItem, TypoToleranceMode,
+};
+
+const HEADS: [&str; 6] = [
+    "ワイヤレス",
+    "マグ",
+    "コーヒー",
+    "ステンレス",
+    "ミニ",
+    "カップ",
+];
+const BODIES: [&str; 5] = ["カップ", "ヘッドホン", "イヤホン", "ケトル", "フライパン"];
+const TAILS: [&str; 4] = ["", "ホルダー", "セット", "カバー"];
+
+fn pick(words: &[&'static str], idx: usize) -> &'static str {
+    words.iter().copied().cycle().nth(idx).unwrap_or_default()
+}
+
+/// Synthetic 10K catalog whose every third title carries an unseparated kana compound.
+fn compound_catalog() -> Vec<SyntheticItem> {
+    SyntheticCatalogIter::with_default_seed(CatalogPreset::Custom(10_000))
+        .enumerate()
+        .map(|(idx, mut item)| {
+            if idx.is_multiple_of(3) {
+                let compound = [
+                    pick(&HEADS, idx / 3),
+                    pick(&BODIES, idx / 7),
+                    pick(&TAILS, idx / 31),
+                ]
+                .concat();
+                item.title = format!("{} {compound}", item.title);
+            }
+            item
+        })
+        .collect()
+}
+
+fn build_index(items: &[SyntheticItem], kana_infix: bool) -> Result<Index> {
+    let schema = BuildSchema {
+        kana_infix,
+        ..BuildSchema::default_ec_catalog()
+    };
+    let docs: Vec<BuildDocument> = items.iter().map(BuildDocument::from_synthetic).collect();
+    let (bytes, _) = build_to_bytes(&schema, &docs)?;
+    let index = Index::from_bytes(bytes)?;
+    index.verify_payload()?;
+    Ok(index)
+}
+
+fn query(q: &str) -> Query {
+    Query {
+        q: q.to_owned(),
+        facets: vec!["category_id".to_owned(), "brand_id".to_owned()],
+        limit: 50,
+        explain: true,
+        ..Query::default()
+    }
+}
+
+fn matched_terms(hit: &SearchHit) -> Vec<(&str, MatchKind)> {
+    hit.explain
+        .iter()
+        .flat_map(|e| &e.terms)
+        .map(|t| (t.matched_term.as_str(), t.match_kind))
+        .collect()
+}
+
+fn assert_agreement(label: &str, actual: &SearchResponse, expected: &SearchResponse) {
+    assert_eq!(actual.total_hits, expected.total_hits, "{label}: total");
+    assert_eq!(actual.facets, expected.facets, "{label}: facets");
+    assert_eq!(actual.hits.len(), expected.hits.len(), "{label}: hits.len");
+    for (rank, (got, want)) in actual.hits.iter().zip(&expected.hits).enumerate() {
+        assert_eq!(got.external_id, want.external_id, "{label}: id at {rank}");
+        assert!(
+            (got.score - want.score).abs() <= 1e-5,
+            "{label}: score at {rank} (got={}, want={})",
+            got.score,
+            want.score
+        );
+        assert!(
+            got.explain.is_some() && want.explain.is_some(),
+            "{label}: explain"
+        );
+        assert_eq!(
+            matched_terms(got),
+            matched_terms(want),
+            "{label}: matched terms at {rank}"
+        );
+    }
+}
+
+fn matching_control_cases() -> Result<Vec<(&'static str, Query)>> {
+    let mut filter = BTreeMap::new();
+    filter.insert("category_id".to_owned(), FilterPredicate::In(vec![10, 50]));
+    Ok(vec![
+        ("trailing", query("カップ")),
+        ("hiragana_input", query("かっぷ")),
+        ("non_trailing_word_ending", query("カップ 陶器")),
+        ("two_infix_tokens", query("カップ ホルダー")),
+        ("inner_part", query("ヘッドホンカ")),
+        ("across_components", query("レスヘッド")),
+        ("typo_inside_compound", query("フライバン")),
+        ("two_typos_inside_compound", query("フラアパンカバア")),
+        ("infix_and_prefix_same_token", query("カップカップ")),
+        ("two_chars_never_infix", query("ホン")),
+        ("kanji_unaffected", query("陶器")),
+        (
+            "filtered",
+            Query {
+                filter,
+                ..query("ケトル")
+            },
+        ),
+        (
+            "all_terms_required",
+            Query {
+                match_all_terms: true,
+                ..query("カップ 陶器")
+            },
+        ),
+        (
+            "prefix_all",
+            Query {
+                query_type: QueryType::PrefixAll,
+                ..query("ヘッドホン カップ")
+            },
+        ),
+        (
+            "prefix_none",
+            Query {
+                query_type: QueryType::PrefixNone,
+                ..query("ヘッドホン")
+            },
+        ),
+        (
+            "typo_disabled",
+            Query {
+                typo_tolerance: TypoToleranceMode::False,
+                ..query("フライバン")
+            },
+        ),
+        (
+            "typo_min",
+            Query {
+                typo_tolerance: TypoToleranceMode::Min,
+                ..query("フライバン")
+            },
+        ),
+        (
+            "typo_strict",
+            Query {
+                typo_tolerance: TypoToleranceMode::Strict,
+                ..query("フライバン カップ")
+            },
+        ),
+        (
+            "typo_disabled_on_title",
+            Query {
+                disable_typo_tolerance_on_attributes: vec!["title".to_owned()],
+                ..query("フライバン")
+            },
+        ),
+        (
+            "short_word_typo_override",
+            Query {
+                min_word_size_for_1_typo: Some(3),
+                ..query("カッブ")
+            },
+        ),
+        (
+            "restricted_to_description",
+            Query {
+                restrict_searchable_attributes: Some(vec!["description".to_owned()]),
+                ..query("カップ")
+            },
+        ),
+        (
+            "quoted_token_stays_exact",
+            Query {
+                advanced_syntax: true,
+                ..query("\"カップ\"")
+            },
+        ),
+        (
+            "relevancy_strictness",
+            Query {
+                sort: vec![SortSpec::parse("price_yen:asc")?],
+                relevancy_strictness: Some(60),
+                ..query("カップ")
+            },
+        ),
+    ])
+}
+
+/// Runs the selected cases; they are split across tests so the brute-force scans run in parallel.
+fn assert_cases_match_reference(selected: impl Fn(usize) -> bool) -> Result<()> {
+    let items = compound_catalog();
+    let index = build_index(&items, true)?;
+    let schema = ReferenceSchema {
+        kana_infix: true,
+        ..ReferenceSchema::default_ec_catalog()
+    };
+    let reference =
+        ReferenceEngine::new(schema, items.iter().map(ReferenceDocument::from_synthetic));
+    for (idx, (label, q)) in matching_control_cases()?.into_iter().enumerate() {
+        if selected(idx) {
+            assert_agreement(label, &index.search(&q)?, &reference.search(&q)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn kana_infix_matches_reference_engine_on_10k_even_cases() {
+    assert_cases_match_reference(|idx| idx.is_multiple_of(2)).unwrap();
+}
+
+#[test]
+fn kana_infix_matches_reference_engine_on_10k_odd_cases() {
+    assert_cases_match_reference(|idx| !idx.is_multiple_of(2)).unwrap();
+}
+
+#[test]
+fn compounds_are_found_only_with_the_dictionary() {
+    let items = compound_catalog();
+    let with_infix = build_index(&items, true).unwrap();
+    let without_infix = build_index(&items, false).unwrap();
+    for (q, kind) in [
+        ("フライパン", MatchKind::Infix),
+        ("フライバン", MatchKind::Typo1),
+    ] {
+        assert_eq!(without_infix.search(&query(q)).unwrap().total_hits, 0);
+        let found = with_infix.search(&query(q)).unwrap();
+        assert!(found.total_hits > 0, "{q}");
+        let top = found.hits[0].explain.as_ref().unwrap();
+        assert_eq!(top.terms[0].match_kind, kind, "{q}");
+    }
+}
+
+/// Indexing suffixes as ordinary terms would lengthen documents and shift BM25F scores; the
+/// separate dictionary must leave every query without infix matches byte-for-byte identical.
+#[test]
+fn ranking_of_unrelated_queries_is_unchanged() {
+    let items = compound_catalog();
+    let with_infix = build_index(&items, true).unwrap();
+    let without_infix = build_index(&items, false).unwrap();
+    assert!(with_infix.has_kana_infix());
+    assert!(!without_infix.has_kana_infix());
+    assert_eq!(with_infix.term_count(), without_infix.term_count());
+    for q in ["wh-1000xm5", "陶器", "財布", "mabcook", "日本製 陶器", ""] {
+        assert_eq!(
+            with_infix.search(&query(q)).unwrap(),
+            without_infix.search(&query(q)).unwrap(),
+            "{q}"
+        );
+    }
+}
+
+const STORED_SCHEMA_TOML: &str = r#"
+kana_infix = true
+
+[source]
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 3.0
+store = true
+"#;
+
+#[test]
+fn highlights_only_the_matched_part_of_the_compound() {
+    let config = SchemaConfig::from_toml_str(STORED_SCHEMA_TOML).unwrap();
+    let schema = BuildSchema::from_config(&config).unwrap();
+    let titles = [
+        "陶器 マグカップ 300ml",
+        "耐熱 まぐかっぷ",
+        "ﾏｸﾞｶｯﾌﾟ ホルダー",
+        "カップ",
+        "ワイヤレスヘッドホン",
+    ];
+    let docs: Vec<BuildDocument> = (1_i64..)
+        .zip(titles)
+        .map(|(external_id, title)| BuildDocument {
+            external_id,
+            text_fields: vec![title.to_owned()],
+            facet_values: Vec::new(),
+            fast_values: Vec::new(),
+            stored_fields: BTreeMap::from([("title".to_owned(), json!(title))]),
+            geo: None,
+        })
+        .collect();
+    let (bytes, _) = build_to_bytes(&schema, &docs).unwrap();
+    let index = Index::from_bytes(bytes).unwrap();
+
+    let highlighted = |q: &str| -> BTreeMap<i64, String> {
+        let response = index
+            .search(&Query {
+                q: q.to_owned(),
+                highlight: true,
+                limit: 10,
+                ..Query::default()
+            })
+            .unwrap();
+        response
+            .hits
+            .into_iter()
+            .map(|hit| (hit.external_id, hit.highlights.unwrap()["title"].clone()))
+            .collect()
+    };
+
+    let cups = highlighted("カップ");
+    assert_eq!(cups[&1], "陶器 マグ<em>カップ</em> 300ml");
+    assert_eq!(cups[&2], "耐熱 まぐ<em>かっぷ</em>");
+    assert_eq!(cups[&3], "ﾏｸﾞ<em>ｶｯﾌﾟ</em> ホルダー");
+    assert_eq!(cups[&4], "<em>カップ</em>");
+    assert_eq!(cups.len(), 4);
+    assert_eq!(
+        highlighted("ヘッドポン")[&5],
+        "ワイヤレス<em>ヘッドホン</em>"
+    );
+}
+
+#[test]
+fn corrupted_dictionary_is_rejected_on_use_without_affecting_other_queries() {
+    let schema = BuildSchema {
+        kana_infix: true,
+        ..BuildSchema::default_ec_catalog()
+    };
+    let docs: Vec<BuildDocument> = compound_catalog()
+        .iter()
+        .take(200)
+        .map(BuildDocument::from_synthetic)
+        .collect();
+    let (bytes, _) = build_to_bytes(&schema, &docs).unwrap();
+    let section = Index::from_bytes(bytes.clone())
+        .unwrap()
+        .info()
+        .sections
+        .into_iter()
+        .find(|s| s.kind == SectionKind::KanaInfix)
+        .unwrap();
+    let start = usize::try_from(section.offset.as_u64()).unwrap();
+    let len = usize::try_from(section.len).unwrap();
+
+    let mut opened = 0;
+    for offset in (0..len).step_by(97) {
+        let mut bad = bytes.clone();
+        bad[start + offset] ^= 0xFF;
+        let Ok(index) = Index::from_bytes(bad) else {
+            continue;
+        };
+        opened += 1;
+        assert!(index.verify_payload().is_err());
+        assert!(matches!(
+            index.search(&query("ヘッドホン")),
+            Err(SiltError::ChecksumMismatch { .. })
+        ));
+        assert!(index.search(&query("陶器")).is_ok());
+    }
+    assert!(opened > 0, "term list corruption must not block opening");
+}
