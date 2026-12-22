@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::automaton::{ExpandedVocabMatch, TokenExpandOptions, expand_vocabulary};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
-use crate::facets::FacetStore;
+use crate::facets::{FacetStore, NO_ORDINAL};
 use crate::filter::{FilterExpr, FilterValue, OptionalFilterGroup, parse_algolia_filters};
 use crate::format::{
     EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
@@ -3302,6 +3302,57 @@ impl Index {
         })
     }
 
+    /// Estimates what intersecting `matched_docs` documents with the bitmaps of `values` facet values
+    /// costs, in document reads.
+    ///
+    /// Sparse results are stored as sorted lists and have to be merged with the list of every value.
+    /// Otherwise the bitmaps decide, whose cost stops growing once they become lists as well.
+    fn bitmap_intersection_cost(&self, matched_docs: u64, values: usize) -> u64 {
+        let docs = u64::from(self.header.doc_count);
+        let values = u64::try_from(values).unwrap_or(u64::MAX);
+        let lists = matched_docs < docs / 16 && values > 16;
+        let intersect = if lists {
+            values.saturating_mul(matched_docs).saturating_add(docs) / 2
+        } else {
+            values.saturating_mul(docs / 512).min(docs / 4)
+        };
+        intersect.saturating_add(values.saturating_mul(32))
+    }
+
+    /// Counts `matched` per facet value with one read per document, or returns `None` when
+    /// intersecting it with the bitmap of every value is the better choice.
+    fn count_by_ordinal(
+        &self,
+        matched: &RoaringBitmap,
+        field_id: FieldId,
+        values: usize,
+    ) -> Result<Option<Vec<u64>>> {
+        let saving = self
+            .bitmap_intersection_cost(matched.len(), values)
+            .saturating_sub(matched.len());
+        if saving == 0 || matched.len() == u64::from(self.header.doc_count) {
+            return Ok(None);
+        }
+        let facets_sec = self.facets_section_slice()?;
+        let Some(ordinals) =
+            self.facet_store
+                .ordinals(facets_sec, field_id, self.header.doc_count, saving)
+        else {
+            return Ok(None);
+        };
+        let mut counts = vec![0_u64; values];
+        for raw_id in matched {
+            let ordinal = ordinals
+                .get(usize::try_from(raw_id).unwrap_or(usize::MAX))
+                .copied()
+                .unwrap_or(NO_ORDINAL);
+            if let Some(count) = counts.get_mut(usize::from(ordinal)) {
+                *count = count.saturating_add(1);
+            }
+        }
+        Ok(Some(counts))
+    }
+
     fn compute_facets(
         &self,
         matched: &RoaringBitmap,
@@ -3315,6 +3366,7 @@ impl Index {
             return Ok(out);
         }
         let facets_sec = self.facets_section_slice()?;
+        let matches_all_docs = matched.len() == u64::from(self.header.doc_count);
         let norm_fq = facet_query
             .map(|q| normalize_text(q.trim()))
             .filter(|q| !q.is_empty());
@@ -3323,15 +3375,22 @@ impl Index {
             let mut buckets = Vec::new();
             let dict = self.metadata.facet_dictionaries.get(field_name);
             if let Some(&field_id) = self.facet_name_to_id.get(field_name) {
-                for entry in self.facet_store.entries_for_field(field_id) {
+                let entries = self.facet_store.entries_for_field(field_id);
+                let counts = self.count_by_ordinal(matched, field_id, entries.len())?;
+                for (idx, entry) in entries.iter().enumerate() {
+                    let known_count = counts
+                        .as_ref()
+                        .map(|counts| counts.get(idx).copied().unwrap_or(0));
+                    if known_count == Some(0) {
+                        continue;
+                    }
                     let label = dict.and_then(|labels| {
                         usize::try_from(entry.value_key)
                             .ok()
                             .and_then(|idx| labels.get(idx))
-                            .cloned()
                     });
                     if let Some(ref needle) = norm_fq {
-                        let matched_label = label.as_deref().map_or_else(
+                        let matched_label = label.map_or_else(
                             || normalize_text(&entry.value_key.to_string()).contains(needle),
                             |lbl| normalize_text(lbl).contains(needle),
                         );
@@ -3339,12 +3398,15 @@ impl Index {
                             continue;
                         }
                     }
-                    let bm = entry.bitmap(facets_sec)?;
-                    let count = matched.intersection_len(bm);
+                    let count = match known_count {
+                        Some(count) => count,
+                        None if matches_all_docs => entry.bitmap(facets_sec)?.len(),
+                        None => matched.intersection_len(entry.bitmap(facets_sec)?),
+                    };
                     if count > 0 {
                         buckets.push(FacetBucket {
                             value: entry.value_key,
-                            label,
+                            label: label.cloned(),
                             count,
                         });
                     }

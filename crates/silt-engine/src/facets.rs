@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use roaring::RoaringBitmap;
 
@@ -58,10 +59,30 @@ impl FacetEntry {
     }
 }
 
+/// Marks a document without a value in an ordinal column.
+pub(crate) const NO_ORDINAL: u16 = u16::MAX;
+
+/// Heap limit for all ordinal columns of one index, which keeps large indexes on a small memory budget.
+const MAX_ORDINAL_BYTES: u64 = 32 * 1_024 * 1_024;
+
+/// Cost of building an ordinal column, in document reads per document.
+const ORDINAL_BUILD_READS_PER_DOC: u64 = 2;
+
+/// Facet values of one field.
+#[derive(Debug, Default)]
+struct FieldFacets {
+    entries: Vec<FacetEntry>,
+    /// Entry index per document, or `None` when the field cannot have such a column.
+    ordinals: OnceLock<Option<Vec<u16>>>,
+    /// Document reads that an ordinal column would have saved so far.
+    missed_savings: AtomicU64,
+}
+
 /// Validated directory of portable Roaring Bitmaps grouped by [`FieldId`].
 #[derive(Debug, Default)]
 pub struct FacetStore {
-    by_field: BTreeMap<FieldId, Vec<FacetEntry>>,
+    by_field: BTreeMap<FieldId, FieldFacets>,
+    ordinal_bytes: AtomicU64,
 }
 
 impl FacetStore {
@@ -97,7 +118,7 @@ impl FacetStore {
             ));
         }
 
-        let mut by_field: BTreeMap<FieldId, Vec<FacetEntry>> = BTreeMap::new();
+        let mut by_field: BTreeMap<FieldId, FieldFacets> = BTreeMap::new();
         for idx in 0..entry_count {
             let base = FACET_HEADER_SIZE.saturating_add(idx.saturating_mul(FACET_ENTRY_SIZE));
             let field_id = FieldId(read_u16_le(section_bytes, base)?);
@@ -126,7 +147,7 @@ impl FacetStore {
                 )));
             }
 
-            let list = by_field.entry(field_id).or_default();
+            let list = &mut by_field.entry(field_id).or_default().entries;
             if let Some(prev) = list.last()
                 && value_key <= prev.value_key
             {
@@ -142,13 +163,53 @@ impl FacetStore {
             });
         }
 
-        Ok(Self { by_field })
+        Ok(Self {
+            by_field,
+            ordinal_bytes: AtomicU64::new(0),
+        })
     }
 
     /// Returns all sorted [`FacetEntry`] items for `field_id`.
     #[must_use]
     pub fn entries_for_field(&self, field_id: FieldId) -> &[FacetEntry] {
-        self.by_field.get(&field_id).map_or(&[], Vec::as_slice)
+        self.by_field
+            .get(&field_id)
+            .map_or(&[], |field| field.entries.as_slice())
+    }
+
+    /// Returns the entry index of every document for a field with at most one value per document, or
+    /// `None` as long as the caller should read the bitmaps instead.
+    ///
+    /// `saving` is how many document reads the column spares this caller. The column is built once
+    /// the callers so far would have saved what it costs, so an index that is queried only a few
+    /// times never pays for it.
+    pub(crate) fn ordinals(
+        &self,
+        section_bytes: &[u8],
+        field_id: FieldId,
+        doc_count: u32,
+        saving: u64,
+    ) -> Option<&[u16]> {
+        let field = self.by_field.get(&field_id)?;
+        if field.ordinals.get().is_none() {
+            let build_cost = u64::from(doc_count).saturating_mul(ORDINAL_BUILD_READS_PER_DOC);
+            let missed = field.missed_savings.fetch_add(saving, Ordering::Relaxed);
+            if missed.saturating_add(saving) < build_cost {
+                return None;
+            }
+        }
+        field
+            .ordinals
+            .get_or_init(|| {
+                let bytes = u64::from(doc_count).saturating_mul(2);
+                let used = self.ordinal_bytes.fetch_add(bytes, Ordering::Relaxed);
+                if used.saturating_add(bytes) > MAX_ORDINAL_BYTES {
+                    self.ordinal_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                    return None;
+                }
+                build_ordinals(&field.entries, section_bytes, doc_count)
+            })
+            .as_deref()
     }
 
     /// Looks up the cached [`RoaringBitmap`] for `(field_id, value_key)`.
@@ -170,6 +231,30 @@ impl FacetStore {
         };
         entry.bitmap(section_bytes).map(Some)
     }
+}
+
+/// Builds the entry index of every document, or returns `None` when a document has several values,
+/// there are too many values, or a bitmap is corrupted. Callers then read the bitmaps, which reports
+/// the corruption.
+fn build_ordinals(
+    entries: &[FacetEntry],
+    section_bytes: &[u8],
+    doc_count: u32,
+) -> Option<Vec<u16>> {
+    if entries.len() >= usize::from(NO_ORDINAL) {
+        return None;
+    }
+    let mut column = vec![NO_ORDINAL; usize::try_from(doc_count).ok()?];
+    for (ordinal, entry) in (0_u16..).zip(entries) {
+        for doc_id in entry.bitmap(section_bytes).ok()? {
+            let slot = column.get_mut(usize::try_from(doc_id).ok()?)?;
+            if *slot != NO_ORDINAL {
+                return None;
+            }
+            *slot = ordinal;
+        }
+    }
+    Some(column)
 }
 
 /// Encodes facet bitmaps into the portable `SectionKind::RoaringFacets` binary format.
@@ -268,5 +353,69 @@ mod tests {
         bad[4..8].copy_from_slice(&1_u32.to_le_bytes());
         // offset = 0 (< dir_end) -> invalid
         assert!(FacetStore::parse(&bad).is_err());
+    }
+
+    fn store_of(values: &[(i64, &[u32])]) -> (FacetStore, Vec<u8>) {
+        let bitmaps = values
+            .iter()
+            .map(|&(value, docs)| (value, docs.iter().copied().collect::<RoaringBitmap>()))
+            .collect();
+        let encoded = encode_facet_store(&BTreeMap::from([(FieldId(0), bitmaps)])).unwrap();
+        (FacetStore::parse(&encoded).unwrap(), encoded)
+    }
+
+    #[test]
+    fn ordinals_are_built_once_they_pay_off() {
+        let (store, bytes) = store_of(&[(-5, &[1, 4]), (3, &[0]), (900, &[2, 5])]);
+        let build_cost = 7 * ORDINAL_BUILD_READS_PER_DOC;
+
+        assert_eq!(store.ordinals(&bytes, FieldId(0), 7, build_cost - 1), None);
+        let expected = [1, 0, 2, NO_ORDINAL, 0, 2, NO_ORDINAL];
+        assert_eq!(
+            store.ordinals(&bytes, FieldId(0), 7, 1),
+            Some(&expected[..])
+        );
+        assert_eq!(
+            store.ordinals(&bytes, FieldId(0), 7, 0),
+            Some(&expected[..]),
+            "a built column is always available"
+        );
+        assert_eq!(store.ordinals(&bytes, FieldId(1), 7, u64::MAX), None);
+    }
+
+    #[test]
+    fn ordinals_are_refused_when_they_cannot_represent_the_field() {
+        let (multi_valued, bytes) = store_of(&[(1, &[0, 1]), (2, &[1, 2])]);
+        assert_eq!(multi_valued.ordinals(&bytes, FieldId(0), 3, u64::MAX), None);
+
+        let (out_of_range, bytes) = store_of(&[(1, &[0, 9])]);
+        assert_eq!(out_of_range.ordinals(&bytes, FieldId(0), 3, u64::MAX), None);
+
+        let (corrupted, mut bytes) = store_of(&[(1, &[0, 1])]);
+        let bitmap_start = FACET_HEADER_SIZE + FACET_ENTRY_SIZE;
+        bytes[bitmap_start..].fill(0xFF);
+        assert_eq!(corrupted.ordinals(&bytes, FieldId(0), 3, u64::MAX), None);
+    }
+
+    #[test]
+    fn ordinals_stay_within_the_memory_budget() {
+        let docs: &[u32] = &[0];
+        let bitmaps = BTreeMap::from([(1_i64, docs.iter().copied().collect::<RoaringBitmap>())]);
+        let encoded = encode_facet_store(&BTreeMap::from([
+            (FieldId(0), bitmaps.clone()),
+            (FieldId(1), bitmaps),
+        ]))
+        .unwrap();
+        let store = FacetStore::parse(&encoded).unwrap();
+        let more_than_half = u32::try_from(MAX_ORDINAL_BYTES / 4 + 1).unwrap();
+
+        let built = |field| {
+            store
+                .ordinals(&encoded, field, more_than_half, u64::MAX)
+                .is_some()
+        };
+        assert!(built(FieldId(0)));
+        assert!(!built(FieldId(1)), "both columns would exceed the budget");
+        assert!(built(FieldId(0)));
     }
 }

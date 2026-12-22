@@ -12,11 +12,11 @@ use silt_builder::{
     build_to_bytes,
 };
 use silt_engine::{
-    CatalogPreset, DocId, FacetStats, FieldId, FilterExpr, FilterPredicate, FilterValue,
-    HighlightMatchLevel, HighlightNode, Index, NumericOp, NumericRange, OptionalFilter,
-    OptionalFilterGroup, Query, ReferenceDocument, ReferenceEngine, ReferenceSchema,
-    ReferenceTextField, SearchPolicy, SearchResponse, SearchScratch, SyntheticCatalogIter,
-    SyntheticItem,
+    CatalogPreset, DocId, FacetSortOrder, FacetStats, FieldId, FilterExpr, FilterPredicate,
+    FilterValue, HighlightMatchLevel, HighlightNode, Index, NumericOp, NumericRange,
+    OptionalFilter, OptionalFilterGroup, Query, ReferenceDocument, ReferenceEngine,
+    ReferenceSchema, ReferenceTextField, SearchPolicy, SearchResponse, SearchScratch,
+    SyntheticCatalogIter, SyntheticItem,
 };
 
 fn assert_stats_eq(
@@ -557,4 +557,77 @@ fn highlight_result_nested_arrays_exclusions_and_html_escaping() -> silt_builder
     );
 
     Ok(())
+}
+
+/// Facet counting switches from bitmaps to a per-document column once queries have repeated often
+/// enough, so the same query must keep returning the same buckets.
+fn assert_repeated_searches_agree(
+    index: &Index,
+    reference: &ReferenceEngine,
+    cases: &[(&str, Query)],
+) -> silt_builder::Result<()> {
+    let mut scratch = SearchScratch::new();
+    let mut expected = Vec::new();
+    for (_, query) in cases {
+        expected.push(reference.search(query)?);
+    }
+    for round in 0..40 {
+        for ((label, query), want) in cases.iter().zip(&expected) {
+            let got = index.search_with_scratch(query, &mut scratch)?;
+            assert_phase1_agreement(&format!("{label} (round {round})"), &got, want);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_facet_queries_match_reference_on_10k() -> silt_builder::Result<()> {
+    let (index, reference) = build_10k_pair()?;
+    let query = |q: &str, filters: Option<&str>| Query {
+        q: q.to_owned(),
+        filters: filters.map(str::to_owned),
+        facets: ["category_id", "brand_id", "color_id", "condition_id"]
+            .map(str::to_owned)
+            .to_vec(),
+        ..Query::default()
+    };
+    assert_repeated_searches_agree(
+        &index,
+        &reference,
+        &[
+            ("all documents", query("", None)),
+            ("most documents", query("", Some("NOT category_id:10"))),
+            ("text", query("まぐかっぷ", None)),
+            ("few", query("", Some("price_yen < 1000"))),
+            ("none", query("", Some("price_yen < 0"))),
+        ],
+    )
+}
+
+#[test]
+fn repeated_string_facet_queries_match_reference() -> silt_builder::Result<()> {
+    let (index, reference) = build_rich_string_facet_pair()?;
+    let query = |filters: Option<&str>, facet_query: Option<&str>, sort_by| Query {
+        filters: filters.map(str::to_owned),
+        facets: ["brand", "status", "_tags", "city"]
+            .map(str::to_owned)
+            .to_vec(),
+        facet_limit: 200,
+        facet_query: facet_query.map(str::to_owned),
+        sort_facet_values_by: sort_by,
+        limit: 5,
+        ..Query::default()
+    };
+    let (by_count, by_label) = (FacetSortOrder::Count, FacetSortOrder::Alpha);
+    assert_repeated_searches_agree(
+        &index,
+        &reference,
+        &[
+            ("all", query(None, None, by_count)),
+            ("tag", query(Some("_tags:gift"), None, by_label)),
+            ("not sold", query(Some("NOT status:sold"), None, by_count)),
+            ("label", query(Some("brand:Sony"), Some("city-0"), by_label)),
+            ("kana label", query(None, Some("ほっかいどう"), by_count)),
+        ],
+    )
 }
