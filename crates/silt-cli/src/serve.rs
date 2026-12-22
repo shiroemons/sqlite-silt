@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use silt_engine::{Index, Query, SearchPolicy, SearchScratch, SiltKey, SortSpec};
+use silt_engine::{Index, Query, SearchPolicy, SearchResponse, SearchScratch, SiltKey, SortSpec};
 
 use crate::instantsearch::{
     handle_algolia_facet_values_query, handle_algolia_multi_queries, handle_algolia_single_query,
@@ -823,6 +823,14 @@ fn handle_get_search(
     execute_search(alias, &query, registry, policy)
 }
 
+/// Body of a successful search: every field of the engine response plus the time spent on it.
+#[derive(Debug, serde::Serialize)]
+struct TimedSearchResponse {
+    #[serde(flatten)]
+    response: SearchResponse,
+    processing_time_ms: f64,
+}
+
 fn execute_search(
     alias: &str,
     query: &Query,
@@ -836,17 +844,15 @@ fn execute_search(
     let start = Instant::now();
     let mut scratch = SearchScratch::new();
     match idx.search_with_policy_and_scratch(query, policy, &mut scratch) {
-        Ok(res) => {
+        Ok(response) => {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
-            HttpResponse::json(
+            HttpResponse::json_serializable(
                 200,
                 "OK",
-                &json!({
-                    "hits": res.hits,
-                    "total_hits": res.total_hits,
-                    "facets": res.facets,
-                    "processing_time_ms": (elapsed_ms * 1000.0).round() / 1000.0,
-                }),
+                &TimedSearchResponse {
+                    response,
+                    processing_time_ms: (elapsed_ms * 1000.0).round() / 1000.0,
+                },
             )
         }
         Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
@@ -1092,6 +1098,67 @@ mod tests {
             &cfg,
         );
         assert_eq!(not_found.status, 404);
+
+        drop(reg);
+        let _ = std::fs::remove_file(&silt_path);
+        Ok(())
+    }
+
+    #[test]
+    fn search_returns_every_field_of_the_engine_response() -> Result<()> {
+        let silt_path = std::env::temp_dir().join(format!(
+            "silt_serve_response_unit_test_{}.silt",
+            std::process::id()
+        ));
+        let _ = export_synthetic_dataset_with_options(
+            CatalogPreset::Custom(300),
+            None,
+            &silt_path,
+            true,
+        )?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
+        let search = |body: &serde_json::Value| -> Result<serde_json::Value> {
+            let resp = dispatch_request(
+                &test_req(
+                    "POST",
+                    "/indexes/default/search",
+                    "",
+                    serde_json::to_vec(body)?,
+                ),
+                &reg,
+                &ServeConfig::default(),
+            );
+            assert_eq!(resp.status, 200);
+            Ok(serde_json::from_slice(&resp.body)?)
+        };
+
+        let body = json!({
+            "q": "まぐかっぷ",
+            "facets": ["category"],
+            "facet_stats": ["price_yen"],
+            "rating_facets": ["rating_x10"],
+            "sort": ["price_yen:asc"],
+            "relevancy_strictness": 50,
+            "explain": true,
+            "limit": 5,
+        });
+        let mut got = search(&body)?;
+        let elapsed = got
+            .as_object_mut()
+            .and_then(|fields| fields.remove("processing_time_ms"));
+        assert!(elapsed.is_some_and(|ms| ms.is_f64()));
+        let index = reg.get("default").map_err(anyhow::Error::msg)?;
+        let want = index.search(&Query::from_json_str(&body.to_string())?)?;
+        assert_ne!(want.hits.len(), 0);
+        assert_ne!(want.facets_stats.len(), 0);
+        assert_ne!(want.rating_facets.len(), 0);
+        assert_eq!(want.applied_relevancy_strictness, Some(50));
+        // Both sides are parsed from text, so that floats are rounded the same way.
+        let want: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(&want)?)?;
+        assert_eq!(got, want);
+
+        let analytics = search(&json!({ "q": "まぐかっぷ", "click_analytics": true }))?;
+        assert!(analytics.get("query_id").is_some());
 
         drop(reg);
         let _ = std::fs::remove_file(&silt_path);
