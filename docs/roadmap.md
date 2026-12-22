@@ -92,7 +92,7 @@ Backward-compatible `.silt` v1 format additions (optional sections and reserved 
 - [x] **Language-aware query processing**
   - Configurable `removeStopWords` and `ignorePlurals` (plus `queryLanguages`) per query/locale for English (`en`) and Japanese (`ja`) stop-word removal, singular/plural forms, and Japanese kana/kanji orthographic variants.
 - [x] **Matching inside kana compounds**
-  - Add an optional kana infix dictionary (`SectionKind::KanaInfix = 9`, enabled via `kana_infix = true` or `silt build --kana-infix`) so `カップ` matches `マグカップ`, with partial highlighting and unchanged ranking and latency for queries without infix matches.
+  - Add a kana infix dictionary (`SectionKind::KanaInfix = 9`, on by default; disabled via `kana_infix = false` or `silt build --no-kana-infix`) so `カップ` matches `マグカップ`, with partial highlighting and unchanged ranking and latency for queries without infix matches.
 
 ---
 

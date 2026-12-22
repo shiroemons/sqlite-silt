@@ -1,5 +1,5 @@
 # Silt schema for the 50,000-item EC catalog demo (Tab 2: SQLite Wasm live JOIN)
-# Matches `BuildSchema::default_ec_catalog()` with `kana_infix = true` enabled.
+# Matches `BuildSchema::default_ec_catalog()`.
 
 kana_infix = true
 

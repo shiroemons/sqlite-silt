@@ -16,7 +16,7 @@ SQLite / JSONL / CSV / TSV / Excel (.xlsx) ──(schema.toml or auto)──▶ 
                                           Live SQLite `JOIN` (real-time stock)
 ```
 
-- **No SQL required for search**: Query via JSON (`silt.search({...})` or `silt serve` HTTP API) with Japanese kana folding, typo tolerance, boolean `filters` AST & `optionalFilters`, integer/string/array & hierarchical facets (`HierarchicalMenu`), `distinct` variant grouping, `geoSearch` (radius / bbox / polygon / distance sort), `advancedSyntax` (`"exact phrase"` & `-term`), `relevantSort` (`relevancyStrictness`), EN/JA `removeStopWords` / `ignorePlurals`, explicit sorting (`price_yen:asc`), stored attributes, match highlighting & snippets (`_highlightResult` / `_snippetResult`), merchandising rules, and `_rankingInfo` / `explain`.
+- **No SQL required for search**: Query via JSON (`silt.search({...})` or `silt serve` HTTP API) with Japanese kana folding, matching inside kana compounds (`カップ` -> `マグカップ`), typo tolerance, boolean `filters` AST & `optionalFilters`, integer/string/array & hierarchical facets (`HierarchicalMenu`), `distinct` variant grouping, `geoSearch` (radius / bbox / polygon / distance sort), `advancedSyntax` (`"exact phrase"` & `-term`), `relevantSort` (`relevancyStrictness`), EN/JA `removeStopWords` / `ignorePlurals`, explicit sorting (`price_yen:asc`), stored attributes, match highlighting & snippets (`_highlightResult` / `_snippetResult`), merchandising rules, and `_rankingInfo` / `explain`.
 - **Optional live SQLite `JOIN`**: Keep volatile columns (like real-time `stock`) in SQLite and join them with top-K hits only when needed.
 - **New to Silt?** Read the step-by-step **[Schema & Getting Started Guide (`docs/schema-guide.md`)](docs/schema-guide.md)** first.
 

@@ -194,7 +194,7 @@ Match kind decay multipliers:
 - Synonym: `0.60`
 
 ### Matching Inside Kana Compounds (`Infix`)
-Kana runs have no word boundaries, so `マグカップ` is one term and by default is reachable only from its first character. Indexes built with `kana_infix = true` (or `silt build --kana-infix`) also match from the middle of the term (`カップ` -> `マグカップ`, `ヘッドホン` -> `ワイヤレスヘッドホン`):
+Kana runs have no word boundaries, so `マグカップ` is one term. Indexes match it from the middle as well as from its first character (`カップ` -> `マグカップ`, `ヘッドホン` -> `ワイヤレスヘッドホン`) unless they are built with `kana_infix = false` (or `silt build --no-kana-infix`):
 - Applies to all-kana query tokens of 3 or more characters. Suffixes starting with small kana, `ー`, or `ん` and terms longer than 64 characters are not covered.
 - Any token matches the end of a compound (`カップ 陶器` finds `マグカップ`). Tokens with prefix matching enabled by `query_type` also match in the middle (`カップ` finds `マグカップホルダー`).
 - Typos inside a compound (`ヘッドポン`) are tried only when the token has no other match, and are reported as `Typo1` / `Typo2`.

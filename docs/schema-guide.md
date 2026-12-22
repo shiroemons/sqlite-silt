@@ -99,7 +99,7 @@ Map every column in your source table to one of five roles:
 | `[[fields.fast]] name = "sales_30d", type = "f32"` | `{"boost": {"sales_30d": 0.3}}` |
 | `[fields.geo] lat = "latitude", lng = "longitude", store = true` | `{"around_lat_lng": "35.6812, 139.7671", "around_radius": 10000, "get_ranking_info": true}` |
 | `store_positions = true` (or `silt build --positions`) | `{"q": "\"coffee mug\" -budget", "advanced_syntax": true}` (exact phrase matching) |
-| `kana_infix = true` (or `silt build --kana-infix`) | `{"q": "カップ"}` (also finds `マグカップ` and `コーヒーカップ`) |
+| `kana_infix` (default `true`; `false` or `silt build --no-kana-infix` disables it) | `{"q": "カップ"}` (also finds `マグカップ` and `コーヒーカップ`) |
 | `attribute_for_distinct = "product_group"` | `{"q": "coffee", "distinct": true}` (variant deduplication with consistent `facets`) |
 | `[source] id_column = "id"` | Returned as `external_id` / `silt_hits.doc_id`, and used in `pin` / `exclude` |
 
@@ -112,8 +112,9 @@ Map every column in your source table to one of five roles:
 # attribute_for_distinct = "product_group"
 # [Optional] Emit SectionKind::Positions (8) for fast exact `"phrase search"` (`advanced_syntax`)
 # store_positions = true
-# [Optional] Emit SectionKind::KanaInfix (9) so `カップ` also finds `マグカップ` (larger file; needs Silt newer than v0.6.0 to open)
-# kana_infix = true
+# [Optional] Match inside kana compounds (`カップ` finds `マグカップ`) via SectionKind::KanaInfix (9). Default: true.
+# Set to false for a smaller file, or when Silt v0.6.0 or older must open it.
+# kana_infix = false
 
 # [Required] Source extraction settings
 [source]

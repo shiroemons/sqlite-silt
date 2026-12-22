@@ -57,7 +57,7 @@ This repository has completed **all v1 milestones (M0–M4)** and shipped **`v0.
     - **`relevantSort`**: `relevancyStrictness` (`0..=100`) relevance-threshold pruning on virtual-replica sorted queries with `appliedRelevancyStrictness` on responses and full consistency across `nbHits`, `facets`, `facets_stats`, and `distinct`
     - **Language-aware query processing (`crates/silt-engine/src/language.rs`)**: Per-query / per-locale `removeStopWords` and `ignorePlurals` (`queryLanguages`) for English (`en`) and Japanese (`ja`) stop-word removal, singular/plural forms, and Japanese kana/kanji orthographic variants (`ー`長音, ヴァ行, `々`, `達`/`たち`/`ども`)
     - Verified via `ReferenceEngine` differential & v1 backward-compatibility tests (`crates/silt-builder/tests/differential_phase3.rs`) and HTTP / Wasm / Local tri-mode parity tests (`sdks/instantsearch/test/instantsearch.test.mjs`)
-  - **Kana Compound Infix Search & Wide Expansion Optimization (`v0.7.0`)**: Optional `SectionKind::KanaInfix = 9` suffix dictionary (`kana_infix = true` / `silt build --kana-infix`, `MatchKind::Infix`, partial highlighting, lazy CRC32C) and doc-id windowed scoring for wide term expansions (`>= 32` terms)
+  - **Kana Compound Infix Search & Wide Expansion Optimization (`v0.7.0`)**: `SectionKind::KanaInfix = 9` suffix dictionary (opt-in in `v0.7.x`, on by default afterwards; disable with `kana_infix = false` / `silt build --no-kana-infix`, `MatchKind::Infix`, partial highlighting, lazy CRC32C) and doc-id windowed scoring for wide term expansions (`>= 32` terms)
 
 ## Roadmap Status (`docs/roadmap.md`)
 
