@@ -133,6 +133,46 @@ struct KanaInfixSection {
     actual_crc32c: OnceLock<u32>,
 }
 
+/// Optional stored documents, in whichever of the two section kinds the index carries.
+#[derive(Debug, Clone, Copy)]
+struct StoredSection {
+    range: ByteRange,
+    compressed: bool,
+}
+
+impl StoredSection {
+    fn parse(
+        bytes: &[u8],
+        sections: &BTreeMap<SectionKind, ByteRange>,
+        doc_count: u32,
+    ) -> Result<Option<Self>> {
+        let plain = sections.get(&SectionKind::StoredDocs);
+        let compressed = sections.get(&SectionKind::CompressedStoredDocs);
+        let section = match (plain, compressed) {
+            (None, None) => return Ok(None),
+            (Some(_), Some(_)) => {
+                return Err(SiltError::InvalidFormat(
+                    "both plain and compressed stored_docs sections are present".to_owned(),
+                ));
+            }
+            (Some(&range), None) => Self {
+                range,
+                compressed: false,
+            },
+            (None, Some(&range)) => Self {
+                range,
+                compressed: true,
+            },
+        };
+        section.reader(bytes, doc_count)?;
+        Ok(Some(section))
+    }
+
+    fn reader(self, bytes: &[u8], doc_count: u32) -> Result<StoredDocsReader<'_>> {
+        StoredDocsReader::new(self.range.slice(bytes)?, self.compressed, doc_count)
+    }
+}
+
 /// Validated per-text-field runtime descriptor for fast BM25F scoring.
 #[derive(Debug, Clone)]
 struct RuntimeTextField {
@@ -426,7 +466,7 @@ pub struct Index {
     term_table_range: ByteRange,
     postings_range: ByteRange,
     facets_range: Option<ByteRange>,
-    stored_docs_range: Option<ByteRange>,
+    stored_docs: Option<StoredSection>,
     positions_range: Option<ByteRange>,
     kana_infix: Option<KanaInfixSection>,
     facet_store: FacetStore,
@@ -542,10 +582,7 @@ impl Index {
         let postings_range = require_section(&sections, SectionKind::Postings)?;
         let fast_fields_range = require_section(&sections, SectionKind::FastFields)?;
         let facets_range = sections.get(&SectionKind::RoaringFacets).copied();
-        let stored_docs_range = sections.get(&SectionKind::StoredDocs).copied();
-        if let Some(range) = stored_docs_range {
-            StoredDocsReader::new(range.slice(bytes)?, header.doc_count)?;
-        }
+        let stored_docs = StoredSection::parse(bytes, &sections, header.doc_count)?;
         let positions_range = sections.get(&SectionKind::Positions).copied();
         if let Some(range) = positions_range {
             validate_positions_section(range.slice(bytes)?, header.term_count)?;
@@ -603,7 +640,7 @@ impl Index {
             term_table_range,
             postings_range,
             facets_range,
-            stored_docs_range,
+            stored_docs,
             positions_range,
             kana_infix,
             facet_store,
@@ -1717,7 +1754,7 @@ impl Index {
         // verify exact adjacency on StoredDocs if all allowed text fields are stored,
         // otherwise fall back safely to exact token co-occurrence.
         if self.all_allowed_text_fields_stored(allowed_field_mask)
-            && let Some(stored) = self.stored_docs_reader()?
+            && let Some(mut stored) = self.stored_docs_reader()?
         {
             let allowed_names: Vec<&str> = self
                 .metadata
@@ -3720,7 +3757,7 @@ impl Index {
         &self,
         doc_id: DocId,
     ) -> Result<Option<BTreeMap<String, serde_json::Value>>> {
-        let Some(stored) = self.stored_docs_reader()? else {
+        let Some(mut stored) = self.stored_docs_reader()? else {
             return Ok(None);
         };
         if doc_id.as_u32() >= self.header.doc_count {
@@ -3733,10 +3770,8 @@ impl Index {
     }
 
     fn stored_docs_reader(&self) -> Result<Option<StoredDocsReader<'_>>> {
-        self.stored_docs_range
-            .map(|range| {
-                StoredDocsReader::new(range.slice(self.backing.as_bytes())?, self.header.doc_count)
-            })
+        self.stored_docs
+            .map(|section| section.reader(self.backing.as_bytes(), self.header.doc_count))
             .transpose()
     }
 
@@ -3750,7 +3785,7 @@ impl Index {
         if hits.is_empty() {
             return Ok(());
         }
-        let Some(stored) = self.stored_docs_reader()? else {
+        let Some(mut stored) = self.stored_docs_reader()? else {
             return Ok(());
         };
         let pre_tag = query

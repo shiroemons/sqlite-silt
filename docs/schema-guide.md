@@ -83,6 +83,8 @@ Map every column in your source table to one of five roles:
 | **5. Live / volatile columns** | **Omit** (keep in SQLite) | `stock`, `is_published`, `image_url`, `updated_at` | Joined live via `silt_hits()` in SQLite (`WHERE i.stock > 0`) without rebuilding `.silt` |
 
 > **Tip**: Stored fields are completely opt-in. Omit `store = true` / `fields.stored` when you already JOIN against SQLite so `.silt` stays minimal.
+>
+> Stored fields are compressed by default, which has made real catalogs 35-40% smaller. Set `compress_stored = false` (or pass `silt build --no-compress-stored`) when Silt v0.7.1 or older must open the file.
 
 ---
 
@@ -115,6 +117,9 @@ Map every column in your source table to one of five roles:
 # [Optional] Match inside kana compounds (`カップ` finds `マグカップ`) via SectionKind::KanaInfix (9). Default: true.
 # Set to false for a smaller file, or when Silt v0.6.0 or older must open it.
 # kana_infix = false
+# [Optional] Compress stored display fields via SectionKind::CompressedStoredDocs (10). Default: true.
+# Set to false when Silt v0.7.1 or older must open the file.
+# compress_stored = false
 
 # [Required] Source extraction settings
 [source]

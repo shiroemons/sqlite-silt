@@ -93,6 +93,8 @@ Backward-compatible `.silt` v1 format additions (optional sections and reserved 
   - Configurable `removeStopWords` and `ignorePlurals` (plus `queryLanguages`) per query/locale for English (`en`) and Japanese (`ja`) stop-word removal, singular/plural forms, and Japanese kana/kanji orthographic variants.
 - [x] **Matching inside kana compounds**
   - Add a kana infix dictionary (`SectionKind::KanaInfix = 9`, on by default; disabled via `kana_infix = false` or `silt build --no-kana-infix`) so `カップ` matches `マグカップ`, with partial highlighting and unchanged ranking and latency for queries without infix matches.
+- [x] **Compressed stored fields**
+  - Store display fields in small LZ4 blocks with a shared dictionary (`SectionKind::CompressedStoredDocs = 10`, on by default; disabled via `compress_stored = false` or `silt build --no-compress-stored`). Indexes with the plain `StoredDocs` section still open and answer identically.
 
 ---
 

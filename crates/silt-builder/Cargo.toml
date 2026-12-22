@@ -17,6 +17,7 @@ workspace = true
 calamine.workspace = true
 csv.workspace = true
 fst.workspace = true
+lz4_flex.workspace = true
 rayon.workspace = true
 roaring.workspace = true
 rusqlite = { workspace = true, features = ["bundled"] }

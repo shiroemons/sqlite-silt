@@ -31,6 +31,9 @@ use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
 use silt_engine::text::{normalize_text, tokenize_document, tokenize_document_with_positions};
 use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SyntheticItem};
 
+mod stored;
+
+use self::stored::StoredJson;
 use crate::{BuildError, Result, SchemaConfig};
 
 /// Batch size for chunked parallel tokenization (bounds peak string memory on 1M+ builds).
@@ -378,6 +381,9 @@ pub struct BuildSchema {
     /// When `true`, emit the kana infix dictionary (`SectionKind::KanaInfix = 9`) so queries match
     /// inside kana compounds (`カップ` -> `マグカップ`). Vocabularies without kana compounds omit it.
     pub kana_infix: bool,
+    /// When `true`, write stored fields in LZ4 blocks (`SectionKind::CompressedStoredDocs = 10`)
+    /// instead of the plain `SectionKind::StoredDocs = 7` that readers up to v0.7.1 need.
+    pub compress_stored: bool,
 }
 
 impl BuildSchema {
@@ -505,6 +511,7 @@ impl BuildSchema {
             rendering_content: config.rendering_content.clone(),
             store_positions: config.store_positions,
             kana_infix: config.kana_infix,
+            compress_stored: config.compress_stored,
         })
     }
 
@@ -595,6 +602,7 @@ impl BuildSchema {
             rendering_content: None,
             store_positions: false,
             kana_infix: true,
+            compress_stored: true,
         }
     }
 
@@ -773,8 +781,7 @@ struct BuildAccumulator {
     has_geo: bool,
     geo_lats: Vec<f64>,
     geo_lngs: Vec<f64>,
-    stored_offsets: Vec<u64>,
-    stored_payload: Vec<u8>,
+    stored: StoredJson,
     inverted: HashMap<String, TermPostingsAcc>,
 }
 
@@ -790,11 +797,6 @@ impl BuildAccumulator {
             }
         }
         let fast_buffers = vec![Vec::new(); schema.fast_fields.len()];
-        let stored_offsets = if schema.stored_fields.is_empty() {
-            Vec::new()
-        } else {
-            vec![0_u64]
-        };
         Self {
             doc_count: 0,
             external_ids: Vec::new(),
@@ -806,8 +808,7 @@ impl BuildAccumulator {
             has_geo: schema.geo_field.is_some(),
             geo_lats: Vec::new(),
             geo_lngs: Vec::new(),
-            stored_offsets,
-            stored_payload: Vec::new(),
+            stored: StoredJson::default(),
             inverted: HashMap::new(),
         }
     }
@@ -897,12 +898,7 @@ impl BuildAccumulator {
             self.ingest_doc_geo(doc_id_u32, doc.geo);
 
             if !schema.stored_fields.is_empty() {
-                let encoded = serde_json::to_vec(&doc.stored_fields)?;
-                self.stored_payload.extend_from_slice(&encoded);
-                let end_off = u64::try_from(self.stored_payload.len()).map_err(|_| {
-                    BuildError::InvalidSchema("stored_docs payload exceeds u64".to_owned())
-                })?;
-                self.stored_offsets.push(end_off);
+                self.stored.push(&doc.stored_fields)?;
             }
 
             self.ingest_term_postings(doc_id, tdoc.term_postings, store_positions);
@@ -1010,11 +1006,9 @@ pub fn build_iter_to_bytes(
     let facet_dictionaries = finalize_string_facets(schema, &mut acc)?;
     let facets_bytes = encode_facet_store(&acc.facet_bitmaps)?;
     let (fast_fields_bytes, fast_field_metas) = encode_fast_fields(schema, &acc)?;
-    let stored_docs_bytes = if schema.stored_fields.is_empty() {
-        None
-    } else {
-        Some(encode_stored_docs(&acc.stored_offsets, &acc.stored_payload))
-    };
+    let stored_docs = (!schema.stored_fields.is_empty())
+        .then(|| acc.stored.encode(schema.compress_stored))
+        .transpose()?;
 
     let term_count = u32::try_from(acc.inverted.len())
         .map_err(|_| BuildError::InvalidSchema("vocabulary exceeds u32::MAX".to_owned()))?;
@@ -1066,7 +1060,7 @@ pub fn build_iter_to_bytes(
         &postings_bytes,
         &facets_bytes,
         &fast_fields_bytes,
-        stored_docs_bytes.as_deref(),
+        stored_docs.as_ref(),
         positions_bytes.as_deref(),
         kana_infix_bytes.as_deref(),
     )?;
@@ -2018,16 +2012,6 @@ fn compute_posting_bm25f(
     idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1)
 }
 
-fn encode_stored_docs(offsets: &[u64], payload: &[u8]) -> Vec<u8> {
-    let table_bytes = offsets.len().saturating_mul(8);
-    let mut out = Vec::with_capacity(table_bytes.saturating_add(payload.len()));
-    for &off in offsets {
-        out.extend_from_slice(&off.to_le_bytes());
-    }
-    out.extend_from_slice(payload);
-    out
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "assembling the v1 file image takes each already-encoded section slice directly"
@@ -2042,7 +2026,7 @@ fn assemble_file_image(
     postings_bytes: &[u8],
     facets_bytes: &[u8],
     fast_fields_bytes: &[u8],
-    stored_docs_bytes: Option<&[u8]>,
+    stored_docs: Option<&(SectionKind, Vec<u8>)>,
     positions_bytes: Option<&[u8]>,
     kana_infix_bytes: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
@@ -2060,8 +2044,8 @@ fn assemble_file_image(
         SectionKind::FastFields,
         fast_fields_bytes,
     )?;
-    if let Some(stored) = stored_docs_bytes {
-        append_section(&mut buf, &mut toc, SectionKind::StoredDocs, stored)?;
+    if let Some((kind, stored)) = stored_docs {
+        append_section(&mut buf, &mut toc, *kind, stored)?;
     }
     if let Some(positions) = positions_bytes {
         append_section(&mut buf, &mut toc, SectionKind::Positions, positions)?;

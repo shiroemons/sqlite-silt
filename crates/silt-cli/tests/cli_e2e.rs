@@ -228,6 +228,80 @@ fn cli_kana_infix_matches_inside_compounds_unless_disabled() -> anyhow::Result<(
 }
 
 #[test]
+fn cli_stored_fields_are_compressed_unless_disabled() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let jsonl_path = temp_path("compress_items", "jsonl");
+    let schema_default_path = temp_path("compress_default", "toml");
+    let schema_off_path = temp_path("compress_off", "toml");
+    let default_path = temp_path("compress_default", "silt");
+    let forced_on_path = temp_path("compress_forced_on", "silt");
+    let flag_off_path = temp_path("compress_flag_off", "silt");
+    let toml_off_path = temp_path("compress_toml_off", "silt");
+
+    let mut items = Vec::new();
+    for id in 1..=200 {
+        writeln!(
+            items,
+            "{{\"id\":{id},\"title\":\"陶器 マグカップ {id}ml\"}}"
+        )?;
+    }
+    fs::write(&jsonl_path, items)?;
+    let schema = concat!(
+        "[source]\nid_column = \"id\"\n",
+        "[tokenizer]\npreset = \"ja_en_default\"\n",
+        "[[fields.text]]\nname = \"title\"\nweight = 1.0\nstore = true\n",
+    );
+    fs::write(&schema_default_path, schema)?;
+    fs::write(
+        &schema_off_path,
+        format!("compress_stored = false\n{schema}"),
+    )?;
+
+    let jsonl_s = jsonl_path.to_str().unwrap_or("");
+    let build = |schema_path: &PathBuf, out: &PathBuf, extra: &[&str]| {
+        let mut args = vec!["build", "--no-encrypt", "--source", jsonl_s];
+        args.extend(["--config", schema_path.to_str().unwrap_or("")]);
+        args.extend(["--out", out.to_str().unwrap_or("")]);
+        args.extend(extra);
+        run_silt_json(bin, &args)
+    };
+    build(&schema_default_path, &default_path, &[])?;
+    build(&schema_off_path, &forced_on_path, &["--compress-stored"])?;
+    build(
+        &schema_default_path,
+        &flag_off_path,
+        &["--no-compress-stored"],
+    )?;
+    build(&schema_off_path, &toml_off_path, &[])?;
+
+    let compressed = fs::read(&default_path)?;
+    let plain = fs::read(&flag_off_path)?;
+    assert!(compressed.len() < plain.len());
+    assert_eq!(fs::read(&forced_on_path)?, compressed);
+    assert_eq!(fs::read(&toml_off_path)?, plain);
+
+    let query = r#"{"q":"マグカップ","limit":200,"attributes_to_retrieve":["*"]}"#;
+    let search =
+        |path: &PathBuf| run_silt_json(bin, &["query", path.to_str().unwrap_or(""), query]);
+    let answer = search(&default_path)?;
+    assert_eq!(answer["hits"][0]["fields"]["title"], "陶器 マグカップ 1ml");
+    assert_eq!(search(&flag_off_path)?, answer);
+
+    for path in [
+        &jsonl_path,
+        &schema_default_path,
+        &schema_off_path,
+        &default_path,
+        &forced_on_path,
+        &flag_off_path,
+        &toml_off_path,
+    ] {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_zero_config_build_and_init_for_csv_and_tsv() {
     let bin = env!("CARGO_BIN_EXE_silt");
     let csv_path = temp_path("places", "csv");

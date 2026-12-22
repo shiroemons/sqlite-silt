@@ -189,6 +189,8 @@ pub enum SectionKind {
     Positions = 8,
     /// Optional kana suffix dictionary for matching inside kana compounds (`カップ` -> `マグカップ`).
     KanaInfix = 9,
+    /// Optional stored document fields in LZ4 blocks; replaces `StoredDocs` when compression is on.
+    CompressedStoredDocs = 10,
 }
 
 impl SectionKind {
@@ -207,6 +209,7 @@ impl SectionKind {
             7 => Ok(Self::StoredDocs),
             8 => Ok(Self::Positions),
             9 => Ok(Self::KanaInfix),
+            10 => Ok(Self::CompressedStoredDocs),
             other => Err(SiltError::InvalidFormat(format!(
                 "unknown TOC section kind: {other}"
             ))),
@@ -749,6 +752,39 @@ pub fn read_u64_le(buf: &[u8], offset: usize) -> Result<u64> {
     let mut arr = [0_u8; 8];
     arr.copy_from_slice(slice);
     Ok(u64::from_le_bytes(arr))
+}
+
+/// Longest LEB128 encoding of a `u32`.
+const MAX_VARINT_BYTES: usize = 5;
+
+/// Appends `value` as LEB128.
+pub fn write_varint(mut value: u32, out: &mut Vec<u8>) {
+    loop {
+        let low = u8::try_from(value & 0x7F).unwrap_or(0);
+        value >>= 7;
+        if value == 0 {
+            out.push(low);
+            return;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+/// Reads one LEB128 `u32` from the front of `input` and advances past it.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if the value is truncated or exceeds `u32::MAX`.
+pub fn read_varint(input: &mut &[u8]) -> Result<u32> {
+    let mut value = 0_u64;
+    for (idx, &byte) in input.iter().take(MAX_VARINT_BYTES).enumerate() {
+        value |= u64::from(byte & 0x7F) << idx.saturating_mul(7);
+        if byte & 0x80 == 0 {
+            *input = input.get(idx.saturating_add(1)..).unwrap_or(&[]);
+            return u32::try_from(value)
+                .map_err(|_| SiltError::InvalidFormat("varint overflow".to_owned()));
+        }
+    }
+    Err(SiltError::InvalidFormat("truncated varint".to_owned()))
 }
 
 /// Reads a Little-Endian `i64` at `offset` without panicking.

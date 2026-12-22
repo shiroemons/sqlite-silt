@@ -103,11 +103,15 @@ pub struct SchemaConfig {
     pub store_positions: bool,
     /// When `true` (default), emit the `SectionKind::KanaInfix` (`9`) dictionary so queries match inside
     /// kana compounds (`カップ` -> `マグカップ`). Vocabularies without kana compounds omit the section.
-    #[serde(default = "default_kana_infix")]
+    #[serde(default = "enabled_by_default")]
     pub kana_infix: bool,
+    /// When `true` (default), store display fields in LZ4 blocks (`SectionKind::CompressedStoredDocs`,
+    /// `10`). Readers up to v0.7.1 only open the uncompressed `SectionKind::StoredDocs` (`7`).
+    #[serde(default = "enabled_by_default")]
+    pub compress_stored: bool,
 }
 
-const fn default_kana_infix() -> bool {
+const fn enabled_by_default() -> bool {
     true
 }
 

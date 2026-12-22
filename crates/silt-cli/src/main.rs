@@ -234,6 +234,23 @@ impl KanaInfixArgs {
     }
 }
 
+/// Command-line override for the `compress_stored` schema setting (enabled by default).
+#[derive(Debug, clap::Args)]
+struct CompressStoredArgs {
+    /// Compress stored display fields even when the schema sets `compress_stored = false`.
+    #[arg(long, conflicts_with = "no_compress_stored")]
+    compress_stored: bool,
+    /// Keep stored display fields uncompressed (`SectionKind::StoredDocs = 7`) for readers up to v0.7.1.
+    #[arg(long)]
+    no_compress_stored: bool,
+}
+
+impl CompressStoredArgs {
+    const fn resolve(&self, configured: bool) -> bool {
+        (configured || self.compress_stored) && !self.no_compress_stored
+    }
+}
+
 #[derive(Debug, clap::Args)]
 struct BuildArgs {
     /// Path to `schema.toml` (optional: when omitted, schema is auto-inferred from `--source`).
@@ -263,6 +280,9 @@ struct BuildArgs {
     /// Kana infix dictionary override.
     #[command(flatten)]
     kana_infix: KanaInfixArgs,
+    /// Stored field compression override.
+    #[command(flatten)]
+    compress_stored: CompressStoredArgs,
     /// Disable default XChaCha20-Poly1305 encryption and write a plaintext `.silt` v1 file.
     #[arg(long)]
     no_encrypt: bool,
@@ -474,6 +494,7 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
         config.store_positions = true;
     }
     config.kana_infix = args.kana_infix.resolve(config.kana_infix);
+    config.compress_stored = args.compress_stored.resolve(config.compress_stored);
 
     let format = SourceFormat::from_path(&args.source);
     let mut stats = build_from_path(&config, &args.source, &options, &args.out)?;

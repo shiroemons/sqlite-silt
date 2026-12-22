@@ -22,7 +22,7 @@ use crate::automaton::{
     guard_fst, resolved_matches, utf8_key,
 };
 use crate::error::{Result, SiltError};
-use crate::format::read_u64_le;
+use crate::format::{read_u64_le, read_varint, write_varint};
 use crate::query::MatchKind;
 use crate::text::is_kana_char;
 use crate::types::{ByteOffset, CharSpan, TermId};
@@ -41,9 +41,6 @@ const FST_LEN_BYTES: usize = 8;
 
 /// Longest term the reader follows, bounding the traversal of corrupted FST nodes.
 const MAX_TERM_BYTES: usize = 65_535;
-
-/// Maximum LEB128 byte length of a `u32`.
-const MAX_VARINT_BYTES: usize = 5;
 
 /// Returns `true` when `token` is eligible for kana infix matching.
 #[must_use]
@@ -499,33 +496,6 @@ impl<'f> TermReader<'f> {
             });
         }
     }
-}
-
-fn write_varint(mut value: u32, out: &mut Vec<u8>) {
-    loop {
-        let low = u8::try_from(value & 0x7F).unwrap_or(0);
-        value >>= 7;
-        if value == 0 {
-            out.push(low);
-            return;
-        }
-        out.push(low | 0x80);
-    }
-}
-
-fn read_varint(input: &mut &[u8]) -> Result<u32> {
-    let mut value = 0_u64;
-    for (idx, &byte) in input.iter().take(MAX_VARINT_BYTES).enumerate() {
-        value |= u64::from(byte & 0x7F) << idx.saturating_mul(7);
-        if byte & 0x80 == 0 {
-            *input = input.get(idx.saturating_add(1)..).unwrap_or(&[]);
-            return u32::try_from(value)
-                .map_err(|_| SiltError::InvalidFormat("kana infix varint overflow".to_owned()));
-        }
-    }
-    Err(SiltError::InvalidFormat(
-        "truncated kana infix varint".to_owned(),
-    ))
 }
 
 #[cfg(test)]
