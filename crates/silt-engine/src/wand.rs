@@ -14,7 +14,7 @@ use roaring::RoaringBitmap;
 use crate::error::{Result, SiltError};
 use crate::format::TermTableEntry;
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, DecodedBlock, decode_block, first_doc_id};
-use crate::query::{MatchKind, TermExplain};
+use crate::query::{MatchKind, SortOrder, TermExplain};
 use crate::types::DocId;
 
 /// Sentinel value representing an exhausted posting cursor.
@@ -937,35 +937,6 @@ pub struct WandHit {
     pub terms: Vec<TermExplain>,
 }
 
-/// Min-heap wrapper ordering the *worst* Top-K hit as greatest so `.peek()` is the eviction target.
-#[derive(Debug, Clone)]
-struct WorstFirstHit(WandHit);
-
-impl PartialEq for WorstFirstHit {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.doc_id == other.0.doc_id && self.0.score.total_cmp(&other.0.score) == Ordering::Equal
-    }
-}
-
-impl Eq for WorstFirstHit {}
-
-impl PartialOrd for WorstFirstHit {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for WorstFirstHit {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Worst = smaller score, or on equal score, larger doc_id.
-        other
-            .0
-            .score
-            .total_cmp(&self.0.score)
-            .then_with(|| self.0.doc_id.cmp(&other.0.doc_id))
-    }
-}
-
 /// Executes exact Block-Max WAND over `groups` to retrieve the Top-`top_k` documents passing `filter`.
 ///
 /// # Errors
@@ -979,7 +950,8 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
     let ctx = RetrievalContext { scorer, filter };
-    let mut hits = retrieve_best(groups, top_k, &ctx, want_explain, false, stats)?;
+    let order = SortOrder::Desc;
+    let mut hits = retrieve_first(groups, top_k, order, false, &ctx, want_explain, stats)?;
     hits.sort_unstable_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -988,62 +960,69 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
     Ok(hits)
 }
 
-/// Like [`block_max_wand`], but also returns every further document that scores exactly as much as the
-/// last of the Top-`top_k`, so that the caller can decide between them. Hits are in `doc_id` order.
+/// Retrieves the first `top_k` documents by score in the given order, and every one tied with the last.
+///
+/// The ties let the caller decide between them by further clauses. Hits are in `doc_id` order.
+///
+/// Descending order prunes like [`block_max_wand`]. Ascending order has to visit every document, but
+/// stops scoring one as soon as it has too much.
 ///
 /// # Errors
 /// Returns [`SiltError::InvalidFormat`] if any posting block or Fast Field is malformed.
-pub fn block_max_wand_with_ties<S: PostingScorer, F: DocFilter>(
+pub fn first_by_score_with_ties<S: PostingScorer, F: DocFilter>(
     groups: Vec<GroupCursor<'_>>,
     top_k: usize,
+    order: SortOrder,
     scorer: &S,
     filter: &F,
     want_explain: bool,
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
     let ctx = RetrievalContext { scorer, filter };
-    let mut hits = retrieve_best(groups, top_k, &ctx, want_explain, true, stats)?;
+    let mut hits = retrieve_first(groups, top_k, order, true, &ctx, want_explain, stats)?;
     hits.sort_unstable_by_key(|hit| hit.doc_id);
     Ok(hits)
 }
 
-/// Retrieves the Top-K in no particular order, followed by the hits tied with the last one if
-/// `keep_ties` is set. Pruning never skips a document that can reach the threshold, so none is missed.
-fn retrieve_best<S: PostingScorer, F: DocFilter>(
+/// Retrieves the first `top_k` documents by score in no particular order, along with those tied with
+/// the last one if `keep_ties` is set. Pruning never skips a document that can reach the threshold, so
+/// none is missed.
+fn retrieve_first<S: PostingScorer, F: DocFilter>(
     groups: Vec<GroupCursor<'_>>,
     top_k: usize,
+    order: SortOrder,
+    keep_ties: bool,
     ctx: &RetrievalContext<'_, S, F>,
     want_explain: bool,
-    keep_ties: bool,
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
-    if top_k > 0
-        && !want_explain
-        && windows::pays_off(&groups, ctx.scorer.doc_count(), ctx.filter.max_allowed())
-    {
-        return windows::best_hits(groups, top_k, keep_ties, ctx, stats);
+    if top_k == 0 {
+        return Ok(Vec::new());
     }
-    visit_documents(groups, top_k, ctx, want_explain, keep_ties, stats)
+    if !want_explain && windows::pays_off(&groups, ctx.scorer.doc_count(), ctx.filter.max_allowed())
+    {
+        let first = FirstHits::new(order, top_k, keep_ties);
+        return windows::first_hits(groups, first, ctx, stats);
+    }
+    let first = FirstHits::new(order, top_k, keep_ties);
+    visit_documents(groups, first, ctx, want_explain, stats)
 }
 
-/// Retrieves the Top-K one document at a time, which is best when few documents are visited and is
+/// Retrieves the first hits one document at a time, which is best when few documents are visited and is
 /// the only way to explain them.
 fn visit_documents<S: PostingScorer, F: DocFilter>(
     mut groups: Vec<GroupCursor<'_>>,
-    top_k: usize,
+    mut best: FirstHits<Vec<TermExplain>>,
     ctx: &RetrievalContext<'_, S, F>,
     want_explain: bool,
-    keep_ties: bool,
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
     let RetrievalContext { scorer, filter } = *ctx;
     prepare_groups(&mut groups, ctx, stats)?;
     groups.retain(|g| g.doc_id() != EXHAUSTED_DOC);
-    if top_k == 0 || groups.is_empty() {
+    if groups.is_empty() {
         return Ok(Vec::new());
     }
-
-    let mut best = BestHits::new(top_k, keep_ties);
 
     loop {
         groups.retain(|g| g.doc_id() != EXHAUSTED_DOC);
@@ -1052,7 +1031,7 @@ fn visit_documents<S: PostingScorer, F: DocFilter>(
         }
         groups.sort_by_key(GroupCursor::doc_id);
 
-        let threshold = best.threshold();
+        let threshold = best.floor;
         let total_upper: f64 = groups.iter().map(GroupCursor::term_upper_bound).sum();
         let Some((pivot_idx, pivot_doc)) = find_pivot(&groups, threshold) else {
             break;
@@ -1113,7 +1092,7 @@ fn visit_documents<S: PostingScorer, F: DocFilter>(
                     stats,
                 )?;
             }
-            let new_threshold = best.threshold();
+            let new_threshold = best.floor;
             advance_prefix(
                 &mut groups,
                 aligned_end.saturating_add(1),
@@ -1136,7 +1115,7 @@ fn visit_documents<S: PostingScorer, F: DocFilter>(
         }
     }
 
-    Ok(best.into_hits())
+    Ok(best.into_hits(|terms| terms))
 }
 
 fn prepare_groups<S: PostingScorer, F: DocFilter>(
@@ -1211,7 +1190,7 @@ fn score_and_insert<S: PostingScorer>(
     doc_id: DocId,
     scorer: &S,
     want_explain: bool,
-    best: &mut BestHits,
+    best: &mut FirstHits<Vec<TermExplain>>,
     stats: &mut WandStats,
 ) -> Result<()> {
     let mut total_score = 0.0_f64;
@@ -1252,11 +1231,7 @@ fn score_and_insert<S: PostingScorer>(
 
     stats.docs_scored = stats.docs_scored.saturating_add(1);
     if total_score > 0.0 {
-        best.push(WandHit {
-            doc_id,
-            score: total_score,
-            terms: term_explains,
-        });
+        best.push(doc_id, total_score, term_explains);
     }
     Ok(())
 }
@@ -1359,56 +1334,171 @@ pub fn score_bitmap_docs<S: PostingScorer>(
     Ok(hits)
 }
 
-/// The best `top_k` hits so far, and on request the hits that miss them only by their `doc_id`.
-struct BestHits {
-    heap: BinaryHeap<WorstFirstHit>,
-    top_k: usize,
-    /// Hits scoring exactly as much as the worst one in `heap`.
-    tied: Option<Vec<WandHit>>,
+/// A scored document and its place in the requested order: hits with a smaller `rank` come first, and
+/// equal ones by `doc_id`.
+#[derive(Debug)]
+struct RankedHit<T> {
+    rank: u64,
+    doc_id: DocId,
+    details: T,
 }
 
-impl BestHits {
-    fn new(top_k: usize, keep_ties: bool) -> Self {
+impl<T> PartialEq for RankedHit<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl<T> Eq for RankedHit<T> {}
+
+impl<T> PartialOrd for RankedHit<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for RankedHit<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.rank, self.doc_id).cmp(&(other.rank, other.doc_id))
+    }
+}
+
+/// The first `top_k` hits so far by score, and on request those that miss them only by a later clause.
+struct FirstHits<T> {
+    order: SortOrder,
+    top_k: usize,
+    /// Hits in the order they came, as long as there is a place for all of them.
+    filling: Vec<RankedHit<T>>,
+    /// The `top_k` first hits once there are more, with the last of them on top.
+    heap: BinaryHeap<RankedHit<T>>,
+    /// Hits scoring exactly as much as the last one in `heap`.
+    tied: Option<Vec<RankedHit<T>>>,
+    /// Scores outside `floor..=ceiling` can no longer be kept.
+    floor: f64,
+    ceiling: f64,
+}
+
+impl<T> FirstHits<T> {
+    fn new(order: SortOrder, top_k: usize, keep_ties: bool) -> Self {
         Self {
-            heap: BinaryHeap::with_capacity(top_k.saturating_add(1)),
+            order,
             top_k,
+            filling: Vec::new(),
+            heap: BinaryHeap::new(),
             tied: keep_ties.then(Vec::new),
+            floor: 0.0,
+            ceiling: f64::INFINITY,
         }
     }
 
-    /// Lowest score that can still be kept.
-    fn threshold(&self) -> f64 {
-        if self.heap.len() < self.top_k {
-            0.0
-        } else {
-            self.heap.peek().map_or(0.0, |worst| worst.0.score)
+    /// Scores are positive, so their bits have the same order as they do.
+    const fn rank(&self, score: f64) -> u64 {
+        match self.order {
+            SortOrder::Asc => score.to_bits(),
+            SortOrder::Desc => !score.to_bits(),
         }
     }
 
-    fn push(&mut self, candidate: WandHit) {
-        let candidate = WorstFirstHit(candidate);
-        if self.heap.len() < self.top_k {
-            self.heap.push(candidate);
-            return;
+    const fn score(&self, rank: u64) -> f64 {
+        match self.order {
+            SortOrder::Asc => f64::from_bits(rank),
+            SortOrder::Desc => f64::from_bits(!rank),
         }
-        let before = self.threshold();
-        let rejected = match self.heap.peek_mut() {
-            Some(mut worst) if candidate < *worst => std::mem::replace(&mut *worst, candidate),
-            _ => candidate,
+    }
+
+    fn push(&mut self, doc_id: DocId, score: f64, details: T) {
+        let hit = RankedHit {
+            rank: self.rank(score),
+            doc_id,
+            details,
         };
-        let after = self.threshold();
+        if self.heap.is_empty() {
+            if self.filling.len() < self.top_k {
+                self.filling.push(hit);
+                return;
+            }
+            self.heap = std::mem::take(&mut self.filling).into();
+        }
+        let rejected = match self.heap.peek_mut() {
+            Some(mut last) if hit < *last => std::mem::replace(&mut *last, hit),
+            _ => hit,
+        };
+        let Some(last_rank) = self.heap.peek().map(|last| last.rank) else {
+            return;
+        };
+        let limit = self.score(last_rank);
+        let bound = match self.order {
+            SortOrder::Asc => &mut self.ceiling,
+            SortOrder::Desc => &mut self.floor,
+        };
+        let moved = bound.to_bits() != limit.to_bits();
+        *bound = limit;
         if let Some(tied) = &mut self.tied {
-            if after > before {
+            if moved {
                 tied.clear();
             }
-            if rejected.0.score.total_cmp(&after).is_eq() {
-                tied.push(rejected.0);
+            if rejected.rank == last_rank {
+                tied.push(rejected);
             }
         }
     }
 
-    fn into_hits(self) -> Vec<WandHit> {
-        let best = self.heap.into_iter().map(|worst| worst.0);
-        best.chain(self.tied.unwrap_or_default()).collect()
+    /// Returns the kept hits in no particular order.
+    fn into_hits(mut self, into_terms: impl Fn(T) -> Vec<TermExplain>) -> Vec<WandHit> {
+        let heap = std::mem::take(&mut self.heap);
+        let tied = self.tied.take().unwrap_or_default();
+        let filling = std::mem::take(&mut self.filling);
+        filling
+            .into_iter()
+            .chain(heap)
+            .chain(tied)
+            .map(|hit| WandHit {
+                doc_id: hit.doc_id,
+                score: self.score(hit.rank),
+                terms: into_terms(hit.details),
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FirstHits, SortOrder};
+    use crate::types::DocId;
+
+    fn kept(order: SortOrder, top_k: usize, keep_ties: bool) -> Vec<(u32, f64)> {
+        let mut first = FirstHits::new(order, top_k, keep_ties);
+        let scores = [2.0, 1.0, 3.0, 2.0, 1.0, 3.0, 2.0];
+        for (doc_id, score) in (0_u32..).zip(scores) {
+            first.push(DocId(doc_id), score, ());
+        }
+        let hits = first.into_hits(|()| Vec::new());
+        let mut kept: Vec<_> = hits.iter().map(|h| (h.doc_id.as_u32(), h.score)).collect();
+        kept.sort_by_key(|&(doc_id, _)| doc_id);
+        kept
+    }
+
+    #[test]
+    fn first_hits_prefer_earlier_documents_among_equal_scores() {
+        let best = [(0, 2.0), (2, 3.0), (5, 3.0)];
+        assert_eq!(kept(SortOrder::Desc, 3, false), best);
+        let lowest = [(0, 2.0), (1, 1.0), (4, 1.0)];
+        assert_eq!(kept(SortOrder::Asc, 3, false), lowest);
+    }
+
+    #[test]
+    fn first_hits_keep_every_tie_with_the_last_one_on_request() {
+        let best = [(0, 2.0), (2, 3.0), (3, 2.0), (5, 3.0), (6, 2.0)];
+        assert_eq!(kept(SortOrder::Desc, 3, true), best);
+        let lowest = [(0, 2.0), (1, 1.0), (3, 2.0), (4, 1.0), (6, 2.0)];
+        assert_eq!(kept(SortOrder::Asc, 3, true), lowest);
+        // Ties of a score that is no longer the last one are dropped again.
+        assert_eq!(kept(SortOrder::Asc, 1, true), [(1, 1.0), (4, 1.0)]);
+    }
+
+    #[test]
+    fn first_hits_keep_everything_below_the_limit() {
+        assert_eq!(kept(SortOrder::Asc, 10, true).len(), 7);
+        assert_eq!(kept(SortOrder::Desc, 7, true).len(), 7);
     }
 }

@@ -5,7 +5,6 @@
 //! facets, numeric Fast Field range filters, Block-Max WAND Top-K retrieval, and full
 //! merchandising (business boosts, affinity, rules, diversity, pinning, and explain).
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -60,7 +59,7 @@ use crate::text::{
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
 use crate::wand::{
     BitmapFilter, GroupCursor, PostingScorer, TermCursor, WandHit, WandStats, block_max_wand,
-    block_max_wand_with_ties, score_bitmap_docs, score_single_doc,
+    first_by_score_with_ties, score_bitmap_docs, score_single_doc,
 };
 use crate::{FOOTER_SIZE, HEADER_SIZE};
 
@@ -1945,12 +1944,11 @@ impl Index {
             || filters.filter_expr.is_some()
             || filters.geo_filter.is_some()
             || !excluded_bm.is_empty()
-            || !leads_with_best_score(resolved_sorts);
+            || !orders_by_score_first(resolved_sorts);
         let need_matched_bitmap = restricts_candidates
             || !query.facets.is_empty()
             || !query.facet_stats.is_empty()
             || !query.rating_facets.is_empty()
-            || resolved_sorts.len() > 1
             || text_plan.total_expanded_terms > 1;
 
         let (total_hits, facets, facets_stats, rating_facets, matched) = if need_matched_bitmap {
@@ -2086,24 +2084,8 @@ impl Index {
             allowed_bitmap: matched.filter(|_| restricts_candidates),
         };
         if let Some(matched) = matched
-            && !resolved_sorts.is_empty()
+            && !orders_by_score_first(resolved_sorts)
         {
-            let prunes = u64::try_from(top_k).is_ok_and(|top_k| top_k < matched.len());
-            if prunes && leads_with_best_score(resolved_sorts) {
-                let mut hits = block_max_wand_with_ties(
-                    self.build_group_cursors(expanded_groups)?,
-                    top_k,
-                    self,
-                    &doc_filter,
-                    want_term_details,
-                    stats,
-                )?;
-                // Otherwise some matches have no positive score, and only the path below ranks those.
-                if hits.len() >= top_k {
-                    self.truncate_in_sort_order(query, &mut hits, resolved_sorts, top_k)?;
-                    return Ok(hits);
-                }
-            }
             return self.score_sorted_candidates(
                 query,
                 matched,
@@ -2115,14 +2097,33 @@ impl Index {
                 stats,
             );
         }
-        block_max_wand(
-            self.build_group_cursors(expanded_groups)?,
+        let group_cursors = self.build_group_cursors(expanded_groups)?;
+        let order = match resolved_sorts {
+            [ResolvedSort::Score(SortOrder::Asc), ..] => SortOrder::Asc,
+            [ResolvedSort::Score(SortOrder::Desc), _, ..] => SortOrder::Desc,
+            // The best scores come first and equal ones by `doc_id`, so no ties are left to decide.
+            _ => {
+                return block_max_wand(
+                    group_cursors,
+                    top_k,
+                    self,
+                    &doc_filter,
+                    want_term_details,
+                    stats,
+                );
+            }
+        };
+        let mut hits = first_by_score_with_ties(
+            group_cursors,
             top_k,
+            order,
             self,
             &doc_filter,
             want_term_details,
             stats,
-        )
+        )?;
+        self.truncate_in_sort_order(query, &mut hits, resolved_sorts, top_k)?;
+        Ok(hits)
     }
 
     fn retrieve_browse_candidates(
@@ -3657,36 +3658,15 @@ impl Index {
         want_explain: bool,
         stats: &mut WandStats,
     ) -> Result<Vec<WandHit>> {
-        let leads_with_score = matches!(resolved_sorts.first(), Some(ResolvedSort::Score(_)));
-        let selected = if leads_with_score {
-            Cow::Borrowed(matched)
-        } else {
-            let selection =
-                self.select_top_k_by_fast_sort(query, matched, resolved_sorts, top_k, true)?;
-            let doc_ids = selection.chosen.iter().chain(&selection.tied);
-            Cow::Owned(doc_ids.map(|doc_id| doc_id.as_u32()).collect())
-        };
+        let selection =
+            self.select_top_k_by_fast_sort(query, matched, resolved_sorts, top_k, true)?;
+        let doc_ids = selection.chosen.iter().chain(&selection.tied);
+        let selected: RoaringBitmap = doc_ids.map(|doc_id| doc_id.as_u32()).collect();
         // One pass over all selected documents: preparing the cursors again for each of them would
         // multiply the cost of a token that expands to thousands of terms.
         let cursors = self.build_group_cursors(expanded_groups)?;
-        let mut scored = score_bitmap_docs(cursors, &selected, self, want_explain, stats)?
-            .into_iter()
-            .peekable();
-        // Scoring skips documents without a positive score, but they still have a place in the order.
-        let mut hits: Vec<WandHit> = selected
-            .iter()
-            .map(|raw_id| {
-                let doc_id = DocId(raw_id);
-                scored
-                    .next_if(|hit| hit.doc_id == doc_id)
-                    .unwrap_or_else(|| WandHit {
-                        doc_id,
-                        score: 0.0,
-                        terms: Vec::new(),
-                    })
-            })
-            .collect();
-        if leads_with_score || !modifies_scores {
+        let mut hits = score_bitmap_docs(cursors, &selected, self, want_explain, stats)?;
+        if !modifies_scores {
             self.truncate_in_sort_order(query, &mut hits, resolved_sorts, top_k)?;
         }
         Ok(hits)
@@ -3700,9 +3680,6 @@ impl Index {
         resolved_sorts: &[ResolvedSort],
         top_k: usize,
     ) -> Result<()> {
-        if let Some(&ResolvedSort::Score(order)) = resolved_sorts.first() {
-            retain_first_scores(hits, top_k, order);
-        }
         if hits.len() <= top_k {
             return Ok(());
         }
@@ -5294,28 +5271,9 @@ fn modifies_scores(query: &Query, rules: &EvaluatedRules) -> bool {
         || rules.has_score_modifiers()
 }
 
-/// Returns whether the documents with the best text scores come first in the requested order, so that
-/// Block-Max WAND can choose the candidates. Further clauses only decide between equal scores.
-const fn leads_with_best_score(resolved_sorts: &[ResolvedSort]) -> bool {
-    matches!(
-        resolved_sorts,
-        [] | [ResolvedSort::Score(SortOrder::Desc), ..]
-    )
-}
-
-/// Keeps the first `top_k` hits by score in the given order, and every hit tied with the last one.
-fn retain_first_scores(hits: &mut Vec<WandHit>, top_k: usize, order: SortOrder) {
-    let compare = |a: f64, b: f64| match order {
-        SortOrder::Asc => a.total_cmp(&b),
-        SortOrder::Desc => b.total_cmp(&a),
-    };
-    if top_k == 0 || top_k >= hits.len() {
-        return;
-    }
-    let mut scores: Vec<f64> = hits.iter().map(|hit| hit.score).collect();
-    let (_, &mut last, _) =
-        scores.select_nth_unstable_by(top_k.saturating_sub(1), |&a, &b| compare(a, b));
-    hits.retain(|hit| compare(hit.score, last).is_le());
+/// Returns whether text scores choose the candidates. Further clauses only decide between equal ones.
+const fn orders_by_score_first(resolved_sorts: &[ResolvedSort]) -> bool {
+    matches!(resolved_sorts, [] | [ResolvedSort::Score(_), ..])
 }
 
 fn query_needs_rerank(

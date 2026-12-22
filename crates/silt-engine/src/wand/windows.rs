@@ -6,11 +6,9 @@
 //! a flat array, so a posting costs one array write. Hits, scores, and tie-breaking are identical to
 //! [`super::block_max_wand`].
 
-use std::collections::BinaryHeap;
-
 use super::{
-    DocFilter, EXHAUSTED_DOC, GroupCursor, PostingScorer, RetrievalContext, TermCursor, WAND_EPS,
-    WIDE_GROUP_TERMS, WandHit, WandStats,
+    DocFilter, EXHAUSTED_DOC, FirstHits, GroupCursor, PostingScorer, RetrievalContext, TermCursor,
+    WAND_EPS, WIDE_GROUP_TERMS, WandHit, WandStats,
 };
 use crate::error::{Result, SiltError};
 use crate::postings::{BLOCK_DOCS, BlockHeader, DecodedBlock};
@@ -54,29 +52,15 @@ pub(super) fn pays_off(groups: &[GroupCursor<'_>], doc_count: u32, max_allowed: 
         && candidates.saturating_mul(MAX_DOCS_PER_CANDIDATE) >= u64::from(doc_count)
 }
 
-/// Returns the best `top_k` documents in no particular order, followed by those that score as much as
-/// the last one if `keep_ties` is set.
-pub(super) fn best_hits<S: PostingScorer, F: DocFilter>(
+/// Offers every document that `first` may still keep to it, and returns what it kept.
+pub(super) fn first_hits<S: PostingScorer, F: DocFilter>(
     groups: Vec<GroupCursor<'_>>,
-    top_k: usize,
-    keep_ties: bool,
+    mut first: FirstHits<()>,
     ctx: &RetrievalContext<'_, S, F>,
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
-    let mut sink = TopKSink::new(top_k, keep_ties);
-    WindowScorer::new(groups, ctx).run(&mut sink, stats)?;
-    let tied = sink.tied.unwrap_or_default().into_iter();
-    let tied = tied.map(|doc_id| (sink.threshold, doc_id));
-    let best = sink.heap.into_iter();
-    let best = best.map(|(inverted, doc_id)| (f64::from_bits(!inverted), doc_id));
-    Ok(best
-        .chain(tied)
-        .map(|(score, doc_id)| WandHit {
-            doc_id: DocId(doc_id),
-            score,
-            terms: Vec::new(),
-        })
-        .collect())
+    WindowScorer::new(groups, ctx).run(&mut first, stats)?;
+    Ok(first.into_hits(|()| Vec::new()))
 }
 
 /// Returns every document with a positive score in ascending `doc_id` order.
@@ -93,72 +77,35 @@ pub(super) fn all_hits<S: PostingScorer, F: DocFilter>(
 /// Receives scored documents in ascending `doc_id` order.
 trait HitSink {
     /// Lowest score that can still be kept.
-    fn threshold(&self) -> f64;
+    fn floor(&self) -> f64;
+    /// Highest score that can still be kept.
+    fn ceiling(&self) -> f64;
     fn push(&mut self, doc_id: DocId, score: f64);
 }
 
-/// Keeps the best `top_k` hits. Scores are positive, so their inverted bits order the worst hit first.
-struct TopKSink {
-    heap: BinaryHeap<(u64, u32)>,
-    top_k: usize,
-    threshold: f64,
-    /// On request, documents that score exactly `threshold` but are not among the best.
-    tied: Option<Vec<u32>>,
-}
-
-impl TopKSink {
-    fn new(top_k: usize, keep_ties: bool) -> Self {
-        Self {
-            heap: BinaryHeap::new(),
-            top_k,
-            threshold: 0.0,
-            tied: keep_ties.then(Vec::new),
-        }
+impl HitSink for FirstHits<()> {
+    fn floor(&self) -> f64 {
+        self.floor
     }
-}
 
-impl HitSink for TopKSink {
-    fn threshold(&self) -> f64 {
-        self.threshold
+    fn ceiling(&self) -> f64 {
+        self.ceiling
     }
 
     fn push(&mut self, doc_id: DocId, score: f64) {
-        let entry = (!score.to_bits(), doc_id.as_u32());
-        let rejected = if self.heap.len() < self.top_k {
-            self.heap.push(entry);
-            None
-        } else {
-            match self.heap.peek_mut() {
-                Some(mut worst) if entry < *worst => Some(std::mem::replace(&mut *worst, entry)),
-                _ => Some(entry),
-            }
-        };
-        let Some(&(inverted, _)) = self.heap.peek() else {
-            return;
-        };
-        if self.heap.len() >= self.top_k {
-            let threshold = f64::from_bits(!inverted);
-            if threshold > self.threshold
-                && let Some(tied) = &mut self.tied
-            {
-                tied.clear();
-            }
-            self.threshold = threshold;
-        }
-        if let Some(tied) = &mut self.tied
-            && let Some((score, doc_id)) = rejected
-            && score == inverted
-        {
-            tied.push(doc_id);
-        }
+        Self::push(self, doc_id, score, ());
     }
 }
 
 struct AllHitsSink(Vec<WandHit>);
 
 impl HitSink for AllHitsSink {
-    fn threshold(&self) -> f64 {
+    fn floor(&self) -> f64 {
         0.0
+    }
+
+    fn ceiling(&self) -> f64 {
+        f64::INFINITY
     }
 
     fn push(&mut self, doc_id: DocId, score: f64) {
@@ -252,6 +199,28 @@ impl Buffers {
         Ok(to_index(left))
     }
 
+    /// Takes out the seen documents that exceed `ceiling` with the scores from the groups in `done`
+    /// alone, as further groups can only add to that.
+    fn drop_exceeding(&mut self, done: &[usize], ceiling: f64) -> Result<()> {
+        let mut seen = std::mem::take(&mut self.seen);
+        let mut allowed = std::mem::take(&mut self.allowed);
+        for ((start, seen), allowed) in (0_u32..).step_by(64).zip(&mut seen).zip(&mut allowed) {
+            let mut exceeding = 0_u64;
+            for_each_bit(&[*seen], |bit| {
+                let so_far = self.total(done.iter().copied(), start.saturating_add(bit));
+                if so_far > ceiling + WAND_EPS {
+                    exceeding |= 1_u64 << bit;
+                }
+                Ok(())
+            })?;
+            *seen &= !exceeding;
+            *allowed &= !exceeding;
+        }
+        self.seen = seen;
+        self.allowed = allowed;
+        Ok(())
+    }
+
     /// Clears the first `docs` documents of every group, which are the only ones in use.
     fn clear(&mut self, docs: usize) {
         for run in self.scores.chunks_mut(self.capacity) {
@@ -296,15 +265,15 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
     fn run<K: HitSink>(&mut self, sink: &mut K, stats: &mut WandStats) -> Result<()> {
         // A block can reach past the window it was opened in, so progress is tracked separately.
         let mut resume = 0_u32;
-        while let Some(window) = self.next_window(resume, sink.threshold())? {
+        while let Some(window) = self.next_window(resume, sink.floor())? {
             resume = window.end;
-            let threshold = sink.threshold();
+            let threshold = sink.floor();
             if threshold > 0.0 {
                 self.tighten_uppers(window)?;
             }
             let total_upper: f64 = self.uppers.iter().sum();
             if total_upper + WAND_EPS >= threshold {
-                self.score_groups(window, total_upper, threshold, stats)?;
+                self.score_groups(window, total_upper, threshold, sink.ceiling(), stats)?;
                 self.emit(window, sink, stats)?;
             }
             for tc in self.groups.iter_mut().flat_map(|group| &mut group.terms) {
@@ -375,6 +344,7 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
         window: DocWindow,
         total_upper: f64,
         threshold: f64,
+        ceiling: f64,
         stats: &mut WandStats,
     ) -> Result<()> {
         let filter = self.ctx.filter;
@@ -424,6 +394,13 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
                 }
             }
             remaining -= upper;
+            let scored = rank.saturating_add(1);
+            if ceiling < f64::INFINITY
+                && scored < self.order.len()
+                && let Some(done) = self.order.get(..scored)
+            {
+                self.buffers.drop_exceeding(done, ceiling)?;
+            }
         }
         Ok(())
     }
@@ -442,7 +419,8 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
             let total = buffers.total(0..self.groups.len(), slot);
             stats.docs_scored = stats.docs_scored.saturating_add(1);
             if total > 0.0
-                && total >= sink.threshold()
+                && total >= sink.floor()
+                && total <= sink.ceiling()
                 && (filter.next_allowed_is_exact() || filter.allows(doc_id)?)
             {
                 sink.push(doc_id, total);
@@ -690,7 +668,7 @@ mod tests {
     use super::*;
     use crate::format::TermTableEntry;
     use crate::postings::{PostingInput, encode_posting_list};
-    use crate::query::MatchKind;
+    use crate::query::{MatchKind, SortOrder};
     use crate::types::ByteOffset;
 
     #[test]
@@ -725,36 +703,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(visited, positions);
-    }
-
-    #[test]
-    fn top_k_sink_keeps_the_best_scores_and_the_first_of_equal_ones() {
-        let hits = [(1, 0.5), (2, 2.0), (3, 0.5), (4, 1.0), (5, 0.5), (6, 1.0)];
-        let best_and_tied = |top_k: usize, keep_ties: bool| {
-            let mut sink = TopKSink::new(top_k, keep_ties);
-            for (doc_id, score) in hits {
-                sink.push(DocId(doc_id), score);
-            }
-            let best = sink.heap.into_sorted_vec();
-            let best: Vec<u32> = best.iter().map(|&(_, doc_id)| doc_id).collect();
-            (sink.threshold, best, sink.tied)
-        };
-        let expected: [(usize, f64, &[u32], &[u32]); 6] = [
-            (1, 2.0, &[2], &[]),
-            // The ties at 0.5 are forgotten once the last place takes a score of 1.0.
-            (2, 1.0, &[2, 4], &[6]),
-            (3, 1.0, &[2, 4, 6], &[]),
-            (4, 0.5, &[2, 4, 6, 1], &[5, 3]),
-            (5, 0.5, &[2, 4, 6, 1, 3], &[5]),
-            (6, 0.5, &[2, 4, 6, 1, 3, 5], &[]),
-        ];
-        for (top_k, threshold, best, tied) in expected {
-            let (got_threshold, got_best, got_tied) = best_and_tied(top_k, true);
-            assert!((got_threshold - threshold).abs() < f64::EPSILON, "{top_k}");
-            assert_eq!(got_best, best, "{top_k}");
-            assert_eq!(got_tied.unwrap(), tied, "{top_k}");
-            assert_eq!(best_and_tied(top_k, false).1, best, "{top_k}");
-        }
     }
 
     #[test]
@@ -797,7 +745,8 @@ mod tests {
             scorer: &TfScorer(doc_count),
             filter: &AllowAllFilter,
         };
-        let mut hits = best_hits(groups, 3, false, &ctx, &mut WandStats::default())?;
+        let first = FirstHits::new(SortOrder::Desc, 3, false);
+        let mut hits = first_hits(groups, first, &ctx, &mut WandStats::default())?;
         hits.sort_unstable_by_key(|hit| hit.doc_id);
         Ok(hits.iter().map(|hit| hit.doc_id.as_u32()).collect())
     }

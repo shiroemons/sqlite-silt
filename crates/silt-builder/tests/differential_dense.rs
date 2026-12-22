@@ -249,21 +249,28 @@ fn dense_retrieval_with_other_features_matches_the_reference_engine_odd_cases() 
 
 /// Many documents have the same score, so the limit falls between equal ones and later clauses have
 /// to choose among all of them.
-fn leading_score_cases() -> Result<Vec<(&'static str, Query)>> {
+fn leading_score_cases(score: &str) -> Result<Vec<(&'static str, Query)>> {
     let mut cases = Vec::new();
-    for q in ["common", "common half", "fifth common", "mini"] {
+    for (label, base) in [
+        ("common", query("common")),
+        ("common half", query("common half")),
+        ("fifth common", query("fifth common")),
+        ("both common and half", all_terms("common half")),
+        ("mini", query("mini")),
+    ] {
         for (order, candidate_limit) in [
             ("price_yen:asc", 1),
             ("rating_x10:desc", 40),
             ("price_yen:desc", 500),
+            ("rating_x10:asc", 0),
         ] {
             cases.push((
-                q,
+                label,
                 Query {
-                    sort: vec![SortSpec::parse("_score:desc")?, SortSpec::parse(order)?],
+                    sort: vec![SortSpec::parse(score)?, SortSpec::parse(order)?],
                     candidate_limit,
                     limit: 500,
-                    ..query(q)
+                    ..base.clone()
                 },
             ));
         }
@@ -273,13 +280,25 @@ fn leading_score_cases() -> Result<Vec<(&'static str, Query)>> {
 
 #[test]
 fn dense_sorts_led_by_the_score_match_the_reference_engine_even_cases() {
-    let cases = leading_score_cases().unwrap();
+    let cases = leading_score_cases("_score:desc").unwrap();
     assert_cases_agree(&cases, |idx| idx.is_multiple_of(2)).unwrap();
 }
 
 #[test]
 fn dense_sorts_led_by_the_score_match_the_reference_engine_odd_cases() {
-    let cases = leading_score_cases().unwrap();
+    let cases = leading_score_cases("_score:desc").unwrap();
+    assert_cases_agree(&cases, |idx| !idx.is_multiple_of(2)).unwrap();
+}
+
+#[test]
+fn dense_sorts_led_by_the_lowest_score_match_the_reference_engine_even_cases() {
+    let cases = leading_score_cases("_score:asc").unwrap();
+    assert_cases_agree(&cases, |idx| idx.is_multiple_of(2)).unwrap();
+}
+
+#[test]
+fn dense_sorts_led_by_the_lowest_score_match_the_reference_engine_odd_cases() {
+    let cases = leading_score_cases("_score:asc").unwrap();
     assert_cases_agree(&cases, |idx| !idx.is_multiple_of(2)).unwrap();
 }
 
