@@ -64,11 +64,52 @@ pub fn crc32c(data: &[u8]) -> u32 {
     crc32c_update(0, data)
 }
 
+/// Tables for checksumming [`CRC_LANES`] bytes per step; entry `k` advances a byte by `k` more bytes.
+static CRC32C_LANES: [[u32; 256]; CRC_LANES] = build_crc32c_lanes();
+
+/// Bytes folded into the checksum per step.
+const CRC_LANES: usize = 16;
+
+const fn build_crc32c_lanes() -> [[u32; 256]; CRC_LANES] {
+    let mut lanes = [CRC32C_TABLE; CRC_LANES];
+    let mut lane = 1_usize;
+    while lane < CRC_LANES {
+        let mut idx = 0_usize;
+        while idx < 256 {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "const table initialization with loop invariants lane < CRC_LANES and idx < 256"
+            )]
+            {
+                let prev = lanes[lane.saturating_sub(1)][idx];
+                lanes[lane][idx] = (prev >> 8) ^ CRC32C_TABLE[(prev & 0xFF) as usize];
+            }
+            idx = idx.saturating_add(1);
+        }
+        lane = lane.saturating_add(1);
+    }
+    lanes
+}
+
 /// Updates an existing Castagnoli CRC32C checksum with additional `data`.
 #[must_use]
 pub fn crc32c_update(prev_crc: u32, data: &[u8]) -> u32 {
     let mut crc = !prev_crc;
-    for &byte in data {
+    let (steps, tail) = data.as_chunks::<CRC_LANES>();
+    for step in steps {
+        let mut mixed = *step;
+        for (byte, prev) in mixed.iter_mut().zip(crc.to_le_bytes()) {
+            *byte ^= prev;
+        }
+        crc = CRC32C_LANES
+            .iter()
+            .rev()
+            .zip(mixed)
+            .fold(0, |acc, (lane, byte)| {
+                acc ^ lane.get(usize::from(byte)).copied().unwrap_or(0)
+            });
+    }
+    for &byte in tail {
         let idx = usize::from(((crc ^ u32::from(byte)) & 0xFF) as u8);
         let entry = CRC32C_TABLE.get(idx).copied().unwrap_or(0);
         crc = (crc >> 8) ^ entry;
@@ -737,6 +778,17 @@ mod tests {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         let part1 = crc32c(b"12345");
         assert_eq!(crc32c_update(part1, b"6789"), 0xE306_9283);
+    }
+
+    #[test]
+    fn crc32c_is_independent_of_how_data_is_split() {
+        let data: Vec<u8> = (0..200_u32).map(|i| (i * 37 % 251) as u8).collect();
+        for len in 0..data.len() {
+            let bytewise = data[..len].iter().fold(0, |crc, byte| {
+                crc32c_update(crc, std::slice::from_ref(byte))
+            });
+            assert_eq!(crc32c(&data[..len]), bytewise, "len {len}");
+        }
     }
 
     #[test]
