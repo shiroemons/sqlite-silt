@@ -217,8 +217,9 @@ impl<'a> KanaInfixDictionary<'a> {
         let mut candidates = Vec::new();
 
         if options.allow_prefix {
-            for (suffix, offset) in self.search(PrefixAutomaton::new(token))? {
-                let kind = MatchKind::Infix;
+            for (suffix, offset, kind) in
+                self.search(PrefixAutomaton::new(token), |_| Some(MatchKind::Infix))?
+            {
                 self.add_candidates(&mut candidates, &suffix, offset, kind, token_chars)?;
             }
         } else if let Some(offset) = guard_fst(|| self.suffixes.get(token))? {
@@ -286,18 +287,24 @@ impl<'a> KanaInfixDictionary<'a> {
         Ok(())
     }
 
-    fn search(&self, automaton: impl Automaton) -> Result<Vec<(String, ByteOffset)>> {
-        let raw = guard_fst(|| {
+    /// Collects the suffixes accepted by `automaton` for which `select` returns a value. Filtering
+    /// happens while streaming, so scanning the whole dictionary never buffers it in memory.
+    fn search<T>(
+        &self,
+        automaton: impl Automaton,
+        select: impl Fn(&str) -> Option<T>,
+    ) -> Result<Vec<(String, ByteOffset, T)>> {
+        guard_fst(|| {
             let mut stream = self.suffixes.search(automaton).into_stream();
             let mut out = Vec::new();
             while let Some((key, offset)) = stream.next() {
-                out.push((key.to_vec(), offset));
+                let suffix = utf8_key(key)?;
+                if let Some(selected) = select(suffix) {
+                    out.push((suffix.to_owned(), ByteOffset(offset), selected));
+                }
             }
-            out
-        })?;
-        raw.into_iter()
-            .map(|(key, offset)| Ok((utf8_key(key)?, ByteOffset(offset))))
-            .collect()
+            Ok(out)
+        })?
     }
 
     fn search_typos(
@@ -305,22 +312,17 @@ impl<'a> KanaInfixDictionary<'a> {
         token: &str,
         max_dist: usize,
     ) -> Result<Vec<(String, ByteOffset, MatchKind)>> {
-        if max_dist == 0 {
+        let longest_match = MAX_KANA_INFIX_TERM_CHARS.saturating_add(max_dist);
+        if max_dist == 0 || token.chars().count() > longest_match {
             return Ok(Vec::new());
         }
         let max_dist_u8 = u8::try_from(max_dist).unwrap_or(2);
+        let select = |suffix: &str| classify_typo_kind(token, suffix, max_dist);
         // Tokens beyond the stack-allocated DFA limit are verified against every suffix instead.
-        let found = match DamerauLevenshteinAutomaton::new(token, max_dist_u8) {
-            Some(dfa) => self.search(dfa)?,
-            None => self.search(PrefixAutomaton::new(""))?,
-        };
-        Ok(found
-            .into_iter()
-            .filter_map(|(suffix, offset)| {
-                let kind = classify_typo_kind(token, &suffix, max_dist)?;
-                Some((suffix, offset, kind))
-            })
-            .collect())
+        DamerauLevenshteinAutomaton::new(token, max_dist_u8).map_or_else(
+            || self.search(PrefixAutomaton::new(""), select),
+            |dfa| self.search(dfa, select),
+        )
     }
 
     fn add_candidates(
@@ -436,7 +438,7 @@ impl<'f> TermReader<'f> {
         self.key.truncate(self.path.len().saturating_sub(1));
         guard_fst(|| self.descend(id))?
             .ok_or_else(|| SiltError::InvalidFormat("kana infix TermId has no term".to_owned()))?;
-        utf8_key(self.key.clone())
+        utf8_key(&self.key).map(str::to_owned)
     }
 
     /// Walks from the last kept node to the term `id`, extending `path` and `key`.
@@ -485,8 +487,9 @@ fn guard_fst<T>(traverse: impl FnOnce() -> T) -> Result<T> {
         .map_err(|_| SiltError::InvalidFormat("corrupted FST traversal state".to_owned()))
 }
 
-fn utf8_key(key: Vec<u8>) -> Result<String> {
-    String::from_utf8(key).map_err(|_| SiltError::InvalidFormat("non-UTF-8 key in FST".to_owned()))
+fn utf8_key(key: &[u8]) -> Result<&str> {
+    std::str::from_utf8(key)
+        .map_err(|_| SiltError::InvalidFormat("non-UTF-8 key in FST".to_owned()))
 }
 
 fn write_varint(mut value: u32, out: &mut Vec<u8>) {
@@ -599,6 +602,33 @@ mod tests {
         assert_eq!(hits[0].matched_chars, Some(CharSpan { start: 5, len: 5 }));
         assert_eq!(terms(&expand("へっどぽん", true, 0)), [""; 0]);
         assert_eq!(terms(&expand("ほん", true, 2)), [""; 0]);
+    }
+
+    #[test]
+    fn typo_matching_covers_tokens_beyond_the_dfa_limit() {
+        let part = "かきくけこさしすせそ".repeat(4);
+        let compound = format!("まぐ{part}");
+        let vocab_bytes = Map::from_iter([(compound.as_str(), 0_u64)])
+            .unwrap()
+            .into_fst()
+            .into_inner();
+        let section = encode_kana_infix_section([compound.as_str()]).unwrap();
+        let dict = KanaInfixDictionary::parse(&section, 1).unwrap();
+        let kinds = |token: &str| -> Vec<MatchKind> {
+            let vocab = Map::new(vocab_bytes.as_slice()).unwrap();
+            let options = TokenExpandOptions {
+                allow_prefix: true,
+                max_typo_dist: 2,
+                enable_synonyms: false,
+            };
+            let mut matches = Vec::new();
+            dict.extend_matches(&vocab, token, options, &mut matches)
+                .unwrap();
+            matches.iter().map(|m| m.kind).collect()
+        };
+        assert_eq!(kinds(&part.replacen('さ', "た", 1)), [MatchKind::Typo1]);
+        assert_eq!(kinds(&"た".repeat(40)), []);
+        assert_eq!(kinds(&part.repeat(3)), []);
     }
 
     #[test]

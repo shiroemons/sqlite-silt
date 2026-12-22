@@ -529,10 +529,8 @@ pub const fn max_typo_distance_with_thresholds(
 /// `None` otherwise.
 #[must_use]
 pub fn damerau_levenshtein_within(left: &str, right: &str, max_dist: usize) -> Option<usize> {
-    let left_chars: Vec<char> = left.chars().collect();
-    let right_chars: Vec<char> = right.chars().collect();
-    let left_len = left_chars.len();
-    let right_len = right_chars.len();
+    let left_len = left.chars().count();
+    let right_len = right.chars().count();
 
     if left_len.abs_diff(right_len) > max_dist {
         return None;
@@ -544,6 +542,9 @@ pub fn damerau_levenshtein_within(left: &str, right: &str, max_dist: usize) -> O
         return (left_len <= max_dist).then_some(left_len);
     }
 
+    // Collected only after the length checks, because dictionary scans reject most candidates there.
+    let left_chars: Vec<char> = left.chars().collect();
+    let right_chars: Vec<char> = right.chars().collect();
     let width = right_len.saturating_add(1);
     let mut prev2 = vec![0_usize; width];
     let mut prev1: Vec<usize> = (0..width).collect();
