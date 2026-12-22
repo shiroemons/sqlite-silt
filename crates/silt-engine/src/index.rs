@@ -5,7 +5,9 @@
 //! facets, numeric Fast Field range filters, Block-Max WAND Top-K retrieval, and full
 //! merchandising (business boosts, affinity, rules, diversity, pinning, and explain).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 use std::path::Path;
@@ -943,7 +945,7 @@ impl Index {
         let applied_relevancy_strictness =
             compute_applied_relevancy_strictness(query, !text_plan.active_tokens.is_empty());
 
-        let needs_rerank = query_needs_rerank(query, &affinities, &rules, &resolved_sorts);
+        let needs_rerank = query_needs_rerank(query, &rules, &resolved_sorts);
         let distinct_target = self.resolve_distinct_target(query);
 
         let mut ranked_stage = if let Some((distinct_field, distinct_max)) = distinct_target {
@@ -1075,13 +1077,14 @@ impl Index {
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<RankedStageResult> {
+        let modifies_scores = modifies_scores(query, rules);
         let retrieval = match prepared {
             Some(filters) if text_plan.active_tokens.is_empty() => self
                 .retrieve_browse_candidates(
                     query,
                     filters,
                     excluded_bm,
-                    rules,
+                    modifies_scores,
                     resolved_sorts,
                     needs_rerank,
                 )?,
@@ -1093,6 +1096,7 @@ impl Index {
                     excluded_bm,
                     resolved_sorts,
                     applied_relevancy_strictness,
+                    modifies_scores,
                     needs_rerank,
                     scratch,
                     stats,
@@ -1904,6 +1908,7 @@ impl Index {
         excluded_bm: &RoaringBitmap,
         resolved_sorts: &[ResolvedSort],
         applied_relevancy_strictness: Option<u32>,
+        modifies_scores: bool,
         needs_rerank: bool,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
@@ -1922,14 +1927,6 @@ impl Index {
                 stats,
             );
         }
-        let fast_field_primary_sort = !resolved_sorts.is_empty()
-            && resolved_sorts
-                .first()
-                .is_some_and(|s| matches!(s, ResolvedSort::FastField(_, _)));
-        let geo_primary_sort = !resolved_sorts.is_empty()
-            && resolved_sorts
-                .first()
-                .is_some_and(|s| matches!(s, ResolvedSort::GeoDistance(_)));
         let restricts_candidates = text_plan.precomputed_eligible.is_some()
             || text_plan.uses_field_mask
             || filters.facet_allowed.is_some()
@@ -1937,8 +1934,7 @@ impl Index {
             || filters.filter_expr.is_some()
             || filters.geo_filter.is_some()
             || !excluded_bm.is_empty()
-            || fast_field_primary_sort
-            || geo_primary_sort;
+            || !follows_text_score(resolved_sorts);
         let need_matched_bitmap = restricts_candidates
             || !query.facets.is_empty()
             || !query.facet_stats.is_empty()
@@ -1999,8 +1995,7 @@ impl Index {
             expanded_groups,
             wand_bitmap.as_ref(),
             resolved_sorts,
-            geo_primary_sort,
-            fast_field_primary_sort,
+            modifies_scores,
             top_k,
             want_term_details,
             stats,
@@ -2061,7 +2056,7 @@ impl Index {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatches text candidate scoring across geo-sorted, fast-field-sorted, and WAND retrieval paths"
+        reason = "dispatches text candidate scoring across sorted and WAND retrieval paths"
     )]
     fn retrieve_scored_text_candidates(
         &self,
@@ -2069,22 +2064,20 @@ impl Index {
         expanded_groups: &[ExpandedGroup],
         wand_bitmap: Option<&RoaringBitmap>,
         resolved_sorts: &[ResolvedSort],
-        geo_primary_sort: bool,
-        fast_field_primary_sort: bool,
+        modifies_scores: bool,
         top_k: usize,
         want_term_details: bool,
         stats: &mut WandStats,
     ) -> Result<Vec<WandHit>> {
-        if geo_primary_sort && let Some(matched) = wand_bitmap {
-            let cursors = self.build_group_cursors(expanded_groups)?;
-            return score_bitmap_docs(cursors, matched, self, want_term_details, stats);
-        }
-        if fast_field_primary_sort && let Some(matched) = wand_bitmap {
-            return self.score_fast_sorted_candidates(
+        if !follows_text_score(resolved_sorts)
+            && let Some(matched) = wand_bitmap
+        {
+            return self.score_sorted_candidates(
                 query,
                 matched,
                 expanded_groups,
                 resolved_sorts,
+                modifies_scores,
                 top_k,
                 want_term_details,
                 stats,
@@ -2109,7 +2102,7 @@ impl Index {
         query: &Query,
         filters: &PreparedFilters,
         excluded_bm: &RoaringBitmap,
-        rules: &EvaluatedRules,
+        modifies_scores: bool,
         resolved_sorts: &[ResolvedSort],
         needs_rerank: bool,
     ) -> Result<RetrievalResult> {
@@ -2119,28 +2112,8 @@ impl Index {
         let agg = self.compute_all_aggregations(&eligible, query)?;
         let top_k = compute_retrieval_top_k(query, total_hits, needs_rerank);
 
-        let fast_or_geo_primary_sort = !resolved_sorts.is_empty()
-            && resolved_sorts.first().is_some_and(|s| {
-                matches!(
-                    s,
-                    ResolvedSort::FastField(_, _) | ResolvedSort::GeoDistance(_)
-                )
-            });
-        let has_score_modifiers = !query.boost.is_empty()
-            || !query.affinity.is_empty()
-            || !query.optional_filters.is_empty()
-            || query.diversity.is_some()
-            || rules.has_score_modifiers();
-
-        let doc_ids: Vec<DocId> = if fast_or_geo_primary_sort && !has_score_modifiers {
-            self.select_top_k_by_fast_sort(query, &eligible, resolved_sorts, top_k)?
-        } else if fast_or_geo_primary_sort {
-            eligible.iter().map(DocId).collect()
-        } else {
-            eligible.iter().take(top_k).map(DocId).collect()
-        };
-
-        let candidates = doc_ids
+        let candidates = self
+            .select_browse_candidates(query, &eligible, resolved_sorts, modifies_scores, top_k)?
             .into_iter()
             .map(|doc_id| WandHit {
                 doc_id,
@@ -2156,6 +2129,30 @@ impl Index {
             rating_facets: agg.rating_facets,
             candidates,
         })
+    }
+
+    /// Returns the documents that take part in re-ranking: the first `top_k` in sort order, and those
+    /// tied with the last one if the final scores still have to decide between them.
+    fn select_browse_candidates(
+        &self,
+        query: &Query,
+        eligible: &RoaringBitmap,
+        resolved_sorts: &[ResolvedSort],
+        modifies_scores: bool,
+        top_k: usize,
+    ) -> Result<Vec<DocId>> {
+        let score_matters =
+            modifies_scores && !matches!(resolved_sorts.first(), Some(ResolvedSort::Score(_)));
+        // Without text all documents have the same text score, so clauses on it decide nothing.
+        let decides =
+            |sort: &&ResolvedSort| score_matters || !matches!(sort, ResolvedSort::Score(_));
+        let sorts: Vec<ResolvedSort> = resolved_sorts.iter().filter(decides).copied().collect();
+        if sorts.is_empty() {
+            return Ok(eligible.iter().take(top_k).map(DocId).collect());
+        }
+        let selection =
+            self.select_top_k_by_fast_sort(query, eligible, &sorts, top_k, score_matters)?;
+        Ok(selection.chosen.into_iter().chain(selection.tied).collect())
     }
 
     #[expect(
@@ -3615,41 +3612,93 @@ impl Index {
             })
     }
 
+    /// Scores the documents that take part in re-ranking: the first `top_k` in sort order, and those
+    /// tied with the last one if the final scores still have to decide between them.
     #[expect(
         clippy::too_many_arguments,
-        reason = "fast-sorted candidate scoring requires query, matched bitmap, expanded terms, sorts, top_k, and stats"
+        reason = "sorted candidate scoring requires query, matched bitmap, expanded terms, sorts, top_k, and stats"
     )]
-    fn score_fast_sorted_candidates(
+    fn score_sorted_candidates(
         &self,
         query: &Query,
         matched: &RoaringBitmap,
         expanded_groups: &[ExpandedGroup],
         resolved_sorts: &[ResolvedSort],
+        modifies_scores: bool,
         top_k: usize,
         want_explain: bool,
         stats: &mut WandStats,
     ) -> Result<Vec<WandHit>> {
-        let selected = self.select_top_k_by_fast_sort(query, matched, resolved_sorts, top_k)?;
+        let leads_with_score = matches!(resolved_sorts.first(), Some(ResolvedSort::Score(_)));
+        let selected = if leads_with_score {
+            Cow::Borrowed(matched)
+        } else {
+            let selection =
+                self.select_top_k_by_fast_sort(query, matched, resolved_sorts, top_k, true)?;
+            let doc_ids = selection.chosen.iter().chain(&selection.tied);
+            Cow::Owned(doc_ids.map(|doc_id| doc_id.as_u32()).collect())
+        };
         // One pass over all selected documents: preparing the cursors again for each of them would
         // multiply the cost of a token that expands to thousands of terms.
-        let selected_bitmap: RoaringBitmap =
-            selected.iter().map(|doc_id| doc_id.as_u32()).collect();
         let cursors = self.build_group_cursors(expanded_groups)?;
-        let mut scored: HashMap<DocId, WandHit> =
-            score_bitmap_docs(cursors, &selected_bitmap, self, want_explain, stats)?
-                .into_iter()
-                .map(|hit| (hit.doc_id, hit))
-                .collect();
-        Ok(selected
+        let mut scored = score_bitmap_docs(cursors, &selected, self, want_explain, stats)?
             .into_iter()
-            .map(|doc_id| {
-                scored.remove(&doc_id).unwrap_or_else(|| WandHit {
-                    doc_id,
-                    score: 0.0,
-                    terms: Vec::new(),
-                })
+            .peekable();
+        // Scoring skips documents without a positive score, but they still have a place in the order.
+        let mut hits: Vec<WandHit> = selected
+            .iter()
+            .map(|raw_id| {
+                let doc_id = DocId(raw_id);
+                scored
+                    .next_if(|hit| hit.doc_id == doc_id)
+                    .unwrap_or_else(|| WandHit {
+                        doc_id,
+                        score: 0.0,
+                        terms: Vec::new(),
+                    })
             })
-            .collect())
+            .collect();
+        if leads_with_score || !modifies_scores {
+            self.truncate_in_sort_order(query, &mut hits, resolved_sorts, top_k)?;
+        }
+        Ok(hits)
+    }
+
+    /// Cuts `hits`, which are in `doc_id` order, to the first `top_k` in sort order by text scores.
+    fn truncate_in_sort_order(
+        &self,
+        query: &Query,
+        hits: &mut Vec<WandHit>,
+        resolved_sorts: &[ResolvedSort],
+        top_k: usize,
+    ) -> Result<()> {
+        if let Some(&ResolvedSort::Score(order)) = resolved_sorts.first() {
+            retain_first_scores(hits, top_k, order);
+        }
+        if hits.len() <= top_k {
+            return Ok(());
+        }
+        let mut keys = Vec::with_capacity(hits.len().saturating_mul(resolved_sorts.len()));
+        for hit in hits.iter() {
+            self.append_sort_keys(query, hit.doc_id, hit.score, resolved_sorts, &mut keys)?;
+        }
+        let score = |row: usize| hits.get(row).map_or(0.0, |hit| hit.score);
+        let mut rows: Vec<usize> = (0..hits.len()).collect();
+        rows.select_nth_unstable_by(top_k, |&a, &b| {
+            compare_sort_rows(&keys, a, b, resolved_sorts)
+                .then_with(|| score(b).total_cmp(&score(a)))
+                .then_with(|| a.cmp(&b))
+        });
+        rows.truncate(top_k);
+        rows.sort_unstable();
+        let mut kept_rows = rows.into_iter().peekable();
+        let mut row = 0_usize;
+        hits.retain(|_| {
+            let keep = kept_rows.next_if_eq(&row).is_some();
+            row = row.saturating_add(1);
+            keep
+        });
+        Ok(())
     }
 
     fn empty_facet_map(&self, requested_facets: &[String]) -> BTreeMap<String, Vec<FacetBucket>> {
@@ -3932,15 +3981,17 @@ impl Index {
         Ok(Some(bucketed))
     }
 
+    /// Selects the Top-K documents by the leading sort clauses that do not depend on scores.
     fn select_top_k_by_fast_sort(
         &self,
         query: &Query,
         matched: &RoaringBitmap,
         resolved_sorts: &[ResolvedSort],
         top_k: usize,
-    ) -> Result<Vec<DocId>> {
+        collect_ties: bool,
+    ) -> Result<SortSelection> {
         if top_k == 0 || matched.is_empty() {
-            return Ok(Vec::new());
+            return Ok(SortSelection::default());
         }
         let fast_only: Vec<ResolvedSort> = resolved_sorts
             .iter()
@@ -3953,7 +4004,7 @@ impl Index {
             .copied()
             .collect();
         if let [only] = fast_only.as_slice() {
-            return self.select_top_k_by_single_key(query, matched, *only, top_k);
+            return self.select_top_k_by_single_key(query, matched, *only, top_k, collect_ties);
         }
 
         let mut keys = Vec::new();
@@ -3963,15 +4014,24 @@ impl Index {
             self.append_sort_keys(query, doc_id, 0.0, &fast_only, &mut keys)?;
             order.push((row, doc_id));
         }
-        let compare = |&(row_a, doc_a): &(usize, DocId), &(row_b, doc_b): &(usize, DocId)| {
-            compare_sort_rows(&keys, row_a, row_b, &fast_only).then_with(|| doc_a.cmp(&doc_b))
+        let compare = |a: &(usize, DocId), b: &(usize, DocId)| {
+            compare_sort_rows(&keys, a.0, b.0, &fast_only).then_with(|| a.1.cmp(&b.1))
         };
+        let mut tied = Vec::new();
         if top_k < order.len() {
             order.select_nth_unstable_by(top_k, compare);
-            order.truncate(top_k);
+            let rejected = order.split_off(top_k);
+            if collect_ties && let Some(&(last, _)) = order.iter().max_by(|a, b| compare(a, b)) {
+                let is_tied = |row: usize| compare_sort_rows(&keys, row, last, &fast_only).is_eq();
+                let equal = rejected.into_iter().filter(|&(row, _)| is_tied(row));
+                tied = equal.map(|(_, doc_id)| doc_id).collect();
+            }
         }
         order.sort_unstable_by(compare);
-        Ok(order.into_iter().map(|(_, doc_id)| doc_id).collect())
+        Ok(SortSelection {
+            chosen: order.into_iter().map(|(_, doc_id)| doc_id).collect(),
+            tied,
+        })
     }
 
     /// Selects the Top-K documents for one sort clause while holding only `O(top_k)` entries.
@@ -3984,7 +4044,8 @@ impl Index {
         matched: &RoaringBitmap,
         spec: ResolvedSort,
         top_k: usize,
-    ) -> Result<Vec<DocId>> {
+        collect_ties: bool,
+    ) -> Result<SortSelection> {
         match spec {
             ResolvedSort::FastField(col, order) => {
                 let column = col.range.slice(self.backing.as_bytes())?;
@@ -3996,19 +4057,19 @@ impl Index {
                         .saturating_mul(size)
                 };
                 match col.kind {
-                    FastFieldKind::I64 => select_top_k(matched, top_k, |raw_id| {
+                    FastFieldKind::I64 => select_top_k(matched, top_k, collect_ties, |raw_id| {
                         let value = read_i64_le(column, offset(raw_id, 8))?;
                         Ok(directed(i64_order_key(value)))
                     }),
-                    FastFieldKind::U32 => select_top_k(matched, top_k, |raw_id| {
+                    FastFieldKind::U32 => select_top_k(matched, top_k, collect_ties, |raw_id| {
                         let value = read_u32_le(column, offset(raw_id, 4))?;
                         Ok(directed(u64::from(value)))
                     }),
-                    FastFieldKind::F32 => select_top_k(matched, top_k, |raw_id| {
+                    FastFieldKind::F32 => select_top_k(matched, top_k, collect_ties, |raw_id| {
                         let value = read_f32_le(column, offset(raw_id, 4))?;
                         Ok(directed(f64_order_key(f64::from(value))))
                     }),
-                    FastFieldKind::F64 => select_top_k(matched, top_k, |raw_id| {
+                    FastFieldKind::F64 => select_top_k(matched, top_k, collect_ties, |raw_id| {
                         let value = f64::from_bits(read_u64_le(column, offset(raw_id, 8))?);
                         Ok(directed(f64_order_key(value)))
                     }),
@@ -4016,7 +4077,7 @@ impl Index {
             }
             ResolvedSort::GeoDistance(order) => {
                 let farthest = u64::MAX.saturating_sub(1);
-                select_top_k(matched, top_k, |raw_id| {
+                select_top_k(matched, top_k, collect_ties, |raw_id| {
                     // Documents without a location come last in both directions.
                     let Some(distance) = self.bucketed_geo_distance(query, DocId(raw_id))? else {
                         return Ok(u64::MAX);
@@ -4028,7 +4089,7 @@ impl Index {
                     })
                 })
             }
-            ResolvedSort::Score(_) => Ok(matched.iter().take(top_k).map(DocId).collect()),
+            ResolvedSort::Score(_) => select_top_k(matched, top_k, collect_ties, |_| Ok(0)),
         }
     }
 
@@ -4715,34 +4776,66 @@ const fn f64_order_key(value: f64) -> u64 {
     }
 }
 
-/// Returns the `top_k` documents with the smallest `(key, doc_id)`, in that order.
+/// Documents chosen by the sort clauses that can be evaluated before scoring.
+#[derive(Debug, Default)]
+struct SortSelection {
+    /// The first documents in sort order, with ties broken by document id.
+    chosen: Vec<DocId>,
+    /// Documents left out although they sort equal to the last chosen one. Later clauses and scores
+    /// may still prefer them. Only collected on request.
+    tied: Vec<DocId>,
+}
+
+/// Selects the `top_k` documents with the smallest `(key, doc_id)`.
 ///
 /// Candidates are buffered up to twice `top_k` and then cut back to the best `top_k`, which also
 /// yields a bound that rejects most of the remaining documents with one comparison.
 fn select_top_k(
     matched: &RoaringBitmap,
     top_k: usize,
+    collect_ties: bool,
     key: impl Fn(u32) -> Result<u64>,
-) -> Result<Vec<DocId>> {
+) -> Result<SortSelection> {
     let trim_len = top_k.saturating_mul(2).max(MIN_TOP_K_BUFFER);
     let total = usize::try_from(matched.len()).unwrap_or(usize::MAX);
     let mut kept: Vec<(u64, u32)> = Vec::with_capacity(trim_len.min(total));
     let mut worst: Option<(u64, u32)> = None;
+    let mut best_rejected = u64::MAX;
     for raw_id in matched {
         let entry = (key(raw_id)?, raw_id);
         if worst.is_some_and(|bound| entry >= bound) {
+            best_rejected = best_rejected.min(entry.0);
             continue;
         }
         kept.push(entry);
         if kept.len() >= trim_len {
             let (_, bound, _) = kept.select_nth_unstable(top_k);
+            best_rejected = best_rejected.min(bound.0);
             worst = Some(*bound);
             kept.truncate(top_k);
         }
     }
     kept.sort_unstable();
+    if let Some(&(rejected, _)) = kept.get(top_k) {
+        best_rejected = best_rejected.min(rejected);
+    }
     kept.truncate(top_k);
-    Ok(kept.into_iter().map(|(_, raw_id)| DocId(raw_id)).collect())
+
+    let mut tied = Vec::new();
+    if let Some(&(last_key, last_id)) = kept.last()
+        && collect_ties
+        && best_rejected == last_key
+    {
+        for raw_id in matched.range((Bound::Excluded(last_id), Bound::Unbounded)) {
+            if key(raw_id)? == last_key {
+                tied.push(DocId(raw_id));
+            }
+        }
+    }
+    Ok(SortSelection {
+        chosen: kept.into_iter().map(|(_, raw_id)| DocId(raw_id)).collect(),
+        tied,
+    })
 }
 
 /// Sets the bit of every document in `doc_ids`.
@@ -5165,18 +5258,41 @@ fn filter_wand_hits_by_strictness(
     Ok((bm, kept_hits))
 }
 
+/// Returns whether anything besides text relevance contributes to the score of a document.
+fn modifies_scores(query: &Query, rules: &EvaluatedRules) -> bool {
+    !query.boost.is_empty()
+        || !query.affinity.is_empty()
+        || !query.optional_filters.is_empty()
+        || rules.has_score_modifiers()
+}
+
+/// Returns whether the best text scores are also the first documents in the requested order, so that
+/// Block-Max WAND can choose the candidates.
+const fn follows_text_score(resolved_sorts: &[ResolvedSort]) -> bool {
+    matches!(resolved_sorts, [] | [ResolvedSort::Score(SortOrder::Desc)])
+}
+
+/// Keeps the first `top_k` hits by score in the given order, and every hit tied with the last one.
+fn retain_first_scores(hits: &mut Vec<WandHit>, top_k: usize, order: SortOrder) {
+    let compare = |a: f64, b: f64| match order {
+        SortOrder::Asc => a.total_cmp(&b),
+        SortOrder::Desc => b.total_cmp(&a),
+    };
+    if top_k == 0 || top_k >= hits.len() {
+        return;
+    }
+    let mut scores: Vec<f64> = hits.iter().map(|hit| hit.score).collect();
+    let (_, &mut last, _) =
+        scores.select_nth_unstable_by(top_k.saturating_sub(1), |&a, &b| compare(a, b));
+    hits.retain(|hit| compare(hit.score, last).is_le());
+}
+
 fn query_needs_rerank(
     query: &Query,
-    affinities: &[(&str, i64, f64)],
     rules: &EvaluatedRules,
     resolved_sorts: &[ResolvedSort],
 ) -> bool {
-    !query.boost.is_empty()
-        || !affinities.is_empty()
-        || !query.optional_filters.is_empty()
-        || rules.has_score_modifiers()
-        || query.diversity.is_some()
-        || !resolved_sorts.is_empty()
+    modifies_scores(query, rules) || query.diversity.is_some() || !resolved_sorts.is_empty()
 }
 
 fn empty_rating_facet_map(specs: &[RatingFacetSpec]) -> BTreeMap<String, Vec<FacetBucket>> {
@@ -5280,13 +5396,18 @@ mod tests {
             .collect();
         expected.sort_unstable();
         for top_k in [1, 10, 511, 512, 513, 3_000, 6_665, 6_666, 6_667, 20_000] {
-            let got = select_top_k(&matched, top_k, key).unwrap();
-            let want: Vec<DocId> = expected
-                .iter()
-                .take(top_k)
-                .map(|&(_, raw_id)| DocId(raw_id))
-                .collect();
-            assert_eq!(got, want, "top_k={top_k}");
+            let got = select_top_k(&matched, top_k, true, key).unwrap();
+            let (first, rest) = expected.split_at(top_k.min(expected.len()));
+            let doc_ids = |rows: &[(u64, u32)]| -> Vec<DocId> {
+                rows.iter().map(|&(_, raw_id)| DocId(raw_id)).collect()
+            };
+            assert_eq!(got.chosen, doc_ids(first), "top_k={top_k}");
+            let last_key = first.last().unwrap().0;
+            let ties = rest.partition_point(|&(key, _)| key == last_key);
+            assert_eq!(got.tied, doc_ids(&rest[..ties]), "top_k={top_k}");
+            let without_ties = select_top_k(&matched, top_k, false, key).unwrap();
+            assert_eq!(without_ties.chosen, got.chosen, "top_k={top_k}");
+            assert!(without_ties.tied.is_empty(), "top_k={top_k}");
         }
     }
 }

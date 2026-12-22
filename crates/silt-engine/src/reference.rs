@@ -221,6 +221,34 @@ struct ScoredCandidate {
     ranking_info: Option<RankingInfo>,
 }
 
+/// Identity and score of a document while it is being ordered.
+#[derive(Debug, Clone, Copy)]
+struct RankKey {
+    doc_idx: usize,
+    doc_id: DocId,
+    score: f64,
+}
+
+impl TextCandidate {
+    const fn rank_key(&self) -> RankKey {
+        RankKey {
+            doc_idx: self.doc_idx,
+            doc_id: self.doc_id,
+            score: self.text_score,
+        }
+    }
+}
+
+impl ScoredCandidate {
+    const fn rank_key(&self) -> RankKey {
+        RankKey {
+            doc_idx: self.doc_idx,
+            doc_id: self.doc_id,
+            score: self.score,
+        }
+    }
+}
+
 /// Feature toggles for [`ReferenceEngine::search_with_options`], enabling stage-by-stage
 /// differential testing across M1 (exact BM25F), M2 (typo/prefix/facets), and M3 (full).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -597,23 +625,23 @@ impl ReferenceEngine {
         rules: &EvaluatedRules,
     ) -> (u64, Vec<ScoredCandidate>) {
         let total = u64::try_from(text_candidates.len()).unwrap_or(u64::MAX);
-        let has_effective_sort = !query.sort.is_empty() || query.around_lat_lng.is_some();
-        if !has_effective_sort {
+        let sorts = effective_reference_sorts(query);
+        let limit = if query.candidate_limit == 0 {
+            usize::MAX
+        } else {
+            query.candidate_limit
+        };
+        // Unless a stored value or a distance comes first, the best text matches are the candidates,
+        // and boosts only reorder those.
+        if sorts.first().is_none_or(|spec| spec.field == "_score") {
             text_candidates.sort_by(|a, b| {
-                b.text_score
-                    .total_cmp(&a.text_score)
-                    .then_with(|| a.doc_id.cmp(&b.doc_id))
+                compare_in_sort_order(&self.docs, query, a.rank_key(), b.rank_key(), &sorts)
             });
-            if query.candidate_limit > 0 && text_candidates.len() > query.candidate_limit {
-                text_candidates.truncate(query.candidate_limit);
-            }
+            text_candidates.truncate(limit);
         }
         let mut organic =
             self.rerank_candidates(query, active_tokens, text_candidates, affinities, rules);
-        if has_effective_sort && query.candidate_limit > 0 && organic.len() > query.candidate_limit
-        {
-            organic.truncate(query.candidate_limit);
-        }
+        organic.truncate(limit);
         (total, organic)
     }
 
@@ -734,15 +762,10 @@ impl ReferenceEngine {
                 ranking_info,
             });
         }
-        let effective_sorts = effective_reference_sorts(query);
-        if effective_sorts.is_empty() {
-            organic.sort_by(compare_candidates);
-        } else {
-            organic.sort_by(|a, b| {
-                compare_candidates_with_sort(&self.docs, query, a, b, &effective_sorts)
-                    .then_with(|| compare_candidates(a, b))
-            });
-        }
+        let sorts = effective_reference_sorts(query);
+        organic.sort_by(|a, b| {
+            compare_in_sort_order(&self.docs, query, a.rank_key(), b.rank_key(), &sorts)
+        });
         organic
     }
 
@@ -2078,11 +2101,12 @@ fn effective_reference_sorts(query: &Query) -> Vec<SortSpec> {
     Vec::new()
 }
 
-fn compare_candidates_with_sort(
+/// Orders two documents by the sort clauses, then by descending score and ascending `doc_id`.
+fn compare_in_sort_order(
     docs: &[IndexedDoc],
     query: &Query,
-    a: &ScoredCandidate,
-    b: &ScoredCandidate,
+    a: RankKey,
+    b: RankKey,
     sort_specs: &[SortSpec],
 ) -> Ordering {
     let doc_a = docs.get(a.doc_idx);
@@ -2133,10 +2157,6 @@ fn compare_candidates_with_sort(
             return ord;
         }
     }
-    Ordering::Equal
-}
-
-fn compare_candidates(a: &ScoredCandidate, b: &ScoredCandidate) -> Ordering {
     b.score
         .total_cmp(&a.score)
         .then_with(|| a.doc_id.cmp(&b.doc_id))

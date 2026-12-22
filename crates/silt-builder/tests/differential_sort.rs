@@ -171,20 +171,9 @@ fn sorted_by(field: &str, order: SortOrder) -> Vec<SortSpec> {
     }]
 }
 
-/// A rule in the index must not change sorted results until it fires, and the Top-K buffer must keep
-/// exactly the documents a full sort would, for every column type, direction, and window.
-#[test]
-fn single_key_sorts_match_reference_for_every_window_and_rule_state() -> Result<(), String> {
+fn build_catalog_pair(rules: Vec<MerchandisingRule>) -> Result<(Index, ReferenceEngine), String> {
     let items: Vec<SyntheticItem> =
         SyntheticCatalogIter::with_default_seed(CatalogPreset::Small10k).collect();
-    let rules = vec![MerchandisingRule {
-        id: None,
-        when_query_contains: Some("マグカップ".to_owned()),
-        contexts: Vec::new(),
-        external_ids: vec![100_007],
-        action: RuleAction::Boost(25.0),
-        user_data: None,
-    }];
     let mut ref_schema = ReferenceSchema::default_ec_catalog();
     ref_schema.rules.clone_from(&rules);
     let reference = ReferenceEngine::new(
@@ -196,20 +185,82 @@ fn single_key_sorts_match_reference_for_every_window_and_rule_state() -> Result<
     let build_docs: Vec<BuildDocument> = items.iter().map(BuildDocument::from_synthetic).collect();
     let (bytes, _) = build_to_bytes(&build_schema, &build_docs).map_err(|e| e.to_string())?;
     let index = Index::from_bytes(bytes).map_err(|e| e.to_string())?;
+    Ok((index, reference))
+}
+
+/// The candidate limit applies to the sorted matches, so ties at the limit, clauses on the score, and
+/// scores changed by boosts have to be settled before anything is cut off.
+#[test]
+fn candidate_limit_keeps_the_first_documents_in_sort_order() -> Result<(), String> {
+    let (index, reference) = build_catalog_pair(Vec::new())?;
+    let sorts = [
+        vec![("rating_x10", SortOrder::Desc)],
+        vec![("rating_x10", SortOrder::Desc), ("_score", SortOrder::Desc)],
+        vec![("rating_x10", SortOrder::Asc), ("_score", SortOrder::Asc)],
+        vec![
+            ("rating_x10", SortOrder::Desc),
+            ("_score", SortOrder::Desc),
+            ("price_yen", SortOrder::Asc),
+        ],
+        vec![
+            ("rating_x10", SortOrder::Asc),
+            ("sales_30d", SortOrder::Desc),
+        ],
+        vec![("_score", SortOrder::Desc)],
+        vec![("_score", SortOrder::Asc)],
+        vec![("_score", SortOrder::Desc), ("price_yen", SortOrder::Asc)],
+        vec![("_score", SortOrder::Asc), ("rating_x10", SortOrder::Desc)],
+    ];
+    let boosts = [
+        BTreeMap::new(),
+        BTreeMap::from([("sales_30d".to_owned(), 0.3)]),
+    ];
+    for q in ["", "陶器", "まぐかっぷ 陶器"] {
+        for sort in &sorts {
+            for boost in &boosts {
+                for candidate_limit in [1, 9, 500] {
+                    let query = Query {
+                        q: q.to_owned(),
+                        sort: sort
+                            .iter()
+                            .map(|&(field, order)| SortSpec {
+                                field: field.to_owned(),
+                                order,
+                            })
+                            .collect(),
+                        boost: boost.clone(),
+                        limit: 500,
+                        candidate_limit,
+                        ..Query::default()
+                    };
+                    let label = format!("q={q:?} {sort:?} boost={boost:?} /{candidate_limit}");
+                    let actual = index.search(&query).map_err(|e| format!("{label}: {e}"))?;
+                    let expected = reference
+                        .search(&query)
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    assert_sort_agreement(&label, &actual, &expected);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A rule in the index must not change sorted results until it fires, and the Top-K buffer must keep
+/// exactly the documents a full sort would, for every column type, direction, and window.
+#[test]
+fn single_key_sorts_match_reference_for_every_window_and_rule_state() -> Result<(), String> {
+    let (index, reference) = build_catalog_pair(vec![MerchandisingRule {
+        id: None,
+        when_query_contains: Some("マグカップ".to_owned()),
+        contexts: Vec::new(),
+        external_ids: vec![100_007],
+        action: RuleAction::Boost(25.0),
+        user_data: None,
+    }])?;
+    let windows = [(0, 1, 1), (0, 20, 500), (480, 40, 500), (1_500, 30, 2_000)];
 
     for q in ["", "陶器", "まぐかっぷ"] {
-        // With text, documents sharing the last kept value are cut by DocId rather than by score, so
-        // those cases keep every hit as a candidate.
-        let windows = if q.is_empty() {
-            [(0, 1, 1), (0, 20, 500), (480, 40, 500), (1_500, 30, 2_000)]
-        } else {
-            [
-                (0, 1, 10_000),
-                (0, 20, 10_000),
-                (480, 40, 10_000),
-                (1_500, 30, 10_000),
-            ]
-        };
         for field in ["price_yen", "sales_30d", "freshness", "rating_x10"] {
             for order in [SortOrder::Asc, SortOrder::Desc] {
                 for (offset, limit, candidate_limit) in windows {
@@ -264,7 +315,8 @@ fn signed_float_and_missing_geo_keys_match_reference() -> Result<(), String> {
             lat: f64::from(idx * 31 % 2_000).mul_add(0.01, 24.0),
             lng: f64::from(idx * 17 % 2_300).mul_add(0.01, 123.0),
         });
-        let title = format!("item {}", idx % 9);
+        // Repeating a word varies the text score within groups of equal sort keys.
+        let title = format!("{}{}", "item ".repeat(1 + idx as usize % 4), idx % 9);
         build_docs.push(BuildDocument {
             external_id: i64::from(idx) + 1,
             text_fields: vec![title.clone()],
@@ -298,18 +350,22 @@ fn signed_float_and_missing_geo_keys_match_reference() -> Result<(), String> {
         for field in ["balance", "delta"] {
             cases.push(sorted_by(field, order));
         }
-        cases.push(
-            [
-                sorted_by("balance", order),
-                sorted_by("delta", SortOrder::Asc),
-            ]
-            .concat(),
-        );
+        let by_delta = sorted_by("delta", SortOrder::Asc);
+        cases.push([sorted_by("balance", order), by_delta].concat());
     }
     cases.push(Vec::new());
+    let windows = [
+        ("", 0, 25, 4_000),
+        ("", 3_180, 60, 4_000),
+        ("", 3_990, 10, 4_000),
+        ("", 0, 40, 33),
+        ("item", 0, 40, 33),
+        ("item", 480, 40, 500),
+    ];
     for sort in cases {
-        for (offset, limit) in [(0, 25), (3_180, 60), (3_990, 10)] {
+        for (q, offset, limit, candidate_limit) in windows {
             let query = Query {
+                q: q.to_owned(),
                 around_lat_lng: sort.is_empty().then_some(GeoPoint {
                     lat: 35.681_2,
                     lng: 139.767_1,
@@ -318,10 +374,13 @@ fn signed_float_and_missing_geo_keys_match_reference() -> Result<(), String> {
                 sort: sort.clone(),
                 offset,
                 limit,
-                candidate_limit: 4_000,
+                candidate_limit,
                 ..Query::default()
             };
-            let label = format!("{:?} at {offset}", query.sort);
+            let label = format!(
+                "q={q:?} {:?} {offset}+{limit}/{candidate_limit}",
+                query.sort
+            );
             let actual = index.search(&query).map_err(|e| format!("{label}: {e}"))?;
             let expected = reference
                 .search(&query)
