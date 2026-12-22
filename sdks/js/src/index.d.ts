@@ -223,6 +223,7 @@ export interface InfoResponse {
     has_geo?: boolean;
     has_positions?: boolean;
     has_kana_infix?: boolean;
+    has_ascii_infix?: boolean;
   };
 }
 

@@ -554,7 +554,7 @@ pub struct ExpandedVocabMatch {
     /// Best match kind (highest decay) achieved for this vocabulary term.
     pub kind: MatchKind,
     /// Matched characters inside `term` when only an inner part of it matched
-    /// (kana infix matches); `None` when the whole term or its prefix matched.
+    /// (infix matches); `None` when the whole term or its prefix matched.
     pub matched_chars: Option<CharSpan>,
 }
 
@@ -562,7 +562,7 @@ pub struct ExpandedVocabMatch {
 /// of terms and only `explain` output ever reads their text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VocabMatch {
-    /// Matched term; `None` for prefix and kana infix matches collected without their text.
+    /// Matched term; `None` for prefix and infix matches collected without their text.
     pub(crate) term: Option<String>,
     pub(crate) term_id: TermId,
     pub(crate) kind: MatchKind,

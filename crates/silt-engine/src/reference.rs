@@ -14,7 +14,7 @@ use crate::geo::{
     AroundPrecision, AroundRadius, GeoPoint, compute_minimum_around_radius_cutoff,
     haversine_distance_u64,
 };
-use crate::infix::{is_kana_infix_token, kana_infix_suffixes};
+use crate::infix::{InfixScripts, is_kana_infix_token};
 use crate::language::{apply_stop_word_removal, expand_plural_and_variant_forms};
 pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, RuleAction};
 use crate::merchandising::{
@@ -73,6 +73,8 @@ pub struct ReferenceSchema {
     pub rendering_content: Option<RenderingContent>,
     /// Enable matching inside kana compounds (`MatchKind::Infix`).
     pub kana_infix: bool,
+    /// Enable matching inside ASCII words (`MatchKind::Infix`).
+    pub ascii_infix: bool,
 }
 
 impl ReferenceSchema {
@@ -115,6 +117,7 @@ impl ReferenceSchema {
             attribute_for_distinct: None,
             rendering_content: None,
             kana_infix: true,
+            ascii_infix: true,
         }
     }
 }
@@ -1040,7 +1043,10 @@ impl ReferenceEngine {
                     allow_prefix,
                     max_dist,
                     enable_syns,
-                    self.schema.kana_infix && !token_spec.exact_only,
+                    InfixScripts {
+                        kana: self.schema.kana_infix && !token_spec.exact_only,
+                        ascii: self.schema.ascii_infix && !token_spec.exact_only,
+                    },
                     &extra_variants,
                     allowed_field_mask,
                     disable_typo_field_mask,
@@ -1064,7 +1070,7 @@ impl ReferenceEngine {
         allow_prefix: bool,
         max_dist: usize,
         enable_synonyms: bool,
-        enable_kana_infix: bool,
+        infix_scripts: InfixScripts,
         extra_exact_variants: &[String],
         allowed_field_mask: u16,
         disable_typo_field_mask: u16,
@@ -1105,8 +1111,8 @@ impl ReferenceEngine {
             }
         }
 
-        if enable_kana_infix {
-            self.expand_kana_infix(&mut best_by_term, token, allow_prefix, max_dist);
+        if infix_scripts.match_token(token) {
+            self.expand_infix(&mut best_by_term, token, allow_prefix, max_dist);
         }
 
         best_by_term
@@ -1130,30 +1136,28 @@ impl ReferenceEngine {
             .collect()
     }
 
-    /// Scans every suffix of every vocabulary term, mirroring
+    /// Scans every suffix of every vocabulary term for an eligible `token`, mirroring
     /// [`crate::infix::KanaInfixDictionary::extend_matches`].
-    fn expand_kana_infix(
+    fn expand_infix(
         &self,
         best_by_term: &mut BTreeMap<String, MatchKind>,
         token: &str,
         allow_prefix: bool,
         max_dist: usize,
     ) {
-        if !is_kana_infix_token(token) {
-            return;
-        }
         for vocab_term in self.doc_freqs.keys() {
-            let matched = kana_infix_suffixes(vocab_term)
+            let matched = InfixScripts::ALL
+                .suffixes(vocab_term)
                 .any(|suffix| suffix == token || (allow_prefix && suffix.starts_with(token)));
             if matched {
                 update_best_match(best_by_term, vocab_term, MatchKind::Infix);
             }
         }
-        if !best_by_term.is_empty() || max_dist == 0 {
+        if !is_kana_infix_token(token) || !best_by_term.is_empty() || max_dist == 0 {
             return;
         }
         for vocab_term in self.doc_freqs.keys() {
-            for suffix in kana_infix_suffixes(vocab_term) {
+            for suffix in InfixScripts::KANA.suffixes(vocab_term) {
                 match damerau_levenshtein_within(token, suffix, max_dist) {
                     Some(1) => update_best_match(best_by_term, vocab_term, MatchKind::Typo1),
                     Some(2) => update_best_match(best_by_term, vocab_term, MatchKind::Typo2),

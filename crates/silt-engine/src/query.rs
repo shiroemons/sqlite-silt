@@ -79,7 +79,7 @@ pub enum MatchKind {
     Typo2,
     /// Configured synonym expansion (`decay = 0.60`).
     Synonym,
-    /// Match inside a kana compound via the optional kana infix dictionary (`decay = 0.75`).
+    /// Match inside a kana compound or ASCII word via the optional infix dictionary (`decay = 0.75`).
     Infix,
 }
 

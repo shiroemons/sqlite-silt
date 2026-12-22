@@ -79,6 +79,10 @@ pub enum BuildError {
 
 /// Top-level `schema.toml` configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag maps one-to-one to an independent `schema.toml` switch"
+)]
 pub struct SchemaConfig {
     /// Source extraction configuration.
     pub source: SourceConfig,
@@ -105,6 +109,10 @@ pub struct SchemaConfig {
     /// kana compounds (`カップ` -> `マグカップ`). Vocabularies without kana compounds omit the section.
     #[serde(default = "enabled_by_default")]
     pub kana_infix: bool,
+    /// When `true` (default), also match inside ASCII words (`book` -> `macbook`) through the same
+    /// section. Vocabularies without such words add nothing.
+    #[serde(default = "enabled_by_default")]
+    pub ascii_infix: bool,
     /// When `true` (default), store display fields in LZ4 blocks (`SectionKind::CompressedStoredDocs`,
     /// `10`). Readers up to v0.7.1 only open the uncompressed `SectionKind::StoredDocs` (`7`).
     #[serde(default = "enabled_by_default")]

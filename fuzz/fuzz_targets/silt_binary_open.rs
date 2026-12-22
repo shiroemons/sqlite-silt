@@ -12,13 +12,16 @@ fuzz_target!(|data: &[u8]| {
     let _info = index.info();
     let _verified = index.verify_payload();
 
-    let probe = Query {
-        q: "まぐかっぷ".to_owned(),
-        facets: vec!["category_id".to_owned()],
-        limit: 10,
-        explain: true,
-        ..Query::default()
-    };
     let mut scratch = SearchScratch::new();
-    let _ = index.search_with_scratch(&probe, &mut scratch);
+    // Kana and ASCII tokens read the infix dictionary in different ways.
+    for q in ["まぐかっぷ", "book"] {
+        let probe = Query {
+            q: q.to_owned(),
+            facets: vec!["category_id".to_owned()],
+            limit: 10,
+            explain: true,
+            ..Query::default()
+        };
+        let _ = index.search_with_scratch(&probe, &mut scratch);
+    }
 });

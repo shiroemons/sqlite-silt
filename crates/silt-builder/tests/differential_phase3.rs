@@ -68,6 +68,7 @@ stored = ["category", "brand", "price", "rating"]
 
 const LEGACY_V1_STORED_SCHEMA_TOML: &str = r#"
 kana_infix = false
+ascii_infix = false
 
 [source]
 id_column = "id"
@@ -96,6 +97,7 @@ type = "i64"
 
 const LEGACY_V1_NO_STORED_SCHEMA_TOML: &str = r#"
 kana_infix = false
+ascii_infix = false
 
 [source]
 id_column = "id"
@@ -306,6 +308,7 @@ fn build_fixture() -> silt_builder::Result<(Index, ReferenceEngine)> {
         attribute_for_distinct: Some("brand".to_owned()),
         rendering_content: None,
         kana_infix: true,
+        ascii_infix: true,
     };
     let reference = ReferenceEngine::new(ref_schema, ref_docs);
 
@@ -1039,6 +1042,10 @@ fn backward_compat_legacy_v1_index_without_geo_or_positions() -> silt_builder::R
         assert!(
             !index.has_kana_infix(),
             "{variant}: must not report KanaInfix section"
+        );
+        assert!(
+            !index.has_ascii_infix(),
+            "{variant}: must not report ASCII suffixes"
         );
         let mut scratch = SearchScratch::default();
 

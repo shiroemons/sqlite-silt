@@ -1,21 +1,31 @@
 #![forbid(unsafe_code)]
-//! Optional kana infix dictionary (`SectionKind::KanaInfix = 9`) for matching inside kana compounds
-//! (`カップ` -> `マグカップ`, `ヘッドホン` -> `ワイヤレスヘッドホン`).
+//! Optional infix dictionary (`SectionKind::KanaInfix = 9`) for matching inside kana compounds
+//! (`カップ` -> `マグカップ`, `ヘッドホン` -> `ワイヤレスヘッドホン`) and ASCII words
+//! (`book` -> `macbook`, `shirt` -> `t-shirt`).
 //!
 //! Kana runs carry no word boundaries, so `マグカップ` is indexed as one term and only reachable
-//! from its first character. Indexing every suffix as an ordinary term would fix recall but inflate
-//! postings and document lengths (hurting latency and BM25F ranking). This section instead maps
-//! `suffix -> TermId`s, leaving postings, term statistics, and field lengths untouched: a query
-//! resolves to the original compound terms and reads only their existing posting lists.
+//! from its first character. The same goes for closed English compounds such as `macbook`. Indexing
+//! every suffix as an ordinary term would fix recall but inflate postings and document lengths
+//! (hurting latency and BM25F ranking). This section instead maps `suffix -> TermId`s, leaving
+//! postings, term statistics, and field lengths untouched: a query resolves to the original
+//! compound terms and reads only their existing posting lists.
+//!
+//! The section was introduced for kana, which is where its name comes from. Readers that only know
+//! kana suffixes never look up ASCII tokens, so they open the extended section unchanged.
 //!
 //! Wire layout (Little-Endian, 8-byte aligned section start, CRC32C protected in TOC & Footer):
 //! - `fst_len: u64`
-//! - `fst_len` bytes: `fst::Map` of normalized suffix -> `u64` byte offset into the term lists.
+//! - `fst_len` bytes: `fst::Map` of key -> `u64` byte offset into the term lists.
+//!   - Kana: every suffix is a key of its own.
+//!   - ASCII: a key is the shortest head (4+ letters) that at most 128 suffixes share. When more
+//!     suffixes agree in all their bytes, their key is the suffix followed by `NUL`. No ASCII key is
+//!     a prefix of another, so each suffix belongs to exactly one.
 //! - Term lists: LEB128 `count` (`>= 1`), then `count` LEB128 values (first `TermId` is absolute,
 //!   subsequent ones are strictly positive deltas).
 
 use fst::raw::{Fst, Node};
 use fst::{IntoStreamer, Map, MapBuilder, Streamer};
+use serde::{Deserialize, Serialize};
 
 use crate::automaton::{
     ExpandedVocabMatch, PrefixAutomaton, TokenExpandOptions, VocabMatch, collect_typo_matches,
@@ -37,15 +47,85 @@ pub const MIN_KANA_INFIX_CHARS: usize = 3;
 /// Suffix storage grows quadratically with term length, so unpunctuated kana prose is left out.
 pub const MAX_KANA_INFIX_TERM_CHARS: usize = 64;
 
+/// Letters that a query token and an indexed suffix must start with for ASCII infix matching.
+///
+/// English is written with spaces, so three-letter fragments (`red` in `wired`, `art` in `smart`)
+/// are mostly accidental matches. Digits do not count, which keeps numbers and codes out.
+pub const MIN_ASCII_INFIX_LETTERS: usize = 4;
+
+/// Maximum characters in an ASCII vocabulary term whose suffixes are indexed.
+///
+/// Leaves out hex digests (32 characters and more) and UUIDs (36), whose suffixes are never
+/// searched for but cannot share storage with anything.
+pub const MAX_ASCII_INFIX_TERM_CHARS: usize = 31;
+
+/// Most suffixes that share one ASCII key.
+///
+/// Larger buckets take less space. Queries that end inside a bucket compare the token with every
+/// term in it, which this limit keeps cheap.
+const MAX_ASCII_BUCKET_TERMS: usize = 128;
+
 const FST_LEN_BYTES: usize = 8;
 
 /// Longest term the reader follows, bounding the traversal of corrupted FST nodes.
 const MAX_TERM_BYTES: usize = 65_535;
 
+/// Scripts whose terms can be matched from the middle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfixScripts {
+    /// Kana compounds (`カップ` -> `マグカップ`).
+    #[serde(default)]
+    pub kana: bool,
+    /// ASCII words (`book` -> `macbook`).
+    #[serde(default)]
+    pub ascii: bool,
+}
+
+impl InfixScripts {
+    /// Every supported script.
+    pub const ALL: Self = Self {
+        kana: true,
+        ascii: true,
+    };
+
+    /// Kana only, as in every index written before ASCII words were supported.
+    pub const KANA: Self = Self {
+        kana: true,
+        ascii: false,
+    };
+
+    /// ASCII words only.
+    pub const ASCII: Self = Self {
+        kana: false,
+        ascii: true,
+    };
+
+    /// Returns `true` when `token` is eligible for infix matching in one of these scripts.
+    #[must_use]
+    pub fn match_token(self, token: &str) -> bool {
+        (self.kana && is_kana_infix_token(token)) || (self.ascii && is_ascii_infix_token(token))
+    }
+
+    /// Yields every indexed proper suffix of a normalized vocabulary `term`, longest first.
+    pub fn suffixes(self, term: &str) -> impl Iterator<Item = &str> {
+        let kana = self.kana.then(|| kana_infix_suffixes(term));
+        let ascii = self.ascii.then(|| ascii_infix_suffixes(term));
+        let kana = kana.into_iter().flatten();
+        kana.chain(ascii.into_iter().flatten())
+    }
+}
+
 /// Returns `true` when `token` is eligible for kana infix matching.
 #[must_use]
 pub fn is_kana_infix_token(token: &str) -> bool {
     token.chars().count() >= MIN_KANA_INFIX_CHARS && token.chars().all(is_kana_char)
+}
+
+/// Returns `true` when `token` is eligible for ASCII infix matching.
+#[must_use]
+pub fn is_ascii_infix_token(token: &str) -> bool {
+    let head = token.as_bytes().first_chunk::<MIN_ASCII_INFIX_LETTERS>();
+    token.is_ascii() && head.is_some_and(|head| head.iter().all(u8::is_ascii_lowercase))
 }
 
 /// Yields every indexed proper suffix of a normalized vocabulary `term`, longest first.
@@ -67,10 +147,26 @@ pub fn kana_infix_suffixes(term: &str) -> impl Iterator<Item = &str> {
         .filter_map(|(byte_idx, _)| term.get(byte_idx..))
 }
 
+/// Yields every indexed proper suffix of a normalized ASCII `term`, longest first.
+///
+/// A suffix starts with [`MIN_ASCII_INFIX_LETTERS`] letters and runs to the end of the term, so
+/// `galaxybook4-pro` is found by `book`, `book4`, and `book4-pro`.
+pub fn ascii_infix_suffixes(term: &str) -> impl Iterator<Item = &str> {
+    let eligible = term.len() <= MAX_ASCII_INFIX_TERM_CHARS && term.is_ascii();
+    let bytes = if eligible { term.as_bytes() } else { &[] };
+    bytes
+        .windows(MIN_ASCII_INFIX_LETTERS)
+        .enumerate()
+        .skip(1)
+        .filter(|(_, head)| head.iter().all(u8::is_ascii_lowercase))
+        .filter_map(|(start, _)| term.get(start..))
+}
+
 /// Returns the characters of a normalized `term` that [`MatchKind::Infix`] matches for `token`: the
 /// leftmost suffix equal to `token`, or starting with it when `allow_prefix` is set.
-pub(crate) fn kana_infix_span(term: &str, token: &str, allow_prefix: bool) -> Option<CharSpan> {
-    let suffix = kana_infix_suffixes(term)
+pub(crate) fn infix_span(term: &str, token: &str, allow_prefix: bool) -> Option<CharSpan> {
+    let suffix = InfixScripts::ALL
+        .suffixes(term)
         .find(|&suffix| suffix == token || (allow_prefix && suffix.starts_with(token)))?;
     let head = term.get(..term.len().checked_sub(suffix.len())?)?;
     Some(CharSpan {
@@ -98,59 +194,139 @@ const fn can_start_kana_word(ch: char) -> bool {
     )
 }
 
-/// Encodes the `SectionKind::KanaInfix` section for `terms`, where `terms[i]` has `TermId(i)`.
+/// Encodes the `SectionKind::KanaInfix` section with only the kana suffixes of `terms`, where
+/// `terms[i]` has `TermId(i)`.
 ///
 /// # Errors
 /// Returns [`SiltError::InvalidFormat`] if the vocabulary exceeds `u32` or FST construction fails.
 pub fn encode_kana_infix_section<'a>(terms: impl IntoIterator<Item = &'a str>) -> Result<Vec<u8>> {
-    let mut pairs: Vec<(&str, TermId)> = Vec::new();
+    encode_infix_section(terms, InfixScripts::KANA)
+}
+
+/// Encodes the `SectionKind::KanaInfix` section with the suffixes that `scripts` selects from
+/// `terms`, where `terms[i]` has `TermId(i)`.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if the vocabulary exceeds `u32` or FST construction fails.
+pub fn encode_infix_section<'a>(
+    terms: impl IntoIterator<Item = &'a str>,
+    scripts: InfixScripts,
+) -> Result<Vec<u8>> {
+    let mut kana: Vec<SuffixOfTerm<'_>> = Vec::new();
+    let mut ascii: Vec<SuffixOfTerm<'_>> = Vec::new();
     for (idx, term) in terms.into_iter().enumerate() {
-        let term_id = u32::try_from(idx).map(TermId).map_err(|_| {
-            SiltError::InvalidFormat("kana infix TermId exceeds u32::MAX".to_owned())
-        })?;
-        pairs.extend(kana_infix_suffixes(term).map(|suffix| (suffix, term_id)));
-    }
-    pairs.sort_unstable();
-
-    let mut fst_builder = MapBuilder::memory();
-    let mut term_lists = Vec::new();
-    for group in pairs.chunk_by(|a, b| a.0 == b.0) {
-        let Some(&(suffix, _)) = group.first() else {
-            continue;
-        };
-        let offset = u64::try_from(term_lists.len()).map_err(|_| {
-            SiltError::InvalidFormat("kana infix term lists exceed u64::MAX".to_owned())
-        })?;
-        fst_builder
-            .insert(suffix, offset)
-            .map_err(|err| SiltError::InvalidFormat(format!("kana infix FST build: {err}")))?;
-
-        let count = u32::try_from(group.len()).map_err(|_| {
-            SiltError::InvalidFormat("kana infix term list exceeds u32::MAX".to_owned())
-        })?;
-        write_varint(count, &mut term_lists);
-        let mut prev = 0_u32;
-        for &(_, term_id) in group {
-            let id = term_id.as_u32();
-            write_varint(id.saturating_sub(prev), &mut term_lists);
-            prev = id;
+        let term_id = u32::try_from(idx)
+            .map(TermId)
+            .map_err(|_| SiltError::InvalidFormat("infix TermId exceeds u32::MAX".to_owned()))?;
+        if scripts.kana {
+            kana.extend(kana_infix_suffixes(term).map(|suffix| (suffix, term_id)));
+        }
+        if scripts.ascii {
+            ascii.extend(ascii_infix_suffixes(term).map(|suffix| (suffix, term_id)));
         }
     }
-    let fst_bytes = fst_builder
-        .into_inner()
-        .map_err(|err| SiltError::InvalidFormat(format!("kana infix FST build: {err}")))?;
-    let fst_len = u64::try_from(fst_bytes.len())
-        .map_err(|_| SiltError::InvalidFormat("kana infix FST exceeds u64::MAX".to_owned()))?;
+    kana.sort_unstable();
+    ascii.sort_unstable();
 
-    let mut out = Vec::with_capacity(
-        FST_LEN_BYTES
-            .saturating_add(fst_bytes.len())
-            .saturating_add(term_lists.len()),
-    );
-    out.extend_from_slice(&fst_len.to_le_bytes());
-    out.extend_from_slice(&fst_bytes);
-    out.extend_from_slice(&term_lists);
-    Ok(out)
+    // Keys must be added in ascending byte order, in which ASCII comes before kana.
+    let mut writer = SectionWriter::new();
+    writer.add_ascii_buckets(&ascii, 0)?;
+    for group in kana.chunk_by(|a, b| a.0 == b.0) {
+        if let Some(&(suffix, _)) = group.first() {
+            writer.add_list(suffix, group)?;
+        }
+    }
+    writer.finish()
+}
+
+type SuffixOfTerm<'a> = (&'a str, TermId);
+
+struct SectionWriter {
+    fst_builder: MapBuilder<Vec<u8>>,
+    term_lists: Vec<u8>,
+}
+
+impl SectionWriter {
+    fn new() -> Self {
+        Self {
+            fst_builder: MapBuilder::memory(),
+            term_lists: Vec::new(),
+        }
+    }
+
+    /// Adds sorted ASCII `suffixes` that agree in their first `key_len` bytes.
+    ///
+    /// Suffixes are grouped under their first letters, and a group is split by the next letter only
+    /// while it is larger than [`MAX_ASCII_BUCKET_TERMS`]. Compared with one key per suffix, this
+    /// takes about a third of the space. The recursion ends with the longest suffix.
+    fn add_ascii_buckets(&mut self, suffixes: &[SuffixOfTerm<'_>], key_len: usize) -> Result<()> {
+        let Some(&(first, _)) = suffixes.first() else {
+            return Ok(());
+        };
+        if key_len >= MIN_ASCII_INFIX_LETTERS && suffixes.len() <= MAX_ASCII_BUCKET_TERMS {
+            return self.add_list(first.get(..key_len).unwrap_or(first), suffixes);
+        }
+        let next_byte = |suffix: &str| suffix.as_bytes().get(key_len).copied();
+        for group in suffixes.chunk_by(|a, b| next_byte(a.0) == next_byte(b.0)) {
+            match group.first() {
+                Some(&(suffix, _)) if suffix.len() == key_len => {
+                    self.add_list(&complete_suffix_key(suffix), group)?;
+                }
+                _ => self.add_ascii_buckets(group, key_len.saturating_add(1))?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds `key` with the ids of all terms in `suffixes`.
+    fn add_list(&mut self, key: &str, suffixes: &[SuffixOfTerm<'_>]) -> Result<()> {
+        let mut term_ids: Vec<u32> = suffixes.iter().map(|(_, id)| id.as_u32()).collect();
+        term_ids.sort_unstable();
+        term_ids.dedup();
+
+        let offset = u64::try_from(self.term_lists.len())
+            .map_err(|_| SiltError::InvalidFormat("infix term lists exceed u64::MAX".to_owned()))?;
+        self.fst_builder.insert(key, offset).map_err(fst_error)?;
+        let count = u32::try_from(term_ids.len())
+            .map_err(|_| SiltError::InvalidFormat("infix term list exceeds u32::MAX".to_owned()))?;
+        write_varint(count, &mut self.term_lists);
+        let mut prev = 0_u32;
+        for id in term_ids {
+            write_varint(id.saturating_sub(prev), &mut self.term_lists);
+            prev = id;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<u8>> {
+        let fst_bytes = self.fst_builder.into_inner().map_err(fst_error)?;
+        let fst_len = u64::try_from(fst_bytes.len())
+            .map_err(|_| SiltError::InvalidFormat("infix FST exceeds u64::MAX".to_owned()))?;
+        let mut out = Vec::with_capacity(
+            FST_LEN_BYTES
+                .saturating_add(fst_bytes.len())
+                .saturating_add(self.term_lists.len()),
+        );
+        out.extend_from_slice(&fst_len.to_le_bytes());
+        out.extend_from_slice(&fst_bytes);
+        out.extend_from_slice(&self.term_lists);
+        Ok(out)
+    }
+}
+
+/// Returns the key of the terms that end with `suffix`, for suffixes whose group had to be split.
+///
+/// `NUL` never occurs in a term and sorts before every other byte.
+fn complete_suffix_key(suffix: &str) -> String {
+    format!("{suffix}\0")
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used as a `map_err` callback, which passes the error by value"
+)]
+fn fst_error(err: fst::Error) -> SiltError {
+    SiltError::InvalidFormat(format!("infix FST build: {err}"))
 }
 
 /// Zero-copy reader over a `SectionKind::KanaInfix` section.
@@ -174,8 +350,9 @@ impl std::fmt::Debug for KanaInfixDictionary<'_> {
 struct InfixCandidate {
     term_id: TermId,
     kind: MatchKind,
-    /// UTF-8 length of the matched suffix, which locates it at the end of the term.
-    suffix_bytes: usize,
+    /// UTF-8 length of the matched suffix, which locates it at the end of the term; `None` for ASCII
+    /// matches, whose keys do not tell where the suffix starts.
+    suffix_bytes: Option<usize>,
     /// Characters matched from the start of the suffix.
     matched_chars: usize,
 }
@@ -187,13 +364,13 @@ impl<'a> KanaInfixDictionary<'a> {
     /// Returns [`SiltError::InvalidFormat`] if the section is truncated or its FST is malformed.
     pub fn parse(section: &'a [u8], term_count: u32) -> Result<Self> {
         let fst_len = usize::try_from(read_u64_le(section, 0)?)
-            .map_err(|_| SiltError::InvalidFormat("kana infix FST length overflow".to_owned()))?;
+            .map_err(|_| SiltError::InvalidFormat("infix FST length overflow".to_owned()))?;
         let body = section.get(FST_LEN_BYTES..).unwrap_or(&[]);
-        let (fst_bytes, term_lists) = body.split_at_checked(fst_len).ok_or_else(|| {
-            SiltError::InvalidFormat("kana infix FST length out of bounds".to_owned())
-        })?;
+        let (fst_bytes, term_lists) = body
+            .split_at_checked(fst_len)
+            .ok_or_else(|| SiltError::InvalidFormat("infix FST length out of bounds".to_owned()))?;
         let suffixes = Map::new(fst_bytes)
-            .map_err(|err| SiltError::InvalidFormat(format!("invalid kana infix FST: {err}")))?;
+            .map_err(|err| SiltError::InvalidFormat(format!("invalid infix FST: {err}")))?;
         Ok(Self {
             suffixes,
             term_lists,
@@ -201,12 +378,14 @@ impl<'a> KanaInfixDictionary<'a> {
         })
     }
 
-    /// Adds kana infix matches for `token` to `matches`, keeping one entry per term with the
+    /// Adds infix matches for `token` to `matches`, keeping one entry per term with the
     /// highest-decay [`MatchKind`] and preserving ascending term order.
     ///
     /// A suffix is treated as a word of its own: it matches when equal to `token`, or when it
     /// starts with `token` and prefix matching is allowed. Typo matching against suffixes runs only
-    /// when nothing else matched, so tokens that already have results never pay for it.
+    /// when nothing else matched, so tokens that already have results never pay for it. It is
+    /// limited to kana: English compounds are short, and most of their parts are one edit away from
+    /// an unrelated word.
     ///
     /// # Errors
     /// Returns [`SiltError::InvalidFormat`] if the dictionary or vocabulary bytes are corrupted.
@@ -234,13 +413,24 @@ impl<'a> KanaInfixDictionary<'a> {
         resolve_terms: bool,
         matches: &mut Vec<VocabMatch>,
     ) -> Result<()> {
-        if !is_kana_infix_token(token) {
+        let is_kana = is_kana_infix_token(token);
+        if !is_kana && !is_ascii_infix_token(token) {
             return Ok(());
         }
         let token_chars = token.chars().count();
+        let allow_prefix = options.allow_prefix;
+        let mut terms = TermReader::new(vocabulary.as_fst(), self.term_count);
         let mut candidates = Vec::new();
 
-        if options.allow_prefix {
+        if !is_kana {
+            let term_ids = self.ascii_term_ids(token, allow_prefix, &mut terms)?;
+            candidates.extend(term_ids.into_iter().map(|term_id| InfixCandidate {
+                term_id,
+                kind: MatchKind::Infix,
+                suffix_bytes: None,
+                matched_chars: token_chars,
+            }));
+        } else if allow_prefix {
             for (suffix, offset) in self.search_prefix(token)? {
                 let kind = MatchKind::Infix;
                 self.add_candidates(&mut candidates, &suffix, offset, kind, token_chars)?;
@@ -256,7 +446,7 @@ impl<'a> KanaInfixDictionary<'a> {
             )?;
         }
 
-        if matches.is_empty() && candidates.is_empty() {
+        if is_kana && matches.is_empty() && candidates.is_empty() {
             for (suffix, offset, kind) in self.search_typos(token, options.max_typo_dist.min(2))? {
                 let suffix_chars = suffix.chars().count();
                 let offset = ByteOffset(offset);
@@ -288,14 +478,13 @@ impl<'a> KanaInfixDictionary<'a> {
                 *seen = true;
                 if candidate.kind.decay() > existing.kind.decay() {
                     existing.matched_chars = match &existing.term {
-                        Some(term) => Some(candidate.char_span(term)?),
+                        Some(term) => Some(candidate.char_span(term, token, allow_prefix)?),
                         None => None,
                     };
                     existing.kind = candidate.kind;
                 }
             }
         }
-        let mut terms = TermReader::new(vocabulary.as_fst(), self.term_count);
         matches.reserve(candidates.len());
         for (candidate, seen) in candidates.into_iter().zip(already_matched) {
             if seen {
@@ -303,7 +492,7 @@ impl<'a> KanaInfixDictionary<'a> {
             }
             let (term, matched_chars) = if resolve_terms || candidate.kind != MatchKind::Infix {
                 let term = terms.read(candidate.term_id)?;
-                let matched_chars = candidate.char_span(&term)?;
+                let matched_chars = candidate.char_span(&term, token, allow_prefix)?;
                 (Some(term), Some(matched_chars))
             } else {
                 (None, None)
@@ -318,6 +507,40 @@ impl<'a> KanaInfixDictionary<'a> {
         // Ids are assigned in ascending term order. Both parts are sorted, so a stable sort only merges.
         matches.sort_by_key(|m| m.term_id);
         Ok(())
+    }
+
+    /// Returns the terms with an ASCII suffix that equals `token`, or starts with it when
+    /// `allow_prefix` is set. The ids may repeat.
+    fn ascii_term_ids(
+        &self,
+        token: &str,
+        allow_prefix: bool,
+        terms: &mut TermReader<'_>,
+    ) -> Result<Vec<TermId>> {
+        let sought = if allow_prefix {
+            token.to_owned()
+        } else {
+            complete_suffix_key(token)
+        };
+        // A key shorter than what is sought is a bucket that also holds other suffixes.
+        for key_len in MIN_ASCII_INFIX_LETTERS..sought.len().min(MAX_ASCII_INFIX_TERM_CHARS) {
+            let key = sought.get(..key_len).unwrap_or(token);
+            if let Some(offset) = guard_fst(|| self.suffixes.get(key))? {
+                let term_ids = self.term_ids_at(ByteOffset(offset))?;
+                let mut found = Vec::new();
+                for term_id in term_ids {
+                    if infix_span(&terms.read(term_id)?, token, allow_prefix).is_some() {
+                        found.push(term_id);
+                    }
+                }
+                return Ok(found);
+            }
+        }
+        let mut term_ids = Vec::new();
+        for (_, offset) in self.search_prefix(&sought)? {
+            term_ids.extend(self.term_ids_at(offset)?);
+        }
+        Ok(term_ids)
     }
 
     fn search_prefix(&self, token: &str) -> Result<Vec<(String, ByteOffset)>> {
@@ -354,7 +577,7 @@ impl<'a> KanaInfixDictionary<'a> {
         candidates.extend(term_ids.into_iter().map(|term_id| InfixCandidate {
             term_id,
             kind,
-            suffix_bytes: suffix.len(),
+            suffix_bytes: Some(suffix.len()),
             matched_chars,
         }));
         Ok(())
@@ -365,13 +588,13 @@ impl<'a> KanaInfixDictionary<'a> {
             .ok()
             .and_then(|start| self.term_lists.get(start..))
             .ok_or_else(|| {
-                SiltError::InvalidFormat("kana infix term list offset out of bounds".to_owned())
+                SiltError::InvalidFormat("infix term list offset out of bounds".to_owned())
             })?;
         let count = usize::try_from(read_varint(&mut rest)?).unwrap_or(usize::MAX);
         // Every entry takes at least one byte, which bounds the allocation below.
         if count == 0 || count > rest.len() {
             return Err(SiltError::InvalidFormat(
-                "invalid kana infix term list length".to_owned(),
+                "invalid infix term list length".to_owned(),
             ));
         }
         let mut out = Vec::with_capacity(count);
@@ -384,9 +607,7 @@ impl<'a> KanaInfixDictionary<'a> {
                 Some(_) => None,
             }
             .filter(|&id| id < self.term_count)
-            .ok_or_else(|| {
-                SiltError::InvalidFormat("invalid kana infix TermId sequence".to_owned())
-            })?;
+            .ok_or_else(|| SiltError::InvalidFormat("invalid infix TermId sequence".to_owned()))?;
             prev = Some(id);
             out.push(TermId(id));
         }
@@ -395,15 +616,18 @@ impl<'a> KanaInfixDictionary<'a> {
 }
 
 impl InfixCandidate {
-    /// Returns the matched characters inside `term`.
-    fn char_span(&self, term: &str) -> Result<CharSpan> {
+    /// Returns the characters of `term` that `token` matched.
+    fn char_span(&self, term: &str, token: &str, allow_prefix: bool) -> Result<CharSpan> {
+        let mismatch =
+            || SiltError::InvalidFormat("infix suffix does not belong to its term".to_owned());
+        let Some(suffix_bytes) = self.suffix_bytes else {
+            return infix_span(term, token, allow_prefix).ok_or_else(mismatch);
+        };
         let head = term
             .len()
-            .checked_sub(self.suffix_bytes)
+            .checked_sub(suffix_bytes)
             .and_then(|head_bytes| term.get(..head_bytes))
-            .ok_or_else(|| {
-                SiltError::InvalidFormat("kana infix suffix does not belong to its term".to_owned())
-            })?;
+            .ok_or_else(mismatch)?;
         Ok(CharSpan {
             start: head.chars().count(),
             len: self.matched_chars,
@@ -454,7 +678,7 @@ impl<'f> TermReader<'f> {
         }
         self.key.truncate(self.path.len().saturating_sub(1));
         guard_fst(|| self.descend(id))?
-            .ok_or_else(|| SiltError::InvalidFormat("kana infix TermId has no term".to_owned()))?;
+            .ok_or_else(|| SiltError::InvalidFormat("infix TermId has no term".to_owned()))?;
         utf8_key(&self.key).map(str::to_owned)
     }
 
@@ -548,6 +772,174 @@ mod tests {
         assert_eq!(kana_infix_suffixes("wh-1000xm5").count(), 0);
         assert_eq!(kana_infix_suffixes(&"あ".repeat(64)).count(), 61);
         assert_eq!(kana_infix_suffixes(&"あ".repeat(65)).count(), 0);
+    }
+
+    #[test]
+    fn ascii_suffixes_start_with_four_letters() {
+        let suffixes = |term| -> Vec<&str> { ascii_infix_suffixes(term).collect() };
+        assert_eq!(suffixes("macbook"), ["acbook", "cbook", "book"]);
+        assert_eq!(suffixes("t-shirt"), ["shirt", "hirt"]);
+        assert_eq!(
+            suffixes("galaxybook4-pro").last(),
+            Some(&"book4-pro"),
+            "the rest of the term follows the letters"
+        );
+        for term in ["book", "wh-1000xm5", "8140100", "2026-12-23", "かっぷ", ""] {
+            assert_eq!(suffixes(term), [""; 0], "{term}");
+        }
+        assert_eq!(ascii_infix_suffixes(&"a".repeat(31)).count(), 27);
+        assert_eq!(ascii_infix_suffixes(&"a".repeat(32)).count(), 0);
+
+        for token in ["book", "book4-pro"] {
+            assert!(is_ascii_infix_token(token), "{token}");
+        }
+        for token in ["pro", "xm5", "4book", "wi-fi", "1000", "かっぷ", "bookか"] {
+            assert!(!is_ascii_infix_token(token), "{token}");
+        }
+    }
+
+    /// `(term, kind, matched characters)` of every match for `token` among sorted `terms`.
+    fn ascii_matches(
+        terms: &[String],
+        token: &str,
+        allow_prefix: bool,
+    ) -> Vec<(String, MatchKind, Option<CharSpan>)> {
+        let vocab_bytes = Map::from_iter(terms.iter().zip(0_u64..))
+            .unwrap()
+            .into_fst()
+            .into_inner();
+        let vocab = Map::new(vocab_bytes.as_slice()).unwrap();
+        let section =
+            encode_infix_section(terms.iter().map(String::as_str), InfixScripts::ALL).unwrap();
+        let term_count = u32::try_from(terms.len()).unwrap();
+        let dict = KanaInfixDictionary::parse(&section, term_count).unwrap();
+        let options = TokenExpandOptions {
+            allow_prefix,
+            max_typo_dist: 2,
+            enable_synonyms: false,
+        };
+        let mut matches = Vec::new();
+        dict.extend_matches(&vocab, token, options, &mut matches)
+            .unwrap();
+        let matches = matches.into_iter();
+        matches.map(|m| (m.term, m.kind, m.matched_chars)).collect()
+    }
+
+    /// Enough terms that groups are split several letters deep, some of them down to the last one.
+    fn crowded_ascii_terms() -> Vec<String> {
+        let mut terms = vec!["まぐかっぷ".to_owned(), "wh-1000xm5".to_owned()];
+        for a in 'a'..='z' {
+            for b in 'a'..='n' {
+                terms.push(format!("{a}{b}book"));
+                terms.push(format!("{a}{b}books"));
+                terms.push(format!("{a}bookshelf{b}"));
+                terms.push(format!("{a}{b}-bookbook"));
+                terms.push(format!("{a}boot{b}5"));
+            }
+        }
+        terms.sort_unstable();
+        terms
+    }
+
+    #[test]
+    fn ascii_matches_agree_with_a_scan_of_every_term() {
+        let terms = crowded_ascii_terms();
+        let tokens = [
+            "book",
+            "books",
+            "bookb",
+            "bookbook",
+            "bookshelf",
+            "bookshelfa",
+            "bookshelfaa",
+            "boot",
+            "bootc5",
+            "bootc55",
+            "oksh",
+            "shelf",
+            "shelfn",
+            "elfz",
+            "boo5",
+            "zzzz",
+        ];
+        for token in tokens {
+            for allow_prefix in [false, true] {
+                let expected: Vec<_> = terms
+                    .iter()
+                    .filter(|term| {
+                        ascii_infix_suffixes(term).any(|suffix| {
+                            suffix == token || (allow_prefix && suffix.starts_with(token))
+                        })
+                    })
+                    .map(|term| {
+                        // Every suffix starts at a later character than the term itself, and the
+                        // leftmost one wins.
+                        let start = (1..term.len())
+                            .find(|&at| {
+                                let rest = &term[at..];
+                                rest == token || (allow_prefix && rest.starts_with(token))
+                            })
+                            .unwrap();
+                        let len = token.len();
+                        (
+                            term.clone(),
+                            MatchKind::Infix,
+                            Some(CharSpan { start, len }),
+                        )
+                    })
+                    .collect();
+                let actual = ascii_matches(&terms, token, allow_prefix);
+                assert_eq!(actual, expected, "{token} (prefix: {allow_prefix})");
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_tokens_never_match_with_typos() {
+        let terms = ["macbook".to_owned()];
+        assert_eq!(ascii_matches(&terms, "book", true).len(), 1);
+        assert_eq!(ascii_matches(&terms, "bool", true), []);
+    }
+
+    #[test]
+    fn kana_matches_do_not_depend_on_ascii_terms() {
+        let terms = crowded_ascii_terms();
+        let found = ascii_matches(&terms, "かっぷ", true);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "まぐかっぷ");
+        // One typo away from the suffix.
+        assert_eq!(
+            ascii_matches(&terms, "くかっふ", true)[0].1,
+            MatchKind::Typo2
+        );
+    }
+
+    #[test]
+    fn corrupted_ascii_keys_return_errors_without_panicking() {
+        let terms = ["bookbook", "macbook", "notebooks"];
+        let vocab_bytes = Map::from_iter(terms.iter().zip(0_u64..))
+            .unwrap()
+            .into_fst()
+            .into_inner();
+        let vocab = Map::new(vocab_bytes.as_slice()).unwrap();
+        let section = encode_infix_section(terms, InfixScripts::ASCII).unwrap();
+        for idx in 0..section.len() {
+            for flip in [0x01, 0x80, 0xFF] {
+                let mut bad = section.clone();
+                bad[idx] ^= flip;
+                let Ok(dict) = KanaInfixDictionary::parse(&bad, 3) else {
+                    continue;
+                };
+                for (token, allow_prefix) in [("book", true), ("books", true), ("book", false)] {
+                    let options = TokenExpandOptions {
+                        allow_prefix,
+                        max_typo_dist: 1,
+                        enable_synonyms: true,
+                    };
+                    let _ = dict.extend_matches(&vocab, token, options, &mut Vec::new());
+                }
+            }
+        }
     }
 
     #[test]

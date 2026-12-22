@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
+use crate::infix::InfixScripts;
 use crate::merchandising::{BoostNorm, MerchandisingRule};
 use crate::types::{ByteOffset, FieldId};
 use crate::{FOOTER_MAGIC, FOOTER_SIZE, FORMAT_MAGIC, FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE};
@@ -187,7 +188,8 @@ pub enum SectionKind {
     StoredDocs = 7,
     /// Optional per-term positional postings for exact `"phrase"` search (`advancedSyntax`).
     Positions = 8,
-    /// Optional kana suffix dictionary for matching inside kana compounds (`カップ` -> `マグカップ`).
+    /// Optional suffix dictionary for matching inside kana compounds (`カップ` -> `マグカップ`) and
+    /// ASCII words (`book` -> `macbook`).
     KanaInfix = 9,
     /// Optional stored document fields in LZ4 blocks; replaces `StoredDocs` when compression is on.
     CompressedStoredDocs = 10,
@@ -699,6 +701,10 @@ pub struct IndexMetadata {
     /// Optional Algolia-compatible `renderingContent` metadata (e.g. `facetOrdering` for `dynamicWidgets`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendering_content: Option<RenderingContent>,
+    /// Scripts covered by [`SectionKind::KanaInfix`]; `None` stands for kana only, as in every index
+    /// written up to v0.8.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infix_scripts: Option<InfixScripts>,
 }
 
 fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {

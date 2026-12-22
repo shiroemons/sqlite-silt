@@ -23,7 +23,7 @@ use silt_engine::format::{
     field_length_column_name, quantize_max_score_q16,
 };
 use silt_engine::geo::{GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoPoint};
-use silt_engine::infix::{encode_kana_infix_section, kana_infix_suffixes};
+use silt_engine::infix::{InfixScripts, encode_infix_section};
 use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
 use silt_engine::positions::{PositionEntryInput, encode_positions_section, encode_term_positions};
 use silt_engine::postings::{PostingInput, encode_posting_list};
@@ -341,6 +341,10 @@ pub struct BuildGeoField {
 
 /// Validated build-time schema for compiling `.silt` v1 snapshots.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag maps one-to-one to an independent `schema.toml` switch"
+)]
 pub struct BuildSchema {
     /// Tokenizer preset identifier (e.g., `"ja_en_default"`).
     pub tokenizer_preset: String,
@@ -381,6 +385,8 @@ pub struct BuildSchema {
     /// When `true`, emit the kana infix dictionary (`SectionKind::KanaInfix = 9`) so queries match
     /// inside kana compounds (`カップ` -> `マグカップ`). Vocabularies without kana compounds omit it.
     pub kana_infix: bool,
+    /// When `true`, the same section also matches inside ASCII words (`book` -> `macbook`).
+    pub ascii_infix: bool,
     /// When `true`, write stored fields in LZ4 blocks (`SectionKind::CompressedStoredDocs = 10`)
     /// instead of the plain `SectionKind::StoredDocs = 7` that readers up to v0.7.1 need.
     pub compress_stored: bool,
@@ -511,6 +517,7 @@ impl BuildSchema {
             rendering_content: config.rendering_content.clone(),
             store_positions: config.store_positions,
             kana_infix: config.kana_infix,
+            ascii_infix: config.ascii_infix,
             compress_stored: config.compress_stored,
         })
     }
@@ -602,6 +609,7 @@ impl BuildSchema {
             rendering_content: None,
             store_positions: false,
             kana_infix: true,
+            ascii_infix: true,
             compress_stored: true,
         }
     }
@@ -1012,7 +1020,7 @@ pub fn build_iter_to_bytes(
 
     let term_count = u32::try_from(acc.inverted.len())
         .map_err(|_| BuildError::InvalidSchema("vocabulary exceeds u32::MAX".to_owned()))?;
-    let (vocab_bytes, term_table_bytes, postings_bytes, positions_bytes, kana_infix_bytes) =
+    let (vocab_bytes, term_table_bytes, postings_bytes, positions_bytes, infix) =
         encode_vocab_and_postings_parallel(
             schema,
             &text_field_metas,
@@ -1046,6 +1054,11 @@ pub fn build_iter_to_bytes(
         stored_fields: schema.stored_fields.clone(),
         attribute_for_distinct: schema.attribute_for_distinct.clone(),
         rendering_content: schema.rendering_content.clone(),
+        // Kana is implied, so indexes without ASCII suffixes keep the metadata of older versions.
+        infix_scripts: infix
+            .as_ref()
+            .map(|(scripts, _)| *scripts)
+            .filter(|scripts| *scripts != InfixScripts::KANA),
     };
     let metadata_bytes = serde_json::to_vec(&metadata)?;
     let schema_hash = compute_schema_hash(&metadata_bytes);
@@ -1062,7 +1075,7 @@ pub fn build_iter_to_bytes(
         &fast_fields_bytes,
         stored_docs.as_ref(),
         positions_bytes.as_deref(),
-        kana_infix_bytes.as_deref(),
+        infix.as_ref().map(|(_, bytes)| bytes.as_slice()),
     )?;
 
     let file_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
@@ -1813,7 +1826,13 @@ impl SharedPostings {
     }
 }
 
-type VocabPostingsOutput = (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+type VocabPostingsOutput = (
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    Option<(InfixScripts, Vec<u8>)>,
+);
 
 fn encode_vocab_and_postings_parallel(
     schema: &BuildSchema,
@@ -1840,17 +1859,20 @@ fn encode_vocab_and_postings_parallel(
         store_positions,
     )?;
 
-    // Readers up to v0.6.0 reject the section, so indexes that cannot use it (no kana compounds)
-    // omit it and stay byte-for-byte identical to indexes built with the option disabled.
-    let has_kana_compounds = || {
+    // Readers up to v0.6.0 reject the section, so indexes that cannot use it (no term has a suffix)
+    // omit it and stay byte-for-byte identical to indexes built with the options disabled.
+    let has_suffixes = |scripts: InfixScripts| {
         encoded_terms
             .iter()
-            .any(|t| kana_infix_suffixes(&t.term).next().is_some())
+            .any(|t| scripts.suffixes(&t.term).next().is_some())
     };
-    let kana_infix_bytes = if schema.kana_infix && has_kana_compounds() {
-        Some(encode_kana_infix_section(
-            encoded_terms.iter().map(|t| t.term.as_str()),
-        )?)
+    let infix_scripts = InfixScripts {
+        kana: schema.kana_infix && has_suffixes(InfixScripts::KANA),
+        ascii: schema.ascii_infix && has_suffixes(InfixScripts::ASCII),
+    };
+    let infix = if infix_scripts.kana || infix_scripts.ascii {
+        let terms = encoded_terms.iter().map(|t| t.term.as_str());
+        Some((infix_scripts, encode_infix_section(terms, infix_scripts)?))
     } else {
         None
     };
@@ -1900,7 +1922,7 @@ fn encode_vocab_and_postings_parallel(
         term_table_bytes,
         postings.bytes,
         positions_bytes,
-        kana_infix_bytes,
+        infix,
     ))
 }
 

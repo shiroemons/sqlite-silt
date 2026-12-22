@@ -228,6 +228,103 @@ fn cli_kana_infix_matches_inside_compounds_unless_disabled() -> anyhow::Result<(
 }
 
 #[test]
+fn cli_ascii_infix_matches_inside_words_unless_disabled() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let jsonl_path = temp_path("ascii_items", "jsonl");
+    let schema_default_path = temp_path("ascii_default", "toml");
+    let schema_off_path = temp_path("ascii_off", "toml");
+    let default_path = temp_path("ascii_default", "silt");
+    let forced_on_path = temp_path("ascii_forced_on", "silt");
+    let flag_off_path = temp_path("ascii_flag_off", "silt");
+    let toml_off_path = temp_path("ascii_toml_off", "silt");
+
+    fs::write(
+        &jsonl_path,
+        concat!(
+            r#"{"id":101,"title":"陶器 マグカップ 300ml"}"#,
+            "\n",
+            r#"{"id":106,"title":"ソニー WH-1000XM5"}"#,
+            "\n",
+            r#"{"id":108,"title":"MacBook Pro 14インチ M4"}"#,
+            "\n",
+            r#"{"id":109,"title":"MacBook Air 13インチ M4"}"#,
+            "\n"
+        ),
+    )?;
+    let schema = concat!(
+        "[source]\nid_column = \"id\"\n",
+        "[tokenizer]\npreset = \"ja_en_default\"\n",
+        "[[fields.text]]\nname = \"title\"\nweight = 1.0\nstore = true\n",
+    );
+    fs::write(&schema_default_path, schema)?;
+    fs::write(&schema_off_path, format!("ascii_infix = false\n{schema}"))?;
+
+    let jsonl_s = jsonl_path.to_str().unwrap_or("");
+    let build = |schema_path: &PathBuf, out: &PathBuf, extra: &[&str]| {
+        let mut args = vec!["build", "--no-encrypt", "--source", jsonl_s];
+        args.extend(["--config", schema_path.to_str().unwrap_or("")]);
+        args.extend(["--out", out.to_str().unwrap_or("")]);
+        args.extend(extra);
+        run_silt_json(bin, &args)
+    };
+    build(&schema_default_path, &default_path, &[])?;
+    build(&schema_off_path, &forced_on_path, &["--ascii-infix"])?;
+    build(&schema_default_path, &flag_off_path, &["--no-ascii-infix"])?;
+    build(&schema_off_path, &toml_off_path, &[])?;
+
+    for (index_path, enabled) in [
+        (&default_path, true),
+        (&forced_on_path, true),
+        (&flag_off_path, false),
+        (&toml_off_path, false),
+    ] {
+        let idx_s = index_path.to_str().unwrap_or("");
+        let inspected = run_silt_json(bin, &["inspect", idx_s, "--verify"])?;
+        assert_eq!(inspected["verified"], true);
+        assert_eq!(inspected["info"]["has_ascii_infix"], enabled);
+        // The kana setting is independent.
+        assert_eq!(inspected["info"]["has_kana_infix"], true);
+        assert_eq!(query_ids(bin, idx_s, r#"{"q":"カップ"}"#)?, [101]);
+
+        let inside = if enabled { vec![108, 109] } else { vec![] };
+        for (query, expected) in [
+            (r#"{"q":"book"}"#, inside.clone()),
+            (r#"{"q":"BOOK"}"#, inside),
+            (r#"{"q":"macb"}"#, vec![108, 109]),
+            // Shorter than the four-letter minimum.
+            (r#"{"q":"ook"}"#, vec![]),
+            // Digits do not count as letters.
+            (r#"{"q":"1000xm5"}"#, vec![]),
+        ] {
+            assert_eq!(query_ids(bin, idx_s, query)?, expected, "{query}");
+        }
+    }
+
+    let default_s = default_path.to_str().unwrap_or("");
+    let highlighted = run_silt_json(
+        bin,
+        &["query", default_s, r#"{"q":"book","highlight":true}"#],
+    )?;
+    assert_eq!(
+        highlighted["hits"][0]["highlights"]["title"],
+        "Mac<em>Book</em> Pro 14インチ M4"
+    );
+
+    for path in [
+        &jsonl_path,
+        &schema_default_path,
+        &schema_off_path,
+        &default_path,
+        &forced_on_path,
+        &flag_off_path,
+        &toml_off_path,
+    ] {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_stored_fields_are_compressed_unless_disabled() -> anyhow::Result<()> {
     let bin = env!("CARGO_BIN_EXE_silt");
     let jsonl_path = temp_path("compress_items", "jsonl");

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::infix::kana_infix_span;
+use crate::infix::infix_span;
 use crate::text::{
     TokenRun, is_kanji_char, normalize_text, normalize_with_char_spans, tokenize_with_spans,
 };
@@ -140,7 +140,7 @@ fn single_kanji_char(term: &str) -> Option<char> {
     (chars.next().is_none() && is_kanji_char(first)).then_some(first)
 }
 
-/// Kana compounds that matched a query token only in part.
+/// Terms that matched a query token only in part.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PartialMatches {
     /// `Some(allow_prefix)` when the token matched inside compounds as written. The part to highlight
@@ -165,9 +165,8 @@ impl HighlightGroup {
     /// Returns the original byte span of the matched part when `run` is a partially matched compound.
     fn partial_match_span(&self, run: &TokenRun) -> Option<(usize, usize)> {
         let typo_span = self.partial.typo_terms.get(run.text.as_str()).copied();
-        let span = typo_span.or_else(|| {
-            kana_infix_span(&run.text, &self.query_token, self.partial.infix_prefix?)
-        })?;
+        let span = typo_span
+            .or_else(|| infix_span(&run.text, &self.query_token, self.partial.infix_prefix?))?;
         let last = span.start.saturating_add(span.len).checked_sub(1)?;
         let &(orig_start, _) = run.char_spans.get(span.start)?;
         let &(_, orig_end) = run.char_spans.get(last)?;
@@ -200,7 +199,7 @@ impl HighlightGroup {
             spans.push((orig_start, orig_end));
         }
 
-        // 3. Kana infix match (highlight only the matched part of the compound). A run that matched as a
+        // 3. Infix match (highlight only the matched part of the compound). A run that matched as a
         //    whole or by its prefix is not an infix match, even if the token occurs in it again.
         if spans.len() == before
             && let Some(span) = self.partial_match_span(run)
@@ -279,7 +278,7 @@ impl HighlightGroup {
 /// - Short non-prefix tokens do not highlight unrelated substrings inside other tokens (e.g.
 ///   `"10"` does not highlight inside `"8140100"`).
 /// - Kanji runs of 3+ characters also match indexed 2-grams identically to `tokenize_document`.
-/// - Kana infix matches highlight only the matched part of the compound (e.g. `"カップ"` on
+/// - Infix matches highlight only the matched part of the compound (e.g. `"カップ"` on
 ///   `"マグカップ"` -> `"マグ<em>カップ</em>"`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HighlightPlan {
@@ -307,7 +306,7 @@ impl HighlightPlan {
     }
 
     /// Appends a per-query-token match group (exact/typo/synonym terms, optional trailing prefix,
-    /// and the matched characters of partially matched kana compounds).
+    /// and the matched characters of partially matched compounds).
     pub(crate) fn add_group(
         &mut self,
         query_token: &str,

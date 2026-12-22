@@ -40,8 +40,8 @@ fn exercise_binary_fuzz_target(bytes: Vec<u8>) {
     let _info = index.info();
     let _verified = index.verify_payload();
     let mut scratch = SearchScratch::new();
-    // `かっぷ` reads the kana infix dictionary, `へっどぽん` also runs its typo fallback.
-    for q in ["まぐかっぷ", "かっぷ", "へっどぽん"] {
+    // `かっぷ` and `book` read the infix dictionary, `へっどぽん` also runs its typo fallback.
+    for q in ["まぐかっぷ", "かっぷ", "book", "へっどぽん"] {
         let probe = Query {
             q: q.to_owned(),
             facets: vec!["category_id".to_owned()],

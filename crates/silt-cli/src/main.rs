@@ -223,7 +223,8 @@ struct KanaInfixArgs {
     /// Match inside kana compounds (`カップ` -> `マグカップ`) even when the schema sets `kana_infix = false`.
     #[arg(long, conflicts_with = "no_kana_infix")]
     kana_infix: bool,
-    /// Omit the kana infix dictionary (`SectionKind::KanaInfix = 9`) for a smaller file or readers up to v0.6.0.
+    /// Leave kana compounds out of the infix dictionary (`SectionKind::KanaInfix = 9`) for a smaller
+    /// file. Readers up to v0.6.0 also need `--no-ascii-infix`.
     #[arg(long)]
     no_kana_infix: bool,
 }
@@ -231,6 +232,23 @@ struct KanaInfixArgs {
 impl KanaInfixArgs {
     const fn resolve(&self, configured: bool) -> bool {
         (configured || self.kana_infix) && !self.no_kana_infix
+    }
+}
+
+/// Command-line override for the `ascii_infix` schema setting (enabled by default).
+#[derive(Debug, clap::Args)]
+struct AsciiInfixArgs {
+    /// Match inside ASCII words (`book` -> `macbook`) even when the schema sets `ascii_infix = false`.
+    #[arg(long, conflicts_with = "no_ascii_infix")]
+    ascii_infix: bool,
+    /// Leave ASCII words out of the infix dictionary (`SectionKind::KanaInfix = 9`) for a smaller file.
+    #[arg(long)]
+    no_ascii_infix: bool,
+}
+
+impl AsciiInfixArgs {
+    const fn resolve(&self, configured: bool) -> bool {
+        (configured || self.ascii_infix) && !self.no_ascii_infix
     }
 }
 
@@ -280,6 +298,9 @@ struct BuildArgs {
     /// Kana infix dictionary override.
     #[command(flatten)]
     kana_infix: KanaInfixArgs,
+    /// ASCII infix dictionary override.
+    #[command(flatten)]
+    ascii_infix: AsciiInfixArgs,
     /// Stored field compression override.
     #[command(flatten)]
     compress_stored: CompressStoredArgs,
@@ -494,6 +515,7 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
         config.store_positions = true;
     }
     config.kana_infix = args.kana_infix.resolve(config.kana_infix);
+    config.ascii_infix = args.ascii_infix.resolve(config.ascii_infix);
     config.compress_stored = args.compress_stored.resolve(config.compress_stored);
 
     let format = SourceFormat::from_path(&args.source);
@@ -713,6 +735,9 @@ struct BenchArgs {
     /// Kana infix dictionary override for the generated benchmark index.
     #[command(flatten)]
     kana_infix: KanaInfixArgs,
+    /// ASCII infix dictionary override for the generated benchmark index.
+    #[command(flatten)]
+    ascii_infix: AsciiInfixArgs,
     /// Encrypt the generated benchmark index with XChaCha20-Poly1305 before benchmarking.
     #[arg(long)]
     encrypt: bool,
@@ -749,6 +774,7 @@ fn cmd_bench(args: BenchArgs, out: &mut impl Write) -> Result<()> {
         });
         let mut schema = BuildSchema::default_ec_catalog();
         schema.kana_infix = args.kana_infix.resolve(schema.kana_infix);
+        schema.ascii_infix = args.ascii_infix.resolve(schema.ascii_infix);
         let stats = build_iter_to_file(&schema, docs_iter, &dest)?;
         let build_ms = duration_ms(build_start.elapsed());
         let size_ratio = if raw_bytes > 0 {

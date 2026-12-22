@@ -36,7 +36,7 @@ use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
     HighlightNode, HighlightPlan, PartialMatches, SnippetNode, parse_snippet_attribute_spec,
 };
-use crate::infix::{KanaInfixDictionary, is_kana_infix_token};
+use crate::infix::{InfixScripts, KanaInfixDictionary};
 use crate::language::{apply_stop_word_removal, expand_plural_and_variant_forms};
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options,
@@ -129,6 +129,7 @@ impl ByteRange {
 #[derive(Debug)]
 struct KanaInfixSection {
     range: ByteRange,
+    scripts: InfixScripts,
     expected_crc32c: u32,
     actual_crc32c: OnceLock<u32>,
 }
@@ -405,9 +406,12 @@ pub struct IndexInfo {
     /// `true` when this index includes optional positional postings (`SectionKind::Positions = 8`).
     #[serde(default)]
     pub has_positions: bool,
-    /// `true` when this index includes the optional kana infix dictionary (`SectionKind::KanaInfix = 9`).
+    /// `true` when this index matches inside kana compounds (`SectionKind::KanaInfix = 9`).
     #[serde(default)]
     pub has_kana_infix: bool,
+    /// `true` when this index matches inside ASCII words (`SectionKind::KanaInfix = 9`).
+    #[serde(default)]
+    pub has_ascii_infix: bool,
     /// `true` when this index was decrypted from a `SILTENC\0` encrypted envelope.
     #[serde(default)]
     pub encrypted: bool,
@@ -587,7 +591,6 @@ impl Index {
         if let Some(range) = positions_range {
             validate_positions_section(range.slice(bytes)?, header.term_count)?;
         }
-        let kana_infix = parse_kana_infix_section(bytes, &toc, &sections, header.term_count)?;
 
         let meta_bytes = meta_range.slice(bytes)?;
         if compute_schema_hash(meta_bytes) != header.schema_hash {
@@ -598,6 +601,13 @@ impl Index {
         let metadata: IndexMetadata = serde_json::from_slice(meta_bytes)
             .map_err(|err| SiltError::InvalidFormat(format!("invalid metadata JSON: {err}")))?;
         validate_metadata(&metadata)?;
+        let kana_infix = parse_kana_infix_section(
+            bytes,
+            &toc,
+            &sections,
+            header.term_count,
+            metadata.infix_scripts.unwrap_or(InfixScripts::KANA),
+        )?;
 
         let vocab_bytes = vocab_range.slice(bytes)?;
         if let Some(vocab_entry) = toc.iter().find(|e| e.kind == SectionKind::Vocabulary) {
@@ -718,6 +728,7 @@ impl Index {
             has_geo: self.has_geo(),
             has_positions: self.has_positions(),
             has_kana_infix: self.has_kana_infix(),
+            has_ascii_infix: self.has_ascii_infix(),
             encrypted: self.backing.is_decrypted(),
         }
     }
@@ -735,17 +746,36 @@ impl Index {
         self.positions_range.is_some()
     }
 
-    /// Returns `true` when this index contains the optional kana infix dictionary
+    /// Returns `true` when this index contains the kana suffixes of the optional infix dictionary
     /// (`SectionKind::KanaInfix = 9`).
     #[must_use]
     pub const fn has_kana_infix(&self) -> bool {
-        self.kana_infix.is_some()
+        match &self.kana_infix {
+            Some(section) => section.scripts.kana,
+            None => false,
+        }
     }
 
-    fn kana_infix_dictionary(&self) -> Result<Option<KanaInfixDictionary<'_>>> {
+    /// Returns `true` when this index contains the ASCII suffixes of the optional infix dictionary
+    /// (`SectionKind::KanaInfix = 9`).
+    #[must_use]
+    pub const fn has_ascii_infix(&self) -> bool {
+        match &self.kana_infix {
+            Some(section) => section.scripts.ascii,
+            None => false,
+        }
+    }
+
+    /// Returns the infix dictionary if it can contain matches for `token`.
+    ///
+    /// Checking the script first keeps the checksum of the section unread for all other tokens.
+    fn infix_dictionary_for_token(&self, token: &str) -> Result<Option<KanaInfixDictionary<'_>>> {
         let Some(section) = &self.kana_infix else {
             return Ok(None);
         };
+        if !section.scripts.match_token(token) {
+            return Ok(None);
+        }
         let bytes = section.range.slice(self.backing.as_bytes())?;
         let actual = *section.actual_crc32c.get_or_init(|| crc32c(bytes));
         if actual != section.expected_crc32c {
@@ -1899,8 +1929,7 @@ impl Index {
                 query.explain,
             )?;
             if !token_spec.exact_only
-                && is_kana_infix_token(token)
-                && let Some(dictionary) = self.kana_infix_dictionary()?
+                && let Some(dictionary) = self.infix_dictionary_for_token(token)?
             {
                 dictionary.extend_vocab_matches(
                     &fst_map,
@@ -4278,6 +4307,7 @@ fn parse_kana_infix_section(
     toc: &[TocEntry],
     sections: &BTreeMap<SectionKind, ByteRange>,
     term_count: u32,
+    scripts: InfixScripts,
 ) -> Result<Option<KanaInfixSection>> {
     let Some((&range, entry)) = sections
         .get(&SectionKind::KanaInfix)
@@ -4288,6 +4318,7 @@ fn parse_kana_infix_section(
     KanaInfixDictionary::parse(range.slice(bytes)?, term_count)?;
     Ok(Some(KanaInfixSection {
         range,
+        scripts,
         expected_crc32c: entry.crc32c,
         actual_crc32c: OnceLock::new(),
     }))
