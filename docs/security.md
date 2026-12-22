@@ -67,7 +67,7 @@ Key protections in `silt serve`:
 - **Constant-time API key verification**: `--api-key` / `SILT_API_KEY` (and separate `--admin-key` / `SILT_ADMIN_KEY` for reloads) accept `Authorization: Bearer`, `X-API-Key`, and `x-algolia-api-key` using constant-time comparison.
 - **No wildcard CORS by default**: `Access-Control-Allow-Origin` is omitted unless explicitly configured via `--cors-origin`.
 - **Security headers**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on JSON responses.
-- **Bounded resources**: 8 KB max header line length, 1 MB max body size, max 16 requests per Algolia batch, and bounded concurrent connections (`503 Service Unavailable` under saturation).
+- **Bounded resources**: 8 KB max header line length, 1 MB max body size, max 32 requests per Algolia batch, and bounded concurrent connections (`503 Service Unavailable` under saturation).
 
 ### SQLite Extension Path Confinement (`silt-sqlite`)
 Set `SILT_ALLOWED_DIR=/data` in the container environment (or construct `IndexRegistry::with_allowed_dir("/data")`) so `silt_open(alias, path)` and `silt_reload(alias, path)` canonicalize paths and fail closed if any path escapes `/data`.
