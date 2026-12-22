@@ -1,137 +1,390 @@
-# sqlite-silt
+<h1 align="center">sqlite-silt</h1>
 
-Read-only, `mmap`-backed, typo-tolerant search engine and SQLite extension written in Pure Rust — built for **Japanese + English** catalogs (10K–5M docs), **sub-15ms p99**, and **low-memory containers / WebAssembly** without a separate search daemon.
+<p align="center">
+  <strong>Typo-tolerant search for Japanese and English catalogs, in one read-only file.</strong><br>
+  Pure Rust. No search daemon. Runs in SQLite, containers, browsers, and mobile apps.
+</p>
 
-## How Silt Works (30-Second Overview)
+<p align="center">
+  <a href="https://github.com/shiroemons/sqlite-silt/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/shiroemons/sqlite-silt/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/shiroemons/sqlite-silt/actions/workflows/ci-macos.yml"><img alt="macOS CI" src="https://github.com/shiroemons/sqlite-silt/actions/workflows/ci-macos.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/shiroemons/sqlite-silt/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/shiroemons/sqlite-silt?logo=github"></a>
+  <a href="https://github.com/shiroemons/sqlite-silt#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/crates/l/silt-engine"></a>
+  <a href="https://github.com/shiroemons/sqlite-silt/blob/main/rust-toolchain.toml"><img alt="Minimum supported Rust version" src="https://img.shields.io/crates/msrv/silt-engine?logo=rust"></a>
+  <br>
+  <a href="https://crates.io/crates/silt-engine"><img alt="crates.io" src="https://img.shields.io/crates/v/silt-engine?logo=rust"></a>
+  <a href="https://docs.rs/silt-engine"><img alt="docs.rs" src="https://img.shields.io/docsrs/silt-engine?logo=docsdotrs"></a>
+  <a href="https://www.npmjs.com/package/@shiroemons/silt"><img alt="npm" src="https://img.shields.io/npm/v/%40shiroemons%2Fsilt?logo=npm"></a>
+  <a href="https://rubygems.org/gems/silt-search"><img alt="RubyGems" src="https://img.shields.io/gem/v/silt-search?logo=rubygems"></a>
+  <a href="https://github.com/shiroemons/sqlite-silt/pkgs/container/sqlite-silt"><img alt="Container image" src="https://img.shields.io/badge/ghcr.io-sqlite--silt-2496ED?logo=docker&logoColor=white"></a>
+</p>
 
-```text
-SQLite / JSONL / CSV / TSV / Excel (.xlsx) ──(schema.toml or auto)──▶ `silt build` ──▶ catalog.silt
-                                                        │
-                     ┌──────────────────────────────────┼──────────────────────────────────┐
-                     ▼                                  ▼                                  ▼
-             HTTP (`silt serve`)            SDKs (`silt.search(...)`)              WebAssembly (`silt-wasm`)
-       InstantSearch, API & Playground      No SQL needed (Rust/JS/Go/Ruby)         Browser / Edge / Workers
-                                                        │
-                                                        ▼ (Optional)
-                                          Live SQLite `JOIN` (real-time stock)
+<p align="center">
+  <a href="https://sqlite-silt.shiroemons.workers.dev/"><strong>Live demo</strong></a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#use-it-from-your-app">SDKs</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
+
+Silt compiles your data into a single immutable `.silt` file and searches it from inside your app. On a catalog of 1 million products, a filtered query with three facet counts takes 2.3 ms (p99) and 8.5 MB of private memory.
+
+```mermaid
+flowchart LR
+    data["SQLite, JSONL, CSV,<br/>TSV, or Excel"] --> build["silt build"]
+    build --> file[("catalog.silt<br/>read-only, encrypted")]
+    file --> serve["silt serve<br/>HTTP API and playground"]
+    file --> ext["SQLite extension<br/>JS, Go, Ruby, Rust"]
+    file --> native["Embedded engine<br/>Rust, Swift, Android"]
+    file --> wasm["WebAssembly<br/>browser, edge, Node.js"]
+    ext <-->|"JOIN live stock"| db[("app.sqlite")]
 ```
 
-- **No SQL required for search**: Query via JSON (`silt.search({...})` or `silt serve` HTTP API) with Japanese kana folding, matching inside kana compounds (`カップ` -> `マグカップ`), typo tolerance, boolean `filters` AST & `optionalFilters`, integer/string/array & hierarchical facets (`HierarchicalMenu`), `distinct` variant grouping, `geoSearch` (radius / bbox / polygon / distance sort), `advancedSyntax` (`"exact phrase"` & `-term`), `relevantSort` (`relevancyStrictness`), EN/JA `removeStopWords` / `ignorePlurals`, explicit sorting (`price_yen:asc`), stored attributes, match highlighting & snippets (`_highlightResult` / `_snippetResult`), merchandising rules, and `_rankingInfo` / `explain`.
-- **Optional live SQLite `JOIN`**: Keep volatile columns (like real-time `stock`) in SQLite and join them with top-K hits only when needed.
-- **New to Silt?** Read the step-by-step **[Schema & Getting Started Guide (`docs/schema-guide.md`)](docs/schema-guide.md)** first.
+## Highlights
 
-## Install `silt` CLI (macOS / Windows / Linux)
+- **Japanese and English matching**: kana and width folding, matches inside kana compounds, typo tolerance, and model numbers that stay intact.
+- **Filters and facets**: boolean filters, numeric ranges, hierarchical facets, geo search, variant grouping, and sorting.
+- **Ranking you can control and explain**: field weights, boosts, pinning, exclusion, diversity, query rules, and a score breakdown per hit.
+- **Algolia InstantSearch compatible**: use the existing `instantsearch.js`, React, and Vue widgets against your own index, over HTTP or entirely in the browser.
+- **No SQL required**: queries are JSON. SQL is there when you want to `JOIN` hits with live rows.
+- **Encrypted by default**: `silt build` writes XChaCha20-Poly1305 files. Opening a corrupted file returns an error instead of crashing your process.
+
+These queries run against the 12 sample products used in the quick start:
+
+| Query | Top match | What made it match |
+| :--- | :--- | :--- |
+| `まぐかっぷ` | 陶器 マグカップ 300ml | Hiragana and katakana are equal |
+| `カップ` | コーヒーカップ, マグカップ | Matches inside a kana compound |
+| `ＭＡＣＢＯＯＫ` | MacBook Pro 14インチ M4 | Full-width and half-width are equal |
+| `mabcook` | MacBook Pro 14インチ M4 | One typo |
+| `WH-1000XM5` | ソニー WH-1000XM5 | Model numbers stay intact |
+
+### Is Silt a good fit?
+
+| You need | Fit | Notes |
+| :--- | :---: | :--- |
+| Search over 10K–5M short documents | ✅ | Products, places, titles, FAQ entries |
+| Low-memory or scale-to-zero containers | ✅ | Plaintext files open in under 1 ms with `mmap` |
+| Offline search in a browser or mobile app | ✅ | Ship the `.silt` file with the app |
+| Stock or prices that change all the time | ✅ | Keep them in SQLite and `JOIN` at query time |
+| New documents searchable right after `INSERT` | ❌ | Rebuild the file, then hot-reload it |
+| Long documents (tens of KB each) | ❌ | Snippets and ranking are tuned for short text |
+| Vector search, or a distributed cluster | ❌ | Out of scope |
+
+## Quick start
+
+**1. Install the CLI** on macOS or Linux:
 
 ```bash
-# macOS (Apple Silicon & Intel) / Linux (amd64 & arm64) — prebuilt binary
 curl -fsSL https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/scripts/install.sh | sh
-
-# Or install from crates.io on any platform (requires Rust 1.100+)
-cargo install silt-cli
 ```
 
+On Windows, run this in PowerShell:
+
 ```powershell
-# Windows (x64 & ARM64) PowerShell — self-contained static-CRT binary
 irm https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/scripts/install.ps1 | iex
 ```
 
-Prebuilt archives (`silt-macos-arm64.tar.gz`, `silt-macos-amd64.tar.gz`, `silt-windows-amd64.zip`, `silt-windows-arm64.zip`, `silt-linux-amd64.tar.gz`, `silt-linux-arm64.tar.gz`) are published on [GitHub Releases](https://github.com/shiroemons/sqlite-silt/releases).
-
-## Quick Start (3 Commands)
+**2. Build an index** from the sample catalog. Silt infers the schema from the file:
 
 ```bash
-# 1) Generate a starter schema.toml from SQLite, JSONL, CSV, TSV, Excel (.xlsx), or template (ec | blog | docs)
-silt init --source examples/data/catalog.jsonl --out schema.toml
-
-# 2) Compile into an encrypted-by-default .silt snapshot (XChaCha20-Poly1305; writes catalog.silt.key, or pass --passphrase / --no-encrypt)
-silt build --config schema.toml --source examples/data/catalog.jsonl --out catalog.silt
-# One-command CSV/TSV/Excel import:
-# silt build --source data.xlsx --store --out catalog.silt
-
-# 3) Run a Japanese + typo-tolerant query with facet counts (or start `silt serve catalog.silt --key-file catalog.silt.key`)
-silt query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}' --key-file catalog.silt.key
-# Windows PowerShell / cmd.exe (avoids inline JSON quoting):
-# '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}' | silt query catalog.silt - --key-file catalog.silt.key
-# silt query catalog.silt --query-file query.json --key-file catalog.silt.key
+curl -fsSLO https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/examples/data/catalog.jsonl
+silt build --source catalog.jsonl --store --out catalog.silt
 ```
 
-## Try Runnable Examples
-
-Run any example in one command — including **10K–100K+ synthetic datasets** comparing SQLite `LIKE`, Native `libsilt`, and WebAssembly `silt-wasm`. See [`examples/README.md`](examples/README.md) for full details.
+**3. Search it**:
 
 ```bash
-just example-open-data        # Public open data (GeoNames Japan TSV) + Algolia InstantSearch UI (http://127.0.0.1:4174)
-just example-open-data-full   # Downloads full ~95,000-row GeoNames Japan TSV + Algolia InstantSearch UI
-just example-japan-post       # Downloads full ~124,000-row Japan Post UTF-8 CSV + Algolia InstantSearch UI
-just example-serve            # 10,000 docs: zero-dep HTTP API + embedded playground UI (http://127.0.0.1:7700)
-just example-scale            # 100,000 docs: SQLite LIKE vs Native mmap vs Wasm latency table
-just example-wasm-browser     # 10,000 docs: interactive browser UI + SQLite Wasm (http://127.0.0.1:4173)
-just example-wasm-node        # 50,000 docs: silt-wasm + node:sqlite hybrid JOIN
-just example-cli              # Standalone CLI: build -> inspect --verify -> query
-just example-node             # Node.js built-in node:sqlite + native libsilt (zero npm install)
-just example-bun              # Bun built-in bun:sqlite + native libsilt (zero npm install)
-just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
+silt query catalog.silt --key-file catalog.silt.key '{
+  "q": "まぐかっぷ",
+  "filter": { "price_yen": { "lte": 3000 } },
+  "facets": ["category_id"],
+  "attributes_to_retrieve": ["title", "price_yen"],
+  "highlight": true
+}'
 ```
 
-## Language SDKs & Distribution Status
+<details>
+<summary>Response (shortened)</summary>
 
-**No SQL is required** to search, filter, sort, facet, or highlight in any SDK — SQL is only used if you opt in to a live-table `JOIN` (e.g. `WHERE stock > 0`).
+```json
+{
+  "hits": [
+    {
+      "external_id": 101,
+      "score": 2.3188963393726727,
+      "fields": { "price_yen": 1800, "title": "陶器 マグカップ 300ml" },
+      "highlights": { "title": "陶器 <em>マグカップ</em> 300ml" }
+    },
+    {
+      "external_id": 102,
+      "score": 2.2967679223243636,
+      "fields": { "price_yen": 2200, "title": "耐熱 ガラス まぐかっぷ 350ml" },
+      "highlights": { "title": "耐熱 ガラス <em>まぐかっぷ</em> 350ml" }
+    }
+  ],
+  "total_hits": 2,
+  "facets": { "category_id": [{ "value": 10, "count": 2 }] }
+}
+```
 
-> **Distribution (`v0.8.0`)**: Published on **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`), **RubyGems** (`silt-search`), and **GitHub Releases / GHCR** (prebuilt `silt` CLI & SQLite extensions for Linux, macOS, and Windows). See [`docs/deployment.md`](docs/deployment.md#sdk-distribution--install-status) for install commands and [`sdks/`](sdks/) for per-language guides.
+</details>
 
-| Runtime / Language | SDK Guide | SQL Needed? | Notes |
+**4. Serve it** over HTTP, then open the playground at <http://127.0.0.1:7700>:
+
+```bash
+silt serve catalog.silt --key-file catalog.silt.key --alias catalog
+```
+
+> [!IMPORTANT]
+> `silt build` encrypts the index and writes the key to `catalog.silt.key`. Keep that file out of version control and container images. Pass `--no-encrypt` to write a plaintext file that opens with `mmap`.
+
+PowerShell and `cmd.exe` handle quotes in inline JSON differently. On Windows, put the query in a file and pass `--query-file query.json` instead.
+
+For your own data, run `silt init --source app.sqlite --out schema.toml` to get a commented schema, then tune weights, facets, and synonyms with the [schema guide][schema-guide].
+
+## Installation
+
+| Platform | Architectures | CLI | SQLite extension |
 | :--- | :--- | :--- | :--- |
-| **Swift (iOS / iPadOS / macOS)** | [`sdks/swift/README.md`](sdks/swift/README.md) | No (zero SQLite) | Native `SiltFFI.xcframework` via `silt-ffi` (`mmap` or in-memory `Data`) |
-| **Android (Kotlin / Java JNI)** | [`sdks/android/README.md`](sdks/android/README.md) | No (zero SQLite) | 16 KB page-aligned `libsilt_ffi.so` via zero-dep JNI (`mmap` or `ByteArray`) |
-| **JavaScript / TypeScript (Node.js & Bun)** | [`sdks/js/README.md`](sdks/js/README.md) | No (`:memory:` OK) | `silt.search({...})` over `node:sqlite`, `bun:sqlite`, `better-sqlite3` |
-| **WebAssembly & SQLite Wasm** | [`sdks/wasm/README.md`](sdks/wasm/README.md) | No (zero SQLite) | Standalone in Browser/Node/Deno/Bun/Workers; optional SQLite Wasm `JOIN` |
-| **Go** | [`sdks/go/README.md`](sdks/go/README.md) | No (`:memory:` OK) | Typed `client.Search(...)` over `database/sql` (`mattn/go-sqlite3`, etc.) |
-| **Ruby** | [`sdks/ruby/README.md`](sdks/ruby/README.md) | No (`:memory:` OK) | `silt.search(...)` for `sqlite3` gem & ActiveRecord |
-| **Rust** | [`sdks/rust/README.md`](sdks/rust/README.md) | No (zero SQLite) | Direct `silt-engine` (zero SQLite) or `silt-rusqlite` optional `JOIN` |
-| **Algolia InstantSearch (`sdks/instantsearch`)** | [`sdks/instantsearch/README.md`](sdks/instantsearch/README.md) | No (zero SQLite) | Full `instantsearch.js` / React / Vue InstantSearch search parity (`HierarchicalMenu`, `RefinementList`, `RangeSlider`, `RatingMenu`, `GeoSearch`, `RelevantSort`, `Snippet`, `DynamicWidgets`, `QueryRuleCustomData`) via `silt serve` HTTP, browser `silt-wasm`, or local SSR |
-| **HTTP (`silt serve`)** | [`docs/query-spec.md`](docs/query-spec.md#embedded-http-api-silt-serve) | No (zero SQLite) | Any language via `POST /indexes/:alias/search`, `POST /1/indexes/*/queries` & Playground UI |
+| macOS 13+ | arm64, amd64 | `silt` | `libsilt.dylib` |
+| Linux | arm64, amd64 | `silt` (static) | `libsilt.so` (glibc, Debian 12+) |
+| Windows | arm64, amd64 | `silt.exe` | `silt.dll` |
 
-## Benchmarks (100K, 1M & 5M Docs — Plaintext `mmap` & XChaCha20-Poly1305 Encrypted)
+- **Install script**: set `SILT_INSTALL_EXT=1` for `install.sh` to install the SQLite extension as well. `install.ps1` always installs it.
+- **Archives**: download them with SHA-256 checksums from [GitHub Releases][releases].
+- **Cargo**: `cargo install silt-cli` (Rust 1.100.1 or later).
+- **Container image**: copy the binaries from `ghcr.io/shiroemons/sqlite-silt:0.8` into your own image. See [Deploy in a container](#deploy-in-a-container).
 
-Measured on Apple Silicon (`--release`, deterministic JA + ASCII synthetic e-commerce catalog ~450–500B/doc, 3 text fields, 4 Roaring facets, 4 numeric Fast Fields, warm OS page cache):
+## Use it from your app
 
-| Metric | 1M Target | 1M Plaintext (`mmap`) | 1M Encrypted (`XChaCha20`) | 5M Stretch (`mmap`) |
-| :--- | :--- | :--- | :--- | :--- |
-| `silt build` | <= 30s | **3.83s** | **3.94s** (+106ms encrypt, `596 MiB/s`) | **19.89s** |
-| `.silt` file size (vs raw) | <= 1.5x | **66.1 MB (0.15x)** | **66.2 MB (+16 KB / +0.025%)** | **330.4 MB (0.15x)** |
-| Cold `silt_open` | < 10ms (`mmap`) | **0.13ms** (O(1) `mmap`) | **122ms** (`HKDF`, `516 MiB/s`) / **135ms** (`Argon2id`) | **0.08–0.48ms** |
-| Simple + filter + 3 facets (p99) | < 10ms | **2.30ms** (p50 1.91ms) | **2.20ms** (p50 1.85ms) | **14.10ms** (p50 11.61ms) |
-| Typo dist 1–2 (p99) | < 15ms | **1.01ms** (p50 0.76ms) | **1.09ms** (p50 0.76ms) | **4.99ms** (p50 3.80ms) |
-| Query-only Memory Footprint | <= 128MB | **8.5 MB** private (`mmap`) | **~63.1 MB** (`Zeroizing` RAM) | **32.1 MB** private (`mmap`) |
+| Platform | Package | Install |
+| :--- | :--- | :--- |
+| [Rust][sdk-rust] | [![silt-engine](https://img.shields.io/crates/v/silt-engine)](https://crates.io/crates/silt-engine) | `cargo add silt-engine` |
+| [Rust with SQLite][sdk-rust] ¹ | [![silt-rusqlite](https://img.shields.io/crates/v/silt-rusqlite)](https://crates.io/crates/silt-rusqlite) | `cargo add silt-rusqlite` |
+| [Node.js 22.13+ and Bun][sdk-js] ¹ | [![@shiroemons/silt](https://img.shields.io/npm/v/%40shiroemons%2Fsilt)](https://www.npmjs.com/package/@shiroemons/silt) | `npm install @shiroemons/silt` |
+| [Browser, edge, and Deno][sdk-wasm] | [![@shiroemons/silt-wasm](https://img.shields.io/npm/v/%40shiroemons%2Fsilt-wasm)](https://www.npmjs.com/package/@shiroemons/silt-wasm) | `npm install @shiroemons/silt-wasm` |
+| [Algolia InstantSearch][sdk-instantsearch] | [![@shiroemons/silt-instantsearch](https://img.shields.io/npm/v/%40shiroemons%2Fsilt-instantsearch)](https://www.npmjs.com/package/@shiroemons/silt-instantsearch) | `npm install @shiroemons/silt-instantsearch` |
+| [Ruby 3.1+][sdk-ruby] ¹ | [![silt-search](https://img.shields.io/gem/v/silt-search)](https://rubygems.org/gems/silt-search) | `gem install silt-search` |
+| [Go 1.22+][sdk-go] ¹ | Go module | `go get github.com/shiroemons/sqlite-silt/sdks/go@main` |
+| [iOS 15+, iPadOS 15+, macOS 13+][sdk-swift] | Swift package | Build with `just build-xcframework` |
+| [Android API 24+][sdk-android] | Gradle module | Build with `just build-android` |
+| Any other language | [HTTP API][http-api] | `silt serve` |
 
-- **100K mobile-sized encrypted snapshot (6.4 MiB)**: Cold open + AEAD decrypt takes **12.6 ms** (`HKDF-SHA256`) / **24.3 ms** (`Argon2id`), with **0.27 ms p99** filter+facet queries and **0.17 ms p99** typo queries.
-- Reproduce locally: `just bench-encrypted 1m`, `just bench-encrypted 100k`, `just bench-1m`, `just bench-5m`, or `just example-scale 100k` (SQLite `LIKE` vs Native vs Wasm). See [`benchmarks/README.md`](benchmarks/README.md) for the full breakdown.
+¹ Loads the native SQLite extension. Install it first, and set `SILT_LIB_PATH` if it is not in `/usr/local/lib`.
+
+What each runtime supports:
+
+| | `silt serve` | SQLite extension | Rust engine | WebAssembly | Swift, Android |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Plaintext files with `mmap` | ✅ | ✅ | ✅ | In memory | ✅ |
+| Encrypted files | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `JOIN` with live SQLite rows | – | ✅ | – | ✅ ² | – |
+| Hot reload under an alias | ✅ ³ | ✅ | – | ✅ | ✅ |
+| InstantSearch adapter | ✅ | ✅ ⁴ | – | ✅ | – |
+
+² With `sql.js`, `wa-sqlite`, or `@sqlite.org/sqlite-wasm`. ³ Needs `--allow-reload`. ⁴ In Node.js and Bun, for server-side rendering.
+
+### Search from TypeScript
+
+Set `SILT_KEY` to the contents of `catalog.silt.key`:
+
+```ts
+import { DatabaseSync } from "node:sqlite";
+import { loadSilt } from "@shiroemons/silt";
+
+const db = new DatabaseSync(":memory:", { allowExtension: true });
+const silt = loadSilt(db);
+silt.openEncrypted("catalog", "catalog.silt", process.env.SILT_KEY!);
+
+const res = silt.search("catalog", {
+  q: "まぐかっぷ",
+  filter: { price_yen: { gte: 500, lte: 5000 } },
+  sort: ["price_yen:asc"],
+  facets: ["category_id"],
+  attributes_to_retrieve: ["title", "price_yen"],
+});
+```
+
+### Join hits with live rows
+
+Keep values that change often in SQLite. The `silt_hits` table function returns ranked IDs that you can join like any other table:
+
+```sql
+SELECT h.rank, i.id, i.title, i.stock
+FROM silt_hits('catalog', '{"q":"まぐかっぷ","limit":50}') AS h
+JOIN items AS i ON i.id = h.doc_id
+WHERE i.stock > 0
+ORDER BY h.rank
+LIMIT 20;
+```
+
+The [SQL API][sql-api] also covers opening, reloading, and inspecting indexes.
+
+### Connect Algolia InstantSearch
+
+`silt serve` answers the Algolia multi-query protocol, so the standard widgets work with a different search client:
+
+```js
+import instantsearch from "instantsearch.js";
+import { createSiltHttpSearchClient } from "@shiroemons/silt-instantsearch";
+
+const search = instantsearch({
+  indexName: "catalog",
+  searchClient: createSiltHttpSearchClient({ url: "http://127.0.0.1:7700" }),
+});
+```
+
+| Area | Supported widgets |
+| :--- | :--- |
+| Search and results | `searchBox`, `hits`, `infiniteHits`, `pagination`, `highlight`, `snippet`, `stats` |
+| Facets | `refinementList`, `menu`, `hierarchicalMenu`, `breadcrumb`, `ratingMenu`, `toggleRefinement`, `dynamicWidgets` |
+| Ranges and location | `rangeInput`, `rangeSlider`, `numericMenu`, `geoSearch` |
+| Sorting and rules | `sortBy`, `relevantSort`, `queryRuleCustomData`, `queryRuleContext` |
+
+If the page comes from another origin, start `silt serve` with `--cors-origin`. The [roadmap][roadmap] lists every supported parameter. To run the search entirely in the browser, use `createSiltWasmSearchClient` from the [InstantSearch adapter][sdk-instantsearch].
+
+## Performance
+
+Measured on Apple silicon with a synthetic Japanese and English product catalog of about 450 bytes per document, with a warm page cache:
+
+| | Target (1M) | 1M plaintext | 1M encrypted | 5M plaintext |
+| :--- | ---: | ---: | ---: | ---: |
+| Query with filter and 3 facets, p99 | < 10 ms | **2.30 ms** | **2.20 ms** | **14.10 ms** |
+| Query with 1–2 typos, p99 | < 15 ms | **1.01 ms** | **1.09 ms** | **4.99 ms** |
+| Opening the file | < 10 ms ⁵ | **0.13 ms** | **122 ms** | **0.08–0.48 ms** |
+| Memory while querying ⁶ | ≤ 128 MB | **8.5 MB** | **63 MB** | **32.1 MB** |
+| Building the index | ≤ 30 s | **3.83 s** | **3.94 s** | **19.89 s** |
+| File size ⁷ | ≤ 1.5x source | **66.1 MB** (0.15x) | **66.2 MB** (0.15x) | **330.4 MB** (0.15x) |
+
+- ⁵ For plaintext files. Encrypted files are decrypted into memory when they are opened, so the time grows with file size: 12.6 ms at 100K documents.
+- ⁶ Private memory. Plaintext files also use the operating system's page cache.
+- ⁷ Without stored fields. The synthetic catalog has a small vocabulary, so expect a larger file for real data.
+
+Run `just bench-encrypted 1m` or `just bench-5m` to reproduce these numbers. [Benchmarks][benchmarks] has the full results.
+
+## How it works
+
+Every query goes through the same six stages:
+
+```mermaid
+flowchart LR
+    normalize["Normalize<br/>and tokenize"] --> expand["Expand terms<br/>prefix, typo, synonym"]
+    expand --> filter["Filter and count<br/>Roaring bitmaps"]
+    filter --> retrieve["Retrieve top K<br/>BM25F, Block-Max WAND"]
+    retrieve --> rerank["Re-rank<br/>boosts and rules"]
+    rerank --> finish["Diversify, pin,<br/>and explain"]
+```
+
+A `.silt` file is the same on every platform: an index built on an Arm Mac opens unchanged on x86-64 Linux, in a browser, or on a phone. To check the optimized engine, tests compare its hits, scores, and facet counts with a brute-force reference engine. [Architecture][architecture] explains each stage.
+
+### File compatibility
+
+New versions open indexes built by older ones. An older version rejects a file that uses a feature it does not know, so upgrade readers before you rebuild, or turn the feature off:
+
+| Feature | On by default | Oldest version that can read it | Turn it off with |
+| :--- | :---: | :--- | :--- |
+| Compressed stored fields | ✅ | v0.8.0 | `--no-compress-stored` |
+| Matching inside kana compounds | ✅ | v0.7.0 | `--no-kana-infix` |
+| Exact phrase positions | – | v0.5.0 | Leave out `--positions` |
+| Encryption | ✅ | v0.3.0 | `--no-encrypt` |
+
+## Deploy in a container
+
+The image `ghcr.io/shiroemons/sqlite-silt` holds only the static CLI and the SQLite extension, for `linux/amd64` and `linux/arm64`. Copy what you need into your own image:
+
+```dockerfile
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.8 /usr/local/bin/silt /usr/local/bin/silt
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.8 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
+```
+
+The [deployment guide][deployment] shows how to build the index in the same Dockerfile and run with a read-only file system.
+
+> [!WARNING]
+> Before you expose `silt serve` to the internet, turn on `--strict-public`, `--api-key`, `--disable-playground`, and `--disable-introspection`. The [security guide][security] explains what they protect and how to handle keys in mobile apps.
+
+## Examples
+
+Clone the repository and run any of these with [`just`](https://github.com/casey/just):
+
+| Command | What it shows | Documents |
+| :--- | :--- | ---: |
+| `just example-serve` | HTTP API and playground | 10K |
+| `just example-open-data` | InstantSearch UI over GeoNames Japan | 40 |
+| `just example-open-data-full` | The same UI with the full download | ~95K |
+| `just example-japan-post` | InstantSearch UI over Japanese postal codes | ~124K |
+| `just example-wasm-browser` | Search and SQLite `JOIN` inside the browser | 10K |
+| `just example-scale` | SQLite `LIKE`, native Silt, and WebAssembly compared | 100K |
+| `just example-node` | Node.js with the SQLite extension | 12 |
+
+[More examples][examples] cover the CLI, Rust, Bun, Go, Ruby, and WebAssembly in Node.js.
 
 ## Documentation
 
-- **[`docs/schema-guide.md`](docs/schema-guide.md)** — Beginner guide: how Silt works, `silt init`, `schema.toml` reference & query mapping
-- **[`docs/security.md`](docs/security.md)** — Threat model, anti-scraping `SearchPolicy`, `silt serve` hardening, and mobile/macOS data protection
-- **[`docs/deployment.md`](docs/deployment.md)** — Direct SQLite SQL API, Docker / Distroless deployment, SDK install status
-- **[`examples/README.md`](examples/README.md)** — Runnable examples: public open data + Algolia InstantSearch, CLI, Rust, Node, Bun, Go, Ruby, and Wasm
-- **[`docs/query-spec.md`](docs/query-spec.md)** — Query JSON schema, typo thresholds, scoring & merchandising rules
-- **[`docs/architecture.md`](docs/architecture.md)** — System architecture, reload safety, container & Wasm patterns
-- **[`docs/format-spec.md`](docs/format-spec.md)** — `.silt` binary format v1 specification
-- **[`docs/milestones.md`](docs/milestones.md)** — Verification harness & benchmark targets
-- **[`docs/roadmap.md`](docs/roadmap.md)** — Planned search features & InstantSearch.js parity roadmap
-- **[`AGENTS.md`](AGENTS.md)** — Engineering guardrails & quality gate (`just check`)
-- **[`llms.txt`](llms.txt)** — LLM-friendly index of documentation, SDK guides, and specifications (`llmstxt.org`)
+| Guide | Read it to |
+| :--- | :--- |
+| [Schema guide][schema-guide] | Turn your columns into searchable fields, facets, and sort keys |
+| [Query specification][query-spec] | Look up query options, scoring, rules, and HTTP endpoints |
+| [Deployment][deployment] | Use the SQL API and ship Silt in containers |
+| [Security][security] | Understand the threat model, encryption, and server hardening |
+| [Architecture][architecture] | Learn how indexing, querying, and hot reload work |
+| [File format][format-spec] | Read or write `.silt` files byte by byte |
+| [Roadmap][roadmap] | See InstantSearch coverage and what is out of scope |
+| [llms.txt][llms] | Give an AI assistant an index of these documents |
 
 ## Development
 
+You need Rust 1.100.1, [`just`](https://github.com/casey/just), [`cargo-nextest`](https://nexte.st), [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny), and a `sqlite3` that can load extensions. The `sqlite3` bundled with macOS cannot, so run `brew install sqlite` there.
+
 ```bash
-just check        # fmt, clippy -D warnings, nextest, cargo-deny, rustdoc -D warnings
-just test-sdks    # JS/TS, InstantSearch, Go, Ruby, Rust SDK tests
-just test-wasm    # Build silt-wasm + SQLite Wasm adapter E2E tests
-just test-docker  # Locked-down distroless/cc container E2E test
+just check        # Format, Clippy, tests, dependency audit, and docs. Run before every commit.
+just test-sdks    # JavaScript, InstantSearch, Go, Ruby, and Rust SDKs
+just test-wasm    # WebAssembly build and SQLite Wasm adapter
+just test-docker  # Locked-down distroless container
 ```
 
-`just check` loads the built extension into a real `sqlite3` CLI, so it needs one with `.load` support. The one bundled with macOS lacks it: run `brew install sqlite`.
+```mermaid
+flowchart TD
+    cli["silt-cli"] --> builder["silt-builder"]
+    cli --> engine["silt-engine"]
+    builder --> engine
+    sqlite["silt-sqlite"] --> engine
+    ffi["silt-ffi"] --> engine
+    wasm["silt-wasm"] --> engine
+    rusqlite["silt-rusqlite"] --> engine
+    rusqlite -.->|"loads at run time"| sqlite
+```
+
+Read [AGENTS.md][agents] before you open a pull request. It covers the crate boundaries, the rules on `unsafe` and panics, and the tests that a ranking change must pass.
 
 ## License
 
-Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Licensed under either [MIT][license-mit] or [Apache-2.0][license-apache], at your option.
+
+<!-- crates.io resolves relative links against each crate's directory, so links to repository files must be absolute. -->
+
+[agents]: https://github.com/shiroemons/sqlite-silt/blob/main/AGENTS.md
+[architecture]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/architecture.md
+[benchmarks]: https://github.com/shiroemons/sqlite-silt/blob/main/benchmarks/README.md
+[deployment]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/deployment.md
+[examples]: https://github.com/shiroemons/sqlite-silt/blob/main/examples/README.md
+[format-spec]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/format-spec.md
+[http-api]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/query-spec.md#embedded-http-api-silt-serve
+[license-apache]: https://github.com/shiroemons/sqlite-silt/blob/main/LICENSE-APACHE
+[license-mit]: https://github.com/shiroemons/sqlite-silt/blob/main/LICENSE-MIT
+[llms]: https://github.com/shiroemons/sqlite-silt/blob/main/llms.txt
+[query-spec]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/query-spec.md
+[releases]: https://github.com/shiroemons/sqlite-silt/releases
+[roadmap]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/roadmap.md
+[schema-guide]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/schema-guide.md
+[sdk-android]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/android/README.md
+[sdk-go]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/go/README.md
+[sdk-instantsearch]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/instantsearch/README.md
+[sdk-js]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/js/README.md
+[sdk-ruby]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/ruby/README.md
+[sdk-rust]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/rust/README.md
+[sdk-swift]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/swift/README.md
+[sdk-wasm]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/wasm/README.md
+[security]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/security.md
+[sql-api]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/deployment.md#direct-sqlite-sql-api
