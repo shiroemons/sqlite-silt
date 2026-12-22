@@ -6,11 +6,47 @@
     <title>sqlite-silt Interactive Playground — Browser Wasm & SQLite Live JOIN</title>
     <meta
       name="description"
-      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン sqlite-silt のインタラクティブデモ。Algolia InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験できます。"
+      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン sqlite-silt のインタラクティブデモ。50,000件の日本地名 InstantSearch UI（GeoSearch・フレーズ/除外検索・RelevantSort）と SQLite Wasm ライブ在庫 JOIN を体験できます。"
     />
+    <link rel="canonical" href="https://sqlite-silt.shiroemons.workers.dev/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="sqlite-silt" />
+    <meta property="og:locale" content="ja_JP" />
+    <meta property="og:url" content="https://sqlite-silt.shiroemons.workers.dev/" />
+    <meta
+      property="og:title"
+      content="sqlite-silt Interactive Playground — Browser Wasm & SQLite Live JOIN"
+    />
+    <meta
+      property="og:description"
+      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン。50,000件の日本地名 InstantSearch UI（GeoSearch・フレーズ/除外検索・RelevantSort）と SQLite Wasm ライブ在庫 JOIN を体験できます。"
+    />
+    <meta property="og:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.5.0-4" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="sqlite-silt — Sub-10ms Japanese & English Search in Browser Wasm (50,000+ Docs, InstantSearch.js, GeoSearch, SQLite Wasm JOIN)"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="sqlite-silt Interactive Playground — Browser Wasm & SQLite Live JOIN"
+    />
+    <meta
+      name="twitter:description"
+      content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン。50,000件の InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験。"
+    />
+    <meta name="twitter:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.5.0-4" />
+    <meta
+      name="twitter:image:alt"
+      content="sqlite-silt — Sub-10ms Japanese & English Search in Browser Wasm"
+    />
+    <meta name="theme-color" content="#2563eb" />
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.5.0-3" as="fetch" crossorigin />
-    <link rel="preload" href="./data/places_jp.silt.gz?v=0.5.0-3" as="fetch" crossorigin />
+    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.5.0-4" as="fetch" crossorigin />
+    <link rel="preload" href="./data/places_jp.silt.gz?v=0.5.0-4" as="fetch" crossorigin />
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css"
@@ -886,19 +922,19 @@
       defer
     ></script>
     <script type="module">
-      import * as wasmBindings from "./sdk/wasm/pkg/silt_wasm.js?v=0.5.0-3";
+      import * as wasmBindings from "./sdk/wasm/pkg/silt_wasm.js?v=0.5.0-4";
       import {
         SiltWasm,
         extensionVersion,
         initSiltWasm,
         registerWithSqlJs,
-      } from "./sdk/wasm/src/index.mjs?v=0.5.0-3";
+      } from "./sdk/wasm/src/index.mjs?v=0.5.0-4";
       import {
         createSiltWasmSearchClient,
         getHierarchicalFacets,
-      } from "./sdk/instantsearch/src/index.mjs?v=0.5.0-3";
+      } from "./sdk/instantsearch/src/index.mjs?v=0.5.0-4";
 
-      const ASSET_VERSION = "0.5.0-3";
+      const ASSET_VERSION = "0.5.0-4";
 
       const errorBanner = document.getElementById("error-banner");
       const globalWasmBadge = document.getElementById("global-wasm-badge");
@@ -1017,7 +1053,34 @@
           badge.textContent = `${opened.doc_count.toLocaleString("ja-JP")} 件 / open ${openMs.toFixed(0)} ms`;
           badge.classList.add("ok");
 
-          const searchClient = createSiltWasmSearchClient(silt);
+          const baseClient = createSiltWasmSearchClient(silt);
+          const searchClient = {
+            ...baseClient,
+            search(requests) {
+              const list = Array.isArray(requests) ? requests : (requests?.requests ?? []);
+              // Guard `_geo` virtual replica sort if user selects it before picking a hub:
+              // automatically default to Tokyo Station with `aroundRadius: "all"`.
+              const patched = list.map((req) => {
+                const idxName = String(req?.indexName ?? "");
+                if (/:_geo:(asc|desc)$/i.test(idxName) && !req?.params?.aroundLatLng) {
+                  if (geoHubEl && !geoHubEl.value) {
+                    geoHubEl.value = "35.6812,139.7671";
+                    if (geoRadiusEl) geoRadiusEl.value = "all";
+                  }
+                  return {
+                    ...req,
+                    params: {
+                      ...(req.params ?? {}),
+                      aroundLatLng: geoHubEl?.value || "35.6812,139.7671",
+                      aroundRadius: "all",
+                    },
+                  };
+                }
+                return req;
+              });
+              return baseClient.search(patched);
+            },
+          };
           const search = window.instantsearch({
             indexName: "places",
             searchClient,
@@ -1232,6 +1295,10 @@
           const syncPhase3Params = () => {
             if (!search.helper) return;
             const cfg = buildPhase3Configure();
+            // If user clears the geo hub while sorted by `_geo`, switch back to relevance sort.
+            if (!cfg.aroundLatLng && /:_geo:(asc|desc)$/i.test(search.helper.state.index ?? "")) {
+              search.helper.setIndex("places");
+            }
             search.helper
               .setQueryParameter("advancedSyntax", cfg.advancedSyntax)
               .setQueryParameter("removeStopWords", cfg.removeStopWords)

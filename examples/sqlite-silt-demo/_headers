@@ -1,3 +1,7 @@
+/ogp.png
+  Content-Type: image/png
+  Cache-Control: public, max-age=0, must-revalidate
+
 /sdk/wasm/pkg/*.wasm
   Content-Type: application/wasm
   Cache-Control: public, max-age=0, must-revalidate

@@ -751,6 +751,9 @@
         if (!activeSearch?.helper || isJapanPost) return;
         const hub = geoHubEl?.value ?? "";
         const rad = geoRadiusEl?.value ?? "50000";
+        if (!hub && /:_geo:(asc|desc)$/i.test(activeSearch.helper.state.index ?? "")) {
+          activeSearch.helper.setIndex(meta.alias);
+        }
         activeSearch.helper
           .setQueryParameter("aroundLatLng", hub || undefined)
           .setQueryParameter("aroundRadius", hub ? (rad === "all" ? "all" : Number(rad)) : undefined)
