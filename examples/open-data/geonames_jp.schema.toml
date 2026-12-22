@@ -83,7 +83,27 @@ lng = "longitude"
 store = true
 
 [synonyms]
-"富士山" = ["ふじさん", "fuji", "mt fuji"]
+"富士山" = ["ふじさん", "fuji", "fujiyama", "fuji-san"]
+"ふじさん" = ["富士山", "fujiyama", "fuji-san"]
+"fuji" = ["富士山", "fujiyama", "fuji-san"]
 "空港" = ["airport", "くうこう"]
+"くうこう" = ["空港", "airport"]
+"airport" = ["空港"]
 "駅" = ["station", "えき"]
-"温泉" = ["onsen", "hot spring", "おんせん"]
+"えき" = ["駅", "station"]
+"station" = ["駅"]
+"温泉" = ["onsen", "おんせん"]
+"おんせん" = ["温泉", "onsen"]
+"onsen" = ["温泉"]
+
+[[rules]]
+id = "boost-mt-fuji-kana"
+when_query_contains = "ふじさん"
+external_ids = [1864094]
+action = { boost = 5.0 }
+
+[[rules]]
+id = "boost-mt-fuji-kanji"
+when_query_contains = "富士山"
+external_ids = [1864094]
+action = { boost = 5.0 }

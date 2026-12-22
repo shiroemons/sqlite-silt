@@ -9,8 +9,8 @@
       content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン sqlite-silt のインタラクティブデモ。Algolia InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験できます。"
     />
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.5.0" as="fetch" crossorigin />
-    <link rel="preload" href="./data/places_jp.silt.gz?v=0.5.0" as="fetch" crossorigin />
+    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.5.0-2" as="fetch" crossorigin />
+    <link rel="preload" href="./data/places_jp.silt.gz?v=0.5.0-2" as="fetch" crossorigin />
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css"
@@ -891,13 +891,13 @@
         extensionVersion,
         initSiltWasm,
         registerWithSqlJs,
-      } from "./sdk/wasm/src/index.mjs?v=0.5.0";
+      } from "./sdk/wasm/src/index.mjs?v=0.5.0-2";
       import {
         createSiltWasmSearchClient,
         getHierarchicalFacets,
-      } from "./sdk/instantsearch/src/index.mjs?v=0.5.0";
+      } from "./sdk/instantsearch/src/index.mjs?v=0.5.0-2";
 
-      const ASSET_VERSION = "0.5.0";
+      const ASSET_VERSION = "0.5.0-2";
 
       const errorBanner = document.getElementById("error-banner");
       const globalWasmBadge = document.getElementById("global-wasm-badge");
