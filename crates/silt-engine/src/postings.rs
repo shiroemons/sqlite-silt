@@ -238,89 +238,61 @@ pub fn decode_block(
     out.clear();
     let count = usize::from(header.doc_count);
 
+    let truncated = |stream: &str| SiltError::InvalidFormat(format!("truncated {stream} stream"));
+
     // 1. Decode doc_id deltas
-    let mut cursor = 0_usize;
-    let consumed = unpack_u32_stream(
-        payload
-            .get(cursor..)
-            .ok_or_else(|| SiltError::InvalidFormat("truncated doc_id stream".to_owned()))?,
-        count,
-        &mut out.raw_scratch,
-    )?;
-    cursor = cursor.saturating_add(consumed);
+    let mut cursor = unpack_u32_stream(payload, count, &mut out.raw_scratch)?;
+    deltas_to_doc_ids(&mut out.raw_scratch, prev_last_doc_id, header.last_doc_id)?;
+    out.doc_ids
+        .extend(out.raw_scratch.iter().map(|&doc_id| DocId(doc_id)));
 
-    out.doc_ids.reserve(count);
-    let mut prev = prev_last_doc_id.map(DocId::as_u32);
-    for &delta in &out.raw_scratch {
-        let doc_id = match prev {
-            None => delta,
-            Some(p) => p
-                .checked_add(1)
-                .and_then(|v| v.checked_add(delta))
-                .ok_or_else(|| SiltError::InvalidFormat("doc_id delta overflow".to_owned()))?,
-        };
-        prev = Some(doc_id);
-        out.doc_ids.push(DocId(doc_id));
+    // 2. Decode field_masks. Checks are folded over the block to keep the loops free of branches.
+    let rest = payload
+        .get(cursor..)
+        .ok_or_else(|| truncated("field_mask"))?;
+    cursor = cursor.saturating_add(unpack_u32_stream(rest, count, &mut out.raw_scratch)?);
+    let mut all_bits = 0_u32;
+    let mut has_empty_mask = false;
+    let mut total_tf_entries = 0_u32;
+    for &raw_mask in &out.raw_scratch {
+        all_bits |= raw_mask;
+        has_empty_mask |= raw_mask == 0;
+        total_tf_entries = total_tf_entries.saturating_add(raw_mask.count_ones());
     }
-
-    if out.doc_ids.last().copied() != Some(header.last_doc_id) {
+    if all_bits > u32::from(u16::MAX) {
         return Err(SiltError::InvalidFormat(
-            "decoded block last_doc_id does not match block header".to_owned(),
+            "field_mask value exceeds u16::MAX".to_owned(),
         ));
     }
-
-    // 2. Decode field_masks
-    let consumed = unpack_u32_stream(
-        payload
-            .get(cursor..)
-            .ok_or_else(|| SiltError::InvalidFormat("truncated field_mask stream".to_owned()))?,
-        count,
-        &mut out.raw_scratch,
-    )?;
-    cursor = cursor.saturating_add(consumed);
-
-    out.field_masks.reserve(count);
-    let mut total_tf_entries = 0_usize;
-    for &raw_mask in &out.raw_scratch {
-        let mask = u16::try_from(raw_mask).map_err(|_| {
-            SiltError::InvalidFormat("field_mask value exceeds u16::MAX".to_owned())
-        })?;
-        if mask == 0 {
-            return Err(SiltError::InvalidFormat(
-                "decoded posting has zero field_mask".to_owned(),
-            ));
-        }
-        total_tf_entries = total_tf_entries
-            .checked_add(usize::try_from(mask.count_ones()).unwrap_or(0))
-            .ok_or_else(|| SiltError::InvalidFormat("field_tf count overflow".to_owned()))?;
-        out.field_masks.push(mask);
+    if has_empty_mask {
+        return Err(SiltError::InvalidFormat(
+            "decoded posting has zero field_mask".to_owned(),
+        ));
     }
+    out.field_masks.extend(
+        out.raw_scratch
+            .iter()
+            .map(|&raw_mask| u16::try_from(raw_mask).unwrap_or(u16::MAX)),
+    );
 
     // 3. Decode field_tfs (stored as tf - 1)
-    let consumed = unpack_u32_stream(
-        payload
-            .get(cursor..)
-            .ok_or_else(|| SiltError::InvalidFormat("truncated field_tf stream".to_owned()))?,
-        total_tf_entries,
-        &mut out.raw_scratch,
-    )?;
-    cursor = cursor.saturating_add(consumed);
-
+    let rest = payload.get(cursor..).ok_or_else(|| truncated("field_tf"))?;
+    let tf_entries = usize::try_from(total_tf_entries).unwrap_or(usize::MAX);
+    cursor = cursor.saturating_add(unpack_u32_stream(rest, tf_entries, &mut out.field_tfs)?);
     if cursor != payload.len() {
         return Err(SiltError::InvalidFormat(format!(
             "trailing bytes in posting block payload: consumed {cursor} of {}",
             payload.len()
         )));
     }
-
-    out.field_tfs.reserve(total_tf_entries);
-    for &tf_minus_one in &out.raw_scratch {
-        let tf = tf_minus_one
-            .checked_add(1)
-            .ok_or_else(|| SiltError::InvalidFormat("field_tf overflow".to_owned()))?;
-        out.field_tfs.push(tf);
+    let mut overflow = false;
+    for tf in &mut out.field_tfs {
+        overflow |= *tf == u32::MAX;
+        *tf = tf.saturating_add(1);
     }
-
+    if overflow {
+        return Err(SiltError::InvalidFormat("field_tf overflow".to_owned()));
+    }
     Ok(())
 }
 
@@ -370,22 +342,27 @@ pub fn decode_block_doc_ids(
 
     let count = usize::from(header.doc_count);
     let _consumed = unpack_u32_stream(payload, count, raw_scratch)?;
+    deltas_to_doc_ids(raw_scratch, prev_last_doc_id, header.last_doc_id)?;
+    out_doc_ids.extend_from_slice(raw_scratch);
+    Ok(())
+}
 
-    out_doc_ids.reserve(count);
-    let mut prev = prev_last_doc_id.map(DocId::as_u32);
-    for &delta in raw_scratch.iter() {
-        let doc_id = match prev {
-            None => delta,
-            Some(p) => p
-                .checked_add(1)
-                .and_then(|v| v.checked_add(delta))
-                .ok_or_else(|| SiltError::InvalidFormat("doc_id delta overflow".to_owned()))?,
-        };
-        prev = Some(doc_id);
-        out_doc_ids.push(doc_id);
+/// Replaces document id deltas with the ids they encode, which have to end at `last_doc_id`.
+fn deltas_to_doc_ids(
+    values: &mut [u32],
+    prev_last_doc_id: Option<DocId>,
+    last_doc_id: DocId,
+) -> Result<()> {
+    let mut next_min =
+        prev_last_doc_id.map_or(0, |last| u64::from(last.as_u32()).saturating_add(1));
+    for value in &mut *values {
+        let doc_id = next_min.saturating_add(u64::from(*value));
+        next_min = doc_id.saturating_add(1);
+        *value = u32::try_from(doc_id).unwrap_or(u32::MAX);
     }
-
-    if prev != Some(header.last_doc_id.as_u32()) {
+    // Ids only grow, so a correct last id proves that none of them left the `u32` range.
+    let expected = u64::from(last_doc_id.as_u32()).saturating_add(1);
+    if values.is_empty() || next_min != expected {
         return Err(SiltError::InvalidFormat(
             "decoded block last_doc_id does not match block header".to_owned(),
         ));
@@ -435,29 +412,16 @@ pub fn decode_block_doc_ids_masked(
         mask_scratch,
     )?;
 
+    deltas_to_doc_ids(raw_scratch, prev_last_doc_id, header.last_doc_id)?;
+
     out_doc_ids.reserve(count);
-    let mut prev = prev_last_doc_id.map(DocId::as_u32);
-    for (&delta, &raw_mask) in raw_scratch.iter().zip(mask_scratch.iter()) {
-        let doc_id = match prev {
-            None => delta,
-            Some(p) => p
-                .checked_add(1)
-                .and_then(|v| v.checked_add(delta))
-                .ok_or_else(|| SiltError::InvalidFormat("doc_id delta overflow".to_owned()))?,
-        };
-        prev = Some(doc_id);
+    for (&doc_id, &raw_mask) in raw_scratch.iter().zip(mask_scratch.iter()) {
         let mask = u16::try_from(raw_mask).map_err(|_| {
             SiltError::InvalidFormat("field_mask value exceeds u16::MAX".to_owned())
         })?;
         if (mask & allowed_field_mask) != 0 {
             out_doc_ids.push(doc_id);
         }
-    }
-
-    if prev != Some(header.last_doc_id.as_u32()) {
-        return Err(SiltError::InvalidFormat(
-            "decoded block last_doc_id does not match block header".to_owned(),
-        ));
     }
     Ok(())
 }
@@ -521,45 +485,68 @@ pub(crate) fn unpack_u32_stream(input: &[u8], count: usize, out: &mut Vec<u32>) 
         .get(1..total_bytes)
         .ok_or_else(|| SiltError::InvalidFormat("truncated bitpacked stream".to_owned()))?;
 
-    out.reserve(count);
-    let mask = if bit_width == 32 {
-        u64::from(u32::MAX)
-    } else {
-        (1_u64 << u32::from(bit_width)).saturating_sub(1)
-    };
-
-    let mut acc = 0_u64;
-    let mut acc_bits = 0_u32;
-    let mut byte_idx = 0_usize;
-    let width_u32 = u32::from(bit_width);
-
-    for _ in 0..count {
-        if acc_bits < width_u32 {
-            if let Some(chunk) = packed.get(byte_idx..byte_idx.saturating_add(4))
-                && let Ok(arr) = <[u8; 4]>::try_from(chunk)
-                && acc_bits <= 32
-            {
-                acc |= u64::from(u32::from_le_bytes(arr)) << acc_bits;
-                acc_bits = acc_bits.saturating_add(32);
-                byte_idx = byte_idx.saturating_add(4);
-            } else {
-                while acc_bits < width_u32 {
-                    let byte = packed.get(byte_idx).copied().ok_or_else(|| {
-                        SiltError::InvalidFormat("truncated bitpacked payload".to_owned())
-                    })?;
-                    acc |= u64::from(byte) << acc_bits;
-                    acc_bits = acc_bits.saturating_add(8);
-                    byte_idx = byte_idx.saturating_add(1);
-                }
+    out.resize(count, 0);
+    match bit_width {
+        1 => unpack_groups::<1>(packed, out),
+        2 => unpack_groups::<2>(packed, out),
+        3 => unpack_groups::<3>(packed, out),
+        4 => unpack_groups::<4>(packed, out),
+        5 => unpack_groups::<5>(packed, out),
+        6 => unpack_groups::<6>(packed, out),
+        7 => unpack_groups::<7>(packed, out),
+        8 => unpack_groups::<8>(packed, out),
+        _ => {
+            let width = usize::from(bit_width);
+            let mask = u64::MAX >> 64_u32.saturating_sub(u32::from(bit_width));
+            for (idx, slot) in out.iter_mut().enumerate() {
+                let bit = idx.saturating_mul(width);
+                *slot = masked_u32(load_u64_padded(packed, bit >> 3) >> (bit & 7), mask);
             }
         }
-        let val = u32::try_from(acc & mask).unwrap_or(0);
-        out.push(val);
-        acc >>= width_u32;
-        acc_bits = acc_bits.saturating_sub(width_u32);
     }
-
     Ok(total_bytes)
+}
+
+/// Unpacks values of at most eight bits. Eight of them span exactly `WIDTH` bytes, so one 64-bit load
+/// covers a group, and a width known at compile time lets the shifts be vectorized.
+fn unpack_groups<const WIDTH: usize>(packed: &[u8], out: &mut [u32]) {
+    let mask = (1_u64 << WIDTH).saturating_sub(1);
+    let (groups, rest) = out.as_chunks_mut::<8>();
+    let mut offset = 0_usize;
+    for slots in groups {
+        let word = load_u64_padded(packed, offset);
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            *slot = masked_u32(word >> idx.saturating_mul(WIDTH), mask);
+        }
+        offset = offset.saturating_add(WIDTH);
+    }
+    let word = load_u64_padded(packed, offset);
+    for (idx, slot) in rest.iter_mut().enumerate() {
+        *slot = masked_u32(word >> idx.saturating_mul(WIDTH), mask);
+    }
+}
+
+/// Loads eight Little-Endian bytes at `offset`, reading bytes past the end as zero.
+#[inline]
+fn load_u64_padded(bytes: &[u8], offset: usize) -> u64 {
+    let rest = bytes.get(offset..).unwrap_or(&[]);
+    if let Some(chunk) = rest.first_chunk::<8>() {
+        return u64::from_le_bytes(*chunk);
+    }
+    let mut padded = [0_u8; 8];
+    for (slot, byte) in padded.iter_mut().zip(rest) {
+        *slot = *byte;
+    }
+    u64::from_le_bytes(padded)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bitpack widths are at most 32, so the masked value always fits u32"
+)]
+const fn masked_u32(word: u64, mask: u64) -> u32 {
+    (word & mask) as u32
 }
 
 fn ceil_f64_to_f32(score: f64) -> f32 {
@@ -682,5 +669,46 @@ mod tests {
         let mut decoded = DecodedBlock::default();
         assert!(decode_block(header, &[33, 0, 0], None, &mut decoded).is_err());
         assert!(decode_block(header, &[0, 0], None, &mut decoded).is_err());
+    }
+
+    #[test]
+    fn unpacking_inverts_packing_at_every_width_and_length() {
+        let mut seed = 0x9E37_79B9_u32;
+        let mut unpacked = Vec::new();
+        for width in 0_u32..=32 {
+            for len in [1_usize, 7, 8, 9, 63, 127, 128] {
+                let values: Vec<u32> = (0..len)
+                    .map(|idx| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        // The first value uses all bits, so the stream gets exactly this width.
+                        let bits = if idx == 0 { u32::MAX } else { seed };
+                        bits.checked_shr(32 - width).unwrap_or(0)
+                    })
+                    .collect();
+                let mut packed = Vec::new();
+                pack_u32_stream(&values, &mut packed);
+                assert_eq!(u32::from(packed[0]), width);
+                let consumed = unpack_u32_stream(&packed, len, &mut unpacked).unwrap();
+                assert_eq!(consumed, packed.len());
+                assert_eq!(unpacked, values, "width {width} length {len}");
+
+                packed.push(0xFF);
+                unpack_u32_stream(&packed, len, &mut unpacked).unwrap();
+                assert_eq!(unpacked, values, "following bytes must not leak in");
+                if width > 0 {
+                    let short = &packed[..packed.len() - 2];
+                    assert!(unpack_u32_stream(short, len, &mut unpacked).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn doc_ids_beyond_the_u32_range_are_rejected() {
+        let last = DocId(u32::MAX);
+        assert!(deltas_to_doc_ids(&mut [0], Some(DocId(u32::MAX - 1)), last).is_ok());
+        assert!(deltas_to_doc_ids(&mut [1], Some(DocId(u32::MAX - 1)), last).is_err());
+        assert!(deltas_to_doc_ids(&mut [u32::MAX, 5], None, last).is_err());
+        assert!(deltas_to_doc_ids(&mut [], Some(last), last).is_err());
     }
 }
