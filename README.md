@@ -42,7 +42,7 @@ flowchart LR
 
 ## Highlights
 
-- **Japanese and English matching**: kana and width folding, matches inside kana compounds, typo tolerance, and model numbers that stay intact.
+- **Japanese and English matching**: kana and width folding, matches inside kana compounds and English words, typo tolerance, and model numbers that stay intact.
 - **Filters and facets**: boolean filters, numeric ranges, hierarchical facets, geo search, variant grouping, and sorting.
 - **Ranking you can control and explain**: field weights, boosts, pinning, exclusion, diversity, query rules, and a score breakdown per hit.
 - **Algolia InstantSearch compatible**: use the existing `instantsearch.js`, React, and Vue widgets against your own index, over HTTP or entirely in the browser.
@@ -55,6 +55,7 @@ These queries run against the 12 sample products used in the quick start:
 | :--- | :--- | :--- |
 | `まぐかっぷ` | 陶器 マグカップ 300ml | Hiragana and katakana are equal |
 | `カップ` | コーヒーカップ, マグカップ | Matches inside a kana compound |
+| `book` | MacBook Pro 14インチ M4 | Matches inside an English word |
 | `ＭＡＣＢＯＯＫ` | MacBook Pro 14インチ M4 | Full-width and half-width are equal |
 | `mabcook` | MacBook Pro 14インチ M4 | One typo |
 | `WH-1000XM5` | ソニー WH-1000XM5 | Model numbers stay intact |
@@ -286,8 +287,11 @@ New versions open indexes built by older ones. An older version rejects a file t
 | :--- | :---: | :--- | :--- |
 | Compressed stored fields | ✅ | v0.8.0 | `--no-compress-stored` |
 | Matching inside kana compounds | ✅ | v0.7.0 | `--no-kana-infix` |
+| Matching inside English words | ✅ | v0.7.0 ⁸ | `--no-ascii-infix` |
 | Exact phrase positions | – | v0.5.0 | Leave out `--positions` |
 | Encryption | ✅ | v0.3.0 | `--no-encrypt` |
+
+⁸ Versions up to v0.8.0 open the file but match only from the start of a word.
 
 ## Deploy in a container
 

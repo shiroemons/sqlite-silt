@@ -190,7 +190,7 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
 Match kind decay multipliers:
 - Exact: `1.00`
 - Prefix: `0.85`
-- Infix (inside a kana compound): `0.75`
+- Infix (inside a kana compound or an ASCII word): `0.75`
 - Typo (dist 1): `0.70`
 - Typo (dist 2): `0.50`
 - Synonym: `0.60`
@@ -202,6 +202,15 @@ Kana runs have no word boundaries, so `マグカップ` is one term. Indexes mat
 - Typos inside a compound (`ヘッドポン`) are tried only when the token has no other match, and are reported as `Typo1` / `Typo2`.
 - Quoted tokens and `-term` exclusions stay exact. `highlight` marks only the matched part (`マグ<em>カップ</em>`).
 - Scores of documents matched in other ways do not change, because suffixes are kept outside the vocabulary and postings.
+
+### Matching Inside ASCII Words (`Infix`)
+Closed and hyphenated compounds such as `MacBook` and `T-shirt` are one term as well. Indexes match them from the middle (`book` -> `macbook`, `shirt` -> `t-shirt`) unless they are built with `ascii_infix = false` (or `silt build --no-ascii-infix`):
+- Applies to query tokens that start with 4 or more letters `a`–`z`; digits, `-`, and `_` may follow (`book4-pro` finds `galaxybook4-pro`). Shorter fragments are mostly accidental (`red` in `wired`), and tokens that start with a digit stay exact so that numbers do not match inside longer ones.
+- Terms longer than 31 characters are not covered, which leaves out UUIDs and hex digests.
+- As with kana, any token matches the end of a word (`book air` finds `macbook`), and tokens with prefix matching enabled by `query_type` also match in the middle (`book` finds `notebooks`).
+- Typos are not looked up inside words (`bokk` does not find `macbook`). Whole words keep their usual typo tolerance.
+- Quoted tokens and `-term` exclusions stay exact, `highlight` marks only the matched part (`Mac<em>Book</em>`), and scores of documents matched in other ways do not change.
+- The two settings are independent. Indexes built with v0.8.0 or older need to be rebuilt to match inside ASCII words.
 
 ## Scoring & Merchandising Order
 1. **Text Relevance**: `text_score = sum(BM25F(term) * match_decay)` (configurable per-field weights, default `k1 = 1.2`, `b = 0.75`). A field with weight `0` adds no score, so a document whose query terms match only there is not a hit. Quoted phrases and exclusions still look at it.
