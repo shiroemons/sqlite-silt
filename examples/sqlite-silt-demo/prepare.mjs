@@ -202,7 +202,17 @@ export async function prepareDemo(opts = {}) {
 
     execFileSync(
       siltBin,
-      ["build", "--no-encrypt", "--config", schemaPath, "--source", sourceTsv, "--out", placesOut],
+      [
+        "build",
+        "--no-encrypt",
+        "--kana-infix",
+        "--config",
+        schemaPath,
+        "--source",
+        sourceTsv,
+        "--out",
+        placesOut,
+      ],
       { stdio: "inherit" },
     );
   }
