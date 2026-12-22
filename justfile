@@ -46,7 +46,7 @@ test-wasm: build-wasm
 
 # Lint Dockerfiles (requires hadolint)
 lint-docker:
-	hadolint Dockerfile docker/examples/Dockerfile.distroless docker/Dockerfile.e2e
+	hadolint Dockerfile docker/examples/Dockerfile.distroless docker/Dockerfile.e2e docker/Dockerfile.prebuilt
 
 # Build & run locked-down distroless/cc container E2E test
 test-docker:

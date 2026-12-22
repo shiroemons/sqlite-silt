@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1.10
+
+# Minimal FROM scratch artifact image assembled from prebuilt native binaries
+# produced by the `build-binaries` release job (linux/amd64, linux/arm64).
+FROM scratch AS artifact
+
+ARG TARGETARCH
+
+LABEL org.opencontainers.image.title="silt" \
+      org.opencontainers.image.description="Read-only mmap search engine & SQLite extension" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/shiroemons/sqlite-silt"
+
+COPY --chown=0:0 --chmod=0555 linux-${TARGETARCH}/silt /usr/local/bin/silt
+COPY --chown=0:0 --chmod=0555 linux-${TARGETARCH}/libsilt.so /usr/local/lib/libsilt.so
+
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/silt"]

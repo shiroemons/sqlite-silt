@@ -24,6 +24,8 @@ jobs:
     name: Build Release Artifacts (${{ matrix.target_label }})
     if: github.event_name != 'workflow_dispatch' || inputs.publish_packages != true
     runs-on: ${{ matrix.os }}
+    container:
+      image: rust:1.100.1-bookworm
     strategy:
       fail-fast: false
       matrix:
@@ -41,16 +43,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.100.1
-          targets: ${{ matrix.musl_target }}
+      - name: Add musl Rust target
+        run: rustup target add "${{ matrix.musl_target }}"
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Install musl-tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools binutils
+        run: apt-get update && apt-get install -y --no-install-recommends musl-tools binutils
 
       - name: Build static musl CLI and glibc cdylib
         run: |
@@ -70,6 +69,16 @@ jobs:
           echo "${deps}"
           if echo "${deps}" | grep -Ev 'libc\.so\.6|libgcc_s\.so\.1|libm\.so\.6|libdl\.so\.2|libpthread\.so\.0|ld-linux'; then
             echo "unexpected shared library dependency detected" >&2
+            exit 1
+          fi
+          max_glibc="$(readelf -V "target/release-ext/${{ matrix.ext_name }}" \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+            | sed 's/^GLIBC_//' \
+            | sort -V \
+            | tail -n 1 || true)"
+          echo "max GLIBC symbol version: ${max_glibc:-none}"
+          if [ -n "${max_glibc}" ] && [ "$(printf '%s\n2.36\n' "${max_glibc}" | sort -V | tail -n 1)" != "2.36" ]; then
+            echo "${{ matrix.ext_name }} requires GLIBC_${max_glibc} (> 2.36, incompatible with Debian 12 / distroless)" >&2
             exit 1
           fi
 
@@ -97,6 +106,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: silt-linux-*
           path: artifacts
           merge-multiple: true
 
@@ -108,12 +118,28 @@ jobs:
 
   publish-ghcr:
     name: Publish Multi-Arch FROM scratch GHCR Image
+    needs: [build-binaries]
     if: github.event_name != 'workflow_dispatch' || inputs.publish_packages != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
-      - uses: docker/setup-qemu-action@v4
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: silt-linux-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Verify and unpack prebuilt release binaries
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            (cd artifacts && sha256sum -c "silt-linux-${arch}.tar.gz.sha256")
+            mkdir -p "prebuilt/linux-${arch}"
+            tar -xzf "artifacts/silt-linux-${arch}.tar.gz" -C "prebuilt/linux-${arch}"
+            ls -la "prebuilt/linux-${arch}"
+          done
+
       - uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
@@ -137,14 +163,12 @@ jobs:
       - name: Build and push multi-arch scratch artifact image
         uses: docker/build-push-action@v7
         with:
-          context: .
-          file: ./Dockerfile
+          context: ./prebuilt
+          file: ./docker/Dockerfile.prebuilt
           platforms: linux/amd64,linux/arm64
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
   publish-crates:
     name: Publish Rust Crates to crates.io

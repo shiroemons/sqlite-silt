@@ -57,6 +57,11 @@ jobs:
         with:
           dockerfile: docker/Dockerfile.e2e
           failure-threshold: warning
+      - name: Hadolint (Prebuilt release Dockerfile)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: docker/Dockerfile.prebuilt
+          failure-threshold: warning
 
   docker-e2e:
     name: Locked-down Distroless E2E
