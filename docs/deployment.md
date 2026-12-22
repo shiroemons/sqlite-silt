@@ -2,12 +2,13 @@
 
 ## SDK Distribution & Install Status
 
-> **Current status (`v0.5.0`)**: Published across **GitHub Releases / GHCR** (`silt` CLI + Linux `libsilt.so`), **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch` with SLSA provenance), and **RubyGems** (`silt-search`).
+> **Current status (`v0.5.0`)**: Published across **GitHub Releases / GHCR** (prebuilt `silt` CLI & SQLite extensions for Linux, macOS, and Windows), **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch` with SLSA provenance), and **RubyGems** (`silt-search`).
 
 | Target / SDK | Directory | Package Status | How to Install |
 | :--- | :--- | :--- | :--- |
-| **CLI & `libsilt.so`** (Linux amd64/arm64) | [Dockerfile](../Dockerfile) | Published via GitHub Releases & GHCR on `v*.*.*` tags | Download release tarball, `COPY --from=ghcr.io/shiroemons/sqlite-silt:v0.5`, or `cargo install silt-cli` |
-| **CLI & `libsilt.dylib`** (macOS / local build) | `crates/silt-cli`, `crates/silt-sqlite` | Published on crates.io (`silt-cli`) / local `cdylib` build | `cargo install silt-cli` / `just build-ext` |
+| **CLI & `libsilt.so`** (Linux amd64/arm64) | [Dockerfile](../Dockerfile) | Published via GitHub Releases & GHCR on `v*.*.*` tags | `scripts/install.sh`, release tarball, `COPY --from=ghcr.io/shiroemons/sqlite-silt:v0.5`, or `cargo install silt-cli` |
+| **CLI & `libsilt.dylib`** (macOS arm64/amd64) | `crates/silt-cli`, `crates/silt-sqlite` | Prebuilt release tarballs (`silt-macos-*.tar.gz`) + crates.io | `scripts/install.sh`, GitHub Releases tarball, or `cargo install silt-cli` |
+| **CLI & `silt.dll`** (Windows amd64/arm64) | `crates/silt-cli`, `crates/silt-sqlite` | Prebuilt static-CRT zip (`silt-windows-*.zip`) + crates.io | `scripts/install.ps1`, GitHub Releases zip, or `cargo install silt-cli` |
 | **Swift (iOS / iPadOS / macOS)** | [`sdks/swift`](../sdks/swift/README.md) | SwiftPM package ready (`SiltFFI.xcframework` via `just build-xcframework`) | Local SwiftPM path / XCFramework (supports `XChaCha20-Poly1305` HKDF & Argon2id) |
 | **Android (Kotlin / JNI)** | [`sdks/android`](../sdks/android/README.md) | Gradle module ready (`just build-android` builds 16 KB page-aligned `.so`) | Local Gradle module (supports `XChaCha20-Poly1305` HKDF & Argon2id) |
 | **JS / TS (Node.js & Bun)** (`@shiroemons/silt`) | [`sdks/js`](../sdks/js/README.md) | Published on npm | `npm install @shiroemons/silt` |
@@ -21,10 +22,10 @@
 
 ## Direct SQLite SQL API
 
-Load `libsilt.so` / `libsilt.dylib` directly from the `sqlite3` CLI or any SQLite client:
+Load `libsilt.so` / `libsilt.dylib` / `silt.dll` directly from the `sqlite3` CLI or any SQLite client:
 
 ```sql
--- Load the extension (use target/release-ext/libsilt.dylib on macOS)
+-- Load the extension (use libsilt.dylib on macOS or silt.dll on Windows)
 .load /usr/local/lib/libsilt.so sqlite3_silt_init
 
 -- Open an encrypted .silt snapshot (default output of `silt build`) with a 64-char hex key or Argon2id passphrase

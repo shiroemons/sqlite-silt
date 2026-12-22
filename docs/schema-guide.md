@@ -62,6 +62,10 @@ silt build --source catalog.xlsx --sheet Products --store --out catalog.silt
 # silt build --source catalog.csv --no-encrypt --out catalog.silt
 
 silt query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}' --key-file catalog.silt.key
+
+# On Windows PowerShell / cmd.exe (avoids inline JSON quote escaping; UTF-8 BOM supported):
+# '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}' | silt query catalog.silt - --key-file catalog.silt.key
+# silt query catalog.silt --query-file query.json --key-file catalog.silt.key
 ```
 
 ---

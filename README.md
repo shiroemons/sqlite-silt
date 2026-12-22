@@ -20,19 +20,39 @@ SQLite / JSONL / CSV / TSV / Excel (.xlsx) ──(schema.toml or auto)──▶ 
 - **Optional live SQLite `JOIN`**: Keep volatile columns (like real-time `stock`) in SQLite and join them with top-K hits only when needed.
 - **New to Silt?** Read the step-by-step **[Schema & Getting Started Guide (`docs/schema-guide.md`)](docs/schema-guide.md)** first.
 
+## Install `silt` CLI (macOS / Windows / Linux)
+
+```bash
+# macOS (Apple Silicon & Intel) / Linux (amd64 & arm64) — prebuilt binary
+curl -fsSL https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/scripts/install.sh | sh
+
+# Or install from crates.io on any platform (requires Rust 1.100+)
+cargo install silt-cli
+```
+
+```powershell
+# Windows (x64 & ARM64) PowerShell — self-contained static-CRT binary
+irm https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/scripts/install.ps1 | iex
+```
+
+Prebuilt archives (`silt-macos-arm64.tar.gz`, `silt-macos-amd64.tar.gz`, `silt-windows-amd64.zip`, `silt-windows-arm64.zip`, `silt-linux-amd64.tar.gz`, `silt-linux-arm64.tar.gz`) are published on [GitHub Releases](https://github.com/shiroemons/sqlite-silt/releases).
+
 ## Quick Start (3 Commands)
 
 ```bash
 # 1) Generate a starter schema.toml from SQLite, JSONL, CSV, TSV, Excel (.xlsx), or template (ec | blog | docs)
-cargo run --release -p silt-cli -- init --source examples/data/catalog.jsonl --out schema.toml
+silt init --source examples/data/catalog.jsonl --out schema.toml
 
 # 2) Compile into an encrypted-by-default .silt snapshot (XChaCha20-Poly1305; writes catalog.silt.key, or pass --passphrase / --no-encrypt)
-cargo run --release -p silt-cli -- build --config schema.toml --source examples/data/catalog.jsonl --out catalog.silt
+silt build --config schema.toml --source examples/data/catalog.jsonl --out catalog.silt
 # One-command CSV/TSV/Excel import:
-# cargo run --release -p silt-cli -- build --source data.xlsx --store --out catalog.silt
+# silt build --source data.xlsx --store --out catalog.silt
 
 # 3) Run a Japanese + typo-tolerant query with facet counts (or start `silt serve catalog.silt --key-file catalog.silt.key`)
-cargo run --release -p silt-cli -- query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}' --key-file catalog.silt.key
+silt query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}' --key-file catalog.silt.key
+# Windows PowerShell / cmd.exe (avoids inline JSON quoting):
+# '{"q":"まぐかっぷ","facets":["category_id"],"limit":10}' | silt query catalog.silt - --key-file catalog.silt.key
+# silt query catalog.silt --query-file query.json --key-file catalog.silt.key
 ```
 
 ## Try Runnable Examples
@@ -57,7 +77,7 @@ just example-rust-sqlite      # Rust silt-rusqlite hybrid live-stock JOIN
 
 **No SQL is required** to search, filter, sort, facet, or highlight in any SDK — SQL is only used if you opt in to a live-table `JOIN` (e.g. `WHERE stock > 0`).
 
-> **Distribution (`v0.5.0`)**: Published on **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`), **RubyGems** (`silt-search`), and **GitHub Releases / GHCR** (`silt` CLI & Linux `libsilt.so`). See [`docs/deployment.md`](docs/deployment.md#sdk-distribution--install-status) for install commands and [`sdks/`](sdks/) for per-language guides.
+> **Distribution (`v0.5.0`)**: Published on **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`), **RubyGems** (`silt-search`), and **GitHub Releases / GHCR** (prebuilt `silt` CLI & SQLite extensions for Linux, macOS, and Windows). See [`docs/deployment.md`](docs/deployment.md#sdk-distribution--install-status) for install commands and [`sdks/`](sdks/) for per-language guides.
 
 | Runtime / Language | SDK Guide | SQL Needed? | Notes |
 | :--- | :--- | :--- | :--- |
