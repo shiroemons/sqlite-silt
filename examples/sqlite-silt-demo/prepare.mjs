@@ -1,8 +1,8 @@
 /**
  * Prepares the static 100%-browser WebAssembly bundle inside `examples/sqlite-silt-demo/`:
- * - `data/places_jp.silt` (up to 15,000 curated GeoNames Japan places with `area.lvl0..lvl2`
- *   hierarchical facets, falling back to the bundled 40-place sample when offline)
- * - `data/catalog.silt`, `data/app.sqlite`, `data/catalog_meta.json` (10,000 EC items for sql.js JOIN)
+ * - `data/places_jp.silt.gz` (up to 50,000 curated GeoNames Japan places with `area.lvl0..lvl2`
+ *   hierarchical facets, `[fields.geo]`, and `SectionKind::Positions`, falling back to the bundled 40-place sample when offline)
+ * - `data/catalog.silt.gz`, `data/app.sqlite.gz`, `data/catalog_meta.json` (50,000 EC items for sql.js JOIN)
  * - `sdk/wasm/{pkg,src}` and `sdk/instantsearch/src/index.mjs`
  *
  * Usage:

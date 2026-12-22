@@ -9,8 +9,8 @@
       content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン sqlite-silt のインタラクティブデモ。Algolia InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験できます。"
     />
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm" as="fetch" crossorigin />
-    <link rel="preload" href="./data/places_jp.silt.gz" as="fetch" crossorigin />
+    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.5.0" as="fetch" crossorigin />
+    <link rel="preload" href="./data/places_jp.silt.gz?v=0.5.0" as="fetch" crossorigin />
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css"
@@ -640,7 +640,7 @@
             aria-controls="panel-instantsearch"
           >
             1. Algolia InstantSearch UI
-            <span class="tab-sub">日本の地名 15,000 件</span>
+            <span class="tab-sub">日本の地名 50,000 件</span>
           </button>
           <button
             id="tab-btn-sqlite"
@@ -651,7 +651,7 @@
             aria-controls="panel-sqlite"
           >
             2. SQLite Wasm ライブ在庫 JOIN
-            <span class="tab-sub">EC カタログ 10,000 件 + LIKE 速度比較</span>
+            <span class="tab-sub">EC カタログ 50,000 件 + LIKE 速度比較</span>
           </button>
         </nav>
       </div>
@@ -661,7 +661,7 @@
       <div id="error-banner" class="error-banner" role="alert"></div>
 
       <!-- =================================================================== -->
-      <!-- TAB 1: Algolia InstantSearch.js x Browser Wasm (15,000 Japan Places) -->
+      <!-- TAB 1: Algolia InstantSearch.js x Browser Wasm (50,000 Japan Places) -->
       <!-- =================================================================== -->
       <section
         id="panel-instantsearch"
@@ -891,11 +891,13 @@
         extensionVersion,
         initSiltWasm,
         registerWithSqlJs,
-      } from "./sdk/wasm/src/index.mjs";
+      } from "./sdk/wasm/src/index.mjs?v=0.5.0";
       import {
         createSiltWasmSearchClient,
         getHierarchicalFacets,
-      } from "./sdk/instantsearch/src/index.mjs";
+      } from "./sdk/instantsearch/src/index.mjs?v=0.5.0";
+
+      const ASSET_VERSION = "0.5.0";
 
       const errorBanner = document.getElementById("error-banner");
       const globalWasmBadge = document.getElementById("global-wasm-badge");
@@ -930,14 +932,14 @@
        */
       async function fetchBinaryAsset(baseUrl) {
         if (typeof DecompressionStream === "function") {
-          const gzResp = await fetch(`${baseUrl}.gz`);
+          const gzResp = await fetch(`${baseUrl}.gz?v=${ASSET_VERSION}`);
           if (gzResp.ok && gzResp.body) {
             const decompressed = gzResp.body.pipeThrough(new DecompressionStream("gzip"));
             const buf = await new Response(decompressed).arrayBuffer();
             return new Uint8Array(buf);
           }
         }
-        const resp = await fetch(baseUrl);
+        const resp = await fetch(`${baseUrl}?v=${ASSET_VERSION}`);
         if (!resp.ok) {
           throw new Error(`Failed to fetch ${baseUrl}: HTTP ${resp.status}`);
         }
@@ -947,7 +949,7 @@
       async function ensureWasm() {
         if (!wasmReadyPromise) {
           wasmReadyPromise = (async () => {
-            await initSiltWasm("./sdk/wasm/pkg/silt_wasm_bg.wasm");
+            await initSiltWasm(`./sdk/wasm/pkg/silt_wasm_bg.wasm?v=${ASSET_VERSION}`);
             sharedSilt = new SiltWasm();
             globalWasmBadge.textContent = `silt-wasm v${extensionVersion()} Ready`;
             globalWasmBadge.classList.add("ok");
@@ -990,7 +992,7 @@
       tabButtons.sqlite.addEventListener("click", () => activateTab("sqlite"));
 
       // =====================================================================
-      // TAB 1: Algolia InstantSearch.js + Browser Wasm (15,000 Japan Places)
+      // TAB 1: Algolia InstantSearch.js + Browser Wasm (50,000 Japan Places)
       // =====================================================================
       let isBootPromise = null;
       let instantSearchInstance = null;
@@ -1244,7 +1246,7 @@
       }
 
       // =====================================================================
-      // TAB 2: SQLite Wasm (sql.js) + silt-wasm Live-Stock JOIN (10,000 EC)
+      // TAB 2: SQLite Wasm (sql.js) + silt-wasm Live-Stock JOIN (50,000 EC)
       // =====================================================================
       const sqState = {
         bootPromise: null,
@@ -1400,7 +1402,7 @@
 
         sqEl.stats.textContent =
           `上位 ${rows.length} 件表示 / インデックス一致 ${searchRes.total_hits.toLocaleString("ja-JP")} 件` +
-          `（全 ${Number(sqState.meta?.doc_count ?? 10000).toLocaleString("ja-JP")} 件中）`;
+          `（全 ${Number(sqState.meta?.doc_count ?? 50000).toLocaleString("ja-JP")} 件中）`;
         sqEl.latency.textContent = `silt-wasm: ${siltMs.toFixed(2)} ms | SQLite Wasm JOIN: ${joinMs.toFixed(2)} ms`;
 
         if (rows.length === 0) {
@@ -1456,7 +1458,7 @@
 
           const [silt, metaResp, catalogBytes, sqlMod, sqliteBytes] = await Promise.all([
             ensureWasm(),
-            fetch("./data/catalog_meta.json"),
+            fetch(`./data/catalog_meta.json?v=${ASSET_VERSION}`),
             fetchBinaryAsset("./data/catalog.silt"),
             import("https://esm.sh/sql.js@1.13.0"),
             fetchBinaryAsset("./data/app.sqlite"),
@@ -1472,7 +1474,8 @@
           sqState.sqlDb = db;
           sqState.sqlAdapter = registerWithSqlJs(db, silt);
 
-          sqEl.badge.textContent = `10,000 件 + SQLite Wasm (sql.js) 接続中`;
+          const totalCatalogDocs = Number(sqState.meta?.doc_count ?? 50000).toLocaleString("ja-JP");
+          sqEl.badge.textContent = `${totalCatalogDocs} 件 + SQLite Wasm (sql.js) 接続中`;
           sqEl.badge.classList.add("ok");
 
           runSqliteSearch();
