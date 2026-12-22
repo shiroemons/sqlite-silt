@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::text::{TokenRun, normalize_text, normalize_with_char_spans, tokenize_with_spans};
+use crate::text::{
+    TokenRun, is_kanji_char, normalize_text, normalize_with_char_spans, tokenize_with_spans,
+};
 use crate::types::CharSpan;
 
 /// Default opening highlight tag when `Query::highlight_pre_tag` is omitted.
@@ -131,6 +133,12 @@ struct PrefixEntry {
     char_len: usize,
 }
 
+fn single_kanji_char(term: &str) -> Option<char> {
+    let mut chars = term.chars();
+    let first = chars.next()?;
+    (chars.next().is_none() && is_kanji_char(first)).then_some(first)
+}
+
 #[derive(Debug, Clone)]
 struct HighlightGroup {
     query_token: String,
@@ -138,6 +146,9 @@ struct HighlightGroup {
     prefix: Option<PrefixEntry>,
     /// Matched characters per kana compound term that matched only in part.
     partial_terms: HashMap<String, CharSpan>,
+    /// Single-character Kanji terms (from the query token, exact/synonym matches, or prefix)
+    /// highlighted at any position inside multi-character Kanji runs.
+    single_kanji_chars: Vec<char>,
 }
 
 impl HighlightGroup {
@@ -148,6 +159,97 @@ impl HighlightGroup {
         let &(orig_start, _) = run.char_spans.get(span.start)?;
         let &(_, orig_end) = run.char_spans.get(last)?;
         (orig_start < orig_end).then_some((orig_start, orig_end))
+    }
+
+    /// Collects all matched original byte spans within `run` for this query group.
+    fn collect_run_spans(&self, run: &TokenRun, spans: &mut Vec<(usize, usize)>) -> bool {
+        let before = spans.len();
+
+        // 1. Whole-run exact / typo / synonym match.
+        if self.exact_terms.contains(run.text.as_str())
+            && let (Some(&(orig_start, _)), Some(&(_, orig_end))) =
+                (run.char_spans.first(), run.char_spans.last())
+            && orig_start < orig_end
+        {
+            spans.push((orig_start, orig_end));
+        }
+
+        // 2. Whole-run prefix match (highlight only the matched prefix characters).
+        if let Some(ref prefix) = self.prefix
+            && prefix.char_len > 0
+            && run.text.starts_with(prefix.term.as_str())
+            && let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
+                run.char_spans.first(),
+                run.char_spans.get(prefix.char_len.saturating_sub(1)),
+            )
+            && orig_start < orig_end
+        {
+            spans.push((orig_start, orig_end));
+        }
+
+        // 3. Kana infix match (highlight only the matched part of the compound).
+        if let Some(span) = self.partial_match_span(run) {
+            spans.push(span);
+        }
+
+        // 4. Indexed Kanji 2-gram matches for Kanji runs of 3+ characters.
+        if run.is_kanji && run.char_spans.len() >= 3 {
+            let char_byte_starts: Vec<usize> =
+                run.text.char_indices().map(|(idx, _)| idx).collect();
+            let char_count = char_byte_starts.len();
+
+            for idx in 0..char_count.saturating_sub(1) {
+                let Some(&byte_start) = char_byte_starts.get(idx) else {
+                    continue;
+                };
+                let byte_end = char_byte_starts
+                    .get(idx.saturating_add(2))
+                    .copied()
+                    .unwrap_or(run.text.len());
+                let Some(bigram) = run.text.get(byte_start..byte_end) else {
+                    continue;
+                };
+
+                if self.exact_terms.contains(bigram)
+                    && let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
+                        run.char_spans.get(idx),
+                        run.char_spans.get(idx.saturating_add(1)),
+                    )
+                    && orig_start < orig_end
+                {
+                    spans.push((orig_start, orig_end));
+                }
+
+                if let Some(ref prefix) = self.prefix
+                    && prefix.char_len > 0
+                    && prefix.char_len <= 2
+                    && bigram.starts_with(prefix.term.as_str())
+                    && let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
+                        run.char_spans.get(idx),
+                        run.char_spans
+                            .get(idx.saturating_add(prefix.char_len.saturating_sub(1))),
+                    )
+                    && orig_start < orig_end
+                {
+                    spans.push((orig_start, orig_end));
+                }
+            }
+        }
+
+        // 5. Single-character Kanji matches at any position inside Kanji runs
+        //    (e.g., `"駅"` highlights `"東京<em>駅</em>"`, `"御茶ノ水<em>駅</em>"`, `"渋谷<em>駅</em>"`).
+        if run.is_kanji && !self.single_kanji_chars.is_empty() {
+            for (ch_idx, ch) in run.text.chars().enumerate() {
+                if self.single_kanji_chars.contains(&ch)
+                    && let Some(&(orig_start, orig_end)) = run.char_spans.get(ch_idx)
+                    && orig_start < orig_end
+                {
+                    spans.push((orig_start, orig_end));
+                }
+            }
+        }
+
+        spans.len() > before
     }
 }
 
@@ -220,11 +322,27 @@ impl HighlightPlan {
         if exact_set.is_empty() && prefix_entry.is_none() && partial_terms.is_empty() {
             return;
         }
+        let mut single_kanji_chars = Vec::new();
+        let mut push_kanji = |term: &str| {
+            if let Some(ch) = single_kanji_char(term)
+                && !single_kanji_chars.contains(&ch)
+            {
+                single_kanji_chars.push(ch);
+            }
+        };
+        push_kanji(&norm_token);
+        for term in &exact_set {
+            push_kanji(term);
+        }
+        if let Some(ref p) = prefix_entry {
+            push_kanji(&p.term);
+        }
         self.groups.push(HighlightGroup {
             query_token: norm_token,
             exact_terms: exact_set,
             prefix: prefix_entry,
             partial_terms,
+            single_kanji_chars,
         });
         if self.total_query_tokens < self.groups.len() {
             self.total_query_tokens = self.groups.len();
@@ -496,90 +614,10 @@ impl HighlightPlan {
 
         for run in runs {
             for (g_idx, group) in self.groups.iter().enumerate() {
-                // 1. Whole-run exact / typo / synonym match.
-                if group.exact_terms.contains(run.text.as_str())
-                    && let (Some(&(orig_start, _)), Some(&(_, orig_end))) =
-                        (run.char_spans.first(), run.char_spans.last())
-                    && orig_start < orig_end
+                if group.collect_run_spans(run, &mut spans)
+                    && let Some(slot) = matched_groups.get_mut(g_idx)
                 {
-                    spans.push((orig_start, orig_end));
-                    if let Some(slot) = matched_groups.get_mut(g_idx) {
-                        *slot = true;
-                    }
-                }
-
-                // 2. Whole-run prefix match (highlight only the matched prefix characters).
-                if let Some(ref prefix) = group.prefix
-                    && prefix.char_len > 0
-                    && run.text.starts_with(prefix.term.as_str())
-                    && let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
-                        run.char_spans.first(),
-                        run.char_spans.get(prefix.char_len.saturating_sub(1)),
-                    )
-                    && orig_start < orig_end
-                {
-                    spans.push((orig_start, orig_end));
-                    if let Some(slot) = matched_groups.get_mut(g_idx) {
-                        *slot = true;
-                    }
-                }
-
-                // 3. Kana infix match (highlight only the matched part of the compound).
-                if let Some(span) = group.partial_match_span(run) {
-                    spans.push(span);
-                    if let Some(slot) = matched_groups.get_mut(g_idx) {
-                        *slot = true;
-                    }
-                }
-
-                // 4. Indexed Kanji 2-gram matches for Kanji runs of 3+ characters.
-                if run.is_kanji && run.char_spans.len() >= 3 {
-                    let char_byte_starts: Vec<usize> =
-                        run.text.char_indices().map(|(idx, _)| idx).collect();
-                    let char_count = char_byte_starts.len();
-
-                    for idx in 0..char_count.saturating_sub(1) {
-                        let Some(&byte_start) = char_byte_starts.get(idx) else {
-                            continue;
-                        };
-                        let byte_end = char_byte_starts
-                            .get(idx.saturating_add(2))
-                            .copied()
-                            .unwrap_or(run.text.len());
-                        let Some(bigram) = run.text.get(byte_start..byte_end) else {
-                            continue;
-                        };
-
-                        if group.exact_terms.contains(bigram)
-                            && let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
-                                run.char_spans.get(idx),
-                                run.char_spans.get(idx.saturating_add(1)),
-                            )
-                            && orig_start < orig_end
-                        {
-                            spans.push((orig_start, orig_end));
-                            if let Some(slot) = matched_groups.get_mut(g_idx) {
-                                *slot = true;
-                            }
-                        }
-
-                        if let Some(ref prefix) = group.prefix
-                            && prefix.char_len > 0
-                            && prefix.char_len <= 2
-                            && bigram.starts_with(prefix.term.as_str())
-                            && let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
-                                run.char_spans.get(idx),
-                                run.char_spans
-                                    .get(idx.saturating_add(prefix.char_len.saturating_sub(1))),
-                            )
-                            && orig_start < orig_end
-                        {
-                            spans.push((orig_start, orig_end));
-                            if let Some(slot) = matched_groups.get_mut(g_idx) {
-                                *slot = true;
-                            }
-                        }
-                    }
+                    *slot = true;
                 }
             }
         }
@@ -958,6 +996,69 @@ mod tests {
         assert_eq!(
             exact_short.highlight("Main Window in Stock", "<em>", "</em>"),
             "Main Window <em>in</em> <em>Stock</em>"
+        );
+    }
+
+    #[test]
+    fn highlight_plan_highlights_single_kanji_anywhere_in_kanji_runs() {
+        let mut station_plan = HighlightPlan::with_total_query_tokens(1);
+        station_plan.add_group("駅", ["station".to_owned()], None, HashMap::new());
+        assert_eq!(
+            station_plan.highlight("東京駅", "<em>", "</em>"),
+            "東京<em>駅</em>"
+        );
+        assert_eq!(
+            station_plan.highlight("御茶ノ水駅", "<em>", "</em>"),
+            "御茶ノ水<em>駅</em>"
+        );
+        assert_eq!(
+            station_plan.highlight("渋谷駅", "<em>", "</em>"),
+            "渋谷<em>駅</em>"
+        );
+        assert_eq!(
+            station_plan.highlight("羽田空港第1ビル駅", "<em>", "</em>"),
+            "羽田空港第1ビル<em>駅</em>"
+        );
+        assert_eq!(
+            station_plan.highlight("Ochanomizu Station", "<em>", "</em>"),
+            "Ochanomizu <em>Station</em>"
+        );
+
+        let mut tokyo_station = HighlightPlan::with_total_query_tokens(2);
+        tokyo_station.add_group("東京", ["東京".to_owned()], None, HashMap::new());
+        tokyo_station.add_group("駅", ["station".to_owned()], None, HashMap::new());
+        let field = tokyo_station.highlight_field("東京駅", "<em>", "</em>");
+        assert_eq!(field.value, "<em>東京駅</em>");
+        assert_eq!(field.match_level, HighlightMatchLevel::Full);
+        assert_eq!(field.matched_words, vec!["東京", "駅"]);
+        assert_eq!(field.fully_highlighted, Some(true));
+
+        let mut syn_station = HighlightPlan::new();
+        syn_station.add_group(
+            "station",
+            ["station".to_owned(), "駅".to_owned()],
+            None,
+            HashMap::new(),
+        );
+        assert_eq!(
+            syn_station.highlight("渋谷駅", "<em>", "</em>"),
+            "渋谷<em>駅</em>"
+        );
+
+        let mut fukuoka = HighlightPlan::new();
+        fukuoka.add_prefix("岡");
+        assert_eq!(fukuoka.highlight("福岡", "<em>", "</em>"), "福<em>岡</em>");
+
+        // Non-single-kanji queries must NOT highlight partial kanji or kana characters.
+        let mut multi_kanji = HighlightPlan::new();
+        multi_kanji.add_exact_term("東京");
+        assert_eq!(multi_kanji.highlight("京都", "<em>", "</em>"), "京都");
+
+        let mut single_kana = HighlightPlan::new();
+        single_kana.add_exact_term("の");
+        assert_eq!(
+            single_kana.highlight("おちゃのみず", "<em>", "</em>"),
+            "おちゃのみず"
         );
     }
 

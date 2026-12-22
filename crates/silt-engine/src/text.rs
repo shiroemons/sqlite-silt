@@ -47,18 +47,23 @@ pub(crate) const fn is_kana_char(ch: char) -> bool {
     matches!(ch, '\u{3041}'..='\u{3096}' | '\u{30FC}')
 }
 
-fn classify_char(ch: char) -> CharClass {
-    if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
-        CharClass::AsciiAlnum
-    } else if is_kana_char(ch) {
-        CharClass::Hiragana
-    } else if matches!(
+/// Returns `true` for CJK ideographs and `々` treated as Kanji by `ja_en_default`.
+pub(crate) const fn is_kanji_char(ch: char) -> bool {
+    matches!(
         ch,
         '\u{4E00}'..='\u{9FFF}'
             | '\u{3400}'..='\u{4DBF}'
             | '\u{F900}'..='\u{FAFF}'
             | '\u{3005}'
-    ) {
+    )
+}
+
+fn classify_char(ch: char) -> CharClass {
+    if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+        CharClass::AsciiAlnum
+    } else if is_kana_char(ch) {
+        CharClass::Hiragana
+    } else if is_kanji_char(ch) {
         CharClass::Kanji
     } else if ch.is_alphanumeric() {
         CharClass::OtherAlnum
