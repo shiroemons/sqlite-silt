@@ -6,6 +6,7 @@
 //! merchandising (business boosts, affinity, rules, diversity, pinning, and explain).
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -546,14 +547,154 @@ impl TextRequest<'_> {
             uses_field_mask: self.uses_field_mask,
         }
     }
+
+    /// Returns whether a document has to match `token` in `attempt`.
+    fn requires(&self, attempt: Attempt<'_>, token: &QueryTokenSpec) -> bool {
+        !attempt.any_token
+            && (token.from_phrase || !self.optional_words.contains(token.text.as_str()))
+    }
+
+    /// Returns what the `token` at `position` of `attempt` may match besides itself.
+    fn expand_options(
+        &self,
+        attempt: Attempt<'_>,
+        position: usize,
+        token: &QueryTokenSpec,
+    ) -> TokenExpandOptions {
+        if token.exact_only {
+            return NO_EXPANSION;
+        }
+        let query = self.query;
+        let allow_prefix = match query.query_type {
+            QueryType::PrefixLast => position.saturating_add(1) == attempt.tokens.len(),
+            QueryType::PrefixAll => true,
+            QueryType::PrefixNone => false,
+        };
+        let max_typo_dist = match query.typo_tolerance {
+            TypoToleranceMode::False => 0,
+            TypoToleranceMode::True | TypoToleranceMode::Min | TypoToleranceMode::Strict => {
+                max_typo_distance_with_thresholds(
+                    token.text.chars().count(),
+                    (query.min_word_size_for_1_typo).unwrap_or(DEFAULT_MIN_WORD_SIZE_1_TYPO),
+                    (query.min_word_size_for_2_typos).unwrap_or(DEFAULT_MIN_WORD_SIZE_2_TYPOS),
+                )
+            }
+        };
+        TokenExpandOptions {
+            allow_prefix,
+            max_typo_dist: (attempt.typo_cap).map_or(max_typo_dist, |cap| max_typo_dist.min(cap)),
+            enable_synonyms: query.enable_synonyms,
+        }
+    }
+}
+
+/// One way to match a query: with some of its tokens and a number of typos.
+#[derive(Clone, Copy)]
+struct Attempt<'q> {
+    tokens: &'q [QueryTokenSpec],
+    /// Most typos in a token. `None` leaves the number to the length of each token.
+    typo_cap: Option<usize>,
+    /// Whether any token is enough, even if the query requires some of them.
+    any_token: bool,
+}
+
+/// Matches a token with nothing but itself.
+const NO_EXPANSION: TokenExpandOptions = TokenExpandOptions {
+    allow_prefix: false,
+    max_typo_dist: 0,
+    enable_synonyms: false,
+};
+
+/// Everything that decides which documents a token matches.
+#[derive(PartialEq, Eq, Hash)]
+struct TokenKey<'q> {
+    text: &'q str,
+    /// Whether only `text` itself counts, and no other form of the word.
+    exact_only: bool,
+    options: TokenExpandOptions,
+    /// Text fields that count.
+    field_mask: u16,
+}
+
+/// Documents that match a token.
+struct TokenDocs {
+    docs: RoaringBitmap,
+    /// The last slice of the query that asked for them.
+    used_in: usize,
+}
+
+/// What the attempts to match a query have found out so far.
+///
+/// They leave out more and more tokens or allow more typos, so most of them look for the same tokens and
+/// find the same documents again.
+#[derive(Default)]
+struct EarlierAttempts<'q> {
+    /// Documents that no attempt can return. Checking a document takes longer than finding it.
+    ruled_out: RoaringBitmap,
+    token_docs: HashMap<TokenKey<'q>, TokenDocs>,
+    /// Size of all `token_docs`.
+    token_docs_bytes: usize,
+    slice: usize,
+}
+
+impl<'q> EarlierAttempts<'q> {
+    /// Most bytes of `token_docs`, which is enough for about 60 common words in a million documents.
+    const MAX_TOKEN_DOCS_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Returns the documents that match `token`. Calls `look_up` only if they are not known.
+    fn docs_of(
+        &mut self,
+        token: TokenKey<'q>,
+        look_up: impl FnOnce() -> Result<RoaringBitmap>,
+    ) -> Result<Cow<'_, RoaringBitmap>> {
+        match self.token_docs.entry(token) {
+            Entry::Occupied(known) => {
+                let known = known.into_mut();
+                known.used_in = self.slice;
+                Ok(Cow::Borrowed(&known.docs))
+            }
+            Entry::Vacant(unknown) => {
+                let docs = look_up()?;
+                let bytes = self.token_docs_bytes.saturating_add(docs.serialized_size());
+                if bytes > Self::MAX_TOKEN_DOCS_BYTES {
+                    return Ok(Cow::Owned(docs));
+                }
+                self.token_docs_bytes = bytes;
+                let used_in = self.slice;
+                Ok(Cow::Borrowed(
+                    &unknown.insert(TokenDocs { docs, used_in }).docs,
+                ))
+            }
+        }
+    }
+
+    /// Goes on to the next slice of the query and forgets what the last one did not ask for. No slice has
+    /// words that the one before did not have, so at most its last word has to be looked up again.
+    fn next_slice(&mut self) {
+        self.token_docs
+            .retain(|_, token| token.used_in == self.slice);
+        let sizes = self.token_docs.values();
+        self.token_docs_bytes = sizes.map(|token| token.docs.serialized_size()).sum();
+        self.slice = self.slice.saturating_add(1);
+    }
+}
+
+/// Returns the documents that match `token`, from the `earlier` attempts if there are any.
+fn token_docs<'e, 'q>(
+    earlier: Option<&'e mut EarlierAttempts<'q>>,
+    token: TokenKey<'q>,
+    look_up: impl FnOnce() -> Result<RoaringBitmap>,
+) -> Result<Cow<'e, RoaringBitmap>> {
+    match earlier {
+        Some(earlier) => earlier.docs_of(token, look_up),
+        None => look_up().map(Cow::Owned),
+    }
 }
 
 /// Vocabulary terms matched by several query tokens.
 struct ExpandedTokens {
     groups: Vec<ExpandedGroup>,
     total_terms: usize,
-    /// For each group whether a document has to match it.
-    required: Vec<bool>,
 }
 
 /// Resolved query text execution plan after applying `restrict_searchable_attributes`,
@@ -1729,16 +1870,16 @@ impl Index {
             .fold(u16::MAX, |mask, field| mask & !(1_u16 << field.id.as_u16()))
     }
 
-    fn resolve_text_plan(
+    fn resolve_text_plan<'q>(
         &self,
-        request: &TextRequest<'_>,
+        request: &TextRequest<'q>,
         prepared: Option<&PreparedFilters>,
         excluded_bm: &RoaringBitmap,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<ResolvedTextPlan> {
         let query = request.query;
-        let query_tokens = request.parsed.positive_tokens.as_slice();
+        let query_tokens: &'q [QueryTokenSpec] = &request.parsed.positive_tokens;
         let Some(filters) = prepared else {
             return Ok(request.plan(query_tokens));
         };
@@ -1754,7 +1895,12 @@ impl Index {
                 TypoToleranceMode::Min | TypoToleranceMode::Strict
             );
         if !needs_precompute {
-            let expanded = self.expand_query_groups(request, query_tokens, None, true)?;
+            let attempt = Attempt {
+                tokens: query_tokens,
+                typo_cap: None,
+                any_token: true,
+            };
+            let expanded = self.expand_query_groups(request, attempt, Vec::new())?;
             return Ok(ResolvedTextPlan {
                 expanded_groups: expanded.groups,
                 total_expanded_terms: expanded.total_terms,
@@ -1768,23 +1914,26 @@ impl Index {
             query.remove_words_if_no_results,
         );
         let has_retries = slices.len() > 1 || typo_caps(query.typo_tolerance).len() > 1;
-        let mut ruled_out = has_retries.then(RoaringBitmap::new);
-        for (start, end, force_all_optional) in slices {
-            let active = query_tokens.get(start..end).unwrap_or(&[]);
-            if active.is_empty() {
+        let mut earlier = has_retries.then(EarlierAttempts::default);
+        for (start, end, any_token) in slices {
+            let tokens = query_tokens.get(start..end).unwrap_or(&[]);
+            if tokens.is_empty() {
                 continue;
             }
             if let Some(plan) = self.try_resolve_slice(
                 request,
-                active,
-                force_all_optional,
+                tokens,
+                any_token,
                 filters,
                 excluded_bm,
-                &mut ruled_out,
+                earlier.as_mut(),
                 scratch,
                 stats,
             )? {
                 return Ok(plan);
+            }
+            if let Some(earlier) = &mut earlier {
+                earlier.next_slice();
             }
         }
 
@@ -1794,53 +1943,52 @@ impl Index {
         })
     }
 
-    /// Matches the `active` tokens with more and more typos until a document passes.
+    /// Matches `tokens` with more and more typos until a document passes.
     ///
-    /// The attempts of a query find mostly the same documents, and checking a document takes longer than
-    /// finding it. If there can be more than one attempt, `ruled_out` therefore collects the documents
-    /// that none of them can return.
+    /// `earlier` is there if the query can have more than one attempt.
     #[expect(
         clippy::too_many_arguments,
         reason = "slice evaluation combines the request with filters, exclusions, and reused buffers"
     )]
-    fn try_resolve_slice(
+    fn try_resolve_slice<'q>(
         &self,
-        request: &TextRequest<'_>,
-        active: &[QueryTokenSpec],
-        force_all_optional: bool,
+        request: &TextRequest<'q>,
+        tokens: &'q [QueryTokenSpec],
+        any_token: bool,
         filters: &PreparedFilters,
         excluded_bm: &RoaringBitmap,
-        ruled_out: &mut Option<RoaringBitmap>,
+        mut earlier: Option<&mut EarlierAttempts<'q>>,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<Option<ResolvedTextPlan>> {
         let typo_tolerance = request.query.typo_tolerance;
-        for &cap in typo_caps(typo_tolerance) {
-            let expanded = self.expand_query_groups(request, active, cap, force_all_optional)?;
-            let Some(mut matched) = self.collect_matched_doc_ids_by_mode(&expanded, scratch)?
-            else {
-                continue;
+        for &typo_cap in typo_caps(typo_tolerance) {
+            let attempt = Attempt {
+                tokens,
+                typo_cap,
+                any_token,
             };
-            if let Some(ruled_out) = ruled_out {
-                subtract_docs(&mut matched, ruled_out);
+            let (mut matched, terms) =
+                self.match_tokens(request, attempt, earlier.as_deref_mut(), scratch, stats)?;
+            if let Some(earlier) = &earlier {
+                subtract_docs(&mut matched, &earlier.ruled_out);
             }
-            let checked = ruled_out.is_some().then(|| matched.clone());
+            if matched.is_empty() {
+                continue;
+            }
+            let checked = earlier.is_some().then(|| matched.clone());
             let mut eligible = self.apply_filters_per_doc(Some(matched), filters, excluded_bm)?;
-            for phrase in &request.parsed.phrases {
-                if eligible.is_empty() {
-                    break;
-                }
-                eligible =
-                    self.match_phrase_bitmap(phrase, Some(&eligible), request, scratch, stats)?;
-            }
+            let phrase_attempts = earlier.as_deref_mut();
+            eligible = self.apply_phrases(eligible, request, phrase_attempts, scratch, stats)?;
             eligible = self.apply_minimum_radius(eligible, filters)?;
             if eligible.is_empty() {
-                if let (Some(ruled_out), Some(checked)) = (&mut *ruled_out, checked) {
-                    *ruled_out |= checked;
+                if let (Some(earlier), Some(checked)) = (earlier.as_deref_mut(), checked) {
+                    earlier.ruled_out |= checked;
                 }
                 continue;
             }
-            if typo_tolerance == TypoToleranceMode::Strict && cap != Some(0) {
+            let expanded = self.expand_query_groups(request, attempt, terms)?;
+            if typo_tolerance == TypoToleranceMode::Strict && typo_cap != Some(0) {
                 eligible = self.filter_strict_min_typos(&expanded.groups, &eligible, stats)?;
                 if eligible.is_empty() {
                     continue;
@@ -1850,11 +1998,80 @@ impl Index {
                 expanded_groups: expanded.groups,
                 total_expanded_terms: expanded.total_terms,
                 precomputed_eligible: Some(eligible),
-                ..request.plan(active)
+                ..request.plan(tokens)
             }));
         }
 
         Ok(None)
+    }
+
+    /// Returns the documents that match `attempt`: those with every token that it requires, or with any
+    /// token if it requires none. Also returns the terms of the tokens that had to be looked up, by their
+    /// position. Both can be incomplete if no document matches.
+    fn match_tokens<'q>(
+        &self,
+        request: &TextRequest<'q>,
+        attempt: Attempt<'q>,
+        mut earlier: Option<&mut EarlierAttempts<'q>>,
+        scratch: &mut SearchScratch,
+        stats: &mut WandStats,
+    ) -> Result<(RoaringBitmap, Vec<Option<Vec<ExpandedTermItem>>>)> {
+        let requires_some = (attempt.tokens.iter()).any(|token| request.requires(attempt, token));
+        let mut terms_by_position = Vec::with_capacity(attempt.tokens.len());
+        let mut matched: Option<RoaringBitmap> = None;
+        for (position, token) in attempt.tokens.iter().enumerate() {
+            let mut terms = None;
+            if !requires_some || request.requires(attempt, token) {
+                let options = request.expand_options(attempt, position, token);
+                let key = TokenKey {
+                    text: &token.text,
+                    exact_only: token.exact_only,
+                    options,
+                    field_mask: request.scoring_field_mask,
+                };
+                let docs = token_docs(earlier.as_deref_mut(), key, || {
+                    stats.tokens_looked_up = stats.tokens_looked_up.saturating_add(1);
+                    let found = terms.insert(self.expand_token(request, token, options)?);
+                    self.collect_group_doc_ids(found, scratch)
+                })?;
+                let docs = match matched {
+                    Some(mut matched) if requires_some => {
+                        matched &= &*docs;
+                        matched
+                    }
+                    Some(mut matched) => {
+                        matched |= &*docs;
+                        matched
+                    }
+                    None => docs.into_owned(),
+                };
+                if requires_some && docs.is_empty() {
+                    return Ok((docs, terms_by_position));
+                }
+                matched = Some(docs);
+            }
+            terms_by_position.push(terms);
+        }
+        Ok((matched.unwrap_or_default(), terms_by_position))
+    }
+
+    /// Keeps the `docs` with all phrases of the query.
+    fn apply_phrases<'q>(
+        &self,
+        mut docs: RoaringBitmap,
+        request: &TextRequest<'q>,
+        mut earlier: Option<&mut EarlierAttempts<'q>>,
+        scratch: &mut SearchScratch,
+        stats: &mut WandStats,
+    ) -> Result<RoaringBitmap> {
+        for phrase in &request.parsed.phrases {
+            if docs.is_empty() {
+                return Ok(docs);
+            }
+            let earlier = earlier.as_deref_mut();
+            docs = self.match_phrase(phrase, Some(&docs), request, earlier, scratch, stats)?;
+        }
+        Ok(docs)
     }
 
     /// Adds the documents that match an excluded word or phrase of the query to `excluded_bm`.
@@ -1875,7 +2092,7 @@ impl Index {
             }
         }
         for phrase in &request.parsed.excluded_phrases {
-            let matched = self.match_phrase_bitmap(phrase, None, request, scratch, stats)?;
+            let matched = self.match_phrase(phrase, None, request, None, scratch, stats)?;
             *excluded_bm |= matched;
         }
         Ok(())
@@ -1883,11 +2100,12 @@ impl Index {
 
     /// Returns the documents of `scope`, or of the whole index without one, that contain `phrase` in an
     /// allowed field.
-    fn match_phrase_bitmap(
+    fn match_phrase<'q>(
         &self,
-        phrase: &[String],
+        phrase: &'q [String],
         scope: Option<&RoaringBitmap>,
-        request: &TextRequest<'_>,
+        request: &TextRequest<'q>,
+        mut earlier: Option<&mut EarlierAttempts<'q>>,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<RoaringBitmap> {
@@ -1900,36 +2118,43 @@ impl Index {
             let Some(item) = self.exact_term(token, allowed_field_mask)? else {
                 return Ok(RoaringBitmap::new());
             };
-            items.push(item);
+            items.push((token, item));
         }
 
         // Positions also tell which documents have all of the terms, so the posting lists only have to
         // provide a set to start from.
         let positions = self.positions_range.filter(|_| items.len() > 1);
-        let listed: Vec<&ExpandedTermItem> = match (positions, scope) {
+        let listed = match (positions, scope) {
             (None, _) => items.iter().collect(),
-            (Some(_), None) => items
-                .iter()
-                .min_by_key(|item| item.entry.df)
-                .into_iter()
-                .collect(),
+            (Some(_), None) => Vec::from_iter(items.iter().min_by_key(|(_, item)| item.entry.df)),
             (Some(_), Some(_)) => Vec::new(),
         };
         let mut candidates = scope.map(Cow::Borrowed);
-        for item in listed {
-            let mut docs = self.collect_group_doc_ids(std::slice::from_ref(item), scratch)?;
-            if let Some(narrowed) = candidates {
-                docs &= &*narrowed;
+        for (token, item) in listed {
+            let key = TokenKey {
+                text: token,
+                exact_only: true,
+                options: NO_EXPANSION,
+                field_mask: allowed_field_mask,
+            };
+            let docs = token_docs(earlier.as_deref_mut(), key, || {
+                stats.tokens_looked_up = stats.tokens_looked_up.saturating_add(1);
+                self.collect_group_doc_ids(std::slice::from_ref(item), scratch)
+            })?;
+            let narrowed = match candidates {
+                Some(candidates) => &*candidates & &*docs,
+                None => docs.into_owned(),
+            };
+            if narrowed.is_empty() {
+                return Ok(narrowed);
             }
-            if docs.is_empty() {
-                return Ok(docs);
-            }
-            candidates = Some(Cow::Owned(docs));
+            candidates = Some(Cow::Owned(narrowed));
         }
         let candidates = candidates.unwrap_or_default();
 
         if let Some(pos_range) = positions {
-            let term_ids: Vec<TermId> = items.iter().map(|item| item.matched.term_id).collect();
+            let term_ids: Vec<TermId> =
+                (items.iter().map(|(_, item)| item.matched.term_id)).collect();
             return filter_bitmap_by_phrase(
                 pos_range.slice(self.backing.as_bytes())?,
                 self.header.term_count,
@@ -2009,108 +2234,75 @@ impl Index {
         doc_id_bitmap(docs.into_iter())
     }
 
-    /// Looks up the terms that each of `query_tokens` matches.
+    /// Looks up the terms that each token of `attempt` matches, unless `known_terms` has them at the
+    /// position of the token.
     fn expand_query_groups(
         &self,
         request: &TextRequest<'_>,
-        query_tokens: &[QueryTokenSpec],
-        typo_cap: Option<usize>,
-        force_all_optional: bool,
+        attempt: Attempt<'_>,
+        mut known_terms: Vec<Option<Vec<ExpandedTermItem>>>,
     ) -> Result<ExpandedTokens> {
+        let mut groups = Vec::with_capacity(attempt.tokens.len());
+        let mut total_terms = 0_usize;
+        for (position, token) in attempt.tokens.iter().enumerate() {
+            let options = request.expand_options(attempt, position, token);
+            let terms = match known_terms.get_mut(position).and_then(Option::take) {
+                Some(terms) => terms,
+                None => self.expand_token(request, token, options)?,
+            };
+            total_terms = total_terms.saturating_add(terms.len());
+            if !terms.is_empty() || request.requires(attempt, token) {
+                groups.push(ExpandedGroup {
+                    query_term: token.text.clone(),
+                    allow_prefix: options.allow_prefix,
+                    terms,
+                });
+            }
+        }
+        Ok(ExpandedTokens {
+            groups,
+            total_terms,
+        })
+    }
+
+    /// Looks up the terms that `token` matches.
+    fn expand_token(
+        &self,
+        request: &TextRequest<'_>,
+        token: &QueryTokenSpec,
+        options: TokenExpandOptions,
+    ) -> Result<Vec<ExpandedTermItem>> {
         let query = request.query;
         let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
         let fst_map = Map::new(vocab_bytes)
             .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
-
-        let min_1 = query
-            .min_word_size_for_1_typo
-            .unwrap_or(DEFAULT_MIN_WORD_SIZE_1_TYPO);
-        let min_2 = query
-            .min_word_size_for_2_typos
-            .unwrap_or(DEFAULT_MIN_WORD_SIZE_2_TYPOS);
         let plural_langs = query.ignore_plurals.resolve(&query.query_languages);
-
-        let mut expanded_groups = Vec::with_capacity(query_tokens.len());
-        let mut per_group_required = Vec::with_capacity(query_tokens.len());
-        let mut total_expanded_terms = 0_usize;
-
-        for (idx, token_spec) in query_tokens.iter().enumerate() {
-            let token = &token_spec.text;
-            let is_trailing = idx.saturating_add(1) == query_tokens.len();
-            let allow_prefix = if token_spec.exact_only {
-                false
-            } else {
-                match query.query_type {
-                    QueryType::PrefixLast => is_trailing,
-                    QueryType::PrefixAll => true,
-                    QueryType::PrefixNone => false,
-                }
-            };
-            let base_typo = if token_spec.exact_only {
-                0
-            } else {
-                match query.typo_tolerance {
-                    TypoToleranceMode::False => 0,
-                    TypoToleranceMode::True
-                    | TypoToleranceMode::Min
-                    | TypoToleranceMode::Strict => {
-                        max_typo_distance_with_thresholds(token.chars().count(), min_1, min_2)
-                    }
-                }
-            };
-            let max_typo_dist = typo_cap.map_or(base_typo, |cap| base_typo.min(cap));
-            let enable_synonyms = query.enable_synonyms && !token_spec.exact_only;
-            let extra_variants = if !token_spec.exact_only && plural_langs.any() {
-                expand_plural_and_variant_forms(token, plural_langs)
-            } else {
-                Vec::new()
-            };
-
-            let expand_options = TokenExpandOptions {
-                allow_prefix,
-                max_typo_dist,
-                enable_synonyms,
-            };
-            let mut matches = expand_vocabulary(
+        let extra_variants = if !token.exact_only && plural_langs.any() {
+            expand_plural_and_variant_forms(&token.text, plural_langs)
+        } else {
+            Vec::new()
+        };
+        let mut matches = expand_vocabulary(
+            &fst_map,
+            &token.text,
+            options,
+            &self.metadata.synonyms,
+            &extra_variants,
+            self.header.term_count,
+            query.explain,
+        )?;
+        if !token.exact_only
+            && let Some(dictionary) = self.infix_dictionary_for_token(&token.text)?
+        {
+            dictionary.extend_vocab_matches(
                 &fst_map,
-                token,
-                expand_options,
-                &self.metadata.synonyms,
-                &extra_variants,
-                self.header.term_count,
+                &token.text,
+                options,
                 query.explain,
+                &mut matches,
             )?;
-            if !token_spec.exact_only
-                && let Some(dictionary) = self.infix_dictionary_for_token(token)?
-            {
-                dictionary.extend_vocab_matches(
-                    &fst_map,
-                    token,
-                    expand_options,
-                    query.explain,
-                    &mut matches,
-                )?;
-            }
-
-            let terms = self.scorable_terms(request, matches)?;
-            let is_required = !force_all_optional
-                && (token_spec.from_phrase || !request.optional_words.contains(token.as_str()));
-            total_expanded_terms = total_expanded_terms.saturating_add(terms.len());
-            if !terms.is_empty() || is_required {
-                expanded_groups.push(ExpandedGroup {
-                    query_term: token.clone(),
-                    allow_prefix,
-                    terms,
-                });
-                per_group_required.push(is_required);
-            }
         }
-
-        Ok(ExpandedTokens {
-            groups: expanded_groups,
-            total_terms: total_expanded_terms,
-            required: per_group_required,
-        })
+        self.scorable_terms(request, matches)
     }
 
     /// Keeps the `matches` that occur in a text field where a match of their kind counts.
@@ -3140,41 +3332,6 @@ impl Index {
             union_bm |= self.collect_group_doc_ids(&group.terms, scratch)?;
         }
         Ok(union_bm)
-    }
-
-    fn collect_matched_doc_ids_by_mode(
-        &self,
-        expanded: &ExpandedTokens,
-        scratch: &mut SearchScratch,
-    ) -> Result<Option<RoaringBitmap>> {
-        if !expanded.required.contains(&true) {
-            let union = self.collect_matched_doc_ids(&expanded.groups, scratch)?;
-            return Ok((!union.is_empty()).then_some(union));
-        }
-
-        let mut intersected: Option<RoaringBitmap> = None;
-        for (group, &is_req) in expanded.groups.iter().zip(&expanded.required) {
-            if !is_req {
-                continue;
-            }
-            if group.terms.is_empty() {
-                return Ok(None);
-            }
-            let group_bm = self.collect_group_doc_ids(&group.terms, scratch)?;
-            if group_bm.is_empty() {
-                return Ok(None);
-            }
-            match intersected.as_mut() {
-                Some(acc) => {
-                    *acc &= &group_bm;
-                    if acc.is_empty() {
-                        return Ok(None);
-                    }
-                }
-                None => intersected = Some(group_bm),
-            }
-        }
-        Ok(intersected.filter(|bm| !bm.is_empty()))
     }
 
     /// Returns `true` when scanning a whole numeric column beats reading it for `docs` documents only.
@@ -5380,6 +5537,40 @@ mod tests {
             assert_eq!(without_ties.chosen, got.chosen, "top_k={top_k}");
             assert!(without_ties.tied.is_empty(), "top_k={top_k}");
         }
+    }
+
+    #[test]
+    fn earlier_attempts_remember_a_limited_amount_of_documents() {
+        // Two sets of this size are slightly too large.
+        let mut docs = RoaringBitmap::new();
+        docs.insert_range(..u32::try_from(EarlierAttempts::MAX_TOKEN_DOCS_BYTES * 4).unwrap());
+        let mut attempts = EarlierAttempts::default();
+        let ask_for = |attempts: &mut EarlierAttempts<'static>, text| {
+            let mut looked_up = false;
+            let token = TokenKey {
+                text,
+                exact_only: true,
+                options: NO_EXPANSION,
+                field_mask: u16::MAX,
+            };
+            let found = attempts.docs_of(token, || {
+                looked_up = true;
+                Ok(docs.clone())
+            });
+            assert_eq!(found.unwrap().len(), docs.len());
+            looked_up
+        };
+        assert!(ask_for(&mut attempts, "a"));
+        assert!(ask_for(&mut attempts, "b"));
+        assert!(!ask_for(&mut attempts, "a"));
+        assert!(ask_for(&mut attempts, "b"), "remembered too much");
+
+        // The next slice does not ask for "a", which makes room for "b".
+        attempts.next_slice();
+        assert!(ask_for(&mut attempts, "b"));
+        attempts.next_slice();
+        assert!(ask_for(&mut attempts, "b"));
+        assert!(!ask_for(&mut attempts, "b"));
     }
 
     #[test]

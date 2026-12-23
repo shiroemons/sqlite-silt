@@ -570,3 +570,21 @@ fn retries_read_each_text_only_once_to_find_a_phrase() -> TestResult {
     assert_eq!((response.total_hits, stats.phrase_docs_read), (0, 150));
     Ok(())
 }
+
+#[test]
+fn retries_look_up_each_word_only_once() -> TestResult {
+    let document = r#"{"id":1,"title":"new red big mug"}"#;
+    // The document has all of these words, but never the phrase. That makes 15 attempts: with five words
+    // or fewer, and with no typos or more.
+    let query = json!({
+        "q": "\"mug mug\" new red big", "advanced_syntax": true, "typo_tolerance": "min",
+        "query_type": "prefixNone", "remove_words_if_no_results": "lastWords",
+    });
+    let query = Query::from_json_str(&query.to_string())?;
+    for schema in [MUG_SCHEMA, &format!("store_positions = true\n{MUG_SCHEMA}")] {
+        let index = build_index_from("words", schema, document)?;
+        let (response, stats) = index.search_with_stats(&query, &mut SearchScratch::default())?;
+        assert_eq!((response.total_hits, stats.tokens_looked_up), (0, 4));
+    }
+    Ok(())
+}

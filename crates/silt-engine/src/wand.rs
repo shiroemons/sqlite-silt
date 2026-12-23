@@ -35,6 +35,8 @@ pub struct WandStats {
     pub docs_scored: u64,
     /// Number of documents whose stored text was read to find a phrase.
     pub phrase_docs_read: u64,
+    /// Number of times the documents of a query token were looked up before scoring.
+    pub tokens_looked_up: u64,
 }
 
 /// Callback trait computing exact BM25F score for a single `(doc_id, field_mask, field_tfs)` posting.

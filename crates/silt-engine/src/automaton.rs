@@ -721,7 +721,7 @@ pub(crate) fn resolved_matches(matches: Vec<VocabMatch>) -> Result<Vec<ExpandedV
 }
 
 /// Per-token expansion controls for [`expand_fst_token_with_options`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TokenExpandOptions {
     /// Whether prefix expansion (`MatchKind::Prefix`) is enabled for this token.
     pub allow_prefix: bool,
