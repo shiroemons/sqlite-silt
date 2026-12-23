@@ -13,8 +13,8 @@ use crate::geo::{
     MAX_GEO_POLYGONS, MatchedGeoLocation,
 };
 use crate::highlight::{HighlightNode, SnippetNode, parse_snippet_attribute_spec};
-use crate::language::LanguageOption;
-use crate::text::tokenize_query;
+use crate::language::{LanguageOption, apply_stop_word_removal};
+use crate::text::{ParsedAdvancedQuery, QueryTokenSpec, parse_advanced_query, tokenize_query};
 use crate::types::DocId;
 
 /// Default maximum number of hits returned when `limit` is omitted.
@@ -706,7 +706,8 @@ pub struct SearchPolicy {
     /// Maximum number of `Query::exclude` IDs.
     #[serde(default = "default_policy_max_exclude_ids")]
     pub max_exclude_ids: usize,
-    /// Whether empty browse-all queries (`q == ""`) are allowed.
+    /// Whether browse-all queries are allowed: those without a word to search for, such as `""`, `"-"`,
+    /// or only `-term` exclusions.
     #[serde(default = "default_true")]
     pub allow_empty_query: bool,
     /// Whether `Query::explain = true` (which exposes internal weights/rules) is allowed.
@@ -796,10 +797,19 @@ impl SearchPolicy {
     /// Returns [`SiltError::InvalidQuery`] if `query` violates any policy bound or attempts to
     /// access a disallowed capability or stored attribute.
     pub fn apply(&self, query: &Query) -> Result<Query> {
-        query.validate()?;
-        self.check_query_text(query)?;
+        let (constrained, _parsed) = self.apply_and_parse(query)?;
+        Ok(constrained)
+    }
+
+    /// Like [`Self::apply`], but also returns the parsed query.
+    pub(crate) fn apply_and_parse(&self, query: &Query) -> Result<(Query, ParsedQuery)> {
+        // Parsing takes time in proportion to these lengths.
+        self.check_text_lengths(query)?;
+        let parsed = query.parse()?;
+        self.check_query_text(query, &parsed.text)?;
         self.check_pagination_and_facets(query)?;
         self.check_filters_and_merchandising(query)?;
+        self.check_filter_expressions(query, parsed.filters.as_ref())?;
         self.check_output_capabilities(query)?;
 
         let mut constrained = query.clone();
@@ -820,10 +830,10 @@ impl SearchPolicy {
                 );
             }
         }
-        Ok(constrained)
+        Ok((constrained, parsed))
     }
 
-    fn check_query_text(&self, query: &Query) -> Result<()> {
+    fn check_text_lengths(&self, query: &Query) -> Result<()> {
         if query.q.len() > self.max_query_bytes {
             return Err(SiltError::InvalidQuery(format!(
                 "query length {} exceeds policy max_query_bytes {}",
@@ -831,7 +841,22 @@ impl SearchPolicy {
                 self.max_query_bytes
             )));
         }
-        if !self.allow_empty_query && query.q.trim().is_empty() {
+        let max_filter_bytes = self.max_query_bytes.saturating_mul(4).max(1_024);
+        if let Some(filters) = &query.filters
+            && filters.len() > max_filter_bytes
+        {
+            return Err(SiltError::InvalidQuery(format!(
+                "`filters` length {} exceeds policy limit {max_filter_bytes}",
+                filters.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_query_text(&self, query: &Query, text: &ParsedAdvancedQuery) -> Result<()> {
+        // `"-"` and a lone `-term` leave no word to search for either, so they match every document
+        // just like `""` does.
+        if !self.allow_empty_query && text.positive_tokens.is_empty() {
             return Err(SiltError::InvalidQuery(
                 "empty browse-all queries are disabled by search policy".to_owned(),
             ));
@@ -962,28 +987,6 @@ impl SearchPolicy {
                 )));
             }
         }
-        let max_expr_leaves = self.max_filters.saturating_mul(self.max_filter_values);
-        let mut expr_leaves = 0_usize;
-        if let Some(expr) = &query.filter_expr {
-            expr_leaves = expr_leaves.saturating_add(expr.leaf_count());
-        }
-        if let Some(raw_filters) = &query.filters {
-            let max_filter_bytes = self.max_query_bytes.saturating_mul(4).max(1_024);
-            if raw_filters.len() > max_filter_bytes {
-                return Err(SiltError::InvalidQuery(format!(
-                    "`filters` length {} exceeds policy limit {max_filter_bytes}",
-                    raw_filters.len()
-                )));
-            }
-            if let Some(parsed) = parse_algolia_filters(raw_filters)? {
-                expr_leaves = expr_leaves.saturating_add(parsed.leaf_count());
-            }
-        }
-        if expr_leaves > max_expr_leaves {
-            return Err(SiltError::InvalidQuery(format!(
-                "filter expression predicate count {expr_leaves} exceeds policy limit {max_expr_leaves}"
-            )));
-        }
         if query.optional_filters.len() > self.max_filters {
             return Err(SiltError::InvalidQuery(format!(
                 "optional_filters group count {} exceeds policy max_filters {}",
@@ -1031,6 +1034,22 @@ impl SearchPolicy {
             return Err(SiltError::InvalidQuery(format!(
                 "inside_polygon count {} exceeds limit {MAX_GEO_POLYGONS}",
                 query.inside_polygon.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_filter_expressions(
+        &self,
+        query: &Query,
+        parsed_filters: Option<&FilterExpr>,
+    ) -> Result<()> {
+        let expressions = query.filter_expr.iter().chain(parsed_filters);
+        let leaves = expressions.fold(0_usize, |sum, expr| sum.saturating_add(expr.leaf_count()));
+        let max_leaves = self.max_filters.saturating_mul(self.max_filter_values);
+        if leaves > max_leaves {
+            return Err(SiltError::InvalidQuery(format!(
+                "filter expression predicate count {leaves} exceeds policy limit {max_leaves}"
             )));
         }
         Ok(())
@@ -1280,6 +1299,15 @@ pub struct Query {
     pub query_languages: Vec<String>,
 }
 
+/// A valid [`Query`] whose texts are parsed, so that neither has to be done again.
+#[derive(Debug)]
+pub(crate) struct ParsedQuery {
+    /// Syntax tree of [`Query::filters`].
+    pub(crate) filters: Option<FilterExpr>,
+    /// Words and phrases of [`Query::q`].
+    pub(crate) text: ParsedAdvancedQuery,
+}
+
 const fn language_option_is_disabled(opt: &LanguageOption) -> bool {
     !opt.is_enabled()
 }
@@ -1370,8 +1398,43 @@ impl Query {
         self.validate_and_parse_filters().map(drop)
     }
 
+    /// Validates and parses this query.
+    pub(crate) fn parse(&self) -> Result<ParsedQuery> {
+        Ok(ParsedQuery {
+            filters: self.validate_and_parse_filters()?,
+            text: self.parse_text(),
+        })
+    }
+
+    fn parse_text(&self) -> ParsedAdvancedQuery {
+        let mut parsed = if self.advanced_syntax {
+            parse_advanced_query(&self.q)
+        } else {
+            ParsedAdvancedQuery {
+                positive_tokens: tokenize_query(&self.q)
+                    .into_iter()
+                    .map(|text| QueryTokenSpec {
+                        text,
+                        exact_only: false,
+                        from_phrase: false,
+                    })
+                    .collect(),
+                ..ParsedAdvancedQuery::default()
+            }
+        };
+        let stop_langs = self.remove_stop_words.resolve(&self.query_languages);
+        if stop_langs.any() {
+            parsed.positive_tokens = apply_stop_word_removal(
+                &parsed.positive_tokens,
+                !parsed.phrases.is_empty(),
+                stop_langs,
+            );
+        }
+        parsed
+    }
+
     /// Like [`Self::validate`], but returns what [`Self::filters`] was parsed to.
-    pub(crate) fn validate_and_parse_filters(&self) -> Result<Option<FilterExpr>> {
+    fn validate_and_parse_filters(&self) -> Result<Option<FilterExpr>> {
         for (field, predicate) in &self.filter {
             if let FilterPredicate::Range(range) = predicate {
                 range.validate(field)?;
@@ -2109,5 +2172,39 @@ mod tests {
         assert!(!parsed.allow_explain);
         assert_eq!(parsed.max_offset, DEFAULT_POLICY_MAX_OFFSET);
         Ok(())
+    }
+
+    #[test]
+    fn queries_without_a_word_to_search_for_count_as_browsing() {
+        let query = |q: &str, advanced_syntax| Query {
+            q: q.to_owned(),
+            advanced_syntax,
+            remove_stop_words: LanguageOption::EnabledAll,
+            ..Query::default()
+        };
+        let strict = SearchPolicy::strict_public();
+        for text in [
+            "",
+            " ",
+            "　",
+            "-",
+            "。、！",
+            "\u{200b}",
+            "🍣",
+            "\u{301}",
+            "\0",
+        ] {
+            for advanced_syntax in [false, true] {
+                let query = query(text, advanced_syntax);
+                assert!(strict.apply(&query).is_err(), "{text:?}");
+                assert!(SearchPolicy::default().apply(&query).is_ok(), "{text:?}");
+            }
+        }
+        for text in ["-red", "\"\"", "-\"red mug\"", "  -red -blue "] {
+            assert!(strict.apply(&query(text, true)).is_err(), "{text:?}");
+        }
+        for text in ["mug", "the", "mug -red", "\"red mug\"", "a", "鍋"] {
+            assert!(strict.apply(&query(text, true)).is_ok(), "{text:?}");
+        }
     }
 }

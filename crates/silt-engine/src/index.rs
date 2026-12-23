@@ -40,7 +40,7 @@ use crate::highlight::{
     HighlightNode, HighlightPlan, PartialMatches, SnippetNode, parse_snippet_attribute_spec,
 };
 use crate::infix::{InfixScripts, KanaInfixDictionary};
-use crate::language::{apply_stop_word_removal, expand_plural_and_variant_forms};
+use crate::language::expand_plural_and_variant_forms;
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options,
     parse_affinity_entries,
@@ -50,16 +50,16 @@ use crate::mmap::MappedFile;
 use crate::positions::{filter_bitmap_by_phrase, validate_positions_section};
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids_masked};
 use crate::query::{
-    FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, Query, QueryType,
-    RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy, SearchResponse,
-    SortOrder, TypoToleranceMode, attach_geo_ranking_info, build_ranking_info, generate_query_id,
-    relevancy_score_threshold,
+    FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, ParsedQuery, Query,
+    QueryType, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy,
+    SearchResponse, SortOrder, TypoToleranceMode, attach_geo_ranking_info, build_ranking_info,
+    generate_query_id, relevancy_score_threshold,
 };
 use crate::stored::{StoredDocsReader, any_stored_text, parse_stored_fields};
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
     QueryTokenSpec, max_typo_distance_with_thresholds, normalize_into, normalize_text,
-    parse_advanced_query, text_contains_exact_phrase, tokenize_query,
+    text_contains_exact_phrase, tokenize_query,
 };
 use crate::types::{ByteOffset, DocId, FieldId, TermId, i64_to_f64, to_index, u64_to_f64};
 use crate::wand::{
@@ -1174,8 +1174,8 @@ impl Index {
         policy: &SearchPolicy,
         scratch: &mut SearchScratch,
     ) -> Result<SearchResponse> {
-        let constrained = policy.apply(query)?;
-        let mut resp = self.search_with_scratch(&constrained, scratch)?;
+        let (constrained, parsed) = policy.apply_and_parse(query)?;
+        let (mut resp, _stats) = self.search_parsed(&constrained, parsed, scratch)?;
         if let Some(allowlist) = &policy.allowed_attributes {
             for hit in &mut resp.hits {
                 if let Some(highlights) = &mut hit.highlights {
@@ -1204,7 +1204,16 @@ impl Index {
         query: &Query,
         scratch: &mut SearchScratch,
     ) -> Result<(SearchResponse, WandStats)> {
-        let parsed_filters = query.validate_and_parse_filters()?;
+        self.search_parsed(query, query.parse()?, scratch)
+    }
+
+    /// Like [`Self::search_with_stats`] for a `query` that was already `parsed`.
+    fn search_parsed(
+        &self,
+        query: &Query,
+        parsed: ParsedQuery,
+        scratch: &mut SearchScratch,
+    ) -> Result<(SearchResponse, WandStats)> {
         scratch.clear();
 
         let mut stats = WandStats::default();
@@ -1219,10 +1228,9 @@ impl Index {
         let mut excluded_bm = self.resolve_excluded_bitmap(&rules)?;
         let modifiers = self.resolve_score_modifiers(query, &rules)?;
         let resolved_sorts = self.resolve_sort_specs(query)?;
-        let prepared = self.prepare_filters(query, parsed_filters)?;
+        let prepared = self.prepare_filters(query, parsed.filters)?;
 
-        let parsed_query = parse_query_tokens(query);
-        let request = self.text_request(query, &parsed_query);
+        let request = self.text_request(query, &parsed.text);
         self.extend_excluded_with_query_exclusions(&mut excluded_bm, &request, scratch)?;
         let text_plan = self.resolve_text_plan(
             &request,
@@ -4322,35 +4330,6 @@ const fn effective_term_field_mask(
             allowed_field_mask
         }
     }
-}
-
-fn parse_query_tokens(query: &Query) -> ParsedAdvancedQuery {
-    let mut parsed = if query.advanced_syntax {
-        parse_advanced_query(&query.q)
-    } else {
-        ParsedAdvancedQuery {
-            positive_tokens: tokenize_query(&query.q)
-                .into_iter()
-                .map(|text| QueryTokenSpec {
-                    text,
-                    exact_only: false,
-                    from_phrase: false,
-                })
-                .collect(),
-            phrases: Vec::new(),
-            excluded_tokens: Vec::new(),
-            excluded_phrases: Vec::new(),
-        }
-    };
-    let stop_langs = query.remove_stop_words.resolve(&query.query_languages);
-    if stop_langs.any() {
-        parsed.positive_tokens = apply_stop_word_removal(
-            &parsed.positive_tokens,
-            !parsed.phrases.is_empty(),
-            stop_langs,
-        );
-    }
-    parsed
 }
 
 fn build_optional_word_set(optional_words: &[String]) -> HashSet<String> {
