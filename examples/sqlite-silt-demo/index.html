@@ -851,7 +851,6 @@
         height: 14px;
         border-radius: 0 4px 4px 0;
         background: var(--muted);
-        transition: width 0.25s;
       }
 
       .bench-bar.silt {
@@ -878,6 +877,12 @@
         margin: 0.4rem 0 0;
         font-size: 0.78rem;
         color: var(--muted);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .bench-motion-note {
+          display: none;
+        }
       }
 
       .facet-list {
@@ -1268,7 +1273,7 @@
               </tbody>
             </table>
             <p class="bench-note">
-              同じキーワードと絞り込みで、ブラウザ内の SQLite を <code>LIKE '%語%'</code> で全件走査した場合と比べています。silt は単語の区切り・かな表記の違い・タイポを考慮するため、一致件数は LIKE と異なります。
+              同じキーワードと絞り込みで、ブラウザ内の SQLite を <code>LIKE '%語%'</code> で全件走査した場合と比べています。silt は単語の区切り・かな表記の違い・タイポを考慮するため、一致件数は LIKE と異なります。<span class="bench-motion-note">バーは、実際の検索時間の比をそのまま引き延ばしたスローモーションで伸びます。</span>
             </p>
           </section>
         </div>
@@ -2006,6 +2011,9 @@
       // タイマーの分解能が 1 ms のブラウザでも差が出るよう、速い silt は回数を増やして平均を取る。
       const BENCH_SILT_RUNS = 10;
       const BENCH_ROUNDS = 3;
+      // 遅いほうのバーが伸び切るまでの時間。
+      const BENCH_RACE_MS = 1500;
+      const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
       function buildLikeQuery({ q, filter = {} }) {
         const where = ["is_deleted = 0"];
@@ -2024,11 +2032,27 @@
       }
 
       function renderBenchRow(row, result, longestMs) {
-        row.querySelector(".bench-bar").style.setProperty("--ratio", result ? result.ms / longestMs : 0);
-        row.querySelector(".bench-ms").textContent = result ? `${result.ms.toFixed(2)} ms` : "—";
+        const bar = row.querySelector(".bench-bar");
+        const time = row.querySelector(".bench-ms");
+        const ratio = result ? result.ms / longestMs : 0;
+        bar.style.setProperty("--ratio", ratio);
+        time.textContent = result ? `${result.ms.toFixed(2)} ms` : "—";
         row.querySelector(".bench-hits").textContent = result
           ? `${result.hits.toLocaleString("ja-JP")} 件`
           : "—";
+        raceBenchBar(bar, time, ratio);
+      }
+
+      // 2 本を同時に同じ速さで伸ばし、検索時間の差を「止まるまでの時間の差」としても見せる。
+      // 幅を動かすと時間の表示まで毎フレーム動いて読みにくいため、できあがったバーを左から現す。
+      function raceBenchBar(bar, time, ratio) {
+        for (const el of [bar, time]) {
+          for (const animation of el.getAnimations()) animation.cancel();
+        }
+        if (ratio === 0 || reducedMotion.matches) return;
+        const duration = BENCH_RACE_MS * ratio;
+        bar.animate({ clipPath: ["inset(0 100% 0 0)", "inset(0)"] }, { duration, easing: "linear" });
+        time.animate({ opacity: [0, 1] }, { duration: 150, delay: duration, fill: "backwards" });
       }
 
       function renderBenchmark(silt, like) {
