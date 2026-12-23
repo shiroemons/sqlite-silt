@@ -46,5 +46,6 @@ Silt is designed to run embedded inside lightweight application containers witho
 - Run `just check` after every change. A task is NOT complete until `just check` passes with zero warnings.
 
 ## Release Protocol
+- **Keep both READMEs in sync**: `README.ja.md` is the Japanese version of `README.md`. Apply every change to both files in the same commit, including the `ghcr.io/shiroemons/sqlite-silt:<major>.<minor>` tags in the release bump, the performance figures, and the link definitions.
 - **English GitHub Release Notes**: Every `v*.*.*` release published on GitHub Releases MUST include clear, structured release notes in **English** (covering a brief summary, breaking/notable changes if any, categorized highlights/fixes based on the commits since the previous tag, and keeping the `**Full Changelog**` comparison link).
 - Because `.github/workflows/release.yml` creates the initial release with auto-generated notes (which may only contain the `Full Changelog` link when commits are pushed directly to `main`), update the release body via `gh release edit <tag> --notes-file <file>` immediately after the release workflow finishes.
