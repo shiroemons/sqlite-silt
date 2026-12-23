@@ -25,10 +25,10 @@ use silt_engine::format::{
 use silt_engine::geo::{GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoPoint};
 use silt_engine::infix::{InfixScripts, encode_infix_section};
 use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
-use silt_engine::positions::{PositionEntryInput, encode_positions_section, encode_term_positions};
+use silt_engine::positions::{TermPositions, encode_positions_section};
 use silt_engine::postings::{PostingInput, encode_posting_list};
 use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
-use silt_engine::text::{normalize_text, tokenize_document, tokenize_document_with_positions};
+use silt_engine::text::{normalize_text, tokenize_document_with_positions};
 use silt_engine::types::{i64_to_f64, u64_to_f64};
 use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SyntheticItem};
 
@@ -761,21 +761,24 @@ struct TermPostingsAcc {
     field_masks: Vec<u16>,
     field_tfs: Vec<u32>,
     /// Optional per-`(doc_id, field_id)` positions populated only when `store_positions` is `true`.
-    positions: Vec<PositionEntryInput>,
+    positions: TermPositions,
 }
 
-/// Per-term posting and optional per-field positions produced for a single document.
+/// Posting of one term and optional positions per field produced for a single document.
+#[derive(Default)]
 struct TokenizedTermPosting {
-    term: String,
-    field_mask: u16,
-    field_tfs: Vec<u32>,
-    field_positions: Vec<(FieldId, Vec<u32>)>,
+    mask: u16,
+    tfs: Vec<u32>,
+    /// For each field in `mask` the number of positions followed by the positions.
+    positions: Vec<u32>,
+    /// Where the last field starts in `positions`.
+    last_field: usize,
 }
 
 /// Per-document tokenized result for one parallel batch (raw strings already dropped).
 struct TokenizedBatchDoc {
     field_lengths: Vec<u32>,
-    term_postings: Vec<TokenizedTermPosting>,
+    term_postings: Vec<(String, TokenizedTermPosting)>,
 }
 
 /// Streaming index accumulator holding compact columnar arrays, Roaring bitmaps, and flat postings.
@@ -910,7 +913,7 @@ impl BuildAccumulator {
                 self.stored.push(&doc.stored_fields)?;
             }
 
-            self.ingest_term_postings(doc_id, tdoc.term_postings, store_positions);
+            self.ingest_term_postings(doc_id, tdoc.term_postings)?;
         }
 
         Ok(())
@@ -919,24 +922,25 @@ impl BuildAccumulator {
     fn ingest_term_postings(
         &mut self,
         doc_id: DocId,
-        term_postings: Vec<TokenizedTermPosting>,
-        store_positions: bool,
-    ) {
-        for tp in term_postings {
-            let acc = self.inverted.entry(tp.term).or_default();
+        term_postings: Vec<(String, TokenizedTermPosting)>,
+    ) -> Result<()> {
+        for (term, posting) in term_postings {
+            let acc = self.inverted.entry(term).or_default();
             acc.doc_ids.push(doc_id);
-            acc.field_masks.push(tp.field_mask);
-            acc.field_tfs.extend_from_slice(&tp.field_tfs);
-            if store_positions {
-                for (field_id, positions) in tp.field_positions {
-                    acc.positions.push(PositionEntryInput {
-                        doc_id,
-                        field_id,
-                        positions,
-                    });
-                }
+            acc.field_masks.push(posting.mask);
+            acc.field_tfs.extend_from_slice(&posting.tfs);
+            let mut rest = posting.positions.as_slice();
+            for field_idx in (0..16_u16).filter(|idx| posting.mask >> idx & 1 == 1) {
+                let Some((positions, next)) = rest.split_first().and_then(|(&count, tail)| {
+                    tail.split_at_checked(usize::try_from(count).unwrap_or(usize::MAX))
+                }) else {
+                    break;
+                };
+                acc.positions.push(doc_id, FieldId(field_idx), positions)?;
+                rest = next;
             }
         }
+        Ok(())
     }
 
     fn ingest_doc_geo(&mut self, doc_id_u32: u32, geo: Option<GeoPoint>) {
@@ -1593,95 +1597,49 @@ fn parse_fast_field_kind(raw: &str, name: &str) -> Result<FastFieldKind> {
     }
 }
 
-struct PerTermFieldAcc {
-    field_mask: u16,
-    entries: Vec<(usize, u32, Vec<u32>)>,
-}
-
 fn tokenize_doc(
     doc: &BuildDocument,
     field_count: usize,
     store_positions: bool,
 ) -> TokenizedBatchDoc {
     let mut field_lengths = vec![0_u32; field_count];
-    let mut per_term: HashMap<String, PerTermFieldAcc> = HashMap::new();
+    let mut per_term: HashMap<String, TokenizedTermPosting> = HashMap::new();
 
-    for (field_idx, raw) in doc.text_fields.iter().take(field_count).enumerate() {
-        let bit = 1_u16
-            .checked_shl(u32::try_from(field_idx).unwrap_or(0))
-            .unwrap_or(0);
-
-        if store_positions {
-            let tokens = tokenize_document_with_positions(raw);
-            let len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
-            if let Some(slot) = field_lengths.get_mut(field_idx) {
-                *slot = len;
-            }
-            let mut tf_pos_map: HashMap<String, (u32, Vec<u32>)> = HashMap::new();
-            for (tok, pos) in tokens {
-                let entry = tf_pos_map.entry(tok).or_insert_with(|| (0, Vec::new()));
-                entry.0 = entry.0.saturating_add(1);
-                if entry.1.last().copied() != Some(pos) {
-                    entry.1.push(pos);
+    let fields = field_lengths.iter_mut().zip(&doc.text_fields);
+    for (field_idx, (length, raw)) in (0_u16..).zip(fields) {
+        let bit = 1_u16.checked_shl(u32::from(field_idx)).unwrap_or(0);
+        let tokens = tokenize_document_with_positions(raw);
+        *length = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+        for (term, position) in tokens {
+            // The fields come one after the other, so the last entries belong to this one.
+            let posting = per_term.entry(term).or_default();
+            if posting.mask & bit == 0 {
+                posting.mask |= bit;
+                posting.tfs.push(0);
+                if store_positions {
+                    posting.last_field = posting.positions.len();
+                    posting.positions.push(0);
                 }
             }
-            for (term, (tf, positions)) in tf_pos_map {
-                let entry = per_term.entry(term).or_insert_with(|| PerTermFieldAcc {
-                    field_mask: 0,
-                    entries: Vec::new(),
-                });
-                entry.field_mask |= bit;
-                entry.entries.push((field_idx, tf, positions));
+            if let Some(tf) = posting.tfs.last_mut() {
+                *tf = tf.saturating_add(1);
             }
-        } else {
-            let tokens = tokenize_document(raw);
-            let len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
-            if let Some(slot) = field_lengths.get_mut(field_idx) {
-                *slot = len;
-            }
-            let mut tf_map: HashMap<String, u32> = HashMap::new();
-            for tok in tokens {
-                let entry = tf_map.entry(tok).or_insert(0);
-                *entry = entry.saturating_add(1);
-            }
-            for (term, tf) in tf_map {
-                let entry = per_term.entry(term).or_insert_with(|| PerTermFieldAcc {
-                    field_mask: 0,
-                    entries: Vec::new(),
-                });
-                entry.field_mask |= bit;
-                entry.entries.push((field_idx, tf, Vec::new()));
-            }
-        }
-    }
-
-    let mut term_postings = Vec::with_capacity(per_term.len());
-    for (term, mut acc) in per_term {
-        acc.entries.sort_by_key(|&(field_idx, _, _)| field_idx);
-        let mut field_tfs = Vec::with_capacity(acc.entries.len());
-        let mut field_positions = if store_positions {
-            Vec::with_capacity(acc.entries.len())
-        } else {
-            Vec::new()
-        };
-        for (field_idx, tf, positions) in acc.entries {
-            field_tfs.push(tf);
+            // The 2-grams of a run share its position, which is stored once.
             if store_positions {
-                let field_id = FieldId(u16::try_from(field_idx).unwrap_or(0));
-                field_positions.push((field_id, positions));
+                let field = posting.positions.get_mut(posting.last_field..);
+                if let Some([count, positions @ ..]) = field
+                    && positions.last() != Some(&position)
+                {
+                    *count = count.saturating_add(1);
+                    posting.positions.push(position);
+                }
             }
         }
-        term_postings.push(TokenizedTermPosting {
-            term,
-            field_mask: acc.field_mask,
-            field_tfs,
-            field_positions,
-        });
     }
 
     TokenizedBatchDoc {
         field_lengths,
-        term_postings,
+        term_postings: per_term.into_iter().collect(),
     }
 }
 
@@ -1981,7 +1939,7 @@ fn encode_terms_parallel(
 
             let (encoded, block_count, max_score) = encode_posting_list(&inputs)?;
             let encoded_positions = if store_positions {
-                encode_term_positions(&acc.positions)?
+                acc.positions.encode()
             } else {
                 Vec::new()
             };

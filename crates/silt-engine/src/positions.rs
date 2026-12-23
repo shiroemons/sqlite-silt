@@ -43,80 +43,109 @@ pub struct PositionEntryInput {
 /// Returns [`SiltError::InvalidFormat`] if entries are not sorted, `field_id >= 16`, or any
 /// entry has empty / non-monotonic positions.
 pub fn encode_term_positions(entries: &[PositionEntryInput]) -> Result<Vec<u8>> {
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-    let entry_count = u32::try_from(entries.len()).map_err(|_| {
-        SiltError::InvalidFormat("positional entry count exceeds u32::MAX".to_owned())
-    })?;
-
-    let mut doc_deltas = Vec::with_capacity(entries.len());
-    let mut field_ids = Vec::with_capacity(entries.len());
-    let mut pos_counts_minus_one = Vec::with_capacity(entries.len());
-    let mut pos_deltas = Vec::new();
-
-    let mut prev_key: Option<(u32, u16)> = None;
-    let mut prev_doc: Option<u32> = None;
-
+    let mut term = TermPositions::default();
     for entry in entries {
-        let doc_u32 = entry.doc_id.as_u32();
-        let field_u16 = entry.field_id.as_u16();
-        if field_u16 >= 16 {
+        term.push(entry.doc_id, entry.field_id, &entry.positions)?;
+    }
+    Ok(term.encode())
+}
+
+/// Positions of a single term, gathered in the order of documents and fields.
+///
+/// Takes twelve bytes for an entry with one position. A large catalog has tens of millions of those, all
+/// of which stay in memory until the last document is read.
+#[derive(Debug, Clone, Default)]
+pub struct TermPositions {
+    entry_count: u32,
+    last_key: Option<EntryKey>,
+    /// For each entry the document delta, the number of positions less one together with the field, and
+    /// the position deltas.
+    stream: Vec<u32>,
+}
+
+impl TermPositions {
+    /// Adds the ascending `positions` of the term in one field of a document.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] if the entry does not follow the previous one, `field_id >= 16`,
+    /// or `positions` is empty or not strictly increasing.
+    pub fn push(&mut self, doc_id: DocId, field_id: FieldId, positions: &[u32]) -> Result<()> {
+        if field_id.as_u16() >= 16 {
             return Err(SiltError::InvalidFormat(format!(
-                "positional field_id {field_u16} exceeds 15"
+                "positional field_id {} exceeds 15",
+                field_id.as_u16()
             )));
         }
-        if let Some(prev) = prev_key
-            && (doc_u32, field_u16) <= prev
-        {
+        let key = EntryKey::new(doc_id, field_id);
+        if self.last_key.is_some_and(|last| key <= last) {
             return Err(SiltError::InvalidFormat(
                 "positional entries must be strictly sorted by (doc_id, field_id)".to_owned(),
             ));
         }
-        prev_key = Some((doc_u32, field_u16));
-
-        if entry.positions.is_empty() {
+        let Some(repeats) = positions.len().checked_sub(1) else {
             return Err(SiltError::InvalidFormat(
                 "positional entry must contain at least one position".to_owned(),
             ));
+        };
+        if !positions.is_sorted_by(|a, b| a < b) {
+            return Err(SiltError::InvalidFormat(
+                "positions within a (doc_id, field_id) must be strictly increasing".to_owned(),
+            ));
         }
-        let pos_count = u32::try_from(entry.positions.len()).map_err(|_| {
-            SiltError::InvalidFormat("position count per entry exceeds u32::MAX".to_owned())
+        let repeats_and_field = u32::try_from(repeats)
+            .ok()
+            .filter(|repeats| repeats.leading_zeros() >= EntryKey::FIELD_BITS)
+            .map(|repeats| (repeats << EntryKey::FIELD_BITS) | u32::from(field_id.as_u16()))
+            .ok_or_else(|| {
+                SiltError::InvalidFormat("position count per entry exceeds 2^28".to_owned())
+            })?;
+        self.entry_count = self.entry_count.checked_add(1).ok_or_else(|| {
+            SiltError::InvalidFormat("positional entry count exceeds u32::MAX".to_owned())
         })?;
 
-        let doc_delta = prev_doc.map_or(doc_u32, |p| doc_u32.saturating_sub(p));
-        prev_doc = Some(doc_u32);
-
-        doc_deltas.push(doc_delta);
-        field_ids.push(u32::from(field_u16));
-        pos_counts_minus_one.push(pos_count.saturating_sub(1));
-
-        let mut prev_pos: Option<u32> = None;
-        for &pos in &entry.positions {
-            let delta = match prev_pos {
-                None => pos,
-                Some(p) => {
-                    if pos <= p {
-                        return Err(SiltError::InvalidFormat(
-                            "positions within a (doc_id, field_id) must be strictly increasing"
-                                .to_owned(),
-                        ));
-                    }
-                    pos.saturating_sub(p).saturating_sub(1)
-                }
-            };
-            prev_pos = Some(pos);
-            pos_deltas.push(delta);
-        }
+        let last_doc = self.last_key.map_or(0, |last| last.doc_id().as_u32());
+        self.last_key = Some(key);
+        self.stream
+            .extend([doc_id.as_u32().saturating_sub(last_doc), repeats_and_field]);
+        let mut next = 0_u32;
+        self.stream.extend(positions.iter().map(|&position| {
+            let delta = position.saturating_sub(next);
+            next = position.saturating_add(1);
+            delta
+        }));
+        Ok(())
     }
 
-    let mut out = Vec::new();
-    out.extend_from_slice(&entry_count.to_le_bytes());
-    pack_u32_stream(&doc_deltas, &mut out);
-    pack_u32_stream(&field_ids, &mut out);
-    pack_u32_stream(&pos_counts_minus_one, &mut out);
-    pack_u32_stream(&pos_deltas, &mut out);
-    Ok(out)
+    /// Returns the bitpacked entries, or nothing if there are none.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        if self.entry_count == 0 {
+            return Vec::new();
+        }
+        let entries = to_index(self.entry_count);
+        let mut doc_deltas = Vec::with_capacity(entries);
+        let mut field_ids = Vec::with_capacity(entries);
+        let mut pos_counts_minus_one = Vec::with_capacity(entries);
+        let mut pos_deltas = Vec::with_capacity(entries);
+        let mut rest = self.stream.as_slice();
+        while let [doc_delta, repeats_and_field, tail @ ..] = rest {
+            let repeats = repeats_and_field >> EntryKey::FIELD_BITS;
+            doc_deltas.push(*doc_delta);
+            field_ids.push(repeats_and_field & 0xF);
+            pos_counts_minus_one.push(repeats);
+            let count = to_index(repeats).saturating_add(1).min(tail.len());
+            let (positions, next) = tail.split_at(count);
+            pos_deltas.extend_from_slice(positions);
+            rest = next;
+        }
+
+        let mut out = self.entry_count.to_le_bytes().to_vec();
+        pack_u32_stream(&doc_deltas, &mut out);
+        pack_u32_stream(&field_ids, &mut out);
+        pack_u32_stream(&pos_counts_minus_one, &mut out);
+        pack_u32_stream(&pos_deltas, &mut out);
+        out
+    }
 }
 
 /// Assembles the full `SectionKind::Positions` section bytes from per-term encoded payloads.
