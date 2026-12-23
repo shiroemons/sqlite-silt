@@ -47,14 +47,12 @@ where
     })
 }
 
-fn alloc_c_string(s: &str) -> *mut c_char {
+fn alloc_c_string(mut text: String) -> *mut c_char {
     // Strip interior NUL bytes so CString::new never fails on arbitrary error messages.
-    let sanitized = if s.as_bytes().contains(&0) {
-        s.replace('\0', "")
-    } else {
-        s.to_owned()
-    };
-    CString::new(sanitized).map_or(ptr::null_mut(), CString::into_raw)
+    if text.as_bytes().contains(&0) {
+        text.retain(|ch| ch != '\0');
+    }
+    CString::new(text).map_or(ptr::null_mut(), CString::into_raw)
 }
 
 unsafe fn init_out_ptr<T>(out: *mut *mut T) {
@@ -66,11 +64,11 @@ unsafe fn init_out_ptr<T>(out: *mut *mut T) {
     }
 }
 
-unsafe fn write_err(out_err: *mut *mut c_char, err: &FfiError) -> i32 {
+unsafe fn write_err(out_err: *mut *mut c_char, err: FfiError) -> i32 {
     if !out_err.is_null() {
         // SAFETY: Caller guarantees `out_err` is valid and writable when non-null.
         unsafe {
-            *out_err = alloc_c_string(&err.message);
+            *out_err = alloc_c_string(err.message);
         }
     }
     err.code.as_i32()
@@ -102,8 +100,13 @@ unsafe fn read_optional_cstr<'a>(ptr: *const c_char, label: &str) -> FfiResult<O
 }
 
 unsafe fn read_byte_buffer(data: *const u8, len: usize) -> FfiResult<Vec<u8>> {
+    // SAFETY: Caller guarantees `data` is valid for reads of `len` contiguous bytes.
+    unsafe { borrow_byte_buffer(data, len).map(<[u8]>::to_vec) }
+}
+
+unsafe fn borrow_byte_buffer<'a>(data: *const u8, len: usize) -> FfiResult<&'a [u8]> {
     if len == 0 {
-        return Ok(Vec::new());
+        return Ok(&[]);
     }
     if data.is_null() {
         return Err(FfiError::new(
@@ -111,9 +114,8 @@ unsafe fn read_byte_buffer(data: *const u8, len: usize) -> FfiResult<Vec<u8>> {
             "data pointer must not be null when len > 0",
         ));
     }
-    // SAFETY: Caller guarantees `data` is valid for reads of `len` contiguous bytes.
-    let slice = unsafe { std::slice::from_raw_parts(data, len) };
-    Ok(slice.to_vec())
+    // SAFETY: Caller guarantees `data` is valid for reads of `len` contiguous bytes for this call.
+    Ok(unsafe { std::slice::from_raw_parts(data, len) })
 }
 
 unsafe fn borrow_index<'a>(handle: *const SiltIndexHandle) -> FfiResult<&'a FfiIndex> {
@@ -160,13 +162,13 @@ where
         Ok(json_str) => {
             // SAFETY: `out_json` was verified non-null above.
             unsafe {
-                *out_json = alloc_c_string(&json_str);
+                *out_json = alloc_c_string(json_str);
             }
             StatusCode::Ok.as_i32()
         }
         Err(err) => {
             // SAFETY: `out_err` is checked for null inside `write_err`.
-            unsafe { write_err(out_err, &err) }
+            unsafe { write_err(out_err, err) }
         }
     }
 }
@@ -242,7 +244,7 @@ pub unsafe extern "C" fn silt_index_open(
         }
         Err(err) => {
             // SAFETY: `out_err` is checked for null inside `write_err`.
-            unsafe { write_err(out_err, &err) }
+            unsafe { write_err(out_err, err) }
         }
     }
 }
@@ -286,15 +288,15 @@ pub unsafe extern "C" fn silt_index_from_bytes(
         }
         Err(err) => {
             // SAFETY: `out_err` is checked for null inside `write_err`.
-            unsafe { write_err(out_err, &err) }
+            unsafe { write_err(out_err, err) }
         }
     }
 }
 
 unsafe fn read_raw_key(key: *const u8, key_len: usize) -> FfiResult<SiltKey> {
     // SAFETY: Caller guarantees `key[..key_len]` is valid for reads.
-    let bytes = unsafe { read_byte_buffer(key, key_len)? };
-    SiltKey::from_raw_slice(&bytes).map_err(|err| FfiError::new(StatusCode::Open, err.to_string()))
+    let bytes = unsafe { borrow_byte_buffer(key, key_len)? };
+    SiltKey::from_raw_slice(bytes).map_err(|err| FfiError::new(StatusCode::Open, err.to_string()))
 }
 
 unsafe fn read_passphrase(passphrase: *const c_char) -> FfiResult<SiltKey> {
@@ -337,7 +339,7 @@ where
         }
         Err(err) => {
             // SAFETY: `out_err` is checked for null inside `write_err`.
-            unsafe { write_err(out_err, &err) }
+            unsafe { write_err(out_err, err) }
         }
     }
 }
@@ -531,7 +533,7 @@ pub unsafe extern "C" fn silt_index_verify(
         Ok(()) => StatusCode::Ok.as_i32(),
         Err(err) => {
             // SAFETY: `out_err` is checked for null inside `write_err`.
-            unsafe { write_err(out_err, &err) }
+            unsafe { write_err(out_err, err) }
         }
     }
 }
@@ -1005,7 +1007,7 @@ pub unsafe extern "C" fn silt_registry_close(
         }
         Err(err) => {
             // SAFETY: `out_err` is checked for null inside `write_err`.
-            unsafe { write_err(out_err, &err) }
+            unsafe { write_err(out_err, err) }
         }
     }
 }

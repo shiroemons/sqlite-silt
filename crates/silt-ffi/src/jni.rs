@@ -16,6 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 use silt_engine::SiltKey;
+use zeroize::Zeroizing;
 
 use crate::core::{FfiError, FfiIndex, FfiRegistry, FfiResult, StatusCode, ffi_version};
 
@@ -47,10 +48,12 @@ const SLOT_GET_ARRAY_LENGTH: usize = 171;
 const SLOT_NEW_BYTE_ARRAY: usize = 176;
 const SLOT_GET_BYTE_ARRAY_REGION: usize = 200;
 const SLOT_SET_BYTE_ARRAY_REGION: usize = 208;
+const SLOT_EXCEPTION_CHECK: usize = 228;
 
 type FindClassFn = unsafe extern "C" fn(*mut JniEnv, *const c_char) -> JClass;
 type ThrowNewFn = unsafe extern "C" fn(*mut JniEnv, JClass, *const c_char) -> JInt;
 type DeleteLocalRefFn = unsafe extern "C" fn(*mut JniEnv, JObject);
+type ExceptionCheckFn = unsafe extern "C" fn(*mut JniEnv) -> JBoolean;
 type GetArrayLengthFn = unsafe extern "C" fn(*mut JniEnv, JObject) -> JSize;
 type NewByteArrayFn = unsafe extern "C" fn(*mut JniEnv, JSize) -> JByteArray;
 type GetByteArrayRegionFn = unsafe extern "C" fn(*mut JniEnv, JByteArray, JSize, JSize, *mut JByte);
@@ -69,7 +72,7 @@ unsafe fn vtable_slot(env: *mut JniEnv, slot: usize) -> FfiResult<*const c_void>
             "JNIEnv function table pointer is null",
         ));
     }
-    // SAFETY: Standard JNI 1.6 vtables contain >= 228 entries; all slot constants are <= 208.
+    // SAFETY: Standard JNI 1.6 vtables contain 233 entries; all slot constants are <= 228.
     let fn_ptr = unsafe { *vtable.add(slot) };
     if fn_ptr.is_null() {
         return Err(FfiError::new(
@@ -103,8 +106,16 @@ unsafe fn jni_throw(env: *mut JniEnv, err: &FfiError) {
         return;
     };
 
-    // SAFETY: Dispatching standard JNI `FindClass`, `ThrowNew`, and `DeleteLocalRef`.
+    // SAFETY: Dispatching standard JNI `ExceptionCheck`, `FindClass`, `ThrowNew`, and `DeleteLocalRef`.
     unsafe {
+        // A JNI call that ran out of memory has already thrown. Java reports that exception, and ART
+        // aborts when most other JNI functions are called before it does.
+        if let Ok(check_raw) = vtable_slot(env, SLOT_EXCEPTION_CHECK) {
+            let exception_check: ExceptionCheckFn = std::mem::transmute(check_raw);
+            if exception_check(env) != 0 {
+                return;
+            }
+        }
         let Ok(find_raw) = vtable_slot(env, SLOT_FIND_CLASS) else {
             return;
         };
@@ -225,30 +236,38 @@ where
 }
 
 fn handle_to_jlong<T>(boxed: Box<T>) -> JLong {
-    let raw = Box::into_raw(boxed) as usize;
-    i64::try_from(raw).unwrap_or(0)
+    address_to_jlong(Box::into_raw(boxed) as usize)
+}
+
+/// Keeps all bits of `address`. Android tags heap pointers in their top byte on 64-bit devices, so the
+/// handle of a valid object can be negative.
+fn address_to_jlong(address: usize) -> JLong {
+    u64::try_from(address).unwrap_or(0).cast_signed()
+}
+
+/// Returns the address in `handle` unless it is null or too large for this platform.
+fn jlong_to_address(handle: JLong) -> Option<usize> {
+    usize::try_from(handle.cast_unsigned())
+        .ok()
+        .filter(|&address| address != 0)
 }
 
 unsafe fn jlong_to_ref<'a, T>(handle: JLong, label: &str) -> FfiResult<&'a T> {
-    let addr = usize::try_from(handle)
-        .map_err(|_| FfiError::new(StatusCode::NullPtr, format!("invalid {label} handle")))?;
-    if addr == 0 {
+    let Some(address) = jlong_to_address(handle) else {
         return Err(FfiError::new(
             StatusCode::NullPtr,
             format!("{label} handle is closed or null"),
         ));
-    }
-    let ptr = addr as *const T;
+    };
+    let ptr = address as *const T;
     // SAFETY: Caller guarantees non-zero `handle` was created by `handle_to_jlong` and not freed.
     unsafe { ptr.as_ref() }
         .ok_or_else(|| FfiError::new(StatusCode::NullPtr, format!("{label} handle is null")))
 }
 
 unsafe fn jlong_free<T>(handle: JLong) {
-    if let Ok(addr) = usize::try_from(handle)
-        && addr != 0
-    {
-        let ptr = addr as *mut T;
+    if let Some(address) = jlong_to_address(handle) {
+        let ptr = address as *mut T;
         // SAFETY: `ptr` was created via `Box::into_raw` and is exclusively owned on close.
         let _owned = unsafe { Box::from_raw(ptr) };
     }
@@ -334,7 +353,7 @@ pub unsafe extern "C" fn Java_io_siltsearch_SiltNative_nativeOpenFileWithKey(
         // SAFETY: Validated inside `jni_read_utf8` and `jni_read_bytes`.
         let path = unsafe { jni_read_utf8(env, path_utf8, "path")? };
         // SAFETY: Validated inside `jni_read_bytes`.
-        let raw_key = unsafe { jni_read_bytes(env, key_bytes, "key")? };
+        let raw_key = Zeroizing::new(unsafe { jni_read_bytes(env, key_bytes, "key")? });
         let key = SiltKey::from_raw_slice(&raw_key)
             .map_err(|err| FfiError::new(StatusCode::Open, err.to_string()))?;
         #[cfg(feature = "mmap")]
@@ -404,7 +423,7 @@ pub unsafe extern "C" fn Java_io_siltsearch_SiltNative_nativeOpenBytesWithKey(
         // SAFETY: Validated inside `jni_read_bytes`.
         let bytes = unsafe { jni_read_bytes(env, data, "index")? };
         // SAFETY: Validated inside `jni_read_bytes`.
-        let raw_key = unsafe { jni_read_bytes(env, key_bytes, "key")? };
+        let raw_key = Zeroizing::new(unsafe { jni_read_bytes(env, key_bytes, "key")? });
         let key = SiltKey::from_raw_slice(&raw_key)
             .map_err(|err| FfiError::new(StatusCode::Open, err.to_string()))?;
         let idx = FfiIndex::from_bytes_with_key(bytes, &key, verify != 0)?;
@@ -968,15 +987,8 @@ mod tests {
         MOCK_STATE.with(|s| s.borrow().arrays.get(idx).cloned().unwrap_or_default())
     }
 
-    #[test]
-    fn jni_mock_vtable_end_to_end_open_search_policy_and_exception() -> FfiResult<()> {
-        MOCK_STATE.with(|s| {
-            let mut state = s.borrow_mut();
-            state.arrays.clear();
-            state.last_exception = None;
-        });
-
-        let mut vtable = [ptr::null::<c_void>(); 216];
+    fn mock_vtable() -> [*const c_void; 233] {
+        let mut vtable = [ptr::null::<c_void>(); 233];
         if let Some(slot) = vtable.get_mut(SLOT_FIND_CLASS) {
             *slot = mock_find_class as *const c_void;
         }
@@ -998,6 +1010,18 @@ mod tests {
         if let Some(slot) = vtable.get_mut(SLOT_SET_BYTE_ARRAY_REGION) {
             *slot = mock_set_byte_array_region as *const c_void;
         }
+        vtable
+    }
+
+    #[test]
+    fn jni_mock_vtable_end_to_end_open_search_policy_and_exception() -> FfiResult<()> {
+        MOCK_STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            state.arrays.clear();
+            state.last_exception = None;
+        });
+
+        let vtable = mock_vtable();
         let mut env_ptr: JniEnv = vtable.as_ptr();
         let env: *mut JniEnv = &raw mut env_ptr;
 
@@ -1045,5 +1069,37 @@ mod tests {
             Java_io_siltsearch_SiltNative_nativeClose(env, ptr::null_mut(), handle);
         }
         Ok(())
+    }
+
+    #[test]
+    fn handles_keep_the_tag_that_android_puts_on_heap_pointers() {
+        for address in [1, 0x7000_1234_5678, usize::MAX >> 1, usize::MAX] {
+            assert_eq!(jlong_to_address(address_to_jlong(address)), Some(address));
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            let tagged = 0xb400_0071_2345_6780_usize;
+            assert!(address_to_jlong(tagged) < 0);
+            assert_eq!(jlong_to_address(address_to_jlong(tagged)), Some(tagged));
+        }
+        assert_eq!(jlong_to_address(0), None);
+    }
+
+    unsafe extern "C" fn mock_exception_check(_env: *mut JniEnv) -> JBoolean {
+        1
+    }
+
+    #[test]
+    fn pending_java_exception_is_not_replaced() {
+        MOCK_STATE.with(|s| s.borrow_mut().last_exception = None);
+        let mut vtable = mock_vtable();
+        if let Some(slot) = vtable.get_mut(SLOT_EXCEPTION_CHECK) {
+            *slot = mock_exception_check as *const c_void;
+        }
+        let mut env_ptr: JniEnv = vtable.as_ptr();
+        let err = FfiError::new(StatusCode::Internal, "JNI NewByteArray returned null");
+        // SAFETY: Driving `jni_throw` through our test mock `JNIEnv`.
+        unsafe { jni_throw(&raw mut env_ptr, &err) };
+        assert_eq!(MOCK_STATE.with(|s| s.borrow().last_exception.clone()), None);
     }
 }

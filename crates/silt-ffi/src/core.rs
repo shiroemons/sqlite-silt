@@ -452,11 +452,12 @@ impl FfiRegistry {
     /// # Errors
     /// Returns [`FfiError`] with [`StatusCode::Internal`] if the lock is poisoned.
     pub fn close(&self, alias: &str) -> FfiResult<bool> {
-        let mut guard = self
+        let removed = self
             .indices
             .write()
-            .map_err(|_| FfiError::new(StatusCode::Internal, "registry write lock poisoned"))?;
-        Ok(guard.remove(alias).is_some())
+            .map_err(|_| FfiError::new(StatusCode::Internal, "registry write lock poisoned"))?
+            .remove(alias);
+        Ok(removed.is_some())
     }
 
     fn insert_index(&self, alias: &str, index: Arc<Index>, is_reload: bool) -> FfiResult<String> {
@@ -468,18 +469,20 @@ impl FfiRegistry {
         }
         let doc_count = index.doc_count();
         let term_count = index.term_count();
-        let replaced = {
+        // Unmapping or wiping the previous index takes a while, so it has to wait until readers can
+        // continue.
+        let previous = {
             let mut guard = self
                 .indices
                 .write()
                 .map_err(|_| FfiError::new(StatusCode::Internal, "registry write lock poisoned"))?;
-            guard.insert(alias.to_owned(), index).is_some()
+            guard.insert(alias.to_owned(), index)
         };
         let payload = if is_reload {
             json!({
                 "status": "reloaded",
                 "alias": alias,
-                "replaced": replaced,
+                "replaced": previous.is_some(),
                 "doc_count": doc_count,
                 "term_count": term_count,
                 "ffi_version": ffi_version(),

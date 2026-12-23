@@ -25,6 +25,7 @@ jni = []
 [dependencies]
 serde_json.workspace = true
 silt-engine = { workspace = true, default-features = false }
+zeroize.workspace = true
 
 [dev-dependencies]
 silt-builder.workspace = true
