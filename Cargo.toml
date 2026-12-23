@@ -25,11 +25,11 @@ silt-engine = { path = "crates/silt-engine", version = "0.9.0" }
 silt-builder = { path = "crates/silt-builder", version = "0.9.0" }
 
 # Core Pure-Rust dependencies
-argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.5", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 crc32fast = "1"
 fst = "0.4"
-getrandom = "0.3"
+getrandom = "0.4"
 hkdf = "0.12"
 lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-decode", "safe-encode"] }
 memmap2 = "0.9"

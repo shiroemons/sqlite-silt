@@ -22,7 +22,7 @@ use std::fmt;
 #[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
@@ -655,9 +655,17 @@ fn derive_payload_key(key: &SiltKey, header: &EncryptedHeader) -> Result<Zeroizi
             .map_err(|err| {
                 SiltError::DecryptionFailed(format!("invalid Argon2id parameters: {err}"))
             })?;
+            // `Argon2::hash_password_into` allocates the same memory, but needs a feature that also
+            // pulls in the crates for password hash strings.
+            let mut memory = vec![Block::default(); params.block_count()];
             let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
             argon2
-                .hash_password_into(pass.as_bytes(), &header.salt, subkey.as_mut())
+                .hash_password_into_with_memory(
+                    pass.as_bytes(),
+                    &header.salt,
+                    subkey.as_mut(),
+                    &mut memory,
+                )
                 .map_err(|err| {
                     SiltError::DecryptionFailed(format!("Argon2id key derivation failed: {err}"))
                 })?;
@@ -818,6 +826,40 @@ mod tests {
             inspect_encrypted_header(&bomb),
             Err(SiltError::InvalidFormat(_))
         ));
+        Ok(())
+    }
+
+    /// The expected keys come from `openssl kdf ... ARGON2ID`. Files that were encrypted before stay
+    /// readable only while these do not change.
+    #[test]
+    fn passphrases_derive_the_same_keys_as_openssl() -> Result<()> {
+        let pass = SiltKey::from_passphrase("correct horse battery staple")?;
+        let expected_keys = [
+            (
+                (19_456, 2, 1),
+                "818259b6310026a8e0dbac5d2e6927abcfdb07b32258fac4f61b18b80f929085",
+            ),
+            (
+                (4_096, 3, 4),
+                "e92577b29f1c561949068c39c1e6fdabd3bf114afe10d9800018204d9787b193",
+            ),
+        ];
+        for ((argon2_m_kib, argon2_t_cost, argon2_p_cost), expected) in expected_keys {
+            let header = EncryptedHeader {
+                envelope_version: ENCRYPTED_VERSION,
+                cipher: CipherKind::XChaCha20Poly1305,
+                kdf: KdfKind::Argon2id,
+                chunk_size: DEFAULT_CHUNK_SIZE,
+                plaintext_len: 0,
+                salt: std::array::from_fn(|idx| u8::try_from(idx).unwrap_or(0)),
+                nonce_prefix: [0; 16],
+                argon2_m_kib,
+                argon2_t_cost,
+                argon2_p_cost,
+            };
+            let key = derive_payload_key(&pass, &header)?;
+            assert!(matches!(SiltKey::from_hex(expected)?, SiltKey::RawKey(raw) if raw == key));
+        }
         Ok(())
     }
 
