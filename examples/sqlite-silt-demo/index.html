@@ -507,6 +507,18 @@
         justify-content: center;
       }
 
+      @media (max-width: 560px) {
+        .ais-Pagination-list {
+          flex-wrap: wrap;
+          justify-content: center;
+          row-gap: 0.35rem;
+        }
+
+        .ais-Pagination-link {
+          padding: 0 0.5rem;
+        }
+      }
+
       /* SQLite Wasm Tab controls */
       .search-row {
         display: flex;
@@ -1490,7 +1502,8 @@
 
           const search = window.instantsearch({
             indexName: "places",
-            searchClient: createSiltWasmSearchClient(silt),
+            // エンジンが集める候補は既定で 500 件まで。それより先の空のページを出さない。
+            searchClient: createSiltWasmSearchClient(silt, { maxTotalWindow: 500 }),
           });
 
           const hierDefs = getHierarchicalFacets(silt.info("places"));
