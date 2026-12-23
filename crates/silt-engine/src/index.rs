@@ -2047,7 +2047,9 @@ impl Index {
                 text_plan,
                 filters,
                 excluded_bm,
+                resolved_sorts,
                 strictness,
+                modifies_scores,
                 scratch,
                 stats,
             );
@@ -2135,7 +2137,7 @@ impl Index {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "relevancy strictness retrieval needs text plan, filters, exclusions, strictness, scratch, and stats"
+        reason = "relevancy strictness retrieval needs text plan, filters, exclusions, sort, strictness, scratch, and stats"
     )]
     fn retrieve_strictness_filtered_candidates(
         &self,
@@ -2143,7 +2145,9 @@ impl Index {
         text_plan: &ResolvedTextPlan,
         filters: &PreparedFilters,
         excluded_bm: &RoaringBitmap,
+        resolved_sorts: &[ResolvedSort],
         strictness: u32,
+        modifies_scores: bool,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<RetrievalResult> {
@@ -2165,9 +2169,19 @@ impl Index {
         let cursors = self.build_group_cursors(&text_plan.expanded_groups)?;
         let want_term_details = query.explain || query.get_ranking_info;
         let scored = score_bitmap_docs(cursors, &matched, self, want_term_details, stats)?;
-        let (filtered_bm, candidates) = filter_wand_hits_by_strictness(scored, strictness)?;
+        let (filtered_bm, mut candidates) = filter_wand_hits_by_strictness(scored, strictness)?;
         let total_hits = filtered_bm.len();
         let agg = self.compute_all_aggregations(&filtered_bm, query)?;
+        // Often most matches are relevant enough. Re-ranking all of them only to drop those past the
+        // limit would cost several times as much as scoring them.
+        let top_k = compute_retrieval_top_k(query, total_hits, true);
+        if candidates.len() > top_k {
+            let selected = self.first_in_sort_order(query, &filtered_bm, resolved_sorts, top_k)?;
+            candidates.retain(|hit| selected.contains(hit.doc_id.as_u32()));
+            if !modifies_scores {
+                self.truncate_in_sort_order(query, &mut candidates, resolved_sorts, top_k)?;
+            }
+        }
         Ok(RetrievalResult {
             total_hits,
             facets: agg.facets,
@@ -3777,10 +3791,7 @@ impl Index {
         want_explain: bool,
         stats: &mut WandStats,
     ) -> Result<Vec<WandHit>> {
-        let selection =
-            self.select_top_k_by_fast_sort(query, matched, resolved_sorts, top_k, true)?;
-        let doc_ids = selection.chosen.iter().chain(&selection.tied);
-        let selected: RoaringBitmap = doc_ids.map(|doc_id| doc_id.as_u32()).collect();
+        let selected = self.first_in_sort_order(query, matched, resolved_sorts, top_k)?;
         // One pass over all selected documents: preparing the cursors again for each of them would
         // multiply the cost of a token that expands to thousands of terms.
         let cursors = self.build_group_cursors(expanded_groups)?;
@@ -3789,6 +3800,21 @@ impl Index {
             self.truncate_in_sort_order(query, &mut hits, resolved_sorts, top_k)?;
         }
         Ok(hits)
+    }
+
+    /// Returns the first `top_k` of `matched` in sort order, and those tied with the last one as far
+    /// as scores are not needed to tell.
+    fn first_in_sort_order(
+        &self,
+        query: &Query,
+        matched: &RoaringBitmap,
+        resolved_sorts: &[ResolvedSort],
+        top_k: usize,
+    ) -> Result<RoaringBitmap> {
+        let selection =
+            self.select_top_k_by_fast_sort(query, matched, resolved_sorts, top_k, true)?;
+        let doc_ids = selection.chosen.iter().chain(&selection.tied);
+        Ok(doc_ids.map(|doc_id| doc_id.as_u32()).collect())
     }
 
     /// Cuts `hits`, which are in `doc_id` order, to the first `top_k` in sort order by text scores.

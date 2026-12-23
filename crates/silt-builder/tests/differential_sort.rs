@@ -228,7 +228,14 @@ fn candidate_limit_keeps_the_first_documents_in_sort_order() -> Result<(), Strin
     for q in ["", "陶器", "まぐかっぷ 陶器"] {
         for sort in &sorts {
             for boost in &boosts {
-                for candidate_limit in [1, 9, 500] {
+                for (candidate_limit, relevancy_strictness) in [
+                    (1, None),
+                    (9, None),
+                    (500, None),
+                    // Most matches pass the first of these thresholds, and only some the second.
+                    (9, Some(20)),
+                    (9, Some(80)),
+                ] {
                     let query = Query {
                         q: q.to_owned(),
                         sort: sort
@@ -241,9 +248,12 @@ fn candidate_limit_keeps_the_first_documents_in_sort_order() -> Result<(), Strin
                         boost: boost.clone(),
                         limit: 500,
                         candidate_limit,
+                        relevancy_strictness,
                         ..Query::default()
                     };
-                    let label = format!("q={q:?} {sort:?} boost={boost:?} /{candidate_limit}");
+                    let label = format!(
+                        "q={q:?} {sort:?} boost={boost:?} /{candidate_limit} {relevancy_strictness:?}"
+                    );
                     let actual = index.search(&query).map_err(|e| format!("{label}: {e}"))?;
                     let expected = reference
                         .search(&query)
