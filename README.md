@@ -316,7 +316,7 @@ Clone the repository and run any of these with [`just`](https://github.com/casey
 | :--- | :--- | ---: |
 | `just example-serve` | HTTP API and playground | 10K |
 | `just example-open-data` | InstantSearch UI over GeoNames Japan | 40 |
-| `just example-open-data-full` | The same UI with the full download | ~95K |
+| `just example-open-data-full` | The same UI with the full download | ~104K |
 | `just example-japan-post` | InstantSearch UI over Japanese postal codes | ~124K |
 | `just example-wasm-browser` | Search and SQLite `JOIN` inside the browser | 10K |
 | `just example-scale` | SQLite `LIKE`, native Silt, and WebAssembly compared | 100K |

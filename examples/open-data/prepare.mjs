@@ -3,7 +3,7 @@
  *
  * Datasets:
  * - `sample` (default): Bundled 40-place CC BY 4.0 GeoNames Japan excerpt (instant offline start).
- * - `geonames-jp`: Downloads the live ~95,000-row GeoNames Japan TSV (`JP.zip`, CC BY 4.0)
+ * - `geonames-jp`: Downloads the live ~104,000-row GeoNames Japan TSV (`JP.zip`, CC BY 4.0)
  *                  from https://download.geonames.org/export/dump/JP.zip and compiles `places_jp.silt`.
  * - `japan-post`:  Downloads the live ~124,000-row Japan Post UTF-8 Postal Code CSV (`utf_ken_all.zip`)
  *                  from https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip and compiles `japan_post.silt`.
@@ -346,7 +346,7 @@ function sanitizeTsvCell(str) {
 }
 
 /**
- * Builds a GeoNames Japan `.silt` snapshot (either bundled 40-place sample or full ~95k live dump).
+ * Builds a GeoNames Japan `.silt` snapshot (either bundled 40-place sample or full ~104k live dump).
  * @param {{ download?: boolean; force?: boolean }} [opts]
  */
 export async function prepareGeoNamesJapan(opts = {}) {
@@ -440,7 +440,7 @@ export async function prepareGeoNamesJapan(opts = {}) {
   return {
     dataset: "geonames-jp",
     alias: "places",
-    title: "GeoNames Japan Open Data (~95,000+ Places)",
+    title: "GeoNames Japan Open Data (~104,000 Places)",
     attribution: "Data: GeoNames (CC BY 4.0) — https://www.geonames.org/",
     sourcePath: tsvPath,
     indexPath,

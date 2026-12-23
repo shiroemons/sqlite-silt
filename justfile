@@ -123,7 +123,7 @@ example-open-data dataset="sample":
 	cargo build --release -p silt-cli
 	node examples/open-data/instantsearch/server.mjs --dataset {{dataset}}
 
-# Download full GeoNames Japan (~95k places, TSV, CC BY 4.0) and launch Algolia InstantSearch UI
+# Download full GeoNames Japan (~104k places, TSV, CC BY 4.0) and launch Algolia InstantSearch UI
 example-open-data-full:
 	cargo build --release -p silt-cli
 	node examples/open-data/instantsearch/server.mjs --dataset geonames-jp

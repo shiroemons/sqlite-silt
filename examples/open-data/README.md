@@ -4,7 +4,7 @@ This example demonstrates three Silt capabilities working together:
 
 1. **Direct `.tsv` / `.csv` (and `.xlsx`) import** via `silt build`
 2. **Real publicly available Japanese + English open data** from the Web:
-   - **GeoNames Japan** ([`JP.zip`](https://download.geonames.org/export/dump/JP.zip), ~95,000+ places, UTF-8 TSV, CC BY 4.0)
+   - **GeoNames Japan** ([`JP.zip`](https://download.geonames.org/export/dump/JP.zip), ~104,000 places, UTF-8 TSV, CC BY 4.0)
    - **Japan Post UTF-8 Postal Codes** ([`utf_ken_all.zip`](https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip), ~124,000+ Japanese addresses, UTF-8 CSV)
 3. **[Algolia InstantSearch.js](https://github.com/algolia/instantsearch) UI** powered by [`@shiroemons/silt-instantsearch`](../../sdks/instantsearch/README.md) — supporting **both HTTP (`silt serve`) and 100% client-side Browser WebAssembly (`silt-wasm`)**!
 
@@ -21,7 +21,7 @@ just example-open-data
 
 Try searching `ふじさん`, `shibyua` (typo tolerance!), `温泉 -北海道` (`advancedSyntax` exclusion!), `"Mount Fuji"` (exact phrase via `SectionKind::Positions`), `東京 の 駅 を` (`removeStopWords`), or drilling down through **`geoSearch` nearby hubs** (Tokyo / Osaka / Sapporo / Fukuoka with live distance badges), **`HierarchicalMenu` & `Breadcrumb`** (`地方 > 都道府県 > 種別` for GeoNames Japan, `都道府県 > 市区町村` for Japan Post), searchable `refinementList`, `標高` range filter, and `sortBy` + `relevantSort` (`places:population:desc` / `places:elevation_m:desc` / `places:_geo:asc`).
 
-### 2. Full Live GeoNames Japan Dataset (~95,000+ Places, TSV)
+### 2. Full Live GeoNames Japan Dataset (~104,000 Places, TSV)
 
 Downloads [`https://download.geonames.org/export/dump/JP.zip`](https://download.geonames.org/export/dump/JP.zip), builds `target/open-data/places_jp.silt` via `silt build`, and launches the InstantSearch UI:
 

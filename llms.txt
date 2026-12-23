@@ -43,7 +43,7 @@ Key facts to know before integrating or modifying Silt:
 ## Examples & Deployment Templates
 
 - [Runnable Examples Matrix](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/examples/README.md): Single-command `just` recipes for open-data InstantSearch, `silt serve`, 100K scale comparisons, Wasm demos, and all language SDKs.
-- [Public Open-Data & InstantSearch Example](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/examples/open-data/README.md): Importing GeoNames Japan TSV (~95K rows) and Japan Post UTF-8 CSV (~124K rows) with Algolia InstantSearch over HTTP or browser Wasm.
+- [Public Open-Data & InstantSearch Example](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/examples/open-data/README.md): Importing GeoNames Japan TSV (~104K rows) and Japan Post UTF-8 CSV (~124K rows) with Algolia InstantSearch over HTTP or browser Wasm.
 - [WebAssembly & SQLite Wasm Examples](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/examples/wasm/README.md): Node.js `node:sqlite` (`allowExtension: false`) and interactive browser `sql.js` live-stock `JOIN` demos.
 - [Distroless Container Example](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docker/examples/Dockerfile.distroless): Multi-stage `FROM scratch` index build + `gcr.io/distroless/cc-debian12:nonroot` runtime Dockerfile.
 - [Sample `schema.toml`](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docker/examples/schema.toml): Reference schema configuration for Japanese + English e-commerce catalogs.
