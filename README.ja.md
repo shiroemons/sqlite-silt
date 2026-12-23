@@ -162,7 +162,7 @@ PowerShell と `cmd.exe` では、コマンドに直接書いた JSON の引用�
 - **インストールスクリプト**: `install.sh` で SQLite 拡張も入れるには、`SILT_INSTALL_EXT=1` を設定します。`install.ps1` は常に SQLite 拡張も入れます。
 - **アーカイブ**: [GitHub Releases][releases] から、SHA-256 チェックサムとともにダウンロードできます。
 - **Cargo**: `cargo install silt-cli` を実行します（Rust 1.100.1 以降）。
-- **コンテナイメージ**: `ghcr.io/shiroemons/sqlite-silt:0.10` から自分のイメージへバイナリをコピーします。手順は[コンテナへのデプロイ](#コンテナへのデプロイ)にあります。
+- **コンテナイメージ**: `ghcr.io/shiroemons/sqlite-silt:0.11` から自分のイメージへバイナリをコピーします。手順は[コンテナへのデプロイ](#コンテナへのデプロイ)にあります。
 
 ## アプリから使う
 
@@ -306,8 +306,8 @@ flowchart LR
 
 ```dockerfile
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=ghcr.io/shiroemons/sqlite-silt:0.10 /usr/local/bin/silt /usr/local/bin/silt
-COPY --from=ghcr.io/shiroemons/sqlite-silt:0.10 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.11 /usr/local/bin/silt /usr/local/bin/silt
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.11 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
 ```
 
 同じ Dockerfile でインデックスを作る方法と、読み取り専用のファイルシステムで動かす方法は、[デプロイガイド][deployment]にあります。
