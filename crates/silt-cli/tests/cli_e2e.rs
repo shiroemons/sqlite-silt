@@ -658,3 +658,80 @@ fn cli_query_supports_query_file_stdin_and_bom_crlf_inputs() -> anyhow::Result<(
     let _ = fs::remove_file(&bom_key_path);
     Ok(())
 }
+
+#[test]
+fn cli_build_with_an_unusable_key_keeps_the_previous_index() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let jsonl_path = temp_path("unusable_key", "jsonl");
+    let index_path = temp_path("unusable_key", "silt");
+    let key_path = temp_path("unusable_key_missing", "key");
+    fs::write(&jsonl_path, "{\"id\":1,\"title\":\"陶器 マグカップ\"}\n")?;
+    fs::write(&index_path, b"previous index")?;
+
+    let out = Command::new(bin)
+        .args(["build", "--source"])
+        .arg(&jsonl_path)
+        .arg("--out")
+        .arg(&index_path)
+        .arg("--key-file")
+        .arg(&key_path)
+        .output()?;
+
+    assert!(!out.status.success());
+    assert_eq!(fs::read(&index_path)?, b"previous index");
+    fs::remove_file(&jsonl_path)?;
+    fs::remove_file(&index_path)?;
+    Ok(())
+}
+
+#[test]
+fn cli_build_writes_only_the_encrypted_index_and_its_key() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let dir = temp_path("encrypted_build", "d");
+    fs::create_dir_all(&dir)?;
+    let jsonl_path = dir.join("items.jsonl");
+    let index_path = dir.join("catalog.silt");
+    fs::write(&jsonl_path, "{\"id\":7,\"title\":\"陶器 マグカップ\"}\n")?;
+    let index = index_path.to_str().unwrap_or("");
+
+    let source = jsonl_path.to_str().unwrap_or("");
+    let built = run_silt_json(bin, &["build", "--source", source, "--out", index])?;
+    let key_path = dir.join("catalog.silt.key");
+    assert_eq!(built["encrypted"], true);
+    assert_eq!(built["cipher"], "xchacha20-poly1305");
+    assert_eq!(built["kdf"], "hkdf-sha256");
+    assert_eq!(built["key_file"].as_str(), key_path.to_str());
+    let file_bytes = fs::metadata(&index_path)?.len();
+    assert_eq!(built["file_bytes"], file_bytes);
+    let mut names: Vec<_> = fs::read_dir(&dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<_, _>>()?;
+    names.sort();
+    assert_eq!(names, ["catalog.silt", "catalog.silt.key", "items.jsonl"]);
+
+    let sealed = run_silt_json(bin, &["inspect", index])?;
+    assert_eq!(sealed["encrypted"], true);
+    assert_eq!(sealed["envelope"]["file_bytes"], file_bytes);
+
+    let key = key_path.to_str().unwrap_or("");
+    let found = run_silt_json(
+        bin,
+        &["query", index, r#"{"q":"マグカップ"}"#, "--key-file", key],
+    )?;
+    assert_eq!(found["total_hits"], 1);
+    assert_eq!(found["hits"][0]["external_id"], 7);
+
+    let truncated = fs::read(&index_path)?;
+    fs::write(
+        &index_path,
+        truncated
+            .get(..truncated.len().saturating_sub(1))
+            .unwrap_or(&[]),
+    )?;
+    let out = Command::new(bin).args(["inspect", index]).output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("size mismatch"));
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}

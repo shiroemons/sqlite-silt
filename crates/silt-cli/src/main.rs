@@ -17,14 +17,14 @@ mod serve;
 use serde_json::json;
 use silt_builder::{
     BuildDocument, BuildSchema, ImportOptions, SchemaConfig, SchemaTemplate, SourceFormat,
-    build_from_path, build_iter_to_file, default_key_path_for, encrypt_silt_file_atomically,
-    export_synthetic_dataset_with_options, infer_schema_from_path, parse_delimiter_str,
-    write_key_file_restricted,
+    build_from_path, build_from_path_encrypted, build_iter_to_file, default_key_path_for,
+    encrypt_silt_file_atomically, export_synthetic_dataset_with_options, infer_schema_from_path,
+    parse_delimiter_str, write_key_file_restricted,
 };
 use silt_engine::{
-    CatalogPreset, CipherKind, FilterPredicate, Index, NumericRange, Query, SearchPolicy,
-    SearchScratch, SiltKey, SyntheticCatalogIter, WandStats, encrypt_silt_bytes,
-    inspect_encrypted_header, is_encrypted_silt,
+    CatalogPreset, CipherKind, ENCRYPTED_HEADER_SIZE, EncryptedHeader, FilterPredicate, Index,
+    NumericRange, Query, SearchPolicy, SearchScratch, SiltKey, SyntheticCatalogIter, WandStats,
+    encrypt_silt_bytes, is_encrypted_silt,
 };
 
 #[derive(Debug, Parser)]
@@ -518,33 +518,36 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
     config.ascii_infix = args.ascii_infix.resolve(config.ascii_infix);
     config.compress_stored = args.compress_stored.resolve(config.compress_stored);
 
-    let format = SourceFormat::from_path(&args.source);
-    let mut stats = build_from_path(&config, &args.source, &options, &args.out)?;
-
-    let (encrypted, cipher_name, kdf_name, generated_key_file) = if args.no_encrypt {
-        (false, None, None, None)
+    // A key that cannot be used has to stop the build before it replaces anything.
+    let encryption = if args.no_encrypt {
+        None
+    } else if let Some(explicit) = args.key.resolve_optional()? {
+        Some((explicit, None))
     } else {
-        let (enc_key, key_file_written) = if let Some(explicit) = args.key.resolve_optional()? {
-            (explicit, None)
-        } else {
-            let generated = SiltKey::generate_random()?;
-            let key_dest = args
-                .key_out
-                .unwrap_or_else(|| default_key_path_for(&args.out));
-            write_key_file_restricted(&key_dest, &generated)?;
-            (generated, Some(key_dest))
-        };
-        let enc_bytes = encrypt_silt_file_atomically(&args.out, &enc_key)?;
-        stats.file_bytes = enc_bytes;
-        (
-            true,
-            Some(CipherKind::XChaCha20Poly1305.as_str()),
-            Some(enc_key.kdf_kind().as_str()),
-            key_file_written.map(|p| p.display().to_string()),
-        )
+        let key_dest = args
+            .key_out
+            .unwrap_or_else(|| default_key_path_for(&args.out));
+        Some((SiltKey::generate_random()?, Some(key_dest)))
+    };
+
+    let format = SourceFormat::from_path(&args.source);
+    let stats = match &encryption {
+        None => build_from_path(&config, &args.source, &options, &args.out)?,
+        Some((key, key_out)) => build_from_path_encrypted(
+            &config,
+            &args.source,
+            &options,
+            key,
+            key_out.as_deref(),
+            &args.out,
+        )?,
     };
 
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let key_file = encryption
+        .as_ref()
+        .and_then(|(_, key_out)| key_out.as_ref())
+        .map(|path| path.display().to_string());
 
     let report = json!({
         "status": "ok",
@@ -554,10 +557,10 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
         "doc_count": stats.doc_count,
         "term_count": stats.term_count,
         "file_bytes": stats.file_bytes,
-        "encrypted": encrypted,
-        "cipher": cipher_name,
-        "kdf": kdf_name,
-        "key_file": generated_key_file,
+        "encrypted": encryption.is_some(),
+        "cipher": encryption.as_ref().map(|_| CipherKind::XChaCha20Poly1305.as_str()),
+        "kdf": encryption.as_ref().map(|(key, _)| key.kdf_kind().as_str()),
+        "key_file": key_file,
         "elapsed_ms": elapsed_ms,
     });
     writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
@@ -616,6 +619,16 @@ fn cmd_query(
     Ok(())
 }
 
+/// Returns the length of the file at `path` and its first bytes, enough to tell how it is encrypted.
+fn read_envelope_start(path: &Path) -> Result<(u64, Vec<u8>)> {
+    let file = fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut start = Vec::with_capacity(ENCRYPTED_HEADER_SIZE);
+    file.take(ENCRYPTED_HEADER_SIZE as u64)
+        .read_to_end(&mut start)?;
+    Ok((file_len, start))
+}
+
 fn cmd_inspect(
     index_path: &Path,
     verify: bool,
@@ -624,9 +637,10 @@ fn cmd_inspect(
 ) -> Result<()> {
     let key = key_args.resolve_optional()?;
     if key.is_none() {
-        let raw = fs::read(index_path)?;
-        if is_encrypted_silt(&raw) {
-            let hdr = inspect_encrypted_header(&raw)?;
+        let (file_bytes, start) = read_envelope_start(index_path)?;
+        if is_encrypted_silt(&start) {
+            let hdr = EncryptedHeader::decode(&start)?;
+            hdr.check_file_len(file_bytes)?;
             if verify {
                 anyhow::bail!(
                     "encrypted .silt requires --key-file, --key-hex (SILT_KEY), or --passphrase (SILT_PASSPHRASE) to verify payload"
@@ -641,7 +655,7 @@ fn cmd_inspect(
                     "kdf": hdr.kdf.as_str(),
                     "chunk_size": hdr.chunk_size,
                     "plaintext_len": hdr.plaintext_len,
-                    "file_bytes": raw.len(),
+                    "file_bytes": file_bytes,
                 }
             });
             writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
@@ -677,10 +691,10 @@ fn cmd_sample(
 ) -> Result<()> {
     let start = Instant::now();
     let preset = CatalogPreset::parse(preset_raw)?;
+    let explicit_key = key_args.resolve_optional()?;
     let mut stats =
         export_synthetic_dataset_with_options(preset, sqlite_path, dest, include_stored)?;
 
-    let explicit_key = key_args.resolve_optional()?;
     let (encrypted, key_file_written) = if encrypt || explicit_key.is_some() {
         let (enc_key, written) = if let Some(k) = explicit_key {
             (k, None)
