@@ -267,6 +267,12 @@ fn scripts_are_enabled_independently() {
         let terms = response.hits.iter().flat_map(matched_terms);
         terms.into_iter().any(|(_, kind)| kind == MatchKind::Infix)
     };
+    // Documents with the word itself come first and can fill a page.
+    let all_hits = |q: &str| Query {
+        limit: items.len(),
+        candidate_limit: items.len(),
+        ..query(q)
+    };
     for (kana, ascii) in [(true, false), (false, true), (false, false)] {
         let index = build_index(&items, kana, ascii).unwrap();
         assert_eq!(index.has_kana_infix(), kana);
@@ -275,8 +281,8 @@ fn scripts_are_enabled_independently() {
         assert_eq!(index.term_count(), both.term_count());
 
         for (q, enabled) in [("カップ", kana), ("phone", ascii)] {
-            let expected = both.search(&query(q)).unwrap();
-            let actual = index.search(&query(q)).unwrap();
+            let expected = both.search(&all_hits(q)).unwrap();
+            let actual = index.search(&all_hits(q)).unwrap();
             assert!(is_infix(&expected), "{q}");
             assert_eq!(is_infix(&actual), enabled, "{q}");
             assert_eq!(actual == expected, enabled, "{q}");

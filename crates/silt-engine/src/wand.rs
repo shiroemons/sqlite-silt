@@ -229,6 +229,8 @@ pub struct TermCursor<'a> {
     match_kind: MatchKind,
     decay: f64,
     idf: f64,
+    /// Turns the maximum scores stored in the index into bounds for the scores of this cursor.
+    bound_weight: f64,
     term_upper_bound: f64,
     posting_bytes: &'a [u8],
     block_count: u32,
@@ -245,12 +247,38 @@ pub struct TermCursor<'a> {
 }
 
 /// Inverse document frequency of a term that occurs in `df` of `doc_count` documents.
-pub(crate) fn idf(df: u32, doc_count: u32) -> f64 {
+fn idf(df: u32, doc_count: u32) -> f64 {
     if df == 0 {
         return 0.0;
     }
     let (df, doc_count) = (f64::from(df), f64::from(doc_count));
     ((doc_count - df + 0.5) / (df + 0.5)).ln_1p()
+}
+
+/// How much the rarity of a term adds to its scores.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Rarity {
+    idf: f64,
+    /// Share of the term's own [`idf`], which the maximum scores in the index are based on.
+    share: f64,
+}
+
+impl Rarity {
+    /// Rates a term in `df` of `doc_count` documents as if it occurred in at least `min_df`.
+    pub(crate) fn new(df: u32, min_df: u32, doc_count: u32) -> Self {
+        let own = idf(df, doc_count);
+        if df >= min_df || own <= 0.0 {
+            return Self {
+                idf: own,
+                share: 1.0,
+            };
+        }
+        let idf = idf(min_df, doc_count);
+        Self {
+            idf,
+            share: idf / own,
+        }
+    }
 }
 
 impl<'a> TermCursor<'a> {
@@ -269,12 +297,12 @@ impl<'a> TermCursor<'a> {
         _stats: &mut WandStats,
     ) -> Result<Self> {
         let matched_term = Cow::Owned(matched_term);
-        let idf = idf(entry.df, doc_count);
-        Self::open(matched_term, match_kind, entry, posting_bytes, idf)
+        let rarity = Rarity::new(entry.df, 0, doc_count);
+        Self::open(matched_term, match_kind, entry, posting_bytes, rarity)
     }
 
     /// Same as [`Self::new`] for a borrowed term, which is empty unless the caller reports it, and
-    /// its [`idf`].
+    /// its [`Rarity`].
     ///
     /// Only the first document ID is read. The block is decoded when a document in it is scored, so
     /// terms that cannot reach the Top-K never pay for it.
@@ -283,18 +311,20 @@ impl<'a> TermCursor<'a> {
         match_kind: MatchKind,
         entry: TermTableEntry,
         posting_bytes: &'a [u8],
-        idf: f64,
+        rarity: Rarity,
     ) -> Result<Self> {
         let decay = match_kind.decay();
+        let bound_weight = decay * rarity.share;
         // `max_score_q16` is quantized with ceiling (`score * 256`), so adding 1/256 guarantees
         // a strict upper bound even under float rounding.
-        let term_upper_bound = (f64::from(entry.max_score_q16) + 1.0) / 256.0 * decay;
+        let term_upper_bound = (f64::from(entry.max_score_q16) + 1.0) / 256.0 * bound_weight;
 
         let mut cursor = Self {
             matched_term,
             match_kind,
             decay,
-            idf,
+            idf: rarity.idf,
+            bound_weight,
             term_upper_bound,
             posting_bytes,
             block_count: entry.block_count,
@@ -453,7 +483,7 @@ impl<'a> TermCursor<'a> {
         while let Some(header) = header_opt {
             if header.last_doc_id.as_u32() >= target {
                 return Ok((
-                    f64::from(header.max_block_score) * self.decay,
+                    f64::from(header.max_block_score) * self.bound_weight,
                     header.last_doc_id.as_u32(),
                 ));
             }
@@ -527,7 +557,7 @@ impl<'a> TermCursor<'a> {
             return Ok(());
         }
         if let Some(header) = self.cur_header {
-            let bmax = f64::from(header.max_block_score) * self.decay;
+            let bmax = f64::from(header.max_block_score) * self.bound_weight;
             if bmax + WAND_EPS >= min_score {
                 if self.cur_doc_id >= target {
                     return Ok(());
@@ -544,7 +574,7 @@ impl<'a> TermCursor<'a> {
         // Shallow block skip without decoding compressed payloads.
         while let Some(header) = self.cur_header {
             let last = header.last_doc_id.as_u32();
-            let bmax = f64::from(header.max_block_score) * self.decay;
+            let bmax = f64::from(header.max_block_score) * self.bound_weight;
 
             let min_doc_in_block = self
                 .prev_block_last

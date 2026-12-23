@@ -195,6 +195,13 @@ Match kind decay multipliers:
 - Typo (dist 2): `0.50`
 - Synonym: `0.60`
 
+### Rarity of Partial Matches
+BM25F gives rare terms a higher score. A longer word or a typo is often rarer than the word that was searched, so on its own the multiplier above would not keep `saori-machi` below `machi`:
+- Prefix, infix, and typo matches count as at least as common as the query token itself: `df = max(df(term), df(token))`. With `ignore_plurals`, the most frequent matching form of the token counts.
+- Documents with the word itself therefore rank first when they are otherwise alike. Field weights, term frequency, and field length still apply, so a short title with `macbook` can outrank a long one with `book`.
+- A token that is not in the index sets no limit, and synonyms always keep their own rarity.
+- The rule applies at query time, so existing indexes do not need to be rebuilt. v0.8.0 and older rank partial matches by their own rarity.
+
 ### Matching Inside Kana Compounds (`Infix`)
 Kana runs have no word boundaries, so `マグカップ` is one term. Indexes match it from the middle as well as from its first character (`カップ` -> `マグカップ`, `ヘッドホン` -> `ワイヤレスヘッドホン`) unless they are built with `kana_infix = false` (or `silt build --no-kana-infix`):
 - Applies to all-kana query tokens of 3 or more characters. Suffixes starting with small kana, `ー`, or `ん` and terms longer than 64 characters are not covered.

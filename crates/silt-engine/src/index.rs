@@ -60,8 +60,8 @@ use crate::text::{
 };
 use crate::types::{ByteOffset, DocId, FieldId, TermId};
 use crate::wand::{
-    BitmapFilter, GroupCursor, PostingScorer, TermCursor, WandHit, WandStats, block_max_wand,
-    first_by_score_with_ties, idf, score_bitmap_docs, score_single_doc,
+    BitmapFilter, GroupCursor, PostingScorer, Rarity, TermCursor, WandHit, WandStats,
+    block_max_wand, first_by_score_with_ties, score_bitmap_docs, score_single_doc,
 };
 use crate::{FOOTER_SIZE, HEADER_SIZE};
 
@@ -338,6 +338,15 @@ struct ExpandedGroup {
     /// Whether the token also matches the start of longer terms (`query_type`).
     allow_prefix: bool,
     terms: Vec<ExpandedTermItem>,
+}
+
+impl ExpandedGroup {
+    /// Number of documents with the token itself, or with the most frequent of its forms if plurals
+    /// match as well. Zero when only other terms match.
+    fn exact_df(&self) -> u32 {
+        let exact = (self.terms.iter()).filter(|item| item.matched.kind == MatchKind::Exact);
+        exact.map(|item| item.entry.df).max().unwrap_or(0)
+    }
 }
 
 /// Resolved query text execution plan after applying `restrict_searchable_attributes`,
@@ -2509,10 +2518,13 @@ impl Index {
     ) -> Result<Vec<GroupCursor<'a>>> {
         let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
         let mut group_cursors = Vec::with_capacity(expanded_groups.len());
-        // Terms of a broad token mostly share a handful of frequencies, often the same in a row.
-        let mut last_idf = (0_u32, 0.0_f64);
+        let doc_count = self.header.doc_count;
         for (query_pos, group) in expanded_groups.iter().enumerate() {
             let mut term_cursors = Vec::with_capacity(group.terms.len());
+            let exact_df = group.exact_df();
+            // Terms of a broad token mostly share a handful of frequencies, often the same in a row.
+            let mut last_df = (0_u32, 0_u32);
+            let mut last_rarity = Rarity::new(0, 0, doc_count);
             for item in &group.terms {
                 let rel = ByteRange::from_offset_len(
                     item.entry.posting_offset,
@@ -2520,15 +2532,21 @@ impl Index {
                     postings_sec.len(),
                 )?;
                 let pbytes = rel.slice(postings_sec)?;
-                if item.entry.df != last_idf.0 {
-                    last_idf = (item.entry.df, idf(item.entry.df, self.header.doc_count));
+                let min_df = if item.matched.kind.is_partial() {
+                    exact_df
+                } else {
+                    0
+                };
+                if last_df != (item.entry.df, min_df) {
+                    last_df = (item.entry.df, min_df);
+                    last_rarity = Rarity::new(item.entry.df, min_df, doc_count);
                 }
                 let tc = TermCursor::open(
                     Cow::Borrowed(item.matched.term.as_deref().unwrap_or_default()),
                     item.matched.kind,
                     item.entry,
                     pbytes,
-                    last_idf.1,
+                    last_rarity,
                 )?
                 .with_allowed_field_mask(item.field_mask);
                 term_cursors.push(tc);

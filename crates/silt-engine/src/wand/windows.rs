@@ -601,7 +601,7 @@ impl TermCursor<'_> {
     }
 
     fn block_upper_bound(&self, header: BlockHeader) -> f64 {
-        f64::from(header.max_block_score) * self.decay
+        f64::from(header.max_block_score) * self.bound_weight
     }
 
     fn skip_blocks_before(&mut self, target: u32, stats: &mut WandStats) -> Result<()> {
@@ -811,7 +811,7 @@ mod tests {
 
     use roaring::RoaringBitmap;
 
-    use super::super::{AllowAllFilter, BitmapFilter, idf};
+    use super::super::{AllowAllFilter, BitmapFilter, Rarity};
     use super::*;
     use crate::format::{TermTableEntry, quantize_max_score_q16};
     use crate::postings::{PostingInput, encode_posting_list};
@@ -863,17 +863,22 @@ mod tests {
         assert_eq!(max_span(1, true), WIDE_SPAN);
     }
 
-    /// Scores every posting by its term frequency in an index of the given size.
+    /// Scores every posting by its term frequency in an index of the given size, as if the terms
+    /// had an idf of one before their rarity was limited.
     struct TfScorer(u32);
 
     impl PostingScorer for TfScorer {
-        fn score_posting(&self, _: DocId, _: u16, tfs: &[u32], _: f64) -> Result<f64> {
-            Ok(tfs.iter().copied().map(f64::from).sum())
+        fn score_posting(&self, _: DocId, _: u16, tfs: &[u32], idf: f64) -> Result<f64> {
+            Ok(tfs.iter().copied().map(f64::from).sum::<f64>() * idf)
         }
 
         fn doc_count(&self) -> u32 {
             self.0
         }
+    }
+
+    const fn limited_to(share: f64) -> Rarity {
+        Rarity { idf: share, share }
     }
 
     fn best_of_every_document(bytes: &[u8], block_count: u32, doc_count: u32) -> Result<Vec<u32>> {
@@ -885,8 +890,8 @@ mod tests {
             max_score_q16: 3 * 256,
             reserved: 0,
         };
-        let idf = idf(entry.df, doc_count);
-        let term = TermCursor::open("".into(), MatchKind::Exact, entry, bytes, idf)?;
+        let rarity = limited_to(1.0);
+        let term = TermCursor::open("".into(), MatchKind::Exact, entry, bytes, rarity)?;
         let groups = vec![GroupCursor::new(0, String::new(), vec![term])];
         assert!(pays_off(&groups, doc_count, u64::MAX));
         let ctx = RetrievalContext {
@@ -902,6 +907,8 @@ mod tests {
     /// A posting list with the kind its term matched by.
     struct TestTerm {
         kind: MatchKind,
+        /// Part of its rarity that counts.
+        share: f64,
         bytes: Vec<u8>,
         entry: TermTableEntry,
         /// Score before decay per document.
@@ -909,7 +916,7 @@ mod tests {
     }
 
     impl TestTerm {
-        fn new(kind: MatchKind, frequencies: BTreeMap<u32, u32>) -> Self {
+        fn new(kind: MatchKind, share: f64, frequencies: BTreeMap<u32, u32>) -> Self {
             let postings: Vec<PostingInput> = frequencies
                 .iter()
                 .map(|(&doc_id, &tf)| PostingInput {
@@ -928,9 +935,11 @@ mod tests {
                 max_score_q16: quantize_max_score_q16(max_score),
                 reserved: 0,
             };
-            let scores = frequencies.into_iter().map(|(doc, tf)| (doc, tf.into()));
+            let frequencies = frequencies.into_iter();
+            let scores = frequencies.map(|(doc, tf)| (doc, f64::from(tf) * share));
             Self {
                 kind,
+                share,
                 bytes,
                 entry,
                 scores: scores.collect(),
@@ -938,10 +947,10 @@ mod tests {
         }
     }
 
-    fn cursors<'a>(groups: &'a [Vec<TestTerm>], doc_count: u32) -> Vec<GroupCursor<'a>> {
+    fn cursors<'a>(groups: &'a [Vec<TestTerm>]) -> Vec<GroupCursor<'a>> {
         let open = |term: &'a TestTerm| {
-            let idf = idf(term.entry.df, doc_count);
-            TermCursor::open("".into(), term.kind, term.entry, &term.bytes, idf).unwrap()
+            let rarity = limited_to(term.share);
+            TermCursor::open("".into(), term.kind, term.entry, &term.bytes, rarity).unwrap()
         };
         (0..)
             .zip(groups)
@@ -984,12 +993,14 @@ mod tests {
             u32::try_from(seed % u64::from(bound)).unwrap()
         };
         let kinds = [MatchKind::Prefix, MatchKind::Infix, MatchKind::Typo1];
+        let shares = [1.0, 0.8, 0.35, 0.07];
         let mut group = |rare: usize, frequent: usize| -> Vec<TestTerm> {
             let mut terms = Vec::new();
             for (idx, kind) in (0..rare + frequent).zip(kinds.iter().cycle()) {
                 let docs = if idx < rare { 1 + next(5) } else { 4_000 };
                 let frequencies = (0..docs).map(|_| (next(DOC_COUNT), 1 + next(9)));
-                terms.push(TestTerm::new(*kind, frequencies.collect()));
+                let share = shares[idx % shares.len()];
+                terms.push(TestTerm::new(*kind, share, frequencies.collect()));
             }
             terms
         };
@@ -997,7 +1008,7 @@ mod tests {
         // while they rise overall, so the best terms are among the last ones.
         let staircase = (66_000..75_000).map(|doc_id| {
             let tf = 1 + doc_id * 31 % 40 + (doc_id - 66_000) / 200;
-            TestTerm::new(MatchKind::Prefix, BTreeMap::from([(doc_id, tf)]))
+            TestTerm::new(MatchKind::Prefix, 0.35, BTreeMap::from([(doc_id, tf)]))
         });
         let queries = [
             vec![group(2_000, 0)],
@@ -1023,7 +1034,7 @@ mod tests {
                 let totals = scan(groups, allowed);
                 let label = format!("query {query}, filter {filter_idx}");
 
-                let all = all_hits(cursors(groups, DOC_COUNT), &ctx, &mut WandStats::default());
+                let all = all_hits(cursors(groups), &ctx, &mut WandStats::default());
                 let all = all.unwrap().into_iter();
                 let all: BTreeMap<u32, f64> =
                     all.map(|hit| (hit.doc_id.as_u32(), hit.score)).collect();
@@ -1045,7 +1056,7 @@ mod tests {
                     expected.sort_by_key(|&(doc_id, _)| doc_id);
 
                     let first = FirstHits::new(order, top_k, false);
-                    let groups = cursors(groups, DOC_COUNT);
+                    let groups = cursors(groups);
                     let mut got = first_hits(groups, first, &ctx, &mut WandStats::default())
                         .unwrap()
                         .iter()

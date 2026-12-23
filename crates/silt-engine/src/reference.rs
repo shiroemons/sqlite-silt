@@ -1184,9 +1184,10 @@ impl ReferenceEngine {
 
         for group in expanded_groups {
             let mut best: Option<TermExplain> = None;
+            let exact_df = self.exact_df(group);
 
             for expanded in &group.candidates {
-                let bm25 = self.bm25f_term_masked(doc, &expanded.term, expanded.field_mask);
+                let bm25 = self.bm25f_term_masked(doc, expanded, exact_df);
                 if bm25 <= 0.0 {
                     continue;
                 }
@@ -1223,7 +1224,20 @@ impl ReferenceEngine {
         (has_required || matched_any).then_some((total_text, explains))
     }
 
-    fn bm25f_term_masked(&self, doc: &IndexedDoc, term: &str, allowed_field_mask: u16) -> f64 {
+    /// Number of documents with the query token itself, or with its most frequent plural form.
+    fn exact_df(&self, group: &ReferenceTokenGroup) -> u32 {
+        let mut exact_df = 0;
+        for expanded in &group.candidates {
+            if expanded.kind == MatchKind::Exact {
+                let df = self.doc_freqs.get(&expanded.term).copied();
+                exact_df = exact_df.max(df.unwrap_or(0));
+            }
+        }
+        exact_df
+    }
+
+    fn bm25f_term_masked(&self, doc: &IndexedDoc, expanded: &ExpandedTerm, exact_df: u32) -> f64 {
+        let (term, allowed_field_mask) = (expanded.term.as_str(), expanded.field_mask);
         if allowed_field_mask == 0 {
             return 0.0;
         }
@@ -1270,7 +1284,14 @@ impl ReferenceEngine {
         }
 
         let n = usize_to_f64(self.docs.len());
-        let df_f64 = f64::from(df);
+        // A term that only resembles the token counts as at least as common as the token.
+        let counted_df = match expanded.kind {
+            MatchKind::Exact | MatchKind::Synonym => df,
+            MatchKind::Prefix | MatchKind::Infix | MatchKind::Typo1 | MatchKind::Typo2 => {
+                df.max(exact_df)
+            }
+        };
+        let df_f64 = f64::from(counted_df);
         let idf = ((n - df_f64 + 0.5) / (df_f64 + 0.5)).ln_1p();
         let k1 = self.schema.bm25_k1;
         idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1)
@@ -1467,8 +1488,9 @@ impl ReferenceEngine {
         let mut explains = Vec::new();
         for group in expanded_groups {
             let mut best: Option<TermExplain> = None;
+            let exact_df = self.exact_df(group);
             for expanded in &group.candidates {
-                let bm25 = self.bm25f_term_masked(doc, &expanded.term, expanded.field_mask);
+                let bm25 = self.bm25f_term_masked(doc, expanded, exact_df);
                 if bm25 <= 0.0 {
                     continue;
                 }
