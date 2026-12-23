@@ -55,7 +55,7 @@ use crate::query::{
     SortOrder, TypoToleranceMode, attach_geo_ranking_info, build_ranking_info, generate_query_id,
     relevancy_score_threshold,
 };
-use crate::stored::{StoredDocsReader, parse_stored_fields};
+use crate::stored::{StoredDocsReader, any_stored_text, parse_stored_fields};
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
     QueryTokenSpec, max_typo_distance_with_thresholds, normalize_text, parse_advanced_query,
@@ -1792,13 +1792,11 @@ impl Index {
                 .map(|tf| tf.name.as_str())
                 .collect();
             return filter_docs(&candidates, |raw_id| {
-                let doc_map = parse_stored_fields(stored.json(DocId(raw_id))?, |name| {
-                    allowed_names.contains(&name)
-                })?;
-                Ok(allowed_names
-                    .iter()
-                    .filter_map(|&name| doc_map.get(name)?.as_str())
-                    .any(|text| text_contains_exact_phrase(text, phrase)))
+                any_stored_text(
+                    stored.json(DocId(raw_id))?,
+                    |name| allowed_names.contains(&name),
+                    |text| text_contains_exact_phrase(text, phrase),
+                )
             });
         }
 

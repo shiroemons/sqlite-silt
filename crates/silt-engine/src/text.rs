@@ -246,44 +246,18 @@ pub fn text_contains_exact_phrase(text: &str, phrase: &[String]) -> bool {
     if phrase.is_empty() {
         return false;
     }
-    let positioned = tokenize_document_with_positions(text);
-    if positioned.is_empty() {
-        return false;
-    }
-    let Some(first_term) = phrase.first() else {
-        return false;
-    };
-    if phrase.len() == 1 {
-        return positioned.iter().any(|(t, _)| t == first_term);
-    }
+    let chars: Vec<char> = normalize_text(text).chars().collect();
+    let runs: Vec<_> = token_runs(&chars, |&ch| ch).collect();
+    runs.windows(phrase.len()).any(|runs| {
+        let mut pairs = runs.iter().zip(phrase);
+        pairs.all(|(&(class, run), token)| run_yields_token(class, run, token))
+    })
+}
 
-    for (tok, start_pos) in &positioned {
-        if tok != first_term {
-            continue;
-        }
-        let mut all_match = true;
-        for (offset, target_tok) in phrase.iter().enumerate().skip(1) {
-            let Ok(off_u32) = u32::try_from(offset) else {
-                all_match = false;
-                break;
-            };
-            let Some(need_pos) = start_pos.checked_add(off_u32) else {
-                all_match = false;
-                break;
-            };
-            if !positioned
-                .iter()
-                .any(|(t, p)| *p == need_pos && t == target_tok)
-            {
-                all_match = false;
-                break;
-            }
-        }
-        if all_match {
-            return true;
-        }
-    }
-    false
+/// Returns `true` if [`tokenize_document_with_positions`] makes `token` out of `run`.
+fn run_yields_token(class: CharClass, run: &[char], token: &str) -> bool {
+    let is_token = |chars: &[char]| chars.iter().copied().eq(token.chars());
+    is_token(run) || class == CharClass::Kanji && run.len() >= 3 && run.windows(2).any(is_token)
 }
 
 /// Single positive token produced by [`parse_advanced_query`].
@@ -680,6 +654,72 @@ mod tests {
             "手作り 陶器 カップ 美濃焼",
             &["陶器".to_owned(), "かっぷ".to_owned()]
         ));
+    }
+
+    #[test]
+    fn phrase_matching_agrees_with_document_token_positions() {
+        let words = [
+            "革財布",
+            "長財布専用",
+            "財布",
+            "皿",
+            "カップ",
+            "mug",
+            "wh-1000",
+            "7",
+        ];
+        let separators = ["", " ", "、"];
+        let mut texts = vec![String::new()];
+        for first in words {
+            for second in words {
+                for separator in separators {
+                    texts.push(format!("{first}{separator}{second}"));
+                    texts.push(format!("{first}{separator}{second} {first}"));
+                }
+            }
+        }
+        let mut phrases: Vec<Vec<String>> = Vec::new();
+        for first in [
+            "革財布",
+            "財布",
+            "長財",
+            "布",
+            "皿",
+            "かっぷ",
+            "mug",
+            "wh-1000",
+            "7",
+        ] {
+            phrases.push(vec![first.to_owned()]);
+            for second in ["財布", "布専", "皿", "かっぷ", "mug", "革財布"] {
+                phrases.push(vec![first.to_owned(), second.to_owned()]);
+                phrases.push(vec![first.to_owned(), second.to_owned(), first.to_owned()]);
+            }
+        }
+
+        let mut matches = 0_u32;
+        for text in &texts {
+            let tokens = tokenize_document_with_positions(text);
+            for phrase in &phrases {
+                let expected = tokens.iter().any(|(_, start)| {
+                    (*start..).zip(phrase).all(|(position, word)| {
+                        tokens
+                            .iter()
+                            .any(|(token, at)| *at == position && token == word)
+                    })
+                });
+                assert_eq!(
+                    text_contains_exact_phrase(text, phrase),
+                    expected,
+                    "text {text:?}, phrase {phrase:?}"
+                );
+                matches += u32::from(expected);
+            }
+        }
+        assert!(
+            matches > 100,
+            "only {matches} of the phrases occur in a text"
+        );
     }
 
     #[test]

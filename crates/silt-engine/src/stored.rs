@@ -284,46 +284,78 @@ pub(crate) fn parse_stored_fields(
     json: &[u8],
     wanted: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, Value>> {
+    let mut fields = BTreeMap::new();
+    visit_stored_fields(
+        json,
+        |name| wanted(name).then(|| name.to_owned()),
+        |name, value| {
+            fields.insert(name, value);
+        },
+    )?;
+    Ok(fields)
+}
+
+/// Returns `true` if `accepts` holds for one of the texts in the top-level fields of a stored JSON
+/// object for which `wanted` returns `true`.
+pub(crate) fn any_stored_text(
+    json: &[u8],
+    wanted: impl Fn(&str) -> bool,
+    accepts: impl Fn(&str) -> bool,
+) -> Result<bool> {
+    let mut found = false;
+    visit_stored_fields(
+        json,
+        |name| wanted(name).then_some(()),
+        |(), value| found = found || value.as_str().is_some_and(&accepts),
+    )?;
+    Ok(found)
+}
+
+/// Calls `visit` with the value of every top-level field for whose name `select` returns something.
+fn visit_stored_fields<T>(
+    json: &[u8],
+    select: impl Fn(&str) -> Option<T>,
+    visit: impl FnMut(T, Value),
+) -> Result<()> {
     if json.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(());
     }
     let mut deserializer = serde_json::Deserializer::from_slice(json);
     deserializer
-        .deserialize_map(FieldsVisitor(&wanted))
-        .and_then(|fields| deserializer.end().map(|()| fields))
+        .deserialize_map(FieldsVisitor { select, visit })
+        .and_then(|()| deserializer.end())
         .map_err(|err| SiltError::InvalidFormat(format!("invalid stored doc JSON: {err}")))
 }
 
-struct FieldsVisitor<'f, F>(&'f F);
+struct FieldsVisitor<S, V> {
+    select: S,
+    visit: V,
+}
 
-impl<'de, F: Fn(&str) -> bool> Visitor<'de> for FieldsVisitor<'_, F> {
-    type Value = BTreeMap<String, Value>;
+impl<'de, T, S: Fn(&str) -> Option<T>, V: FnMut(T, Value)> Visitor<'de> for FieldsVisitor<S, V> {
+    type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(
-        self,
-        mut map: A,
-    ) -> std::result::Result<Self::Value, A::Error> {
-        let mut fields = BTreeMap::new();
-        while let Some(name) = map.next_key_seed(WantedName(self.0))? {
-            if let Some(name) = name {
-                fields.insert(name, map.next_value()?);
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<(), A::Error> {
+        while let Some(selected) = map.next_key_seed(SelectedName(&self.select))? {
+            if let Some(selected) = selected {
+                (self.visit)(selected, map.next_value()?);
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
         }
-        Ok(fields)
+        Ok(())
     }
 }
 
-/// Decodes a field name, allocating it only when the field is wanted.
-struct WantedName<'f, F>(&'f F);
+/// Decodes a field name without allocating it.
+struct SelectedName<'f, S>(&'f S);
 
-impl<'de, F: Fn(&str) -> bool> DeserializeSeed<'de> for WantedName<'_, F> {
-    type Value = Option<String>;
+impl<'de, T, S: Fn(&str) -> Option<T>> DeserializeSeed<'de> for SelectedName<'_, S> {
+    type Value = Option<T>;
 
     fn deserialize<D: serde::Deserializer<'de>>(
         self,
@@ -333,14 +365,14 @@ impl<'de, F: Fn(&str) -> bool> DeserializeSeed<'de> for WantedName<'_, F> {
     }
 }
 
-impl<F: Fn(&str) -> bool> Visitor<'_> for WantedName<'_, F> {
-    type Value = Option<String>;
+impl<T, S: Fn(&str) -> Option<T>> Visitor<'_> for SelectedName<'_, S> {
+    type Value = Option<T>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a field name")
     }
 
     fn visit_str<E: serde::de::Error>(self, name: &str) -> std::result::Result<Self::Value, E> {
-        Ok((self.0)(name).then(|| name.to_owned()))
+        Ok((self.0)(name))
     }
 }
