@@ -15,7 +15,7 @@ use serde::ser::SerializeMap;
 use serde_json::{Map, Value, json};
 use silt_engine::{
     AroundPrecision, AroundRadius, DistinctConfig, FacetBucket, FacetOrderingFacets,
-    FacetSortOrder, FilterExpr, FilterValue, GeoPoint, IndexInfo, LanguageOption, OptionalFilter,
+    FacetSortOrder, FilterExpr, FilterValue, GeoPoint, Index, LanguageOption, OptionalFilter,
     OptionalFilterGroup, Query, QueryType, RatingFacetSpec, RemoveWordsIfNoResults,
     RenderingContent, SearchHit, SearchResponse, SearchScratch, SortSpec, TypoToleranceMode,
     escape_html, highlight_text_escaped, parse_facet_filter_atom, parse_inside_bounding_box_value,
@@ -262,9 +262,8 @@ fn execute_algolia_facet_request(
         "</em>".to_owned()
     };
 
-    let info = idx.info();
     let mut silt_query =
-        build_silt_query(params, &info, None).map_err(|msg| (400, "Bad Request", msg))?;
+        build_silt_query(params, &idx, None).map_err(|msg| (400, "Bad Request", msg))?;
     silt_query.limit = 0;
     silt_query.offset = 0;
     silt_query.facets = vec![facet_name.to_owned()];
@@ -383,9 +382,8 @@ fn execute_single_algolia_request(
         (off, lim, hits_per_page, page)
     };
 
-    let info = idx.info();
     let mut silt_query =
-        build_silt_query(&params, &info, replica_sort).map_err(|msg| (400, "Bad Request", msg))?;
+        build_silt_query(&params, &idx, replica_sort).map_err(|msg| (400, "Bad Request", msg))?;
     silt_query.offset = query_offset;
     silt_query.limit = query_limit;
     silt_query.facet_limit = silt_query.facet_limit.min(policy.max_facet_limit);
@@ -420,9 +418,9 @@ fn execute_single_algolia_request(
         offset_length,
         policy.max_total_window,
         processing_ms,
-        &info,
+        &idx,
         explicit_sort_facets.then_some(silt_query.sort_facet_values_by),
-        &search_resp,
+        search_resp,
     );
 
     Ok(AlgoliaBatchItem::Search(Box::new(algolia_resp)))
@@ -513,7 +511,7 @@ fn parse_urlencoded_algolia_params(qs: &str) -> Map<String, Value> {
 
 fn build_silt_query(
     params: &Map<String, Value>,
-    info: &IndexInfo,
+    idx: &Index,
     replica_sort: Option<SortSpec>,
 ) -> Result<Query, String> {
     let mut query = Query::default();
@@ -521,15 +519,24 @@ fn build_silt_query(
         query.q = q;
     }
 
-    let facet_names: BTreeSet<&str> = info.facet_fields.iter().map(|f| f.name.as_str()).collect();
-    let fast_names: BTreeSet<&str> = info.fast_fields.iter().map(String::as_str).collect();
-    let string_facets: BTreeSet<&str> =
-        info.facet_dictionaries.keys().map(String::as_str).collect();
+    let schema = idx.metadata();
+    let fast_fields = idx.fast_field_names();
+    let facet_names: BTreeSet<&str> = schema
+        .facet_fields
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    let fast_names: BTreeSet<&str> = fast_fields.iter().map(String::as_str).collect();
+    let string_facets: BTreeSet<&str> = schema
+        .facet_dictionaries
+        .keys()
+        .map(String::as_str)
+        .collect();
 
     let requested_facets = parse_requested_facets(params);
     if requested_facets.iter().any(|f| f == "*") {
-        query.facets = info.facet_fields.iter().map(|f| f.name.clone()).collect();
-        query.facet_stats.clone_from(&info.fast_fields);
+        query.facets = schema.facet_fields.iter().map(|f| f.name.clone()).collect();
+        query.facet_stats.clone_from(&fast_fields);
     } else {
         query.facets = requested_facets
             .iter()
@@ -594,7 +601,7 @@ fn build_silt_query(
     }
 
     apply_matching_control_params(params, &mut query)?;
-    apply_stored_and_highlight_params(params, info, &mut query);
+    apply_stored_and_highlight_params(params, idx, &mut query);
 
     query.validate().map_err(|e| e.to_string())?;
     Ok(query)
@@ -788,12 +795,8 @@ fn parse_remove_words_param(raw: &str) -> Result<RemoveWordsIfNoResults, String>
     }
 }
 
-fn apply_stored_and_highlight_params(
-    params: &Map<String, Value>,
-    info: &IndexInfo,
-    query: &mut Query,
-) {
-    if info.stored_fields.is_empty() {
+fn apply_stored_and_highlight_params(params: &Map<String, Value>, idx: &Index, query: &mut Query) {
+    if idx.metadata().stored_fields.is_empty() {
         return;
     }
     let explicit_empty_attrs = matches!(
@@ -1142,11 +1145,11 @@ fn format_algolia_response(
     offset_length: Option<(usize, usize)>,
     max_total_window: usize,
     processing_ms: u64,
-    info: &IndexInfo,
+    idx: &Index,
     explicit_sort_facets: Option<FacetSortOrder>,
-    resp: &SearchResponse,
+    resp: SearchResponse,
 ) -> AlgoliaSearchPayload {
-    let hits: Vec<Value> = resp.hits.iter().map(format_algolia_hit).collect();
+    let hits: Vec<Value> = resp.hits.into_iter().map(format_algolia_hit).collect();
 
     let mut facets: BTreeMap<String, OrderedCountMap> = BTreeMap::new();
     for (facet_field, buckets) in &resp.facets {
@@ -1203,8 +1206,8 @@ fn format_algolia_response(
     let rendering_content = build_algolia_rendering_content(
         resp.rendering_content
             .as_ref()
-            .or(info.rendering_content.as_ref()),
-        info,
+            .or_else(|| idx.metadata().rendering_content.as_ref()),
+        idx,
         &facets,
         explicit_sort_facets,
     );
@@ -1266,7 +1269,7 @@ fn cumulative_to_per_star_buckets(cumulative: &[FacetBucket]) -> Vec<(String, u6
 
 fn build_algolia_rendering_content(
     base: Option<&RenderingContent>,
-    info: &IndexInfo,
+    idx: &Index,
     facets: &BTreeMap<String, OrderedCountMap>,
     explicit_sort_facets: Option<FacetSortOrder>,
 ) -> Option<RenderingContent> {
@@ -1278,9 +1281,10 @@ fn build_algolia_rendering_content(
         .facets
         .as_ref()
         .is_some_and(|f| !f.order.is_empty());
-    if !has_configured_order && !info.facet_fields.is_empty() {
+    let facet_fields = &idx.metadata().facet_fields;
+    if !has_configured_order && !facet_fields.is_empty() {
         ordering.facets = Some(FacetOrderingFacets {
-            order: info.facet_fields.iter().map(|f| f.name.clone()).collect(),
+            order: facet_fields.iter().map(|f| f.name.clone()).collect(),
         });
     }
 
@@ -1353,7 +1357,7 @@ fn parse_rating_facets_param(val: &Value) -> Result<Vec<RatingFacetSpec>, String
     }
 }
 
-fn format_algolia_hit(hit: &SearchHit) -> Value {
+fn format_algolia_hit(hit: SearchHit) -> Value {
     let mut obj = Map::new();
     obj.insert(
         "objectID".to_owned(),
@@ -1361,9 +1365,9 @@ fn format_algolia_hit(hit: &SearchHit) -> Value {
     );
     obj.insert("id".to_owned(), Value::from(hit.external_id));
 
-    if let Some(fields) = &hit.fields {
+    if let Some(fields) = hit.fields {
         for (k, v) in fields {
-            obj.insert(k.clone(), v.clone());
+            obj.insert(k, v);
         }
     }
 

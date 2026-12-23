@@ -531,6 +531,7 @@ pub struct Index {
     facet_label_to_id: HashMap<String, HashMap<String, i64>>,
     external_id_range: ByteRange,
     external_id_fallback: OnceLock<HashMap<i64, DocId>>,
+    fast_field_bounds: OnceLock<BTreeMap<String, (f64, f64)>>,
     fast_columns: HashMap<String, RuntimeFastColumn>,
     geo_lat_col: Option<RuntimeFastColumn>,
     geo_lng_col: Option<RuntimeFastColumn>,
@@ -711,6 +712,7 @@ impl Index {
             facet_label_to_id,
             external_id_range,
             external_id_fallback: OnceLock::new(),
+            fast_field_bounds: OnceLock::new(),
             fast_columns,
             geo_lat_col,
             geo_lng_col,
@@ -866,11 +868,27 @@ impl Index {
         names
     }
 
+    /// Returns the metadata stored in this index: its fields, facet labels, synonyms and rules.
+    #[must_use]
+    pub const fn metadata(&self) -> &IndexMetadata {
+        &self.metadata
+    }
+
     /// Computes finite `(min, max)` bounds for every user-defined numeric Fast Field.
+    ///
+    /// Reads every value on the first call only, because an index never changes.
     ///
     /// # Errors
     /// Returns [`SiltError::InvalidFormat`] if any Fast Field byte range is out of bounds.
     pub fn fast_field_bounds(&self) -> Result<BTreeMap<String, (f64, f64)>> {
+        if let Some(bounds) = self.fast_field_bounds.get() {
+            return Ok(bounds.clone());
+        }
+        let bounds = self.scan_fast_field_bounds()?;
+        Ok(self.fast_field_bounds.get_or_init(|| bounds).clone())
+    }
+
+    fn scan_fast_field_bounds(&self) -> Result<BTreeMap<String, (f64, f64)>> {
         let mut bounds = BTreeMap::new();
         if self.header.doc_count == 0 {
             return Ok(bounds);
