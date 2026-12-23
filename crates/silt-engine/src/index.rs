@@ -3337,6 +3337,9 @@ impl Index {
         let mut norm_label = String::new();
 
         for field_name in requested {
+            if out.contains_key(field_name) {
+                continue;
+            }
             let mut counted = Vec::new();
             let dict = self.metadata.facet_dictionaries.get(field_name);
             if let Some(&field_id) = self.facet_name_to_id.get(field_name) {
