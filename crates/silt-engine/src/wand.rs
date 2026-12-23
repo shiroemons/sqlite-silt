@@ -1407,6 +1407,61 @@ pub fn score_bitmap_docs<S: PostingScorer>(
     Ok(hits)
 }
 
+/// Returns the documents of `matched` that need the fewest typos, counting for every group the term that
+/// scores best.
+///
+/// A `strict` query asks this about all of its matches, so it has to do without the explanations that
+/// [`score_bitmap_docs`] builds for every one of them.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if any posting block or Fast Field is malformed.
+pub fn docs_with_fewest_typos<S: PostingScorer>(
+    mut groups: Vec<GroupCursor<'_>>,
+    matched: &RoaringBitmap,
+    scorer: &S,
+    stats: &mut WandStats,
+) -> Result<Vec<DocId>> {
+    let filter = BitmapFilter {
+        allowed_bitmap: Some(matched),
+    };
+    let ctx = RetrievalContext {
+        scorer,
+        filter: &filter,
+    };
+    prepare_groups(&mut groups, &ctx, stats)?;
+    let mut fewest = u32::MAX;
+    let mut docs = Vec::new();
+
+    for raw_id in matched {
+        let doc_id = DocId(raw_id);
+        let mut total_score = 0.0_f64;
+        let mut typos = 0_u32;
+        for group in &mut groups {
+            if group.doc_id() < raw_id {
+                group.advance_to(raw_id, 0.0, &ctx, stats)?;
+            }
+            if group.doc_id() == raw_id
+                && let Some(best) = group.best_term_at(doc_id, scorer)?
+                && let Some(term) = group.terms.get(best.term_idx)
+            {
+                total_score += best.contribution;
+                typos = typos.saturating_add(term.match_kind.typo_distance());
+            }
+        }
+
+        stats.docs_scored = stats.docs_scored.saturating_add(1);
+        if total_score > 0.0 && typos <= fewest {
+            if typos < fewest {
+                fewest = typos;
+                docs.clear();
+            }
+            docs.push(doc_id);
+        }
+    }
+
+    Ok(docs)
+}
+
 /// A scored document and its place in the requested order: hits with a smaller `rank` come first, and
 /// equal ones by `doc_id`.
 #[derive(Debug)]

@@ -64,7 +64,7 @@ use crate::text::{
 use crate::types::{ByteOffset, DocId, FieldId, TermId, i64_to_f64, to_index, u64_to_f64};
 use crate::wand::{
     BitmapFilter, GroupCursor, PostingScorer, Rarity, TermCursor, WandHit, WandStats,
-    block_max_wand, first_by_score_with_ties, score_bitmap_docs,
+    block_max_wand, docs_with_fewest_typos, first_by_score_with_ties, score_bitmap_docs,
 };
 use crate::{FOOTER_SIZE, HEADER_SIZE};
 
@@ -1927,20 +1927,8 @@ impl Index {
         stats: &mut WandStats,
     ) -> Result<RoaringBitmap> {
         let cursors = self.build_group_cursors(expanded_groups)?;
-        let scored = score_bitmap_docs(cursors, eligible, self, true, stats)?;
-        let mut min_typos = u32::MAX;
-        let mut doc_typos: Vec<(DocId, u32)> = Vec::with_capacity(scored.len());
-        for hit in scored {
-            let typos: u32 = hit
-                .terms
-                .iter()
-                .map(|t| t.match_kind.typo_distance())
-                .fold(0_u32, u32::saturating_add);
-            min_typos = min_typos.min(typos);
-            doc_typos.push((hit.doc_id, typos));
-        }
-        doc_typos.retain(|&(_, typos)| typos == min_typos);
-        doc_id_bitmap(doc_typos.into_iter().map(|(doc_id, _)| doc_id))
+        let docs = docs_with_fewest_typos(cursors, eligible, self, stats)?;
+        doc_id_bitmap(docs.into_iter())
     }
 
     /// Looks up the terms that each of `query_tokens` matches.
