@@ -582,6 +582,48 @@
         gap: 0.4rem;
       }
 
+      .sidebar-check {
+        display: flex;
+        align-items: center;
+        gap: 0.4rem;
+        font-size: 0.85rem;
+        cursor: pointer;
+      }
+
+      .price-range {
+        display: block;
+        width: 100%;
+        margin: 0;
+        accent-color: var(--accent);
+        cursor: pointer;
+      }
+
+      .price-scale {
+        display: flex;
+        justify-content: space-between;
+        margin-top: 0.25rem;
+        font-size: 0.75rem;
+        color: var(--muted);
+      }
+
+      .price-input {
+        display: flex;
+        align-items: center;
+        gap: 0.4rem;
+        margin-top: 0.6rem;
+        font-size: 0.85rem;
+        white-space: nowrap;
+      }
+
+      .price-input input {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .latency-row {
+        margin-bottom: 0.85rem;
+      }
+
       .facet-list {
         display: flex;
         flex-direction: column;
@@ -927,23 +969,6 @@
 
           <div class="controls-row">
             <label>
-              <input id="sq-in-stock" type="checkbox" checked />
-              在庫ありのみ（SQLite ライブ <code>JOIN</code>）
-            </label>
-            <label>
-              最大価格:
-              <input id="sq-max-price" type="number" placeholder="上限なし" step="1000" min="0" style="width: 112px" />
-              円
-            </label>
-            <label>
-              並び替え:
-              <select id="sq-sort" class="ctrl-select">
-                <option value="">関連度順</option>
-                <option value="price_yen:asc">価格が安い順</option>
-                <option value="price_yen:desc">価格が高い順</option>
-              </select>
-            </label>
-            <label>
               <input id="sq-explain" type="checkbox" />
               スコア内訳 (<code>explain</code>)
             </label>
@@ -964,6 +989,42 @@
         <div class="grid-layout">
           <aside class="sidebar">
             <div class="panel sidebar-card">
+              <h2>在庫 (SQLite Live JOIN)</h2>
+              <label class="sidebar-check">
+                <input id="sq-in-stock" type="checkbox" checked />
+                在庫ありのみ
+              </label>
+            </div>
+            <div class="panel sidebar-card">
+              <h2 id="sq-price-heading">最大価格 (Price)</h2>
+              <input
+                id="sq-price-range"
+                class="price-range"
+                type="range"
+                min="1000"
+                max="300000"
+                step="1000"
+                value="300000"
+                aria-labelledby="sq-price-heading"
+                aria-valuetext="上限なし"
+              />
+              <div class="price-scale" aria-hidden="true">
+                <span>¥1,000</span>
+                <span>上限なし</span>
+              </div>
+              <div class="price-input">
+                <input
+                  id="sq-max-price"
+                  type="number"
+                  placeholder="上限なし"
+                  step="1000"
+                  min="0"
+                  aria-labelledby="sq-price-heading"
+                />
+                円以下
+              </div>
+            </div>
+            <div class="panel sidebar-card">
               <h2>カテゴリ (Roaring Facets)</h2>
               <div id="sq-category-facets" class="facet-list"></div>
             </div>
@@ -976,6 +1037,13 @@
           <div>
             <div class="toolbar">
               <span id="sq-stats" style="font-size: 0.88rem; color: var(--muted)">準備中...</span>
+              <select id="sq-sort" class="ais-SortBy-select" aria-label="並び替え">
+                <option value="">関連度順</option>
+                <option value="price_yen:asc">価格が安い順</option>
+                <option value="price_yen:desc">価格が高い順</option>
+              </select>
+            </div>
+            <div class="latency-row">
               <span id="sq-latency" class="latency-pill"></span>
             </div>
             <div id="sq-results">
@@ -1436,6 +1504,7 @@
         clearBtn: document.getElementById("sq-clear-btn"),
         inStock: document.getElementById("sq-in-stock"),
         maxPrice: document.getElementById("sq-max-price"),
+        priceRange: document.getElementById("sq-price-range"),
         sort: document.getElementById("sq-sort"),
         explain: document.getElementById("sq-explain"),
         rawJson: document.getElementById("sq-raw-json"),
@@ -1448,6 +1517,17 @@
         latency: document.getElementById("sq-latency"),
         results: document.getElementById("sq-results"),
       };
+
+      // 絞り込みには数値入力の値だけを使い、スライダーはその値を映す。右端は「上限なし」を表す。
+      function syncPriceRange() {
+        const { maxPrice, priceRange } = sqEl;
+        const price = maxPrice.value.trim();
+        priceRange.value = price === "" ? priceRange.max : price;
+        priceRange.setAttribute(
+          "aria-valuetext",
+          price === "" ? "上限なし" : `${Number(price).toLocaleString("ja-JP")}円以下`,
+        );
+      }
 
       function buildSqliteQuery() {
         const q = sqEl.q.value.trim();
@@ -1650,6 +1730,7 @@
           sqEl.badge.textContent = `${totalCatalogDocs} 件 + SQLite Wasm (sql.js) 接続中`;
           sqEl.badge.classList.add("ok");
 
+          syncPriceRange();
           runSqliteSearch();
         })();
         return sqState.bootPromise;
@@ -1677,13 +1758,23 @@
 
       sqEl.q.addEventListener("input", runSqliteSearch);
       sqEl.inStock.addEventListener("change", runSqliteSearch);
-      sqEl.maxPrice.addEventListener("input", runSqliteSearch);
+      sqEl.maxPrice.addEventListener("input", () => {
+        syncPriceRange();
+        runSqliteSearch();
+      });
+      sqEl.priceRange.addEventListener("input", () => {
+        const { value, max } = sqEl.priceRange;
+        sqEl.maxPrice.value = value === max ? "" : value;
+        syncPriceRange();
+        runSqliteSearch();
+      });
       sqEl.sort.addEventListener("change", runSqliteSearch);
       sqEl.explain.addEventListener("change", runSqliteSearch);
       sqEl.rawJson.addEventListener("change", runSqliteSearch);
       sqEl.clearBtn.addEventListener("click", () => {
         sqEl.q.value = "";
         sqEl.maxPrice.value = "";
+        syncPriceRange();
         sqEl.sort.value = "";
         sqState.selectedCategory = null;
         sqState.selectedBrand = null;
