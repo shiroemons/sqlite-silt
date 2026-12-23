@@ -28,6 +28,7 @@ const MIME_TYPES = {
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".wasm": "application/wasm",
+  ".ico": "image/x-icon",
   ".gz": "application/octet-stream",
   ".silt": "application/octet-stream",
   ".sqlite": "application/octet-stream",
