@@ -5,7 +5,7 @@ A self-contained, zero-backend interactive playground built for static hosting (
 1. **Tab 1 — Algolia InstantSearch.js × `silt-wasm`** (`@shiroemons/silt-instantsearch`):
    - Runs Japanese kana folding, **kana compound infix search** (`SectionKind::KanaInfix`, e.g. `パーク` -> `モビリティパーク`), typo tolerance (`shibyua` -> `渋谷`), **`geoSearch` nearby radius & distance badges** (Tokyo / Osaka / Kyoto / Sapporo / Hakata hubs), **`advancedSyntax`** (`"exact phrase"` & `-term` exclusions via `SectionKind::Positions`), **`relevantSort`** (`relevancyStrictness`), EN/JA **`removeStopWords` & `ignorePlurals`**, **`HierarchicalMenu` & `Breadcrumb`** (`地方 > 都道府県 > 種別`), searchable `RefinementList`, `RangeInput`, and `SortBy` 100% inside the browser over a `.silt` snapshot.
 2. **Tab 2 — SQLite Wasm (`sql.js`) × `silt-wasm` Live-Stock JOIN**:
-   - Searches a 50,000-item EC catalog in `silt-wasm` (with `kana_infix` enabled, e.g. `カップ` -> `マグカップ`) and joins top-K `doc_id` hits with an in-browser SQLite database (`app.sqlite.gz`), with live out-of-stock toggling and side-by-side `SQLite LIKE` latency comparison.
+   - Searches a 50,000-item EC catalog in `silt-wasm` (with `kana_infix` and `ascii_infix` enabled, e.g. `カップ` -> `マグカップ`, `book` -> `MacBook`) and joins top-K `doc_id` hits with an in-browser SQLite database (`app.sqlite.gz`), with live out-of-stock toggling and side-by-side `SQLite LIKE` latency comparison.
 
 ---
 
