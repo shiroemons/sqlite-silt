@@ -23,7 +23,7 @@ use silt_engine::{
     parse_tag_filter_atom,
 };
 
-use crate::serve::{HttpResponse, ServeRegistry, percent_decode};
+use crate::serve::{HttpResponse, ServeConfig, ServeRegistry, percent_decode};
 
 const DEFAULT_HITS_PER_PAGE: usize = 20;
 const DEFAULT_MAX_VALUES_PER_FACET: usize = 20;
@@ -102,7 +102,7 @@ struct AlgoliaMultiResponse {
 pub(crate) fn handle_algolia_multi_queries(
     body: &[u8],
     registry: &ServeRegistry,
-    policy: &silt_engine::SearchPolicy,
+    config: &ServeConfig,
 ) -> HttpResponse {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -130,11 +130,24 @@ pub(crate) fn handle_algolia_multi_queries(
         );
     }
 
+    let start = Instant::now();
     let mut results = Vec::with_capacity(requests.len());
     let mut scratch = SearchScratch::new();
 
     for req_val in requests {
-        match execute_single_algolia_request(req_val, registry, policy, &mut scratch) {
+        if !results.is_empty() && start.elapsed() >= config.max_batch_time {
+            return HttpResponse::error(
+                503,
+                "Service Unavailable",
+                &format!(
+                    "the batch took too long and was given up after {} of {} requests",
+                    results.len(),
+                    requests.len()
+                ),
+            );
+        }
+        match execute_single_algolia_request(req_val, registry, &config.search_policy, &mut scratch)
+        {
             Ok(result_item) => results.push(result_item),
             Err((status, reason, msg)) => return HttpResponse::error(status, reason, &msg),
         }

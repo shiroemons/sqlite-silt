@@ -58,7 +58,7 @@ Leave data out of the index if one of these would expose it:
 - **Hide the words of a text field**: A search looks into every `[[fields.text]]` field, so it tells which documents contain a word even if the field is not in `allowed_attributes`.
 - **Hide documents**: Callers choose the filters, `pin` returns any document by its ID, and `enable_rules: false` turns off `exclude` rules.
 - **Hide the ID and `user_data` of a rule**: Every query that triggers the rule gets them, and a caller can send any `rule_contexts`.
-- **Limit the request rate or the time of a search**: `silt serve` finishes every search it starts, and one InstantSearch request holds up to 32 of them. Limit the rate in the reverse proxy or gateway in front of it.
+- **Limit the request rate or the time of a search**: `silt serve` finishes every search it starts. It gives up an InstantSearch request with several searches if some of them have not started after 5 seconds. Limit the rate in the reverse proxy or gateway in front of it.
 
 ### Hardened HTTP Server (`silt serve`)
 Recommended production flags for internet-facing deployments:
@@ -88,7 +88,7 @@ Key protections in `silt serve`:
 - **Constant-time API key verification**: `--api-key` / `SILT_API_KEY` (and separate `--admin-key` / `SILT_ADMIN_KEY` for reloads) accept `Authorization: Bearer`, `X-API-Key`, and `x-algolia-api-key` using constant-time comparison.
 - **No wildcard CORS by default**: `Access-Control-Allow-Origin` is omitted unless explicitly configured via `--cors-origin`.
 - **Security headers**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on JSON responses.
-- **Bounded resources**: 8 KB max header line length, max 64 header lines, 1 MB max body size, max 32 requests per Algolia batch, and bounded concurrent connections (`503 Service Unavailable` under saturation).
+- **Bounded resources**: 8 KB max header line length, max 64 header lines, 1 MB max body size, max 32 requests per Algolia batch and 5 seconds to start them all, and bounded concurrent connections (`503 Service Unavailable` under saturation).
 - **Bounded keep-alive**: A connection is closed after 5 seconds without data and after 1,000 requests. Once half of the connection slots are in use, every response closes its connection, so idle clients cannot keep others out.
 - **Bounded request time**: A request has to arrive completely within 30 seconds, so a client that sends a few bytes at a time cannot keep a connection slot.
 - **Unambiguous request framing**: Requests that a proxy could read differently are rejected and end the connection: `Transfer-Encoding` (`501`), conflicting or non-numeric `Content-Length` (`400`), whitespace around header names (`400`), and too many header lines (`431`).

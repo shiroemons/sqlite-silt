@@ -26,6 +26,8 @@ const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
 const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8_192;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// Much longer than the searches for one search page take, even while the index is not in memory yet.
+const DEFAULT_MAX_BATCH_TIME: Duration = Duration::from_secs(5);
 /// Longest pause within a request, and between two requests on one connection.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -62,6 +64,9 @@ pub(crate) struct ServeConfig {
     pub(crate) search_policy: SearchPolicy,
     /// Maximum concurrent TCP worker threads allowed simultaneously.
     pub(crate) max_concurrent_connections: usize,
+    /// Time after which a batch of searches fails instead of starting the next one. The policy limits
+    /// every search, but not all of them together.
+    pub(crate) max_batch_time: Duration,
     /// Optional decryption key for encrypted (`SILTENC\0`) `.silt` snapshots.
     pub(crate) decryption_key: Option<Arc<SiltKey>>,
 }
@@ -78,6 +83,7 @@ impl Default for ServeConfig {
             disable_introspection: false,
             search_policy: SearchPolicy::default(),
             max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            max_batch_time: DEFAULT_MAX_BATCH_TIME,
             decryption_key: None,
         }
     }
@@ -1000,15 +1006,13 @@ fn dispatch_request(
             ("GET", "search") => {
                 handle_get_search(alias, &req.query_string, registry, &config.search_policy)
             }
-            ("POST", "queries") => {
-                handle_algolia_multi_queries(&req.body, registry, &config.search_policy)
-            }
+            ("POST", "queries") => handle_algolia_multi_queries(&req.body, registry, config),
             _ => HttpResponse::error(404, "Not Found", "unsupported endpoint or HTTP method"),
         };
     }
     if req.method == "POST" {
         if let ["1", "indexes", "*", "queries"] = segments.as_slice() {
-            return handle_algolia_multi_queries(&req.body, registry, &config.search_policy);
+            return handle_algolia_multi_queries(&req.body, registry, config);
         }
         if let ["1", "indexes", index_name, "query"] = segments.as_slice() {
             return handle_algolia_single_query(
@@ -2023,6 +2027,29 @@ separator = " > "
             }
             assert_eq!(ids.len(), 1_000, "{index_name}");
         }
+
+        drop(reg);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_that_takes_too_long_is_given_up() -> Result<()> {
+        let (path, reg) = small_registry("serve_slow_batch")?;
+        let impatient = ServeConfig {
+            max_batch_time: Duration::ZERO,
+            ..ServeConfig::default()
+        };
+        let status = |searches: usize, config: &ServeConfig| {
+            let search = json!({ "indexName": "default", "params": { "query": "" } });
+            let body = json!({ "requests": vec![search; searches] }).to_string();
+            let req = test_req("POST", "/1/indexes/*/queries", "", body.into_bytes());
+            dispatch_request(&req, &reg, config).status
+        };
+        assert_eq!(status(3, &ServeConfig::default()), 200);
+        // A search that has started is always answered.
+        assert_eq!(status(1, &impatient), 200);
+        assert_eq!(status(2, &impatient), 503);
 
         drop(reg);
         std::fs::remove_file(&path)?;
