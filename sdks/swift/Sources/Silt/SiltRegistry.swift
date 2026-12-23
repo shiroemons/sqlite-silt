@@ -4,7 +4,7 @@ import Foundation
 /// Thread-safe multi-index registry supporting atomic zero-downtime snapshot reloads.
 public final class SiltRegistry: @unchecked Sendable {
     private var handle: OpaquePointer?
-    private let lock = NSLock()
+    private let lock = ReadWriteLock()
 
     public init() throws {
         guard let h = silt_registry_new() else {
@@ -19,10 +19,10 @@ public final class SiltRegistry: @unchecked Sendable {
 
     /// Releases the entire registry and all open index handles.
     public func closeAll() {
-        lock.lock()
-        let h = handle
-        handle = nil
-        lock.unlock()
+        let h = lock.write {
+            defer { handle = nil }
+            return handle
+        }
         if let h {
             silt_registry_free(h)
         }
@@ -297,11 +297,11 @@ public final class SiltRegistry: @unchecked Sendable {
     }
 
     private func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let h = handle else {
-            throw SiltError.closed
+        try lock.read {
+            guard let h = handle else {
+                throw SiltError.closed
+            }
+            return try body(h)
         }
-        return try body(h)
     }
 }

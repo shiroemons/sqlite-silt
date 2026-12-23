@@ -8,7 +8,7 @@ import Foundation
 /// in plaintext.
 public final class SiltIndex: @unchecked Sendable {
     private var handle: OpaquePointer?
-    private let lock = NSLock()
+    private let lock = ReadWriteLock()
 
     /// Native `silt-ffi` library version string.
     public static var version: String {
@@ -152,10 +152,10 @@ public final class SiltIndex: @unchecked Sendable {
 
     /// Closes the index and releases its `mmap` or memory buffer immediately.
     public func close() {
-        lock.lock()
-        let h = handle
-        handle = nil
-        lock.unlock()
+        let h = lock.write {
+            defer { handle = nil }
+            return handle
+        }
         if let h {
             silt_index_close(h)
         }
@@ -163,26 +163,26 @@ public final class SiltIndex: @unchecked Sendable {
 
     /// `true` if this index was decrypted from an encrypted `SILTENC\0` envelope.
     public var isEncrypted: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let h = handle else { return false }
-        return silt_index_is_encrypted(h)
+        lock.read {
+            guard let h = handle else { return false }
+            return silt_index_is_encrypted(h)
+        }
     }
 
     /// Total number of indexed documents.
     public var docCount: UInt32 {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let h = handle else { return 0 }
-        return silt_index_doc_count(h)
+        lock.read {
+            guard let h = handle else { return 0 }
+            return silt_index_doc_count(h)
+        }
     }
 
     /// Total number of unique normalized vocabulary terms.
     public var termCount: UInt32 {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let h = handle else { return 0 }
-        return silt_index_term_count(h)
+        lock.read {
+            guard let h = handle else { return 0 }
+            return silt_index_term_count(h)
+        }
     }
 
     /// Verifies the full payload and every TOC section CRC32C checksum.
@@ -272,11 +272,11 @@ public final class SiltIndex: @unchecked Sendable {
     }
 
     private func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let h = handle else {
-            throw SiltError.closed
+        try lock.read {
+            guard let h = handle else {
+                throw SiltError.closed
+            }
+            return try body(h)
         }
-        return try body(h)
     }
 }
