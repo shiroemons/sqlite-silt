@@ -1901,11 +1901,18 @@ impl Index {
                 any_token: true,
             };
             let expanded = self.expand_query_groups(request, attempt, Vec::new())?;
-            return Ok(ResolvedTextPlan {
+            let mut plan = ResolvedTextPlan {
                 expanded_groups: expanded.groups,
                 total_expanded_terms: expanded.total_terms,
                 ..request.plan(query_tokens)
-            });
+            };
+            if !self.late_excluded_phrases(request).is_empty() {
+                let matched = self.collect_matched_doc_ids(&plan.expanded_groups, scratch)?;
+                let eligible = self.apply_filters_per_doc(Some(matched), filters, excluded_bm)?;
+                let eligible = self.apply_phrases(eligible, request, None, scratch, stats)?;
+                plan.precomputed_eligible = Some(self.apply_minimum_radius(eligible, filters)?);
+            }
+            return Ok(plan);
         }
 
         let slices = build_fallback_slices(
@@ -2055,7 +2062,11 @@ impl Index {
         Ok((matched.unwrap_or_default(), terms_by_position))
     }
 
-    /// Keeps the `docs` with all phrases of the query.
+    /// Keeps the `docs` with all phrases of the query and without those that it excludes, as far as they
+    /// have not been taken out yet.
+    ///
+    /// The excluded ones come first. The text of a document that has one is then not read again for the
+    /// others.
     fn apply_phrases<'q>(
         &self,
         mut docs: RoaringBitmap,
@@ -2064,6 +2075,15 @@ impl Index {
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<RoaringBitmap> {
+        for phrase in self.late_excluded_phrases(request) {
+            if docs.is_empty() {
+                return Ok(docs);
+            }
+            let earlier = earlier.as_deref_mut();
+            let excluded =
+                self.match_phrase(phrase, Some(&docs), request, earlier, scratch, stats)?;
+            subtract_docs(&mut docs, &excluded);
+        }
         for phrase in &request.parsed.phrases {
             if docs.is_empty() {
                 return Ok(docs);
@@ -2074,7 +2094,19 @@ impl Index {
         Ok(docs)
     }
 
-    /// Adds the documents that match an excluded word or phrase of the query to `excluded_bm`.
+    /// Returns the excluded phrases to look for only in documents that match the rest of the query.
+    ///
+    /// Without positions, finding a phrase takes reading the text of every document with its words. With
+    /// them, it is faster to go through the documents of its rarest word.
+    fn late_excluded_phrases<'q>(&self, request: &TextRequest<'q>) -> &'q [Vec<String>] {
+        if self.positions_range.is_some() || request.parsed.positive_tokens.is_empty() {
+            return &[];
+        }
+        &request.parsed.excluded_phrases
+    }
+
+    /// Adds the documents that match an excluded word or phrase of the query to `excluded_bm`, except for
+    /// [`Self::late_excluded_phrases`].
     fn extend_excluded_with_query_exclusions(
         &self,
         excluded_bm: &mut RoaringBitmap,
@@ -2091,9 +2123,11 @@ impl Index {
                 *excluded_bm |= self.collect_group_doc_ids(std::slice::from_ref(&item), scratch)?;
             }
         }
-        for phrase in &request.parsed.excluded_phrases {
-            let matched = self.match_phrase(phrase, None, request, None, scratch, stats)?;
-            *excluded_bm |= matched;
+        if self.late_excluded_phrases(request).is_empty() {
+            for phrase in &request.parsed.excluded_phrases {
+                let matched = self.match_phrase(phrase, None, request, None, scratch, stats)?;
+                *excluded_bm |= matched;
+            }
         }
         Ok(())
     }

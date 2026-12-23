@@ -588,3 +588,45 @@ fn retries_look_up_each_word_only_once() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn excluded_phrases_are_only_looked_for_in_documents_that_match() -> TestResult {
+    let steel = json!({ "id": 151, "title": "steel coffee mug" });
+    let index = build_index_from("excluded", MUG_SCHEMA, &format!("{}\n{steel}", mugs(150)))?;
+    // Enough for 100 texts, while 151 documents have both words of the phrases.
+    let policy = SearchPolicy {
+        max_candidate_limit: 1,
+        ..SearchPolicy::default()
+    };
+    for match_all_terms in [true, false] {
+        let query = |q: &str| {
+            json!({
+                "q": q, "advanced_syntax": true, "match_all_terms": match_all_terms,
+                "candidate_limit": 1, "limit": 1, "pin": [151], "pin_ignore_filters": true,
+            })
+        };
+        let plain = search(&index, &policy, &query("steel"))?;
+        let kept = search(&index, &policy, &query("steel -\"mug coffee\""))?;
+        assert_eq!((plain.total_hits, kept.total_hits), (1, 1));
+        assert_eq!(plain.hits, kept.hits);
+
+        let excluded = search(&index, &policy, &query("steel -\"coffee mug\""))?;
+        assert_eq!(excluded.total_hits, 0);
+        if !match_all_terms {
+            // A pinned document ignores what the query excludes, and still gets the score of its words.
+            assert_eq!(excluded.hits, plain.hits);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_text_with_an_excluded_phrase_is_not_read_again() -> TestResult {
+    let document = r#"{"id":1,"title":"steel coffee mug"}"#;
+    let index = build_index_from("again", MUG_SCHEMA, document)?;
+    let query = json!({ "q": "\"coffee mug\" -\"steel coffee\"", "advanced_syntax": true });
+    let query = Query::from_json_str(&query.to_string())?;
+    let (response, stats) = index.search_with_stats(&query, &mut SearchScratch::default())?;
+    assert_eq!((response.total_hits, stats.phrase_docs_read), (0, 1));
+    Ok(())
+}
