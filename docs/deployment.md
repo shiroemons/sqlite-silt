@@ -2,7 +2,7 @@
 
 ## SDK Distribution & Install Status
 
-> **Current status (`v0.10.0`)**: Published across **GitHub Releases / GHCR** (prebuilt `silt` CLI & SQLite extensions for Linux, macOS, and Windows), **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch` with SLSA provenance), and **RubyGems** (`silt-search`).
+> **Current status (`v0.10.1`)**: Published across **GitHub Releases / GHCR** (prebuilt `silt` CLI & SQLite extensions for Linux, macOS, and Windows), **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch` with SLSA provenance), and **RubyGems** (`silt-search`).
 
 | Target / SDK | Directory | Package Status | How to Install |
 | :--- | :--- | :--- | :--- |
