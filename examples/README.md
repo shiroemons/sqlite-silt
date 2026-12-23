@@ -6,7 +6,7 @@ Runnable examples covering real public open data (GeoNames Japan TSV & Japan Pos
 
 | Example | Dataset Size | Runtime / Mode | Command |
 | :--- | :--- | :--- | :--- |
-| **Static Browser Wasm Playground (`sqlite-silt-demo`)** | **15,000 (GeoNames JP) + 10,000 (EC SQLite JOIN)** | Zero-backend static site (`http://127.0.0.1:4175`, Cloudflare Pages ready) combining InstantSearch `HierarchicalMenu`/`Breadcrumb` + `sql.js` live JOIN | `just example-playground-demo` |
+| **Static Browser Wasm Playground (`sqlite-silt-demo`)** | **~104,000 (GeoNames JP) + 50,000 (EC SQLite JOIN)** | Zero-backend static site (`http://127.0.0.1:4175`, Cloudflare Pages ready) combining InstantSearch `HierarchicalMenu`/`Breadcrumb` + `sql.js` live JOIN | `just example-playground-demo` |
 | **Open Data + Algolia InstantSearch (GeoNames JP / Japan Post)** | **40 (sample) / ~95,000 (GeoNames TSV) / ~124,000 (Japan Post CSV)** | Real public open data + Algolia InstantSearch.js UI (`http://127.0.0.1:4174`) with `HierarchicalMenu`, `Breadcrumb`, HTTP & Wasm toggle | `just example-open-data` / `just example-open-data-full` / `just example-japan-post` |
 | **HTTP Search Server & Playground (`silt serve`)** | **10,000 docs** (configurable: `50k` / `100k`) | Zero-dep HTTP API + browser playground (`http://127.0.0.1:7700`) with sort, facets & `<mark>` highlights | `just example-serve` (or `just example-serve 50k`) |
 | **Scale Comparison (SQLite LIKE vs Native vs Wasm)** | **100,000 docs** (configurable: `50k` / `500k` / `1m`) | Side-by-side latency & speedup table | `just example-scale` (or `just example-scale 500k`) |
