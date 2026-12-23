@@ -226,14 +226,7 @@ pub fn decode_block(
     prev_last_doc_id: Option<DocId>,
     out: &mut DecodedBlock,
 ) -> Result<()> {
-    let expected_len = usize::try_from(header.byte_len)
-        .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
-    if payload.len() != expected_len {
-        return Err(SiltError::InvalidFormat(format!(
-            "block payload length mismatch: got {}, expected {expected_len}",
-            payload.len()
-        )));
-    }
+    check_payload_len(header, payload)?;
 
     out.clear();
     let count = usize::from(header.doc_count);
@@ -296,6 +289,17 @@ pub fn decode_block(
     Ok(())
 }
 
+fn check_payload_len(header: BlockHeader, payload: &[u8]) -> Result<()> {
+    if usize::try_from(header.byte_len).is_ok_and(|expected| expected == payload.len()) {
+        return Ok(());
+    }
+    Err(SiltError::InvalidFormat(format!(
+        "block payload length mismatch: got {}, expected {}",
+        payload.len(),
+        header.byte_len
+    )))
+}
+
 /// Reads the first [`DocId`] of a posting list from the payload of its first block without decoding
 /// the rest. [`decode_block`] validates the block before any of its postings are scored.
 ///
@@ -331,14 +335,7 @@ pub fn decode_block_doc_ids(
     raw_scratch: &mut Vec<u32>,
     out_doc_ids: &mut Vec<u32>,
 ) -> Result<()> {
-    let expected_len = usize::try_from(header.byte_len)
-        .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
-    if payload.len() != expected_len {
-        return Err(SiltError::InvalidFormat(format!(
-            "block payload length mismatch: got {}, expected {expected_len}",
-            payload.len()
-        )));
-    }
+    check_payload_len(header, payload)?;
 
     // Most terms of a large vocabulary occur in one document only.
     if header.doc_count == 1 && prev_last_doc_id.is_none() {
@@ -364,10 +361,26 @@ fn deltas_to_doc_ids(
 ) -> Result<()> {
     let mut next_min =
         prev_last_doc_id.map_or(0, |last| u64::from(last.as_u32()).saturating_add(1));
-    for value in &mut *values {
-        let doc_id = next_min.saturating_add(u64::from(*value));
-        next_min = doc_id.saturating_add(1);
-        *value = u32::try_from(doc_id).unwrap_or(u32::MAX);
+    // Sums inside a group do not wait for the one before it, so the processor can overlap them.
+    let (groups, rest) = values.as_chunks_mut::<4>();
+    for group in groups {
+        let [first, second, third, fourth] = group.map(|delta| u64::from(delta).wrapping_add(1));
+        let second = first.wrapping_add(second);
+        let third_and_fourth = third.wrapping_add(fourth);
+        let ends = [
+            first,
+            second,
+            second.wrapping_add(third),
+            second.wrapping_add(third_and_fourth),
+        ];
+        let base = next_min.wrapping_sub(1);
+        *group = ends.map(|end| masked_u32(base.wrapping_add(end), u64::from(u32::MAX)));
+        next_min = next_min.wrapping_add(second.wrapping_add(third_and_fourth));
+    }
+    for value in rest {
+        let doc_id = next_min.wrapping_add(u64::from(*value));
+        next_min = doc_id.wrapping_add(1);
+        *value = masked_u32(doc_id, u64::from(u32::MAX));
     }
     // Ids only grow, so a correct last id proves that none of them left the `u32` range.
     let expected = u64::from(last_doc_id.as_u32()).saturating_add(1);
@@ -404,14 +417,7 @@ pub fn decode_block_doc_ids_masked(
         return Ok(());
     }
 
-    let expected_len = usize::try_from(header.byte_len)
-        .map_err(|_| SiltError::InvalidFormat("block byte_len overflow".to_owned()))?;
-    if payload.len() != expected_len {
-        return Err(SiltError::InvalidFormat(format!(
-            "block payload length mismatch: got {}, expected {expected_len}",
-            payload.len()
-        )));
-    }
+    check_payload_len(header, payload)?;
 
     let count = usize::from(header.doc_count);
     let consumed = unpack_u32_stream(payload, count, raw_scratch)?;
@@ -466,7 +472,10 @@ pub(crate) fn pack_u32_stream(values: &[u32], out: &mut Vec<u8>) {
     }
 }
 
-/// Bitpacked `u32` values that are read one at a time, without unpacking the ones in between.
+/// Values that [`PackedU32s::read_block`] reads at once.
+pub(crate) const PACKED_BLOCK_LEN: usize = 128;
+
+/// Bitpacked `u32` values that are unpacked where they are needed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PackedU32s<'a> {
     packed: &'a [u8],
@@ -499,6 +508,35 @@ impl<'a> PackedU32s<'a> {
     /// one that the size of the file does not limit.
     pub(crate) const fn is_all_zero(self) -> bool {
         self.bit_width == 0
+    }
+
+    /// Fills `out` with the values of block `block`, where all blocks are [`PACKED_BLOCK_LEN`] long.
+    pub(crate) fn read_block(self, block: usize, out: &mut [u32]) {
+        // The length is a multiple of eight, so every block starts at a whole byte.
+        let block_bytes = usize::from(self.bit_width).saturating_mul(PACKED_BLOCK_LEN / 8);
+        let start = block.saturating_mul(block_bytes);
+        unpack(self.packed.get(start..).unwrap_or(&[]), self.bit_width, out);
+    }
+
+    /// Adds up the first `count` values.
+    pub(crate) fn sum(self, count: usize) -> u64 {
+        if self.is_all_zero() {
+            return 0;
+        }
+        let mut values = [0_u32; PACKED_BLOCK_LEN];
+        let mut total = 0_u64;
+        let mut left = count;
+        for block in 0..count.div_ceil(PACKED_BLOCK_LEN) {
+            let values = values
+                .get_mut(..left.min(PACKED_BLOCK_LEN))
+                .unwrap_or(&mut []);
+            self.read_block(block, values);
+            total = values.iter().fold(total, |total, &value| {
+                total.saturating_add(u64::from(value))
+            });
+            left = left.saturating_sub(PACKED_BLOCK_LEN);
+        }
+        total
     }
 
     /// Returns the value at `idx`, or an arbitrary one past the end.
@@ -541,7 +579,14 @@ pub(crate) fn unpack_u32_stream(input: &[u8], count: usize, out: &mut Vec<u32>) 
         .ok_or_else(|| SiltError::InvalidFormat("truncated bitpacked stream".to_owned()))?;
 
     out.resize(count, 0);
+    unpack(packed, bit_width, out);
+    Ok(total_bytes)
+}
+
+/// Fills `out` with the first values of `packed`.
+fn unpack(packed: &[u8], bit_width: u8, out: &mut [u32]) {
     match bit_width {
+        0 => out.fill(0),
         1 => unpack_groups::<1>(packed, out),
         2 => unpack_groups::<2>(packed, out),
         3 => unpack_groups::<3>(packed, out),
@@ -559,7 +604,6 @@ pub(crate) fn unpack_u32_stream(input: &[u8], count: usize, out: &mut Vec<u32>) 
             }
         }
     }
-    Ok(total_bytes)
 }
 
 /// Unpacks values of at most eight bits. Eight of them span exactly `WIDTH` bytes, so one 64-bit load
@@ -759,11 +803,68 @@ mod tests {
     }
 
     #[test]
+    fn packed_blocks_and_sums_agree_with_single_values() {
+        for width in [0_u32, 1, 3, 8, 9, 17, 32] {
+            for len in [0_usize, 1, 127, 128, 129, 300] {
+                let mut seed = 0x9E37_79B9_u32;
+                let mut values: Vec<u32> = (0..len)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        seed.checked_shr(32 - width).unwrap_or(0)
+                    })
+                    .collect();
+                if let Some(first) = values.first_mut() {
+                    *first = u32::MAX.checked_shr(32 - width).unwrap_or(0);
+                }
+                let mut bytes = Vec::new();
+                pack_u32_stream(&values, &mut bytes);
+                let (packed, rest) = PackedU32s::split_from(&bytes, len).unwrap();
+                assert_eq!(rest, b"");
+                let single: Vec<u32> = (0..len).map(|idx| packed.get(idx)).collect();
+                assert_eq!(single, values);
+                assert_eq!(
+                    packed.sum(len),
+                    values.iter().map(|&v| u64::from(v)).sum::<u64>()
+                );
+                for (block, expected) in values.chunks(PACKED_BLOCK_LEN).enumerate() {
+                    let mut found = vec![0; expected.len()];
+                    packed.read_block(block, &mut found);
+                    assert_eq!(found, expected, "width {width} length {len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deltas_become_doc_ids_at_every_length() {
+        for len in 1_u32..=13 {
+            for previous in [None, Some(DocId(41))] {
+                let mut deltas: Vec<u32> = (0..len).map(|idx| idx * idx % 7).collect();
+                let mut next = previous.map_or(0, |last| last.as_u32() + 1);
+                let expected: Vec<u32> = deltas
+                    .iter()
+                    .map(|delta| {
+                        let doc_id = next + delta;
+                        next = doc_id + 1;
+                        doc_id
+                    })
+                    .collect();
+                let mut values = deltas.clone();
+                deltas_to_doc_ids(&mut values, previous, DocId(next - 1)).unwrap();
+                assert_eq!(values, expected);
+                let too_far = DocId(next);
+                assert!(deltas_to_doc_ids(&mut deltas, previous, too_far).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn doc_ids_beyond_the_u32_range_are_rejected() {
         let last = DocId(u32::MAX);
         assert!(deltas_to_doc_ids(&mut [0], Some(DocId(u32::MAX - 1)), last).is_ok());
         assert!(deltas_to_doc_ids(&mut [1], Some(DocId(u32::MAX - 1)), last).is_err());
         assert!(deltas_to_doc_ids(&mut [u32::MAX, 5], None, last).is_err());
+        assert!(deltas_to_doc_ids(&mut [u32::MAX, 0, u32::MAX, 1, 0], None, last).is_err());
         assert!(deltas_to_doc_ids(&mut [], Some(last), last).is_err());
     }
 }

@@ -21,9 +21,10 @@ use std::collections::HashMap;
 use roaring::RoaringBitmap;
 
 use crate::error::{Result, SiltError};
+use crate::filter::filter_docs;
 use crate::format::{read_u32_le, read_u64_le};
-use crate::postings::{PackedU32s, pack_u32_stream};
-use crate::types::{DocId, FieldId, TermId};
+use crate::postings::{PACKED_BLOCK_LEN, PackedU32s, pack_u32_stream};
+use crate::types::{DocId, FieldId, TermId, to_index};
 
 /// Single `(doc_id, field_id)` positional entry used when encoding `SectionKind::Positions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,11 +211,12 @@ pub fn decode_term_positions_for_candidates(
         return Ok(out);
     };
     let mut entries = TermEntries::parse(slice)?;
-    while let Some(entry) = &mut entries.current {
-        let EntryKey { doc_id, field_id } = entry.key;
+    while let Some(key) = entries.current_key() {
+        let (doc_id, field_id) = (key.doc_id(), key.field_id());
         if candidate_docs.contains(doc_id.as_u32()) && is_allowed(field_id, allowed_field_mask) {
             let mut positions = Vec::new();
-            while let Some(position) = entry.positions.next()? {
+            entries.open_positions();
+            while let Some(position) = entries.positions.next()? {
                 positions.push(position);
             }
             out.insert((doc_id.as_u32(), field_id.as_u16()), positions);
@@ -228,34 +230,54 @@ const fn is_allowed(field_id: FieldId, allowed_field_mask: u16) -> bool {
     allowed_field_mask & (1_u16 << field_id.as_u16()) != 0
 }
 
-/// Order of the entries of a term.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct EntryKey {
-    doc_id: DocId,
-    field_id: FieldId,
-}
+/// Document and field of an entry, in the order of the entries of a term.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct EntryKey(u64);
 
-/// Occurrences of a term in one field of one document.
-#[derive(Debug, Clone, Copy)]
-struct TermEntry<'a> {
-    key: EntryKey,
-    positions: PositionList<'a>,
+impl EntryKey {
+    const FIELD_BITS: u32 = 4;
+
+    fn new(doc_id: DocId, field_id: FieldId) -> Self {
+        Self((u64::from(doc_id.as_u32()) << Self::FIELD_BITS) | u64::from(field_id.as_u16()))
+    }
+
+    fn doc_id(self) -> DocId {
+        DocId(u32::try_from(self.0 >> Self::FIELD_BITS).unwrap_or(u32::MAX))
+    }
+
+    fn field_id(self) -> FieldId {
+        FieldId(u16::try_from(self.0 & 0xF).unwrap_or(0))
+    }
+
+    const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
 }
 
 /// Entries of one term in ascending order.
 ///
-/// Only the current one is decoded. A phrase looks at few documents of a common term, and the lengths
-/// in a corrupted file say nothing about how much memory unpacking them all would take.
+/// Only one block of them is decoded at a time. The lengths in a corrupted file say nothing about how
+/// much memory unpacking them all would take.
 #[derive(Debug)]
 struct TermEntries<'a> {
     doc_deltas: PackedU32s<'a>,
     field_ids: PackedU32s<'a>,
     pos_counts_minus_one: PackedU32s<'a>,
     pos_deltas: PackedU32s<'a>,
-    entry_count: usize,
-    next_entry: usize,
-    next_position: usize,
-    current: Option<TermEntry<'a>>,
+    /// Entries behind the decoded block.
+    entries_left: usize,
+    next_block: usize,
+    keys: [EntryKey; PACKED_BLOCK_LEN],
+    /// End of the positions of each entry in `pos_deltas`, where those of the next one start.
+    position_ends: [usize; PACKED_BLOCK_LEN],
+    /// Start of the positions of the first entry.
+    block_position: usize,
+    /// Number of entries in the decoded block.
+    block_len: usize,
+    /// The current entry inside of the block.
+    current: usize,
+    /// Positions of the entry that [`Self::open_positions`] was called for.
+    positions: PositionList<'a>,
 }
 
 impl<'a> TermEntries<'a> {
@@ -267,14 +289,7 @@ impl<'a> TermEntries<'a> {
         let (doc_deltas, rest) = PackedU32s::split_from(rest, entry_count)?;
         let (field_ids, rest) = PackedU32s::split_from(rest, entry_count)?;
         let (pos_counts_minus_one, rest) = PackedU32s::split_from(rest, entry_count)?;
-        let repeated = if pos_counts_minus_one.is_all_zero() {
-            0
-        } else {
-            (0..entry_count).fold(0_u64, |sum, idx| {
-                sum.saturating_add(u64::from(pos_counts_minus_one.get(idx)))
-            })
-        };
-        let position_count = usize::try_from(repeated)
+        let position_count = usize::try_from(pos_counts_minus_one.sum(entry_count))
             .ok()
             .and_then(|repeated| repeated.checked_add(entry_count))
             .ok_or_else(|| SiltError::InvalidFormat("total position count overflow".to_owned()))?;
@@ -291,74 +306,149 @@ impl<'a> TermEntries<'a> {
             field_ids,
             pos_counts_minus_one,
             pos_deltas,
-            entry_count,
-            next_entry: 0,
-            next_position: 0,
-            current: None,
+            entries_left: entry_count,
+            next_block: 0,
+            keys: [EntryKey::default(); PACKED_BLOCK_LEN],
+            position_ends: [0; PACKED_BLOCK_LEN],
+            block_position: 0,
+            block_len: 0,
+            current: 0,
+            positions: PositionList {
+                deltas: pos_deltas,
+                start: 0,
+                next: 0,
+                end: 0,
+                last: None,
+            },
         };
-        entries.advance()?;
+        entries.decode_next_block()?;
         Ok(entries)
     }
 
-    /// Moves to the next entry, or to `None` after the last one.
-    fn advance(&mut self) -> Result<()> {
-        let idx = self.next_entry;
-        if idx >= self.entry_count {
-            self.current = None;
-            return Ok(());
+    /// Moves to the first entry of the next block, or behind the last entry if there is none.
+    fn decode_next_block(&mut self) -> Result<()> {
+        let previous = self.block_keys().last().copied();
+        self.block_position = self
+            .block_len
+            .checked_sub(1)
+            .and_then(|last| self.position_ends.get(last))
+            .copied()
+            .unwrap_or(0);
+        self.current = 0;
+        self.block_len = self.entries_left.min(PACKED_BLOCK_LEN);
+        self.entries_left = self.entries_left.saturating_sub(self.block_len);
+        let block = self.next_block;
+        self.next_block = block.saturating_add(1);
+        let mut values = [0_u32; PACKED_BLOCK_LEN];
+        let values = values.get_mut(..self.block_len).unwrap_or(&mut []);
+        let keys = self.keys.get_mut(..self.block_len).unwrap_or(&mut []);
+
+        self.doc_deltas.read_block(block, values);
+        let mut doc_id = previous.map_or(0, |key| u64::from(key.doc_id().as_u32()));
+        for (key, &delta) in keys.iter_mut().zip(&*values) {
+            doc_id = doc_id.saturating_add(u64::from(delta));
+            key.0 = doc_id << EntryKey::FIELD_BITS;
         }
-        let previous = self.current.map(|entry| entry.key);
-        let doc_delta = self.doc_deltas.get(idx);
-        let doc_id = previous
-            .map_or(Some(doc_delta), |key| {
-                key.doc_id.as_u32().checked_add(doc_delta)
-            })
-            .map(DocId)
-            .ok_or_else(|| SiltError::InvalidFormat("positions doc_id overflow".to_owned()))?;
-        let field_id = u16::try_from(self.field_ids.get(idx))
-            .ok()
-            .filter(|&field_id| field_id < 16)
-            .map(FieldId)
-            .ok_or_else(|| SiltError::InvalidFormat("positions field_id exceeds 15".to_owned()))?;
-        let key = EntryKey { doc_id, field_id };
+        if doc_id > u64::from(u32::MAX) {
+            return Err(SiltError::InvalidFormat(
+                "positions doc_id overflow".to_owned(),
+            ));
+        }
+
+        self.field_ids.read_block(block, values);
+        let mut all_bits = 0_u32;
+        for (key, &field_id) in keys.iter_mut().zip(&*values) {
+            all_bits |= field_id;
+            key.0 |= u64::from(field_id);
+        }
+        if all_bits >> EntryKey::FIELD_BITS != 0 {
+            return Err(SiltError::InvalidFormat(
+                "positions field_id exceeds 15".to_owned(),
+            ));
+        }
         // Also ends the walk early when streams without any bytes claim billions of entries.
-        if previous.is_some_and(|previous| key <= previous) {
+        let follows_previous = keys
+            .first()
+            .is_none_or(|&first| previous.is_none_or(|previous| previous < first));
+        let ascending = keys
+            .iter()
+            .zip(keys.iter().skip(1))
+            .fold(follows_previous, |ascending, (key, next)| {
+                ascending && key < next
+            });
+        if !ascending {
             return Err(SiltError::InvalidFormat(
                 "positions entries are not strictly ascending".to_owned(),
             ));
         }
-        let start = self.next_position;
-        let count = usize::try_from(self.pos_counts_minus_one.get(idx))
-            .unwrap_or(usize::MAX)
-            .saturating_add(1);
-        self.next_entry = idx.saturating_add(1);
-        self.next_position = start.saturating_add(count);
-        self.current = Some(TermEntry {
-            key,
-            positions: PositionList {
-                deltas: self.pos_deltas,
-                start,
-                next: start,
-                end: self.next_position,
-                last: None,
-            },
-        });
+
+        self.pos_counts_minus_one.read_block(block, values);
+        let mut end = self.block_position;
+        for (slot, &count_minus_one) in self.position_ends.iter_mut().zip(&*values) {
+            end = end
+                .saturating_add(to_index(count_minus_one))
+                .saturating_add(1);
+            *slot = end;
+        }
+        Ok(())
+    }
+
+    fn block_keys(&self) -> &[EntryKey] {
+        self.keys.get(..self.block_len).unwrap_or(&[])
+    }
+
+    fn current_key(&self) -> Option<EntryKey> {
+        self.block_keys().get(self.current).copied()
+    }
+
+    /// Moves to the next entry, or behind the last one.
+    fn advance(&mut self) -> Result<()> {
+        self.current = self.current.saturating_add(1);
+        if self.current >= self.block_len {
+            self.decode_next_block()?;
+        }
         Ok(())
     }
 
     /// Moves to the first entry that is not before `key` and returns its key.
     fn advance_to(&mut self, key: EntryKey) -> Result<Option<EntryKey>> {
-        while let Some(entry) = &self.current {
-            if entry.key >= key {
-                return Ok(Some(entry.key));
+        loop {
+            let keys = self.block_keys();
+            match keys.last() {
+                None => return Ok(None),
+                Some(&last) if last < key => self.decode_next_block()?,
+                Some(_) => {
+                    let rest = keys.get(self.current..).unwrap_or(&[]);
+                    let skipped = rest.iter().take_while(|&&entry| entry < key).count();
+                    self.current = self.current.saturating_add(skipped);
+                    return Ok(self.current_key());
+                }
             }
-            self.advance()?;
         }
-        Ok(None)
+    }
+
+    /// Moves `positions` to the first position of the current entry.
+    fn open_positions(&mut self) {
+        let start = self
+            .current
+            .checked_sub(1)
+            .map_or(Some(self.block_position), |before| {
+                self.position_ends.get(before).copied()
+            });
+        let (start, end) = start
+            .zip(self.position_ends.get(self.current).copied())
+            .unwrap_or((0, 0));
+        self.positions = PositionList {
+            deltas: self.pos_deltas,
+            start,
+            next: start,
+            end,
+            last: None,
+        };
     }
 }
 
-/// Ascending token positions of a [`TermEntry`], decoded as they are read.
+/// Ascending token positions of an entry, decoded as they are read.
 #[derive(Debug, Clone, Copy)]
 struct PositionList<'a> {
     deltas: PackedU32s<'a>,
@@ -504,14 +594,9 @@ pub fn filter_bitmap_by_phrase(
         terms.push(TermEntries::parse(slice)?);
     }
 
-    let mut kept = Vec::new();
-    for raw_doc_id in candidate_docs {
-        if contains_phrase(&mut terms, DocId(raw_doc_id), allowed_field_mask)? {
-            kept.push(raw_doc_id);
-        }
-    }
-    RoaringBitmap::from_sorted_iter(kept)
-        .map_err(|_| SiltError::InvalidFormat("failed to build phrase-filtered bitmap".to_owned()))
+    filter_docs(candidate_docs, |raw_doc_id| {
+        contains_phrase(&mut terms, DocId(raw_doc_id), allowed_field_mask)
+    })
 }
 
 /// Returns `true` when `terms` follow each other in an allowed field of `doc_id`. Has to be called with
@@ -521,32 +606,32 @@ fn contains_phrase(
     doc_id: DocId,
     allowed_field_mask: u16,
 ) -> Result<bool> {
-    let mut key = EntryKey {
-        doc_id,
-        field_id: FieldId(0),
-    };
+    let mut key = EntryKey::new(doc_id, FieldId(0));
     loop {
         // Find the next field with all terms. One of them lacking `key` moves the search on.
         let sought = key;
         for term in &mut *terms {
             match term.advance_to(key)? {
-                Some(found) if found.doc_id == doc_id => key = found,
+                Some(found) if found.doc_id() == doc_id => key = found,
                 _ => return Ok(false),
             }
         }
         if key != sought && terms.len() > 1 {
             continue;
         }
-        if is_allowed(key.field_id, allowed_field_mask) && are_consecutive(terms)? {
+        if is_allowed(key.field_id(), allowed_field_mask) && are_consecutive(terms)? {
             return Ok(true);
         }
-        key.field_id = FieldId(key.field_id.as_u16().saturating_add(1));
+        key = key.next();
     }
 }
 
 /// Returns `true` when the current entries hold positions `p, p + 1, p + 2, ...` in the order of
 /// `terms`.
 fn are_consecutive(terms: &mut [TermEntries<'_>]) -> Result<bool> {
+    for term in &mut *terms {
+        term.open_positions();
+    }
     let mut start = 0_u32;
     loop {
         let sought = start;
@@ -554,10 +639,7 @@ fn are_consecutive(terms: &mut [TermEntries<'_>]) -> Result<bool> {
             let Some(wanted) = start.checked_add(offset) else {
                 return Ok(false);
             };
-            let Some(entry) = &mut term.current else {
-                return Ok(false);
-            };
-            match entry.positions.seek(wanted)? {
+            match term.positions.seek(wanted)? {
                 Some(position) => start = position.saturating_sub(offset),
                 None => return Ok(false),
             }
@@ -715,6 +797,15 @@ mod tests {
                 .collect();
             let sec = encode_positions_section(&encoded).unwrap();
             let all: RoaringBitmap = (0..doc_count).collect();
+            for (term_id, term) in (0..).map(TermId).zip(&entries) {
+                let decoded =
+                    decode_term_positions_for_candidates(&sec, 4, term_id, &all, u16::MAX);
+                let expected = term.iter().map(|entry| {
+                    let key = (entry.doc_id.as_u32(), entry.field_id.as_u16());
+                    (key, entry.positions.clone())
+                });
+                assert_eq!(decoded.unwrap(), expected.collect());
+            }
             let some: RoaringBitmap = (0..doc_count).filter(|_| random(4) == 0).collect();
 
             let mut matched = 0;

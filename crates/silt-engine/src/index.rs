@@ -605,6 +605,9 @@ const DENSE_COLLECT_MIN_POSTINGS: u64 = 4_096;
 /// Sparsest group (documents per posting) that is still gathered in the flat bit array.
 const DENSE_COLLECT_DOCS_PER_POSTING: u64 = 256;
 
+/// Average distance between documents up to which their bits are gathered word by word.
+const DENSE_LIST_DOC_GAP: usize = 4;
+
 /// Smallest buffer of [`select_top_k`], so that a tiny `top_k` does not trim after every few documents.
 const MIN_TOP_K_BUFFER: usize = 1_024;
 
@@ -1689,21 +1692,8 @@ impl Index {
         if allowed_field_mask == 0 {
             return Ok(());
         }
-        for tok in excluded_tokens {
-            if let Some((term_id, entry)) = self.lookup_term(tok)?
-                && entry.df > 0
-                && entry.block_count > 0
-            {
-                let item = ExpandedTermItem {
-                    matched: VocabMatch {
-                        term: Some(tok.clone()),
-                        term_id,
-                        kind: MatchKind::Exact,
-                        matched_chars: None,
-                    },
-                    entry,
-                    field_mask: allowed_field_mask,
-                };
+        for token in excluded_tokens {
+            if let Some(item) = self.exact_term(token, allowed_field_mask)? {
                 *excluded_bm |= self.collect_group_doc_ids(std::slice::from_ref(&item), scratch)?;
             }
         }
@@ -1731,6 +1721,8 @@ impl Index {
         Ok(eligible)
     }
 
+    /// Returns the documents of `scope`, or of the whole index without one, that contain `phrase` in an
+    /// allowed field.
     fn match_phrase_bitmap(
         &self,
         phrase: &[String],
@@ -1741,52 +1733,46 @@ impl Index {
         if phrase.is_empty() || allowed_field_mask == 0 {
             return Ok(RoaringBitmap::new());
         }
-        let mut term_ids = Vec::with_capacity(phrase.len());
-        let mut candidate: Option<RoaringBitmap> = None;
-
-        for tok in phrase {
-            let Some((term_id, entry)) = self.lookup_term(tok)? else {
+        let mut items = Vec::with_capacity(phrase.len());
+        for token in phrase {
+            let Some(item) = self.exact_term(token, allowed_field_mask)? else {
                 return Ok(RoaringBitmap::new());
             };
-            if entry.df == 0 || entry.block_count == 0 {
-                return Ok(RoaringBitmap::new());
-            }
-            term_ids.push(term_id);
-            let item = ExpandedTermItem {
-                matched: VocabMatch {
-                    term: Some(tok.clone()),
-                    term_id,
-                    kind: MatchKind::Exact,
-                    matched_chars: None,
-                },
-                entry,
-                field_mask: allowed_field_mask,
-            };
-            let mut bm = self.collect_group_doc_ids(std::slice::from_ref(&item), scratch)?;
-            if let Some(narrowed) = candidate.as_ref().or(scope) {
-                bm &= narrowed;
-            }
-            if bm.is_empty() {
-                return Ok(RoaringBitmap::new());
-            }
-            candidate = Some(bm);
+            items.push(item);
         }
 
-        let Some(candidate_bm) = candidate else {
-            return Ok(RoaringBitmap::new());
+        // Positions also tell which documents have all of the terms, so the posting lists only have to
+        // provide a set to start from.
+        let positions = self.positions_range.filter(|_| items.len() > 1);
+        let listed: Vec<&ExpandedTermItem> = match (positions, scope) {
+            (None, _) => items.iter().collect(),
+            (Some(_), None) => items
+                .iter()
+                .min_by_key(|item| item.entry.df)
+                .into_iter()
+                .collect(),
+            (Some(_), Some(_)) => Vec::new(),
         };
-        if phrase.len() == 1 || candidate_bm.is_empty() {
-            return Ok(candidate_bm);
+        let mut candidates = scope.map(Cow::Borrowed);
+        for item in listed {
+            let mut docs = self.collect_group_doc_ids(std::slice::from_ref(item), scratch)?;
+            if let Some(narrowed) = candidates {
+                docs &= &*narrowed;
+            }
+            if docs.is_empty() {
+                return Ok(docs);
+            }
+            candidates = Some(Cow::Owned(docs));
         }
+        let candidates = candidates.unwrap_or_default();
 
-        // Fast exact positional verification when `SectionKind::Positions` is present.
-        if let Some(pos_range) = self.positions_range {
-            let pos_sec = pos_range.slice(self.backing.as_bytes())?;
+        if let Some(pos_range) = positions {
+            let term_ids: Vec<TermId> = items.iter().map(|item| item.matched.term_id).collect();
             return filter_bitmap_by_phrase(
-                pos_sec,
+                pos_range.slice(self.backing.as_bytes())?,
                 self.header.term_count,
                 &term_ids,
-                &candidate_bm,
+                &candidates,
                 allowed_field_mask,
             );
         }
@@ -1794,7 +1780,8 @@ impl Index {
         // Backward-compatible fallback for v1 indexes without `SectionKind::Positions`:
         // verify exact adjacency on StoredDocs if all allowed text fields are stored,
         // otherwise fall back safely to exact token co-occurrence.
-        if self.all_allowed_text_fields_stored(allowed_field_mask)
+        if items.len() > 1
+            && self.all_allowed_text_fields_stored(allowed_field_mask)
             && let Some(mut stored) = self.stored_docs_reader()?
         {
             let allowed_names: Vec<&str> = self
@@ -1804,25 +1791,35 @@ impl Index {
                 .filter(|tf| (allowed_field_mask & (1_u16 << tf.id.as_u16())) != 0)
                 .map(|tf| tf.name.as_str())
                 .collect();
-            let mut kept = Vec::new();
-            for raw_id in &candidate_bm {
+            return filter_docs(&candidates, |raw_id| {
                 let doc_map = parse_stored_fields(stored.json(DocId(raw_id))?, |name| {
                     allowed_names.contains(&name)
                 })?;
-                let matched = allowed_names
+                Ok(allowed_names
                     .iter()
                     .filter_map(|&name| doc_map.get(name)?.as_str())
-                    .any(|text| text_contains_exact_phrase(text, phrase));
-                if matched {
-                    kept.push(raw_id);
-                }
-            }
-            return RoaringBitmap::from_sorted_iter(kept).map_err(|_| {
-                SiltError::InvalidFormat("failed to build fallback phrase bitmap".to_owned())
+                    .any(|text| text_contains_exact_phrase(text, phrase)))
             });
         }
 
-        Ok(candidate_bm)
+        Ok(candidates.into_owned())
+    }
+
+    /// Looks up `token` as it is, without expanding it. Returns `None` when no document has it.
+    fn exact_term(&self, token: &str, field_mask: u16) -> Result<Option<ExpandedTermItem>> {
+        let found = self.lookup_term(token)?;
+        Ok(found
+            .filter(|(_, entry)| entry.df > 0 && entry.block_count > 0)
+            .map(|(term_id, entry)| ExpandedTermItem {
+                matched: VocabMatch {
+                    term: Some(token.to_owned()),
+                    term_id,
+                    kind: MatchKind::Exact,
+                    matched_chars: None,
+                },
+                entry,
+                field_mask,
+            }))
     }
 
     fn all_allowed_text_fields_stored(&self, allowed_field_mask: u16) -> bool {
@@ -1842,7 +1839,7 @@ impl Index {
         let cursors = self.build_group_cursors(expanded_groups)?;
         let scored = score_bitmap_docs(cursors, eligible, self, true, stats)?;
         let mut min_typos = u32::MAX;
-        let mut doc_typos: Vec<(u32, u32)> = Vec::with_capacity(scored.len());
+        let mut doc_typos: Vec<(DocId, u32)> = Vec::with_capacity(scored.len());
         for hit in scored {
             let typos: u32 = hit
                 .terms
@@ -1850,16 +1847,10 @@ impl Index {
                 .map(|t| t.match_kind.typo_distance())
                 .fold(0_u32, u32::saturating_add);
             min_typos = min_typos.min(typos);
-            doc_typos.push((hit.doc_id.as_u32(), typos));
+            doc_typos.push((hit.doc_id, typos));
         }
-        let mut kept = Vec::new();
-        for (raw_id, typos) in doc_typos {
-            if typos == min_typos {
-                kept.push(raw_id);
-            }
-        }
-        RoaringBitmap::from_sorted_iter(kept)
-            .map_err(|_| SiltError::InvalidFormat("failed to build strict typo bitmap".to_owned()))
+        doc_typos.retain(|&(_, typos)| typos == min_typos);
+        doc_id_bitmap(doc_typos.into_iter().map(|(doc_id, _)| doc_id))
     }
 
     #[expect(
@@ -2897,7 +2888,7 @@ impl Index {
         let dense = postings >= DENSE_COLLECT_MIN_POSTINGS
             && postings.saturating_mul(DENSE_COLLECT_DOCS_PER_POSTING) >= u64::from(doc_count);
         if dense {
-            let bytes = usize::try_from(doc_count.div_ceil(8)).unwrap_or(0);
+            let bytes = to_index(doc_count.div_ceil(64)).saturating_mul(8);
             scratch.dense_bits.clear();
             scratch.dense_bits.resize(bytes, 0);
         }
@@ -4589,16 +4580,45 @@ fn select_top_k(
     })
 }
 
-/// Sets the bit of every document in `doc_ids`.
+/// Sets the bit of every document in the ascending `doc_ids`. The length of `bits` has to be a multiple
+/// of eight.
 fn set_bits(bits: &mut [u8], doc_ids: &[u32]) -> Result<()> {
-    for &doc_id in doc_ids {
-        let byte = usize::try_from(doc_id >> 3).unwrap_or(usize::MAX);
-        let slot = bits.get_mut(byte).ok_or_else(|| {
-            SiltError::InvalidFormat(format!("posting doc_id {doc_id} out of bounds"))
-        })?;
-        *slot |= 1_u8 << (doc_id & 7);
+    let out_of_bounds =
+        |doc_id| SiltError::InvalidFormat(format!("posting doc_id {doc_id} out of bounds"));
+    let (Some(&first), Some(&last)) = (doc_ids.first(), doc_ids.last()) else {
+        return Ok(());
+    };
+    let span = to_index(last.saturating_sub(first));
+    if span / DENSE_LIST_DOC_GAP >= doc_ids.len() {
+        for &doc_id in doc_ids {
+            let slot = bits
+                .get_mut(to_index(doc_id >> 3))
+                .ok_or_else(|| out_of_bounds(doc_id))?;
+            *slot |= 1_u8 << (doc_id & 7);
+        }
+        return Ok(());
     }
-    Ok(())
+    // Close documents share words. Gathering their bits first avoids waiting for the word that was
+    // just written.
+    let (words, _) = bits.as_chunks_mut::<8>();
+    let mut set = |doc_id: u32, gathered: u64| {
+        let word = words
+            .get_mut(to_index(doc_id >> 6))
+            .ok_or_else(|| out_of_bounds(doc_id))?;
+        *word = (u64::from_le_bytes(*word) | gathered).to_le_bytes();
+        Ok(())
+    };
+    let mut gathered = 0_u64;
+    let mut previous = first;
+    for &doc_id in doc_ids {
+        if doc_id >> 6 != previous >> 6 {
+            set(previous, gathered)?;
+            gathered = 0;
+        }
+        gathered |= 1_u64 << (doc_id & 63);
+        previous = doc_id;
+    }
+    set(previous, gathered)
 }
 
 /// Merges gathered `doc_ids` into `target` at once and clears them. A broad prefix expands to
@@ -5172,6 +5192,24 @@ fn u64_to_f64(value: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_bits_marks_dense_and_sparse_lists() {
+        for gap in [1_u32, 2, 3, 5, 9, 70] {
+            for len in [0_u32, 1, 2, 63, 64, 65, 200] {
+                let doc_ids: Vec<u32> = (0..len).map(|idx| 7 + idx * gap + idx % gap).collect();
+                let last = doc_ids.last().copied().unwrap_or(0);
+                let mut bits = vec![0_u8; to_index(last / 64 + 1) * 8];
+                set_bits(&mut bits, &doc_ids).unwrap();
+                let found = RoaringBitmap::from_lsb0_bytes(0, &bits);
+                assert_eq!(found.iter().collect::<Vec<_>>(), doc_ids);
+
+                let short = bits.len() - 8;
+                let fits = doc_ids.is_empty();
+                assert_eq!(set_bits(&mut bits[..short], &doc_ids).is_ok(), fits);
+            }
+        }
+    }
 
     #[test]
     fn order_keys_sort_like_the_values_they_encode() {
