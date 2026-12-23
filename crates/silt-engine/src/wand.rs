@@ -16,7 +16,7 @@ use crate::error::{Result, SiltError};
 use crate::format::TermTableEntry;
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, DecodedBlock, decode_block, first_doc_id};
 use crate::query::{MatchKind, SortOrder, TermExplain};
-use crate::types::DocId;
+use crate::types::{DocId, to_index};
 
 /// Sentinel value representing an exhausted posting cursor.
 const EXHAUSTED_DOC: u32 = u32::MAX;
@@ -118,12 +118,14 @@ fn fill_window_from_bitmap(bitmap: Option<&RoaringBitmap>, base: u32, words: &mu
         .unwrap_or(u64::MAX)
         .saturating_mul(64);
     let last = u64::from(base).saturating_add(bits).saturating_sub(1);
-    for doc_id in bitmap.range(base..=u32::try_from(last).unwrap_or(u32::MAX)) {
+    let docs = bitmap.range(base..=u32::try_from(last).unwrap_or(u32::MAX));
+    // `for_each` reads whole containers, while a `for` loop looks for the next one after every document.
+    docs.for_each(|doc_id| {
         let slot = doc_id.saturating_sub(base);
-        if let Some(word) = words.get_mut(usize::try_from(slot >> 6).unwrap_or(usize::MAX)) {
+        if let Some(word) = words.get_mut(to_index(slot >> 6)) {
             *word |= 1_u64 << (slot & 63);
         }
-    }
+    });
 }
 
 /// Filter backed solely by an optional [`RoaringBitmap`], avoiding redundant checks after `next_allowed`.

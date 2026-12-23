@@ -139,6 +139,8 @@ struct Buffers {
     allowed: Vec<u64>,
     /// Documents that some group has scored.
     seen: Vec<u64>,
+    /// Documents that were taken out of `seen` and still have scores.
+    scored: Vec<u64>,
 }
 
 /// The part of [`Buffers`] that belongs to one group.
@@ -157,6 +159,7 @@ impl Buffers {
             scores: vec![0.0; capacity.saturating_mul(group_count)],
             allowed: vec![0; words],
             seen: vec![0; words],
+            scored: vec![0; words],
         }
     }
 
@@ -183,6 +186,7 @@ impl Buffers {
     /// Forgets seen documents that stay below `threshold` even with `remaining` on top of the scores
     /// from the groups in `done`, and returns how many are left.
     fn drop_hopeless(&mut self, done: &[usize], remaining: f64, threshold: f64) -> Result<usize> {
+        self.note_scored();
         let mut seen = std::mem::take(&mut self.seen);
         let mut left = 0_u32;
         for (start, word) in (0_u32..).step_by(64).zip(&mut seen) {
@@ -202,6 +206,7 @@ impl Buffers {
     /// Takes out the seen documents that exceed `ceiling` with the scores from the groups in `done`
     /// alone, as further groups can only add to that.
     fn drop_exceeding(&mut self, done: &[usize], ceiling: f64) -> Result<()> {
+        self.note_scored();
         let mut seen = std::mem::take(&mut self.seen);
         let mut allowed = std::mem::take(&mut self.allowed);
         for ((start, seen), allowed) in (0_u32..).step_by(64).zip(&mut seen).zip(&mut allowed) {
@@ -221,11 +226,31 @@ impl Buffers {
         Ok(())
     }
 
-    /// Clears the first `docs` documents of every group, which are the only ones in use.
-    fn clear(&mut self, docs: usize) {
-        for run in self.scores.chunks_mut(self.capacity) {
-            run.get_mut(..docs).unwrap_or(&mut []).fill(0.0);
+    /// Remembers which scores have to be cleared before documents are taken out of `seen`.
+    fn note_scored(&mut self) {
+        for (scored, seen) in self.scored.iter_mut().zip(&self.seen) {
+            *scored |= seen;
         }
+    }
+
+    /// Forgets everything about the current window.
+    ///
+    /// Few documents of a window are scored when the query has filters or rare terms, so only the scores
+    /// around those are cleared.
+    fn clear(&mut self) {
+        self.note_scored();
+        let mut start = 0_usize;
+        for words in self.scored.chunk_by(|a, b| (*a == 0) == (*b == 0)) {
+            let end = start.saturating_add(words.len().saturating_mul(64));
+            if words.first().is_some_and(|&word| word != 0) {
+                for run in self.scores.chunks_mut(self.capacity) {
+                    let end = end.min(run.len());
+                    run.get_mut(start..end).unwrap_or(&mut []).fill(0.0);
+                }
+            }
+            start = end;
+        }
+        self.scored.fill(0);
         self.seen.fill(0);
     }
 }
@@ -552,7 +577,7 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
             let group_count = self.groups.len();
             self.offer(window, |slot| buffers.total(0..group_count, slot), sink)?;
         }
-        self.buffers.clear(window.docs());
+        self.buffers.clear();
         Ok(())
     }
 
