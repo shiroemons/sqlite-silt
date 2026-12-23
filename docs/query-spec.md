@@ -200,6 +200,7 @@ BM25F gives rare terms a higher score. A longer word or a typo is often rarer th
 - A term counts as at least as common as every closer match of the same query token: `df = max(df(term), df(closer matches))`. From closest to furthest, matches are exact (including the forms added by `ignore_plurals`), prefix, infix, and typos of distance 1 and 2.
 - Documents with the word itself therefore rank first when they are otherwise alike, followed by longer words that start with it. While `ohar` is typed, `ohara` stays ahead of `koharu`. Field weights, term frequency, and field length still apply, so a short title with `macbook` can outrank a long one with `book`.
 - Terms that match equally closely are compared by their own rarity, and synonyms always keep theirs.
+- `relevancy_strictness` measures the distance to the best score, so sorted searches keep more documents than in v0.8.0 and older. There, a few rare lookalikes could set the best score so high that documents with the word itself were left out.
 - The rule applies at query time, so existing indexes do not need to be rebuilt. v0.8.0 and older rank partial matches by their own rarity.
 
 ### Matching Inside Kana Compounds (`Infix`)
