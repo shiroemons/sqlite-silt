@@ -126,33 +126,113 @@ impl<'de> Deserialize<'de> for GeoPoint {
 /// Computes the great-circle Haversine distance in meters between `a` and `b`.
 #[must_use]
 pub fn haversine_distance_meters(a: GeoPoint, b: GeoPoint) -> f64 {
-    let lat1 = a.lat.to_radians();
-    let lat2 = b.lat.to_radians();
-    let dlat = (b.lat - a.lat).to_radians();
-    let dlng = (b.lng - a.lng).to_radians();
-
-    let sin_dlat = (dlat * 0.5).sin();
-    let sin_dlng = (dlng * 0.5).sin();
-    let h = sin_dlat.mul_add(sin_dlat, lat1.cos() * lat2.cos() * sin_dlng * sin_dlng);
-    let clamped = h.clamp(0.0, 1.0);
-    2.0 * EARTH_RADIUS_METERS * clamped.sqrt().asin()
+    GeoOrigin::new(a).distance_meters(b)
 }
 
 /// Computes the rounded integer Haversine distance in meters between `a` and `b`.
 #[must_use]
 pub fn haversine_distance_u64(a: GeoPoint, b: GeoPoint) -> u64 {
-    let meters = haversine_distance_meters(a, b);
-    if !meters.is_finite() || meters <= 0.0 {
-        return 0;
+    GeoOrigin::new(a).distance_u64(b)
+}
+
+/// A point from which many distances are measured, with the terms that only depend on it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GeoOrigin {
+    point: GeoPoint,
+    cos_lat: f64,
+}
+
+impl GeoOrigin {
+    pub(crate) fn new(point: GeoPoint) -> Self {
+        Self {
+            point,
+            cos_lat: point.lat.to_radians().cos(),
+        }
     }
-    let rounded = meters.round();
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "Earth circumference is ~40,075,000 m, strictly non-negative and well within u64::MAX"
-    )]
-    let out = rounded as u64;
-    out
+
+    fn distance_meters(self, other: GeoPoint) -> f64 {
+        let dlat = (other.lat - self.point.lat).to_radians();
+        let dlng = (other.lng - self.point.lng).to_radians();
+
+        let sin_dlat = (dlat * 0.5).sin();
+        let sin_dlng = (dlng * 0.5).sin();
+        let h = sin_dlat.mul_add(
+            sin_dlat,
+            self.cos_lat * other.lat.to_radians().cos() * sin_dlng * sin_dlng,
+        );
+        let clamped = h.clamp(0.0, 1.0);
+        2.0 * EARTH_RADIUS_METERS * clamped.sqrt().asin()
+    }
+
+    pub(crate) fn distance_u64(self, other: GeoPoint) -> u64 {
+        let meters = self.distance_meters(other);
+        if !meters.is_finite() || meters <= 0.0 {
+            return 0;
+        }
+        let rounded = meters.round();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "Earth circumference is ~40,075,000 m, strictly non-negative and well within u64::MAX"
+        )]
+        let out = rounded as u64;
+        out
+    }
+}
+
+/// Selects the points within a distance of a center.
+///
+/// Points outside the bounding box of the circle are rejected without computing their distance. The
+/// box is slightly larger than the circle, so rounding never decides differently from the distance.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RadiusFilter {
+    origin: GeoOrigin,
+    max_meters: u64,
+    max_dlat: f64,
+    max_dlng: f64,
+}
+
+impl RadiusFilter {
+    pub(crate) fn new(center: GeoPoint, max_meters: u64) -> Self {
+        // Covers the rounding to whole meters and the error of the distance itself, which stays below
+        // a meter even at the opposite side of the Earth.
+        const MARGIN_METERS: f64 = 2.0;
+        const MARGIN_DEGREES: f64 = 1e-5;
+
+        let unbounded = Self {
+            origin: GeoOrigin::new(center),
+            max_meters,
+            max_dlat: f64::INFINITY,
+            max_dlng: f64::INFINITY,
+        };
+        let Ok(meters) = u32::try_from(max_meters) else {
+            return unbounded;
+        };
+        let angle = (f64::from(meters) + MARGIN_METERS) / EARTH_RADIUS_METERS;
+        let max_dlat = angle.to_degrees() + MARGIN_DEGREES;
+        // A circle that contains a pole reaches every longitude.
+        let max_dlng = if center.lat.abs() + max_dlat < 90.0 {
+            (angle.sin() / unbounded.origin.cos_lat).asin().to_degrees() + MARGIN_DEGREES
+        } else {
+            f64::INFINITY
+        };
+        Self {
+            max_dlat,
+            max_dlng,
+            ..unbounded
+        }
+    }
+
+    pub(crate) fn contains(&self, point: GeoPoint) -> bool {
+        if (point.lat - self.origin.point.lat).abs() > self.max_dlat {
+            return false;
+        }
+        let dlng = (point.lng - self.origin.point.lng).abs();
+        if dlng.min(360.0 - dlng) > self.max_dlng {
+            return false;
+        }
+        self.origin.distance_u64(point) <= self.max_meters
+    }
 }
 
 /// Radius constraint for `around_lat_lng` queries (Algolia `aroundRadius` parity).
@@ -530,17 +610,66 @@ impl GeoPolygon {
     }
 }
 
+/// A polygon that rejects most points outside of it without looking at every edge.
+pub(crate) struct BoundedPolygon {
+    polygon: GeoPolygon,
+    min_lat: f64,
+    max_lat: f64,
+    min_lng: f64,
+    max_lng: f64,
+}
+
+impl BoundedPolygon {
+    pub(crate) fn new(polygon: GeoPolygon) -> Self {
+        let mut bounded = Self {
+            polygon,
+            min_lat: f64::INFINITY,
+            max_lat: f64::NEG_INFINITY,
+            min_lng: f64::INFINITY,
+            max_lng: f64::NEG_INFINITY,
+        };
+        let points = &bounded.polygon.points;
+        for point in points {
+            bounded.min_lat = bounded.min_lat.min(point.lat - SEGMENT_EPSILON);
+            bounded.max_lat = bounded.max_lat.max(point.lat + SEGMENT_EPSILON);
+            bounded.min_lng = bounded.min_lng.min(point.lng - SEGMENT_EPSILON);
+            bounded.max_lng = bounded.max_lng.max(point.lng + SEGMENT_EPSILON);
+        }
+        // Ray casting skips edges this flat, so points to the left of such a polygon can cross an odd
+        // number of the others and count as inside. Leave them to it.
+        let flat_edge = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(a, b)| (a.lat - b.lat).abs())
+            .any(|height| height > 0.0 && height <= f64::EPSILON);
+        if flat_edge {
+            bounded.min_lng = f64::NEG_INFINITY;
+        }
+        bounded
+    }
+
+    pub(crate) fn contains(&self, point: GeoPoint) -> bool {
+        point.lat >= self.min_lat
+            && point.lat <= self.max_lat
+            && point.lng >= self.min_lng
+            && point.lng <= self.max_lng
+            && self.polygon.contains(point)
+    }
+}
+
+/// Distance in degrees from an edge up to which a point counts as being on it.
+const SEGMENT_EPSILON: f64 = 1e-12;
+
 fn point_on_segment(p: GeoPoint, a: GeoPoint, b: GeoPoint) -> bool {
-    const EPS: f64 = 1e-12;
-    let min_lat = a.lat.min(b.lat) - EPS;
-    let max_lat = a.lat.max(b.lat) + EPS;
-    let min_lng = a.lng.min(b.lng) - EPS;
-    let max_lng = a.lng.max(b.lng) + EPS;
+    let min_lat = a.lat.min(b.lat) - SEGMENT_EPSILON;
+    let max_lat = a.lat.max(b.lat) + SEGMENT_EPSILON;
+    let min_lng = a.lng.min(b.lng) - SEGMENT_EPSILON;
+    let max_lng = a.lng.max(b.lng) + SEGMENT_EPSILON;
     if p.lat < min_lat || p.lat > max_lat || p.lng < min_lng || p.lng > max_lng {
         return false;
     }
     let cross = (b.lng - a.lng).mul_add(-(p.lat - a.lat), (b.lat - a.lat) * (p.lng - a.lng));
-    cross.abs() <= EPS
+    cross.abs() <= SEGMENT_EPSILON
 }
 
 impl Serialize for GeoPolygon {
@@ -795,6 +924,141 @@ pub(crate) fn compute_minimum_around_radius_cutoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Returns a deterministic pseudo random number in `0.0..1.0`.
+    fn next_unit(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        f64::from(u32::try_from(*state >> 32).unwrap_or(0)) / f64::from(u32::MAX)
+    }
+
+    #[test]
+    fn radius_filter_agrees_with_the_distance() {
+        let centers = [
+            (35.0, 135.0),
+            (0.0, 0.0),
+            (-33.9, 179.999),
+            (51.5, -179.999),
+            (89.9, 10.0),
+            (-90.0, 0.0),
+            (66.0, 180.0),
+        ];
+        let radii = [
+            0,
+            1,
+            1_000,
+            50_000,
+            2_670_000,
+            9_000_000,
+            20_015_086,
+            u64::MAX,
+        ];
+        let mut state = 7_u64;
+        let mut near_the_edge = 0_u32;
+        for (lat, lng) in centers {
+            let center = GeoPoint::new(lat, lng);
+            for radius in radii {
+                let filter = RadiusFilter::new(center, radius);
+                let meters = f64::from(u32::try_from(radius).unwrap_or(20_015_086));
+                // Spreads the points over an area a little larger than the circle.
+                let reach = (meters / EARTH_RADIUS_METERS)
+                    .to_degrees()
+                    .mul_add(1.2, 1e-5);
+                for _ in 0..4_000 {
+                    let dlat = (next_unit(&mut state) - 0.5) * 2.0 * reach;
+                    let stretch = 1.0 / center.lat.to_radians().cos().max(0.01);
+                    let dlng = (next_unit(&mut state) - 0.5) * 2.0 * reach * stretch;
+                    let wrapped = (center.lng + dlng + 180.0).rem_euclid(360.0) - 180.0;
+                    let point = GeoPoint::new((center.lat + dlat).clamp(-90.0, 90.0), wrapped);
+                    let distance = haversine_distance_u64(center, point);
+                    assert_eq!(
+                        filter.contains(point),
+                        distance <= radius,
+                        "center {center:?} point {point:?} distance {distance} radius {radius}"
+                    );
+                    near_the_edge += u32::from(distance.abs_diff(radius) <= radius / 100);
+                }
+                // The outermost points of the circle in all four directions.
+                for bearing in 0..4_000_u32 {
+                    let angle = f64::from(bearing) / 4_000.0 * std::f64::consts::TAU;
+                    let arc = meters / EARTH_RADIUS_METERS;
+                    let lat1 = center.lat.to_radians();
+                    let sin_lat2 = lat1
+                        .sin()
+                        .mul_add(arc.cos(), lat1.cos() * arc.sin() * angle.cos());
+                    let lat2 = sin_lat2.clamp(-1.0, 1.0).asin();
+                    let lng2 = (angle.sin() * arc.sin() * lat1.cos())
+                        .atan2(lat1.sin().mul_add(-lat2.sin(), arc.cos()))
+                        .to_degrees();
+                    let wrapped = (center.lng + lng2 + 180.0).rem_euclid(360.0) - 180.0;
+                    let point = GeoPoint::new(lat2.to_degrees(), wrapped);
+                    let distance = haversine_distance_u64(center, point);
+                    assert_eq!(
+                        filter.contains(point),
+                        distance <= radius,
+                        "center {center:?} edge point {point:?} distance {distance} radius {radius}"
+                    );
+                }
+            }
+        }
+        assert!(near_the_edge > 1_000, "only {near_the_edge} points");
+    }
+
+    #[test]
+    fn bounded_polygon_agrees_with_ray_casting() {
+        let mut state = 11_u64;
+        let mut inside = 0_u32;
+        for vertices in [3_usize, 4, 5, 9, 40] {
+            for _ in 0..40 {
+                // A coarse grid makes flat edges, repeated vertices and points on edges common.
+                let points: Vec<GeoPoint> = (0..vertices)
+                    .map(|_| {
+                        let lat = (next_unit(&mut state) * 8.0).round();
+                        let lng = (next_unit(&mut state) * 8.0).round();
+                        GeoPoint::new(lat - 4.0, lng - 4.0)
+                    })
+                    .collect();
+                let polygon = GeoPolygon { points };
+                let bounded = BoundedPolygon::new(polygon.clone());
+                for step in 0..2_000_u32 {
+                    let mut lat = next_unit(&mut state).mul_add(10.0, -5.0);
+                    let mut lng = next_unit(&mut state).mul_add(10.0, -5.0);
+                    if step % 4 == 0 {
+                        lat = lat.round();
+                        lng = lng.round();
+                    }
+                    let point = GeoPoint::new(lat, lng);
+                    let expected = polygon.contains(point);
+                    assert_eq!(bounded.contains(point), expected, "{polygon:?} {point:?}");
+                    inside += u32::from(expected);
+                }
+            }
+        }
+        assert!(inside > 1_000, "only {inside} points");
+    }
+
+    #[test]
+    fn bounded_polygon_agrees_when_an_edge_is_too_flat_to_cross() {
+        let polygon = GeoPolygon {
+            points: vec![
+                GeoPoint::new(-1e-17, 1.0),
+                GeoPoint::new(1e-17, 2.0),
+                GeoPoint::new(3.0, 3.0),
+            ],
+        };
+        let bounded = BoundedPolygon::new(polygon.clone());
+        for lng in [-5.0, 0.0, 1.5, 2.5, 5.0] {
+            for lat in [-1.0, -1e-18, 0.0, 1e-18, 1.0, 4.0] {
+                let point = GeoPoint::new(lat, lng);
+                assert_eq!(
+                    bounded.contains(point),
+                    polygon.contains(point),
+                    "{point:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn haversine_distance_matches_tokyo_landmarks() {

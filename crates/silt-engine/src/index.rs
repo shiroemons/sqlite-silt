@@ -29,8 +29,8 @@ use crate::format::{
     field_length_column_name, read_f32_le, read_i64_le, read_u32_le, read_u64_le,
 };
 use crate::geo::{
-    AroundPrecision, AroundRadius, GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoBoundingBox, GeoPoint,
-    GeoPolygon, compute_minimum_around_radius_cutoff, haversine_distance_u64,
+    AroundPrecision, AroundRadius, BoundedPolygon, GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoBoundingBox,
+    GeoOrigin, GeoPoint, RadiusFilter, compute_minimum_around_radius_cutoff,
 };
 use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
@@ -241,12 +241,9 @@ impl SortKey {
 enum PreparedGeoFilter {
     Shapes {
         boxes: Vec<GeoBoundingBox>,
-        polygons: Vec<GeoPolygon>,
+        polygons: Vec<BoundedPolygon>,
     },
-    Radius {
-        center: GeoPoint,
-        max_radius_meters: u64,
-    },
+    Radius(RadiusFilter),
     MinimumRadius {
         center: GeoPoint,
         min_radius_meters: u64,
@@ -2714,7 +2711,12 @@ impl Index {
             }
             return GeoFilterPlan::Filter(PreparedGeoFilter::Shapes {
                 boxes: query.inside_bounding_box.clone(),
-                polygons: query.inside_polygon.clone(),
+                polygons: query
+                    .inside_polygon
+                    .iter()
+                    .cloned()
+                    .map(BoundedPolygon::new)
+                    .collect(),
             });
         }
         let Some(center) = query.around_lat_lng else {
@@ -2725,10 +2727,10 @@ impl Index {
                 if !self.has_geo() {
                     return GeoFilterPlan::Unsatisfiable;
                 }
-                GeoFilterPlan::Filter(PreparedGeoFilter::Radius {
+                GeoFilterPlan::Filter(PreparedGeoFilter::Radius(RadiusFilter::new(
                     center,
                     max_radius_meters,
-                })
+                )))
             }
             Some(AroundRadius::All) => GeoFilterPlan::Unfiltered,
             None => {
@@ -2794,15 +2796,12 @@ impl Index {
                 }
                 Ok(true)
             }
-            PreparedGeoFilter::Radius {
-                center,
-                max_radius_meters,
-            } => Ok(haversine_distance_u64(*center, pt) <= *max_radius_meters),
+            PreparedGeoFilter::Radius(circle) => Ok(circle.contains(pt)),
             PreparedGeoFilter::MinimumRadius {
                 center,
                 min_radius_meters,
                 ..
-            } => Ok(haversine_distance_u64(*center, pt) <= *min_radius_meters),
+            } => Ok(GeoOrigin::new(*center).distance_u64(pt) <= *min_radius_meters),
         }
     }
 
@@ -2852,15 +2851,12 @@ impl Index {
                     kept.push(raw_id);
                 }
             }
-            PreparedGeoFilter::Radius {
-                center,
-                max_radius_meters,
-            } => {
+            PreparedGeoFilter::Radius(circle) => {
                 for raw_id in source {
                     let Some(pt) = read_pt(raw_id)? else {
                         continue;
                     };
-                    if haversine_distance_u64(*center, pt) <= *max_radius_meters {
+                    if circle.contains(pt) {
                         kept.push(raw_id);
                     }
                 }
@@ -2872,11 +2868,12 @@ impl Index {
             } => {
                 let mut doc_dists: Vec<(u32, u64)> = Vec::with_capacity(cap);
                 let mut dists: Vec<u64> = Vec::with_capacity(cap);
+                let origin = GeoOrigin::new(*center);
                 for raw_id in source {
                     let Some(pt) = read_pt(raw_id)? else {
                         continue;
                     };
-                    let d = haversine_distance_u64(*center, pt);
+                    let d = origin.distance_u64(pt);
                     doc_dists.push((raw_id, d));
                     dists.push(d);
                 }
@@ -4088,17 +4085,23 @@ impl Index {
                 ResolvedSort::Score(_) => SortKey::F64(score),
                 ResolvedSort::FastField(col, _) => self.read_fast_sort_key(col, doc_id)?,
                 ResolvedSort::GeoDistance(_) => {
-                    SortKey::GeoDist(self.bucketed_geo_distance(query, doc_id)?)
+                    let origin = query.around_lat_lng.map(GeoOrigin::new);
+                    SortKey::GeoDist(self.bucketed_geo_distance(query, origin, doc_id)?)
                 }
             });
         }
         Ok(())
     }
 
-    /// Returns the distance from the query center rounded to the query precision, or `None` when the
-    /// query has no center or the document has no location.
-    fn bucketed_geo_distance(&self, query: &Query, doc_id: DocId) -> Result<Option<u64>> {
-        let Some(center) = query.around_lat_lng else {
+    /// Returns the distance from `origin`, the query center, rounded to the query precision, or `None`
+    /// when the query has no center or the document has no location.
+    fn bucketed_geo_distance(
+        &self,
+        query: &Query,
+        origin: Option<GeoOrigin>,
+        doc_id: DocId,
+    ) -> Result<Option<u64>> {
+        let Some(origin) = origin else {
             return Ok(None);
         };
         let Some(point) = self.read_geo_point(doc_id)? else {
@@ -4109,7 +4112,7 @@ impl Index {
             .around_precision
             .as_ref()
             .unwrap_or(&default_precision);
-        let (bucketed, _) = precision.quantize(haversine_distance_u64(center, point));
+        let (bucketed, _) = precision.quantize(origin.distance_u64(point));
         Ok(Some(bucketed))
     }
 
@@ -4261,9 +4264,11 @@ impl Index {
             }
             ResolvedSort::GeoDistance(order) => {
                 let farthest = u64::MAX.saturating_sub(1);
+                let origin = query.around_lat_lng.map(GeoOrigin::new);
                 select_top_k(matched, top_k, collect_ties, |raw_id| {
+                    let doc_id = DocId(raw_id);
                     // Documents without a location come last in both directions.
-                    let Some(distance) = self.bucketed_geo_distance(query, DocId(raw_id))? else {
+                    let Some(distance) = self.bucketed_geo_distance(query, origin, doc_id)? else {
                         return Ok(u64::MAX);
                     };
                     let near = distance.min(farthest);
