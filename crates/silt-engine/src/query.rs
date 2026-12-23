@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
-use crate::filter::{FilterExpr, OptionalFilterGroup, parse_algolia_filters};
+use crate::filter::{FilterExpr, FilterSize, OptionalFilterGroup, parse_algolia_filters};
 use crate::format::RenderingContent;
 use crate::geo::{
     AroundPrecision, AroundRadius, GeoBoundingBox, GeoPoint, GeoPolygon, MAX_GEO_BOUNDING_BOXES,
@@ -62,8 +62,30 @@ pub const DEFAULT_POLICY_MAX_PIN_IDS: usize = 100;
 /// Default maximum number of `exclude` external IDs per query.
 pub const DEFAULT_POLICY_MAX_EXCLUDE_IDS: usize = 100;
 
+/// Default maximum number of `sort` clauses per query.
+pub const DEFAULT_POLICY_MAX_SORTS: usize = 8;
+
+/// Default maximum number of `boost`, `affinity`, and `optional_filters` entries per query.
+pub const DEFAULT_POLICY_MAX_BOOSTS: usize = 128;
+
+/// Default maximum number of `inside_polygon` vertices per query.
+pub const DEFAULT_POLICY_MAX_POLYGON_VERTICES: usize = 1_024;
+
 /// Maximum UTF-8 byte length allowed for custom highlight tags under [`SearchPolicy`].
 pub const MAX_HIGHLIGHT_TAG_BYTES: usize = 64;
+
+/// Maximum number of entries in each list of returned attributes under [`SearchPolicy`].
+const MAX_RETURNED_ATTRIBUTES: usize = 256;
+
+/// Maximum number of `around_precision` ranges under [`SearchPolicy`].
+const MAX_AROUND_PRECISION_RANGES: usize = 32;
+
+/// Smallest `min_word_size_for_1_typo` under [`SearchPolicy`]: one typo turns a single character into
+/// any other, so such a word would match most of the vocabulary.
+const MIN_POLICY_WORD_SIZE_FOR_1_TYPO: usize = 2;
+
+/// Smallest `min_word_size_for_2_typos` under [`SearchPolicy`], for the same reason.
+const MIN_POLICY_WORD_SIZE_FOR_2_TYPOS: usize = 3;
 
 /// How a query token matched a vocabulary term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -658,6 +680,18 @@ const fn default_policy_max_exclude_ids() -> usize {
     DEFAULT_POLICY_MAX_EXCLUDE_IDS
 }
 
+const fn default_policy_max_sorts() -> usize {
+    DEFAULT_POLICY_MAX_SORTS
+}
+
+const fn default_policy_max_boosts() -> usize {
+    DEFAULT_POLICY_MAX_BOOSTS
+}
+
+const fn default_policy_max_polygon_vertices() -> usize {
+    DEFAULT_POLICY_MAX_POLYGON_VERTICES
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -685,7 +719,8 @@ pub struct SearchPolicy {
     /// Maximum reachable result window (`offset + limit`) to prevent full-index scraping.
     #[serde(default = "default_policy_max_total_window")]
     pub max_total_window: usize,
-    /// Maximum organic candidate pool size (`Query::candidate_limit`).
+    /// Maximum organic candidate pool size (`Query::candidate_limit`), which also rules out `0` for a
+    /// pool without a limit.
     #[serde(default = "default_policy_max_candidate_limit")]
     pub max_candidate_limit: usize,
     /// Maximum facet buckets returned per field (`Query::facet_limit`).
@@ -697,7 +732,8 @@ pub struct SearchPolicy {
     /// Maximum number of filter clauses in `Query::filter`.
     #[serde(default = "default_policy_max_filters")]
     pub max_filters: usize,
-    /// Maximum number of values inside a single `IN` filter clause.
+    /// Maximum number of values inside a single `IN` filter clause, and of numeric comparisons in
+    /// `Query::filter_expr` and `Query::filters` together.
     #[serde(default = "default_policy_max_filter_values")]
     pub max_filter_values: usize,
     /// Maximum number of `Query::pin` IDs.
@@ -706,6 +742,16 @@ pub struct SearchPolicy {
     /// Maximum number of `Query::exclude` IDs.
     #[serde(default = "default_policy_max_exclude_ids")]
     pub max_exclude_ids: usize,
+    /// Maximum number of `Query::sort` clauses.
+    #[serde(default = "default_policy_max_sorts")]
+    pub max_sorts: usize,
+    /// Maximum number of score adjustments: `Query::boost` fields, `Query::affinity` entries, and
+    /// `Query::optional_filters` clauses together.
+    #[serde(default = "default_policy_max_boosts")]
+    pub max_boosts: usize,
+    /// Maximum number of vertices in all `Query::inside_polygon` polygons together.
+    #[serde(default = "default_policy_max_polygon_vertices")]
+    pub max_polygon_vertices: usize,
     /// Whether browse-all queries are allowed: those without a word to search for, such as `""`, `"-"`,
     /// or only `-term` exclusions.
     #[serde(default = "default_true")]
@@ -739,6 +785,9 @@ impl Default for SearchPolicy {
             max_filter_values: DEFAULT_POLICY_MAX_FILTER_VALUES,
             max_pin_ids: DEFAULT_POLICY_MAX_PIN_IDS,
             max_exclude_ids: DEFAULT_POLICY_MAX_EXCLUDE_IDS,
+            max_sorts: DEFAULT_POLICY_MAX_SORTS,
+            max_boosts: DEFAULT_POLICY_MAX_BOOSTS,
+            max_polygon_vertices: DEFAULT_POLICY_MAX_POLYGON_VERTICES,
             allow_empty_query: true,
             allow_explain: true,
             allow_custom_highlight_tags: true,
@@ -767,6 +816,9 @@ impl SearchPolicy {
             max_filter_values: 64,
             max_pin_ids: 20,
             max_exclude_ids: 50,
+            max_sorts: 4,
+            max_boosts: 32,
+            max_polygon_vertices: 256,
             allow_empty_query: false,
             allow_explain: false,
             allow_custom_highlight_tags: false,
@@ -810,6 +862,7 @@ impl SearchPolicy {
         self.check_pagination_and_facets(query)?;
         self.check_filters_and_merchandising(query)?;
         self.check_filter_expressions(query, parsed.filters.as_ref())?;
+        self.check_geo_parameters(query)?;
         self.check_output_capabilities(query)?;
 
         let mut constrained = query.clone();
@@ -860,6 +913,27 @@ impl SearchPolicy {
             return Err(SiltError::InvalidQuery(
                 "empty browse-all queries are disabled by search policy".to_owned(),
             ));
+        }
+        let word_sizes = [
+            (
+                "min_word_size_for_1_typo",
+                query.min_word_size_for_1_typo,
+                MIN_POLICY_WORD_SIZE_FOR_1_TYPO,
+            ),
+            (
+                "min_word_size_for_2_typos",
+                query.min_word_size_for_2_typos,
+                MIN_POLICY_WORD_SIZE_FOR_2_TYPOS,
+            ),
+        ];
+        for (name, requested, smallest) in word_sizes {
+            if let Some(size) = requested
+                && size < smallest
+            {
+                return Err(SiltError::InvalidQuery(format!(
+                    "{name} {size} is below the policy minimum {smallest}"
+                )));
+            }
         }
         let tokens = tokenize_query(&query.q);
         if tokens.len() > self.max_query_tokens {
@@ -921,10 +995,22 @@ impl SearchPolicy {
                 self.max_total_window
             )));
         }
-        if query.candidate_limit > self.max_candidate_limit {
+        // `0` puts every match into the pool, so it is the largest value instead of the smallest.
+        let candidates = match query.candidate_limit {
+            0 => usize::MAX,
+            limit => limit,
+        };
+        if candidates > self.max_candidate_limit {
             return Err(SiltError::InvalidQuery(format!(
                 "candidate_limit {} exceeds policy max_candidate_limit {}",
                 query.candidate_limit, self.max_candidate_limit
+            )));
+        }
+        if query.sort.len() > self.max_sorts {
+            return Err(SiltError::InvalidQuery(format!(
+                "sort clause count {} exceeds policy max_sorts {}",
+                query.sort.len(),
+                self.max_sorts
             )));
         }
         if query.facet_limit > self.max_facet_limit {
@@ -994,14 +1080,16 @@ impl SearchPolicy {
                 self.max_filters
             )));
         }
-        for group in &query.optional_filters {
-            if group.filters.len() > self.max_filter_values {
-                return Err(SiltError::InvalidQuery(format!(
-                    "optional_filters group has {} clauses, exceeding policy max_filter_values {}",
-                    group.filters.len(),
-                    self.max_filter_values
-                )));
-            }
+        // Every match can have to try each of these, so what counts is their number over all groups.
+        let boosts = query.optional_filters.iter().fold(
+            query.boost.len().saturating_add(query.affinity.len()),
+            |count, group| count.saturating_add(group.filters.len()),
+        );
+        if boosts > self.max_boosts {
+            return Err(SiltError::InvalidQuery(format!(
+                "boost, affinity, and optional_filters have {boosts} entries, exceeding policy max_boosts {}",
+                self.max_boosts
+            )));
         }
         if query.pin.len() > self.max_pin_ids {
             return Err(SiltError::InvalidQuery(format!(
@@ -1024,6 +1112,39 @@ impl SearchPolicy {
                 self.max_filters
             )));
         }
+        Ok(())
+    }
+
+    fn check_filter_expressions(
+        &self,
+        query: &Query,
+        parsed_filters: Option<&FilterExpr>,
+    ) -> Result<()> {
+        let mut size = FilterSize::default();
+        for expr in query.filter_expr.iter().chain(parsed_filters) {
+            size.add(expr);
+        }
+        let max_nodes = self.max_filters.saturating_mul(self.max_filter_values);
+        let limits = [
+            ("predicate", size.predicates, max_nodes),
+            ("AND/OR/NOT", size.operators, max_nodes),
+            (
+                "numeric comparison",
+                size.numeric_predicates,
+                self.max_filter_values,
+            ),
+        ];
+        for (kind, count, limit) in limits {
+            if count > limit {
+                return Err(SiltError::InvalidQuery(format!(
+                    "filter expression {kind} count {count} exceeds policy limit {limit}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_geo_parameters(&self, query: &Query) -> Result<()> {
         if query.inside_bounding_box.len() > MAX_GEO_BOUNDING_BOXES {
             return Err(SiltError::InvalidQuery(format!(
                 "inside_bounding_box count {} exceeds limit {MAX_GEO_BOUNDING_BOXES}",
@@ -1036,20 +1157,22 @@ impl SearchPolicy {
                 query.inside_polygon.len()
             )));
         }
-        Ok(())
-    }
-
-    fn check_filter_expressions(
-        &self,
-        query: &Query,
-        parsed_filters: Option<&FilterExpr>,
-    ) -> Result<()> {
-        let expressions = query.filter_expr.iter().chain(parsed_filters);
-        let leaves = expressions.fold(0_usize, |sum, expr| sum.saturating_add(expr.leaf_count()));
-        let max_leaves = self.max_filters.saturating_mul(self.max_filter_values);
-        if leaves > max_leaves {
+        let polygons = query.inside_polygon.iter();
+        let vertices = polygons.fold(0_usize, |sum, polygon| {
+            sum.saturating_add(polygon.points.len())
+        });
+        if vertices > self.max_polygon_vertices {
             return Err(SiltError::InvalidQuery(format!(
-                "filter expression predicate count {leaves} exceeds policy limit {max_leaves}"
+                "inside_polygon vertex count {vertices} exceeds policy max_polygon_vertices {}",
+                self.max_polygon_vertices
+            )));
+        }
+        if let Some(AroundPrecision::Ranges(ranges)) = &query.around_precision
+            && ranges.len() > MAX_AROUND_PRECISION_RANGES
+        {
+            return Err(SiltError::InvalidQuery(format!(
+                "around_precision range count {} exceeds limit {MAX_AROUND_PRECISION_RANGES}",
+                ranges.len()
             )));
         }
         Ok(())
@@ -1088,6 +1211,20 @@ impl SearchPolicy {
             return Err(SiltError::InvalidQuery(format!(
                 "snippet_ellipsis_text exceeds {MAX_HIGHLIGHT_TAG_BYTES} bytes"
             )));
+        }
+        // Every field of every hit is looked up in these lists.
+        let returned = [
+            ("attributes_to_retrieve", &query.attributes_to_retrieve),
+            ("attributes_to_highlight", &query.attributes_to_highlight),
+            ("attributes_to_snippet", &query.attributes_to_snippet),
+        ];
+        for (name, attributes) in returned {
+            let count = attributes.as_ref().map_or(0, Vec::len);
+            if count > MAX_RETURNED_ATTRIBUTES {
+                return Err(SiltError::InvalidQuery(format!(
+                    "{name} count {count} exceeds limit {MAX_RETURNED_ATTRIBUTES}"
+                )));
+            }
         }
         Ok(())
     }
@@ -2206,5 +2343,97 @@ mod tests {
         for text in ["mug", "the", "mug -red", "\"red mug\"", "a", "鍋"] {
             assert!(strict.apply(&query(text, true)).is_ok(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn policies_limit_everything_that_multiplies_the_work_per_document() -> Result<()> {
+        use serde_json::{Value, json};
+
+        /// Parameters for a value, the last value that is accepted, and the first one that is not.
+        type Case<'a> = (&'a dyn Fn(usize) -> Value, usize, usize);
+
+        let map = |prefix: &str, count: usize| -> Value {
+            let entries = (0..count).map(|n| (format!("{prefix}{n}"), json!(1.0)));
+            Value::Object(entries.collect())
+        };
+        let clauses = |count: usize| {
+            let clause = json!({ "field": "brand", "value": "x" });
+            json!({ "filters": vec![clause; count] })
+        };
+        let boosts = |count: usize| {
+            json!({
+                "boost": map("field", 10),
+                "affinity": map("brand:", 10),
+                "optional_filters": [clauses(5), clauses(count.saturating_sub(25))],
+            })
+        };
+        let polygon = |vertices: usize| {
+            let coordinates = (0..vertices.saturating_mul(2)).map(|n| n % 90);
+            coordinates.collect::<Vec<_>>()
+        };
+        let ranges = |count: usize| {
+            let steps = (0..count).map(|from| json!({ "from": from, "value": 10 }));
+            json!({ "around_precision": steps.collect::<Vec<_>>() })
+        };
+        let any_of = |node: &Value, count: usize| json!({ "filter_expr": { "op": "or", "filters": vec![node; count] } });
+        let less = json!({ "op": "numeric", "field": "price", "cmp": "lt", "value": 1 });
+        let all = json!({ "op": "and", "filters": [] });
+        let not_all = json!({ "op": "not", "filter": all });
+        let two_polygons = |vertices: usize| {
+            let rest = polygon(vertices.saturating_sub(200));
+            json!({ "inside_polygon": [polygon(200), rest] })
+        };
+        let names = |parameter: &'static str| move |count: usize| json!({ parameter: vec!["title"; count] });
+
+        let cases: [Case<'_>; 13] = [
+            (&|count| json!({ "sort": vec!["a:asc"; count] }), 4, 5),
+            (&boosts, 32, 33),
+            (&two_polygons, 256, 257),
+            (&ranges, 32, 33),
+            (&|count| any_of(&less, count), 64, 65),
+            // Such nodes have no predicate, but each of them stands for every document.
+            (&|count| any_of(&all, count), 1_023, 1_024),
+            (&|count| any_of(&not_all, count), 511, 512),
+            (&|limit| json!({ "candidate_limit": limit }), 1_000, 0),
+            (&|size| json!({ "min_word_size_for_1_typo": size }), 2, 1),
+            (&|size| json!({ "min_word_size_for_2_typos": size }), 3, 2),
+            (&names("attributes_to_retrieve"), 256, 257),
+            (&names("attributes_to_highlight"), 256, 257),
+            (&names("attributes_to_snippet"), 256, 257),
+        ];
+        let strict = SearchPolicy::strict_public();
+        for (number, (parameters, accepted, refused)) in cases.into_iter().enumerate() {
+            let result = |value: usize| {
+                let mut query = parameters(value);
+                query["q"] = json!("mug");
+                strict.apply(&Query::from_json_str(&query.to_string())?)
+            };
+            assert!(result(accepted).is_ok(), "case {number}: {accepted}");
+            let message = result(refused).map_err(|err| err.to_string());
+            assert!(
+                message.is_err_and(|text| text.contains("exceed") || text.contains("minimum")),
+                "case {number}: {refused}"
+            );
+        }
+
+        // The limits of `filters` come before parsing it.
+        let mut query = Query {
+            q: "mug".to_owned(),
+            filters: Some("(".repeat(10_000)),
+            ..Query::default()
+        };
+        let message = strict.apply(&query).map_err(|err| err.to_string());
+        assert!(message.is_err_and(|text| text.contains("exceeds policy limit 1024")));
+        query.filters = Some("a:1 AND b:2 AND c < 3".to_owned());
+        assert_eq!(strict.apply(&query)?, query);
+
+        let unlimited = SearchPolicy {
+            max_candidate_limit: usize::MAX,
+            ..SearchPolicy::default()
+        };
+        query.candidate_limit = 0;
+        assert!(unlimited.apply(&query).is_ok());
+        assert!(SearchPolicy::default().apply(&query).is_err());
+        Ok(())
     }
 }

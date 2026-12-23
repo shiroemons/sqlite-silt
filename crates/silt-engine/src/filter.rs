@@ -252,6 +252,42 @@ impl FilterExpr {
     }
 }
 
+/// Number of nodes in filter trees by what evaluating them costs, which `SearchPolicy` limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FilterSize {
+    /// Predicates on a facet or a number.
+    pub(crate) predicates: usize,
+    /// Predicates on a number, each of which can read a whole column.
+    pub(crate) numeric_predicates: usize,
+    /// `AND`, `OR`, and `NOT` nodes, each of which can copy the set of all documents even if no
+    /// predicate is below it.
+    pub(crate) operators: usize,
+}
+
+impl FilterSize {
+    pub(crate) fn add(&mut self, expr: &FilterExpr) {
+        match expr {
+            FilterExpr::And { filters } | FilterExpr::Or { filters } => {
+                self.operators = self.operators.saturating_add(1);
+                for child in filters {
+                    self.add(child);
+                }
+            }
+            FilterExpr::Not { filter } => {
+                self.operators = self.operators.saturating_add(1);
+                self.add(filter);
+            }
+            FilterExpr::Facet { .. } => {
+                self.predicates = self.predicates.saturating_add(1);
+            }
+            FilterExpr::Numeric { .. } | FilterExpr::NumericRange { .. } => {
+                self.predicates = self.predicates.saturating_add(1);
+                self.numeric_predicates = self.numeric_predicates.saturating_add(1);
+            }
+        }
+    }
+}
+
 /// Single soft-boost filter clause for Algolia `optionalFilters` parity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OptionalFilter {
