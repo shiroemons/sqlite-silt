@@ -32,7 +32,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-Silt compiles your data into a single immutable `.silt` file and searches it from inside your app. On a catalog of 1 million products, a filtered query with three facet counts takes 2.0 ms (p99) and 8.6 MB of private memory.
+Silt compiles your data into a single immutable `.silt` file and searches it from inside your app. On a catalog of 1 million products, a filtered query with three facet counts takes 1.4 ms (p99) and 8.6 MB of private memory.
 
 ```mermaid
 flowchart LR
@@ -252,18 +252,18 @@ If the page comes from another origin, start `silt serve` with `--cors-origin`. 
 
 ## Performance
 
-Measured with v0.9.0 on Apple silicon, using a synthetic Japanese and English product catalog of about 450 bytes per document and a warm page cache. Query and build times are medians of repeated runs:
+Measured with v0.10.0 on Apple silicon, using a synthetic Japanese and English product catalog of about 450 bytes per document and a warm page cache. Query and build times are medians of repeated runs:
 
 | | Target (1M) | 1M plaintext | 1M encrypted | 5M plaintext |
 | :--- | ---: | ---: | ---: | ---: |
-| Query with filter and 3 facets, p99 | < 10 ms | **2.02 ms** | **1.67 ms** | **9.95 ms** |
-| Query with 1–2 typos, p99 | < 15 ms | **0.94 ms** | **0.92 ms** | **4.89 ms** |
-| Opening the file | < 10 ms ⁵ | **0.12 ms** | **119 ms** | **0.08–0.17 ms** |
-| Memory while querying ⁶ | ≤ 128 MB | **8.6 MB** | **74.9 MB** | **31.8 MB** |
-| Building the index | ≤ 30 s | **3.80 s** | **3.90 s** | **20.77 s** |
+| Query with filter and 3 facets, p99 | < 10 ms | **1.40 ms** | **1.46 ms** | **8.84 ms** |
+| Query with 1–2 typos, p99 | < 15 ms | **0.85 ms** | **0.85 ms** | **4.65 ms** |
+| Opening the file | < 10 ms ⁵ | **0.12 ms** | **103 ms** | **0.07–0.08 ms** |
+| Memory while querying ⁶ | ≤ 128 MB | **8.6 MB** | **74.7 MB** | **31.9 MB** |
+| Building the index | ≤ 30 s | **3.29 s** | **3.39 s** | **17.95 s** |
 | File size ⁷ | ≤ 1.5x source | **66.1 MB** (0.15x) | **66.2 MB** (0.15x) | **330.4 MB** (0.15x) |
 
-- ⁵ For plaintext files. Encrypted files are decrypted into memory when they are opened, so the time grows with file size: 12.3 ms at 100K documents.
+- ⁵ For plaintext files. Encrypted files are decrypted into memory when they are opened, so the time grows with file size: 10.6 ms at 100K documents. The 5M time is from a process that only opens and queries the file. In the process that has just built the index, it is 1.6–1.7 ms.
 - ⁶ Peak private memory of a process that only opens and queries the file. Plaintext files also use the operating system's page cache.
 - ⁷ Without stored fields. The synthetic catalog has a small vocabulary, so expect a larger file for real data.
 

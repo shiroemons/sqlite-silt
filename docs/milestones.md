@@ -10,9 +10,9 @@ Baseline document profile: 500B–1KB average catalog item (Japanese + ASCII tit
 | Process private RSS | **<= 128MB** | **<= 256MB** | Excluding OS `mmap` cache |
 | `.silt` file size | **<= 1.5x** raw | **<= 1.5x** raw | FST + bitpacked + Roaring |
 | Cold `silt_open` (`--no-encrypt` `mmap`) | **< 10ms** | **< 20ms** | O(1) header/TOC + `mmap` |
-| Cold `silt_open_encrypted` (100K / 1M) | **< 30ms / < 250ms** | — | `XChaCha20-Poly1305` STREAM decrypt (`~525 MiB/s`) + `HKDF-SHA256` / `Argon2id` |
+| Cold `silt_open_encrypted` (100K / 1M) | **< 30ms / < 250ms** | — | `XChaCha20-Poly1305` STREAM decrypt (`~610 MiB/s`) + `HKDF-SHA256` / `Argon2id` |
 | Encrypted size overhead | **<= 0.1%** | **<= 0.1%** | 64B header + 16B Poly1305 tag per 64 KiB chunk (`~0.025%`) |
-| `silt build` | **<= 30s** | **<= 3m** | Multi-core `rayon` (+ ~150ms AEAD encrypt at 1M) |
+| `silt build` | **<= 30s** | **<= 3m** | Multi-core `rayon` (+ ~100ms AEAD encrypt at 1M) |
 
 ## 3-Layer Verification Harness
 1. **Differential Testing**: A brute-force Reference Engine (no compression, no WAND pruning) runs alongside `silt-engine` on 10K synthetic docs; hits, scores (`1e-5` tol), and facet counts MUST match 100%.
