@@ -58,7 +58,7 @@ Leave data out of the index if one of these would expose it:
 - **Hide the words of a text field**: A search looks into every `[[fields.text]]` field, so it tells which documents contain a word even if the field is not in `allowed_attributes`.
 - **Hide documents**: Callers choose the filters, `pin` returns any document by its ID, and `enable_rules: false` turns off `exclude` rules.
 - **Hide the ID and `user_data` of a rule**: Every query that triggers the rule gets them, and a caller can send any `rule_contexts`.
-- **Limit the request rate or the time of a search**: `silt serve` finishes every search it starts. It gives up an InstantSearch request with several searches if some of them have not started after 5 seconds. Limit the rate in the reverse proxy or gateway in front of it.
+- **Limit the request rate, or what all searches need together**: `silt serve` finishes every search it starts. It gives up an InstantSearch request with several searches if some of them have not started after 5 seconds. Searches that run at the same time also add up their memory: in an index with 1M documents, one that groups its hits with `distinct` takes about 20 MB. Limit the rate and the number of concurrent requests in the reverse proxy or gateway in front of it.
 
 ### Hardened HTTP Server (`silt serve`)
 Recommended production flags for internet-facing deployments:
