@@ -12,7 +12,7 @@ use super::{
 };
 use crate::error::{Result, SiltError};
 use crate::postings::{BLOCK_DOCS, BlockHeader, DecodedBlock};
-use crate::types::DocId;
+use crate::types::{DocId, to_index};
 
 /// Fewest candidates for which setting up the window buffers pays off.
 const MIN_CANDIDATES: u64 = 4_096;
@@ -773,10 +773,6 @@ fn max_span(group_count: usize, any_wide: bool) -> u32 {
         .checked_div(groups)
         .unwrap_or(WIDE_SPAN)
         .clamp(FIRST_SPAN, WIDE_SPAN)
-}
-
-fn to_index(value: u32) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 /// Returns `true` if `words` has a bit set at a position in `first..=last`.

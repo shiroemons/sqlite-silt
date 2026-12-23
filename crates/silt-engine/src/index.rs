@@ -48,9 +48,9 @@ use crate::positions::{filter_bitmap_by_phrase, validate_positions_section};
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids_masked};
 use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, NumericRange, Query,
-    QueryType, RankingInfo, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit,
-    SearchPolicy, SearchResponse, SortOrder, TypoToleranceMode, attach_geo_ranking_info,
-    build_ranking_info, generate_query_id, relevancy_score_threshold,
+    QueryType, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy,
+    SearchResponse, SortOrder, TypoToleranceMode, attach_geo_ranking_info, build_ranking_info,
+    generate_query_id, relevancy_score_threshold,
 };
 use crate::stored::{StoredDocsReader, parse_stored_fields};
 use crate::text::{
@@ -58,10 +58,10 @@ use crate::text::{
     QueryTokenSpec, max_typo_distance_with_thresholds, normalize_text, parse_advanced_query,
     text_contains_exact_phrase, tokenize_query,
 };
-use crate::types::{ByteOffset, DocId, FieldId, TermId};
+use crate::types::{ByteOffset, DocId, FieldId, TermId, to_index};
 use crate::wand::{
     BitmapFilter, GroupCursor, PostingScorer, Rarity, TermCursor, WandHit, WandStats,
-    block_max_wand, first_by_score_with_ties, score_bitmap_docs, score_single_doc,
+    block_max_wand, first_by_score_with_ties, score_bitmap_docs,
 };
 use crate::{FOOTER_SIZE, HEADER_SIZE};
 
@@ -276,57 +276,90 @@ struct PreparedFilters {
 
 type ResolvedOptionalGroup<'a> = Vec<(Option<&'a RoaringBitmap>, f64, bool)>;
 
-/// Re-ranked organic candidate carrying final score and optional explanation.
-#[derive(Debug, Clone)]
-struct RankedCandidate {
-    doc_id: DocId,
-    external_id: i64,
-    score: f64,
-    /// Boxed because most queries leave both empty, and sorting moves the whole candidate.
-    explain: Option<Box<ScoreExplain>>,
-    ranking_info: Option<Box<RankingInfo>>,
+/// Everything besides the text that adds to the score of a document.
+struct ScoreModifiers<'a> {
+    boosts: Vec<ResolvedBoost>,
+    affinities: Vec<(Option<&'a RoaringBitmap>, f64)>,
+    optional_groups: Vec<ResolvedOptionalGroup<'a>>,
+    sum_or_filters_scores: bool,
+    rules: &'a EvaluatedRules,
 }
 
-impl RankedCandidate {
-    fn into_hit(self, pinned: bool) -> SearchHit {
-        SearchHit {
-            doc_id: self.doc_id,
-            external_id: self.external_id,
-            score: self.score,
-            pinned,
-            explain: self.explain.map(|explain| *explain),
-            ranking_info: self.ranking_info.map(|info| *info),
-            fields: None,
-            highlights: None,
-            highlight_result: None,
-            snippet_result: None,
-        }
+/// What the score of a document is made of.
+struct ScoreParts {
+    text: f64,
+    business: f64,
+    affinity: f64,
+    optional_filter: f64,
+    optional_filter_matches: u32,
+    rule_boost: f64,
+    rule_penalty: f64,
+}
+
+impl ScoreParts {
+    fn total(&self) -> f64 {
+        self.text + self.business + self.affinity + self.optional_filter + self.rule_boost
+            - self.rule_penalty
     }
 }
 
-/// Bundled facet buckets, numeric stats, and cumulative rating counts over a matched bitmap.
-struct FacetAggregations {
+/// What decides which documents a query returns and in which order.
+struct SearchPlan<'a> {
+    query: &'a Query,
+    text: &'a ResolvedTextPlan,
+    filters: &'a PreparedFilters,
+    excluded: &'a RoaringBitmap,
+    sorts: &'a [ResolvedSort],
+    modifiers: &'a ScoreModifiers<'a>,
+    /// Whether anything besides the text adds to scores.
+    modifies_scores: bool,
+    relevancy_strictness: u32,
+}
+
+/// Organic candidate with its final score.
+#[derive(Debug, Clone, Copy)]
+struct RankedCandidate {
+    doc_id: DocId,
+    /// Position of its sort keys in the [`CandidateOrder`] it was ranked with.
+    row: u32,
+    text_score: f64,
+    score: f64,
+}
+
+/// Order of ranked candidates: by the sort clauses, then by score, then by document.
+struct CandidateOrder<'a> {
+    sorts: &'a [ResolvedSort],
+    /// One key per sort clause and candidate.
+    keys: Vec<SortKey>,
+}
+
+impl CandidateOrder<'_> {
+    fn compare(&self, a: &RankedCandidate, b: &RankedCandidate) -> std::cmp::Ordering {
+        compare_sort_rows(&self.keys, to_index(a.row), to_index(b.row), self.sorts)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.doc_id.cmp(&b.doc_id))
+    }
+}
+
+/// How many documents matched, and what was counted over all of them.
+struct MatchSummary {
+    total_hits: u64,
     facets: BTreeMap<String, Vec<FacetBucket>>,
     facets_stats: BTreeMap<String, FacetStats>,
     rating_facets: BTreeMap<String, Vec<FacetBucket>>,
 }
 
-/// Stage 3–4 candidate retrieval output (total eligible hits, facet buckets, numeric stats, Top-K organic hits).
-struct RetrievalResult {
-    total_hits: u64,
-    facets: BTreeMap<String, Vec<FacetBucket>>,
-    facets_stats: BTreeMap<String, FacetStats>,
-    rating_facets: BTreeMap<String, Vec<FacetBucket>>,
-    candidates: Vec<WandHit>,
-}
-
-/// Combined Stage 3–5 output after retrieval, re-ranking, and optional `distinct` deduplication.
-struct RankedStageResult {
-    total_hits: u64,
-    facets: BTreeMap<String, Vec<FacetBucket>>,
-    facets_stats: BTreeMap<String, FacetStats>,
-    rating_facets: BTreeMap<String, Vec<FacetBucket>>,
-    organic: Vec<RankedCandidate>,
+impl MatchSummary {
+    fn empty(query: &Query) -> Self {
+        Self {
+            total_hits: 0,
+            facets: (query.facets.iter())
+                .map(|field| (field.clone(), Vec::new()))
+                .collect(),
+            facets_stats: BTreeMap::new(),
+            rating_facets: empty_rating_facet_map(&query.rating_facets),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1054,9 +1087,7 @@ impl Index {
             &query.rule_contexts,
         );
         let mut excluded_bm = self.resolve_excluded_bitmap(&rules)?;
-        let affinities = parse_affinity_entries(&query.affinity)?;
-        let resolved_affinities = self.resolve_affinity_bitmaps(&affinities)?;
-        let resolved_optional = self.resolve_optional_filter_groups(&query.optional_filters)?;
+        let modifiers = self.resolve_score_modifiers(query, &rules)?;
         let resolved_sorts = self.resolve_sort_specs(query)?;
         let prepared = self.prepare_filters(query)?;
 
@@ -1084,66 +1115,54 @@ impl Index {
         let applied_relevancy_strictness =
             compute_applied_relevancy_strictness(query, !text_plan.active_tokens.is_empty());
 
-        let needs_rerank = query_needs_rerank(query, &rules, &resolved_sorts);
-        let distinct_target = self.resolve_distinct_target(query);
-
-        let mut ranked_stage = if let Some((distinct_field, distinct_max)) = distinct_target {
-            self.retrieve_and_rerank_distinct(
-                query,
-                &text_plan,
-                prepared.as_ref(),
-                &excluded_bm,
-                &resolved_affinities,
-                &resolved_optional,
-                &rules,
-                &resolved_sorts,
-                applied_relevancy_strictness,
-                distinct_field,
-                distinct_max,
-                scratch,
-                &mut stats,
-            )?
-        } else {
-            self.retrieve_and_rerank_standard(
-                query,
-                &text_plan,
-                prepared.as_ref(),
-                &excluded_bm,
-                &resolved_affinities,
-                &resolved_optional,
-                &rules,
-                &resolved_sorts,
-                applied_relevancy_strictness,
-                needs_rerank,
-                scratch,
-                &mut stats,
-            )?
+        // Stages 3-5: Retrieve, score, and order the organic candidates.
+        let matches_no_term =
+            !text_plan.active_tokens.is_empty() && text_plan.expanded_groups.is_empty();
+        let (summary, mut organic) = match prepared.as_ref() {
+            Some(filters) if !matches_no_term => {
+                let plan = SearchPlan {
+                    query,
+                    text: &text_plan,
+                    filters,
+                    excluded: &excluded_bm,
+                    sorts: &resolved_sorts,
+                    modifiers: &modifiers,
+                    modifies_scores: modifies_scores(query, &rules),
+                    relevancy_strictness: applied_relevancy_strictness.unwrap_or(0),
+                };
+                if let Some((field, max_per_value)) = self.resolve_distinct_target(query) {
+                    self.retrieve_distinct(&plan, field, max_per_value, scratch, &mut stats)?
+                } else {
+                    self.retrieve_ranked(&plan, scratch, &mut stats)?
+                }
+            }
+            _ => (MatchSummary::empty(query), Vec::new()),
         };
 
         // Stage 6a: Apply top-window organic diversity before pinning.
         if let Some(div) = &query.diversity {
-            ranked_stage.organic = apply_organic_diversity(ranked_stage.organic, div, |cand| {
+            organic = apply_organic_diversity(organic, div, |cand| {
                 self.lookup_facet_value(&div.field, cand.doc_id)
             })?;
         }
 
         // Stage 6b: Apply pinning (deduplicated from organic, `exclude` always overrides `pin`).
-        let combined = self.apply_pinning(
+        let mut page = self.apply_pinning(
             query,
-            std::mem::take(&mut ranked_stage.organic),
-            &text_plan.active_tokens,
+            organic,
             &text_plan.expanded_groups,
-            &rules,
-            &resolved_affinities,
-            &resolved_optional,
+            &modifiers,
             prepared.as_ref(),
         )?;
+        page.truncate(query.offset.saturating_add(query.limit));
+        page.drain(..query.offset.min(page.len()));
 
+        let hits = self.describe_hits(query, &page, &text_plan, &modifiers)?;
         let response = self.finalize_search_response(
             query,
-            combined,
+            hits,
             &text_plan,
-            ranked_stage,
+            summary,
             rules,
             applied_relevancy_strictness,
         )?;
@@ -1153,18 +1172,12 @@ impl Index {
     fn finalize_search_response(
         &self,
         query: &Query,
-        combined: Vec<SearchHit>,
+        mut hits: Vec<SearchHit>,
         text_plan: &ResolvedTextPlan,
-        ranked_stage: RankedStageResult,
+        summary: MatchSummary,
         rules: EvaluatedRules,
         applied_relevancy_strictness: Option<u32>,
     ) -> Result<SearchResponse> {
-        let mut hits: Vec<SearchHit> = combined
-            .into_iter()
-            .skip(query.offset)
-            .take(query.limit)
-            .collect();
-
         if query.attributes_to_retrieve.is_some()
             || query.highlight
             || query.attributes_to_snippet.is_some()
@@ -1185,10 +1198,10 @@ impl Index {
 
         Ok(SearchResponse {
             hits,
-            total_hits: ranked_stage.total_hits,
-            facets: ranked_stage.facets,
-            facets_stats: ranked_stage.facets_stats,
-            rating_facets: ranked_stage.rating_facets,
+            total_hits: summary.total_hits,
+            facets: summary.facets,
+            facets_stats: summary.facets_stats,
+            rating_facets: summary.rating_facets,
             rendering_content: self.metadata.rendering_content.clone(),
             user_data: rules.user_data,
             applied_rules: rules.applied_rules,
@@ -1197,250 +1210,127 @@ impl Index {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "standard Stage 3-5 pipeline combines retrieval and re-ranking inputs"
-    )]
-    fn retrieve_and_rerank_standard(
+    /// Returns the organic candidates in order, as far as the response can depend on them.
+    fn retrieve_ranked(
         &self,
-        query: &Query,
-        text_plan: &ResolvedTextPlan,
-        prepared: Option<&PreparedFilters>,
-        excluded_bm: &RoaringBitmap,
-        resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
-        resolved_optional: &[ResolvedOptionalGroup<'_>],
-        rules: &EvaluatedRules,
-        resolved_sorts: &[ResolvedSort],
-        applied_relevancy_strictness: Option<u32>,
-        needs_rerank: bool,
+        plan: &SearchPlan<'_>,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
-    ) -> Result<RankedStageResult> {
-        let modifies_scores = modifies_scores(query, rules);
-        let retrieval = match prepared {
-            Some(filters) if text_plan.active_tokens.is_empty() => self
-                .retrieve_browse_candidates(
-                    query,
-                    filters,
-                    excluded_bm,
-                    modifies_scores,
-                    resolved_sorts,
-                    needs_rerank,
-                )?,
-            Some(filters) if !text_plan.expanded_groups.is_empty() => self
-                .retrieve_text_candidates(
-                    query,
-                    text_plan,
-                    filters,
-                    excluded_bm,
-                    resolved_sorts,
-                    applied_relevancy_strictness,
-                    modifies_scores,
-                    needs_rerank,
-                    scratch,
-                    stats,
-                )?,
-            _ => RetrievalResult {
-                total_hits: 0,
-                facets: self.empty_facet_map(&query.facets),
-                facets_stats: BTreeMap::new(),
-                rating_facets: empty_rating_facet_map(&query.rating_facets),
-                candidates: Vec::new(),
-            },
-        };
-        let mut organic = self.rerank_organic(
-            query,
-            &text_plan.active_tokens,
-            retrieval.candidates,
-            resolved_affinities,
-            resolved_optional,
-            rules,
-            resolved_sorts,
-            needs_rerank,
-        )?;
-        if !resolved_sorts.is_empty()
-            && query.candidate_limit > 0
-            && organic.len() > query.candidate_limit
-        {
-            organic.truncate(query.candidate_limit);
-        }
-        Ok(RankedStageResult {
-            total_hits: retrieval.total_hits,
-            facets: retrieval.facets,
-            facets_stats: retrieval.facets_stats,
-            rating_facets: retrieval.rating_facets,
-            organic,
-        })
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "distinct deduplication combines retrieval, full-set re-ranking, and post-dedup facet aggregation"
-    )]
-    fn retrieve_and_rerank_distinct(
-        &self,
-        query: &Query,
-        text_plan: &ResolvedTextPlan,
-        prepared: Option<&PreparedFilters>,
-        excluded_bm: &RoaringBitmap,
-        resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
-        resolved_optional: &[ResolvedOptionalGroup<'_>],
-        rules: &EvaluatedRules,
-        resolved_sorts: &[ResolvedSort],
-        applied_relevancy_strictness: Option<u32>,
-        distinct_field: &str,
-        distinct_max: usize,
-        scratch: &mut SearchScratch,
-        stats: &mut WandStats,
-    ) -> Result<RankedStageResult> {
-        let Some(filters) = prepared else {
-            return Ok(RankedStageResult {
-                total_hits: 0,
-                facets: self.empty_facet_map(&query.facets),
-                facets_stats: BTreeMap::new(),
-                rating_facets: empty_rating_facet_map(&query.rating_facets),
-                organic: Vec::new(),
-            });
-        };
-        if !text_plan.active_tokens.is_empty() && text_plan.expanded_groups.is_empty() {
-            return Ok(RankedStageResult {
-                total_hits: 0,
-                facets: self.empty_facet_map(&query.facets),
-                facets_stats: BTreeMap::new(),
-                rating_facets: empty_rating_facet_map(&query.rating_facets),
-                organic: Vec::new(),
-            });
-        }
-
-        let (eligible, raw_hits) = if text_plan.active_tokens.is_empty() {
-            let eligible = self.compute_browse_eligible_bitmap(filters, excluded_bm)?;
-            let raw: Vec<WandHit> = eligible
-                .iter()
-                .map(|raw_id| WandHit {
-                    doc_id: DocId(raw_id),
-                    score: 0.0,
-                    terms: Vec::new(),
-                })
-                .collect();
-            (Cow::Owned(eligible), raw)
+    ) -> Result<(MatchSummary, Vec<RankedCandidate>)> {
+        let (summary, hits) = if plan.text.active_tokens.is_empty() {
+            self.retrieve_browse_candidates(plan)?
+        } else if plan.relevancy_strictness > 0 {
+            self.retrieve_relevant_candidates(plan, scratch, stats)?
         } else {
-            let eligible = if let Some(ref pre) = text_plan.precomputed_eligible {
-                Cow::Borrowed(pre)
-            } else {
-                let matched = self.collect_matched_doc_ids(&text_plan.expanded_groups, scratch)?;
-                Cow::Owned(self.apply_filters_to_bitmap(matched, filters, excluded_bm)?)
-            };
-            let cursors = self.build_group_cursors(&text_plan.expanded_groups)?;
-            let want_term_details = query.explain || query.get_ranking_info;
-            let raw = score_bitmap_docs(cursors, &eligible, self, want_term_details, stats)?;
-            if let Some(strictness) = applied_relevancy_strictness
-                && strictness > 0
-            {
-                let (relevant, raw) = filter_wand_hits_by_strictness(raw, strictness)?;
-                (Cow::Owned(relevant), raw)
-            } else {
-                (eligible, raw)
-            }
+            self.retrieve_text_candidates(plan, scratch, stats)?
         };
-
-        if raw_hits.is_empty() {
-            return Ok(RankedStageResult {
-                total_hits: 0,
-                facets: self.empty_facet_map(&query.facets),
-                facets_stats: BTreeMap::new(),
-                rating_facets: empty_rating_facet_map(&query.rating_facets),
-                organic: Vec::new(),
-            });
-        }
-
-        let ranked = self.rerank_organic(
-            query,
-            &text_plan.active_tokens,
-            raw_hits,
-            resolved_affinities,
-            resolved_optional,
-            rules,
-            resolved_sorts,
-            true,
-        )?;
-
-        let (deduped_organic, deduped_bitmap) =
-            self.deduplicate_ranked(ranked, &eligible, distinct_field, distinct_max)?;
-        let total_hits = deduped_bitmap.len();
-        let agg = self.compute_all_aggregations(&deduped_bitmap, query)?;
-
-        let mut organic = deduped_organic;
-        if query.candidate_limit > 0 && organic.len() > query.candidate_limit {
-            organic.truncate(query.candidate_limit);
-        }
-        Ok(RankedStageResult {
-            total_hits,
-            facets: agg.facets,
-            facets_stats: agg.facets_stats,
-            rating_facets: agg.rating_facets,
-            organic,
-        })
+        let scores = hits.iter().map(|hit| (hit.doc_id, hit.score));
+        let (mut candidates, order) = self.rank_candidates(plan, scores)?;
+        sort_first(&mut candidates, organic_window(plan.query), |a, b| {
+            order.compare(a, b)
+        });
+        Ok((summary, candidates))
     }
 
-    /// Keeps the first `distinct_max` candidates per value of `distinct_field`. Candidates without a
-    /// facet value are never grouped.
-    fn deduplicate_ranked(
+    /// Like [`Self::retrieve_ranked`], but keeps only the first `max_per_value` candidates per value
+    /// of `field`. The others do not count as hits either.
+    fn retrieve_distinct(
         &self,
-        mut ranked: Vec<RankedCandidate>,
-        eligible: &RoaringBitmap,
-        distinct_field: &str,
-        distinct_max: usize,
-    ) -> Result<(Vec<RankedCandidate>, RoaringBitmap)> {
-        if let Some(&field_id) = self.facet_name_to_id.get(distinct_field) {
+        plan: &SearchPlan<'_>,
+        field: &str,
+        max_per_value: usize,
+        scratch: &mut SearchScratch,
+        stats: &mut WandStats,
+    ) -> Result<(MatchSummary, Vec<RankedCandidate>)> {
+        let (mut candidates, order) = if plan.text.active_tokens.is_empty() {
+            let eligible = self.compute_browse_eligible_bitmap(plan.filters, plan.excluded)?;
+            self.rank_candidates(plan, eligible.iter().map(|raw_id| (DocId(raw_id), 0.0)))?
+        } else {
+            let matched = self.matched_docs(plan, scratch)?;
+            let cursors = self.build_group_cursors(&plan.text.expanded_groups)?;
+            let mut hits = score_bitmap_docs(cursors, &matched, self, false, stats)?;
+            if plan.relevancy_strictness > 0 {
+                retain_relevant(&mut hits, plan.relevancy_strictness);
+            }
+            self.rank_candidates(plan, hits.iter().map(|hit| (hit.doc_id, hit.score)))?
+        };
+        if candidates.is_empty() {
+            return Ok((MatchSummary::empty(plan.query), Vec::new()));
+        }
+
+        let (groups, group_count) = self.distinct_groups(&candidates, field)?;
+        keep_first_per_group(&mut candidates, &groups, group_count, max_per_value, &order);
+        let kept = doc_id_bitmap(candidates.iter().map(|cand| cand.doc_id))?;
+        let summary = self.summarize(&kept, plan.query)?;
+        sort_first(&mut candidates, organic_window(plan.query), |a, b| {
+            order.compare(a, b)
+        });
+        Ok((summary, candidates))
+    }
+
+    /// Returns the group of every candidate by its value of `field`, and how many groups there are.
+    /// Candidates without a facet value get a group past the last one.
+    fn distinct_groups(
+        &self,
+        candidates: &[RankedCandidate],
+        field: &str,
+    ) -> Result<(Vec<u32>, usize)> {
+        if let Some(&field_id) = self.facet_name_to_id.get(field) {
             let facets_sec = self.facets_section_slice()?;
             let entries = self.facet_store.entries_for_field(field_id);
+            let docs = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
             let saving = self
-                .bitmap_intersection_cost(eligible.len(), entries.len())
-                .saturating_add(eligible.len().saturating_mul(DISTINCT_HASH_READS));
-            if let Some(ordinals) =
+                .bitmap_intersection_cost(docs, entries.len())
+                .saturating_add(docs.saturating_mul(DISTINCT_HASH_READS));
+            let groups = if let Some(ordinals) =
                 self.facet_store
                     .ordinals(facets_sec, field_id, self.header.doc_count, saving)
             {
-                let mut counts = vec![0_usize; entries.len()];
-                ranked.retain(|cand| {
-                    counts
-                        .get_mut(ordinals.entry_of(cand.doc_id))
-                        .is_none_or(|count| admit_to_group(count, distinct_max))
-                });
+                let group = |entry: usize| u32::try_from(entry).unwrap_or(u32::MAX);
+                (candidates.iter())
+                    .map(|cand| group(ordinals.entry_of(cand.doc_id)))
+                    .collect()
             } else {
-                let mut doc_to_val: HashMap<u32, i64> = HashMap::with_capacity(
-                    usize::try_from(eligible.len()).unwrap_or(0).min(65_536),
-                );
-                for entry in entries {
-                    for raw_id in eligible & entry.bitmap(facets_sec)? {
-                        doc_to_val.entry(raw_id).or_insert(entry.value_key);
+                let docs = doc_id_bitmap(candidates.iter().map(|cand| cand.doc_id))?;
+                let mut group_by_doc: HashMap<u32, u32> =
+                    HashMap::with_capacity(candidates.len().min(65_536));
+                for (group, entry) in (0_u32..).zip(entries) {
+                    for raw_id in &docs & entry.bitmap(facets_sec)? {
+                        group_by_doc.entry(raw_id).or_insert(group);
                     }
                 }
-                let mut counts: HashMap<i64, usize> = HashMap::new();
-                ranked.retain(|cand| {
-                    doc_to_val.get(&cand.doc_id.as_u32()).is_none_or(|&value| {
-                        admit_to_group(counts.entry(value).or_insert(0), distinct_max)
-                    })
-                });
-            }
-        } else if let Some(&col) = self.fast_columns.get(distinct_field) {
-            let mut counts: HashMap<u64, usize> = HashMap::new();
-            let mut kept = Vec::new();
-            for cand in ranked {
-                let value = self.read_fast_value_f64(col, cand.doc_id)?;
-                let count = counts.entry(canonical_f64_bits(value)).or_insert(0);
-                if admit_to_group(count, distinct_max) {
-                    kept.push(cand);
-                }
-            }
-            ranked = kept;
+                let group = |cand: &RankedCandidate| group_by_doc.get(&cand.doc_id.as_u32());
+                (candidates.iter())
+                    .map(|cand| group(cand).copied().unwrap_or(u32::MAX))
+                    .collect()
+            };
+            return Ok((groups, entries.len()));
         }
+        let Some(&col) = self.fast_columns.get(field) else {
+            return Ok((vec![u32::MAX; candidates.len()], 0));
+        };
+        let mut group_by_value: HashMap<u64, u32> = HashMap::new();
+        let mut groups = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let value = canonical_f64_bits(self.read_fast_value_f64(col, cand.doc_id)?);
+            let next = u32::try_from(group_by_value.len()).unwrap_or(u32::MAX);
+            groups.push(*group_by_value.entry(value).or_insert(next));
+        }
+        Ok((groups, group_by_value.len()))
+    }
 
-        let mut kept_ids: Vec<u32> = ranked.iter().map(|cand| cand.doc_id.as_u32()).collect();
-        kept_ids.sort_unstable();
-        let kept_bitmap = RoaringBitmap::from_sorted_iter(kept_ids)
-            .map_err(|_| SiltError::InvalidFormat("duplicate ranked document".to_owned()))?;
-        Ok((ranked, kept_bitmap))
+    /// Returns the documents that match the text and pass all filters.
+    fn matched_docs<'p>(
+        &self,
+        plan: &SearchPlan<'p>,
+        scratch: &mut SearchScratch,
+    ) -> Result<Cow<'p, RoaringBitmap>> {
+        if let Some(eligible) = &plan.text.precomputed_eligible {
+            return Ok(Cow::Borrowed(eligible));
+        }
+        let matched = self.collect_matched_doc_ids(&plan.text.expanded_groups, scratch)?;
+        self.apply_filters_to_bitmap(matched, plan.filters, plan.excluded)
+            .map(Cow::Owned)
     }
 
     fn apply_filters_to_bitmap(
@@ -2037,257 +1927,116 @@ impl Index {
         Ok((expanded_groups, total_expanded_terms, per_group_required))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "text retrieval combines resolved text plan, prepared filters, exclusions, sort, strictness, scratch, and WAND stats"
-    )]
     fn retrieve_text_candidates(
         &self,
-        query: &Query,
-        text_plan: &ResolvedTextPlan,
-        filters: &PreparedFilters,
-        excluded_bm: &RoaringBitmap,
-        resolved_sorts: &[ResolvedSort],
-        applied_relevancy_strictness: Option<u32>,
-        modifies_scores: bool,
-        needs_rerank: bool,
+        plan: &SearchPlan<'_>,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
-    ) -> Result<RetrievalResult> {
-        let expanded_groups = &text_plan.expanded_groups;
-        if let Some(strictness) = applied_relevancy_strictness
-            && strictness > 0
-        {
-            return self.retrieve_strictness_filtered_candidates(
-                query,
-                text_plan,
-                filters,
-                excluded_bm,
-                resolved_sorts,
-                strictness,
-                modifies_scores,
-                scratch,
-                stats,
-            );
-        }
-        let restricts_candidates = text_plan.precomputed_eligible.is_some()
-            || text_plan.uses_field_mask
+    ) -> Result<(MatchSummary, Vec<WandHit>)> {
+        let SearchPlan {
+            query,
+            text,
+            filters,
+            sorts,
+            ..
+        } = *plan;
+        let restricts_candidates = text.precomputed_eligible.is_some()
+            || text.uses_field_mask
             || filters.facet_allowed.is_some()
             || !filters.range_filters.is_empty()
             || filters.filter_expr.is_some()
             || filters.geo_filter.is_some()
-            || !excluded_bm.is_empty()
-            || !orders_by_score_first(resolved_sorts);
+            || !plan.excluded.is_empty()
+            || !orders_by_score_first(sorts);
         let need_matched_bitmap = restricts_candidates
             || !query.facets.is_empty()
             || !query.facet_stats.is_empty()
             || !query.rating_facets.is_empty()
-            || text_plan.total_expanded_terms > 1;
+            || text.total_expanded_terms > 1;
 
-        let (total_hits, facets, facets_stats, rating_facets, matched) = if need_matched_bitmap {
-            let matched = if let Some(ref pre) = text_plan.precomputed_eligible {
-                Cow::Borrowed(pre)
-            } else {
-                let raw_matched = self.collect_matched_doc_ids(expanded_groups, scratch)?;
-                Cow::Owned(self.apply_filters_to_bitmap(raw_matched, filters, excluded_bm)?)
+        let (summary, matched) = if need_matched_bitmap {
+            let matched = self.matched_docs(plan, scratch)?;
+            (self.summarize(&matched, query)?, Some(matched))
+        } else {
+            let only_term = (text.expanded_groups.first()).and_then(|group| group.terms.first());
+            let summary = MatchSummary {
+                total_hits: only_term.map_or(0, |item| u64::from(item.entry.df)),
+                ..MatchSummary::empty(query)
             };
-            let hits_count = matched.len();
-            let agg = self.compute_all_aggregations(&matched, query)?;
-            (
-                hits_count,
-                agg.facets,
-                agg.facets_stats,
-                agg.rating_facets,
-                Some(matched),
-            )
-        } else {
-            let single_df = expanded_groups
-                .first()
-                .and_then(|group| group.terms.first())
-                .map_or(0, |item| u64::from(item.entry.df));
-            (
-                single_df,
-                BTreeMap::new(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-                None,
-            )
+            (summary, None)
         };
 
-        let top_k = if total_hits == 0 {
-            0
-        } else {
-            compute_retrieval_top_k(query, total_hits, needs_rerank)
-        };
+        let top_k = retrieval_top_k(plan, summary.total_hits);
         if top_k == 0 {
-            return Ok(RetrievalResult {
-                total_hits,
-                facets,
-                facets_stats,
-                rating_facets,
-                candidates: Vec::new(),
-            });
+            return Ok((summary, Vec::new()));
+        }
+        if let Some(matched) = &matched
+            && !orders_by_score_first(sorts)
+        {
+            let candidates = self.score_sorted_candidates(plan, matched, top_k, stats)?;
+            return Ok((summary, candidates));
         }
 
-        let want_term_details = query.explain || query.get_ranking_info;
-        let candidates = self.retrieve_scored_text_candidates(
-            query,
-            expanded_groups,
-            matched.as_deref(),
-            restricts_candidates,
-            resolved_sorts,
-            modifies_scores,
-            top_k,
-            want_term_details,
-            stats,
-        )?;
-
-        Ok(RetrievalResult {
-            total_hits,
-            facets,
-            facets_stats,
-            rating_facets,
-            candidates,
-        })
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "relevancy strictness retrieval needs text plan, filters, exclusions, sort, strictness, scratch, and stats"
-    )]
-    fn retrieve_strictness_filtered_candidates(
-        &self,
-        query: &Query,
-        text_plan: &ResolvedTextPlan,
-        filters: &PreparedFilters,
-        excluded_bm: &RoaringBitmap,
-        resolved_sorts: &[ResolvedSort],
-        strictness: u32,
-        modifies_scores: bool,
-        scratch: &mut SearchScratch,
-        stats: &mut WandStats,
-    ) -> Result<RetrievalResult> {
-        let matched = if let Some(ref pre) = text_plan.precomputed_eligible {
-            Cow::Borrowed(pre)
-        } else {
-            let raw_matched = self.collect_matched_doc_ids(&text_plan.expanded_groups, scratch)?;
-            Cow::Owned(self.apply_filters_to_bitmap(raw_matched, filters, excluded_bm)?)
-        };
-        if matched.is_empty() {
-            return Ok(RetrievalResult {
-                total_hits: 0,
-                facets: self.empty_facet_map(&query.facets),
-                facets_stats: BTreeMap::new(),
-                rating_facets: empty_rating_facet_map(&query.rating_facets),
-                candidates: Vec::new(),
-            });
-        }
-        let cursors = self.build_group_cursors(&text_plan.expanded_groups)?;
-        let want_term_details = query.explain || query.get_ranking_info;
-        let scored = score_bitmap_docs(cursors, &matched, self, want_term_details, stats)?;
-        let (filtered_bm, mut candidates) = filter_wand_hits_by_strictness(scored, strictness)?;
-        let total_hits = filtered_bm.len();
-        let agg = self.compute_all_aggregations(&filtered_bm, query)?;
-        // Often most matches are relevant enough. Re-ranking all of them only to drop those past the
-        // limit would cost several times as much as scoring them.
-        let top_k = compute_retrieval_top_k(query, total_hits, true);
-        if candidates.len() > top_k {
-            let selected = self.first_in_sort_order(query, &filtered_bm, resolved_sorts, top_k)?;
-            candidates.retain(|hit| selected.contains(hit.doc_id.as_u32()));
-            if !modifies_scores {
-                self.truncate_in_sort_order(query, &mut candidates, resolved_sorts, top_k)?;
-            }
-        }
-        Ok(RetrievalResult {
-            total_hits,
-            facets: agg.facets,
-            facets_stats: agg.facets_stats,
-            rating_facets: agg.rating_facets,
-            candidates,
-        })
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "dispatches text candidate scoring across sorted and WAND retrieval paths"
-    )]
-    fn retrieve_scored_text_candidates(
-        &self,
-        query: &Query,
-        expanded_groups: &[ExpandedGroup],
-        matched: Option<&RoaringBitmap>,
-        restricts_candidates: bool,
-        resolved_sorts: &[ResolvedSort],
-        modifies_scores: bool,
-        top_k: usize,
-        want_term_details: bool,
-        stats: &mut WandStats,
-    ) -> Result<Vec<WandHit>> {
         let doc_filter = BitmapFilter {
             // Without restrictions this is the union of the very posting lists that are scored, so
             // testing candidates against it could never reject one.
-            allowed_bitmap: matched.filter(|_| restricts_candidates),
+            allowed_bitmap: matched.as_deref().filter(|_| restricts_candidates),
         };
-        if let Some(matched) = matched
-            && !orders_by_score_first(resolved_sorts)
-        {
-            return self.score_sorted_candidates(
-                query,
-                matched,
-                expanded_groups,
-                resolved_sorts,
-                modifies_scores,
-                top_k,
-                want_term_details,
-                stats,
-            );
-        }
-        let group_cursors = self.build_group_cursors(expanded_groups)?;
-        let order = match resolved_sorts {
+        let cursors = self.build_group_cursors(&text.expanded_groups)?;
+        let order = match sorts {
             [ResolvedSort::Score(SortOrder::Asc), ..] => SortOrder::Asc,
             [ResolvedSort::Score(SortOrder::Desc), _, ..] => SortOrder::Desc,
             // The best scores come first and equal ones by `doc_id`, so no ties are left to decide.
             _ => {
-                return block_max_wand(
-                    group_cursors,
-                    top_k,
-                    self,
-                    &doc_filter,
-                    want_term_details,
-                    stats,
-                );
+                let hits = block_max_wand(cursors, top_k, self, &doc_filter, false, stats)?;
+                return Ok((summary, hits));
             }
         };
-        let mut hits = first_by_score_with_ties(
-            group_cursors,
-            top_k,
-            order,
-            self,
-            &doc_filter,
-            want_term_details,
-            stats,
-        )?;
-        self.truncate_in_sort_order(query, &mut hits, resolved_sorts, top_k)?;
-        Ok(hits)
+        let mut hits =
+            first_by_score_with_ties(cursors, top_k, order, self, &doc_filter, false, stats)?;
+        self.truncate_in_sort_order(query, &mut hits, sorts, top_k)?;
+        Ok((summary, hits))
+    }
+
+    /// Like [`Self::retrieve_text_candidates`], but drops documents that are not relevant enough
+    /// compared to the best one. They do not count as hits either.
+    fn retrieve_relevant_candidates(
+        &self,
+        plan: &SearchPlan<'_>,
+        scratch: &mut SearchScratch,
+        stats: &mut WandStats,
+    ) -> Result<(MatchSummary, Vec<WandHit>)> {
+        let matched = self.matched_docs(plan, scratch)?;
+        if matched.is_empty() {
+            return Ok((MatchSummary::empty(plan.query), Vec::new()));
+        }
+        let cursors = self.build_group_cursors(&plan.text.expanded_groups)?;
+        let mut hits = score_bitmap_docs(cursors, &matched, self, false, stats)?;
+        retain_relevant(&mut hits, plan.relevancy_strictness);
+        let relevant = doc_id_bitmap(hits.iter().map(|hit| hit.doc_id))?;
+        let summary = self.summarize(&relevant, plan.query)?;
+        // Often most matches are relevant enough. Re-ranking all of them only to drop those past the
+        // limit would cost several times as much as scoring them.
+        let top_k = retrieval_top_k(plan, summary.total_hits);
+        if hits.len() > top_k {
+            let selected = self.first_in_sort_order(plan.query, &relevant, plan.sorts, top_k)?;
+            hits.retain(|hit| selected.contains(hit.doc_id.as_u32()));
+            if !plan.modifies_scores {
+                self.truncate_in_sort_order(plan.query, &mut hits, plan.sorts, top_k)?;
+            }
+        }
+        Ok((summary, hits))
     }
 
     fn retrieve_browse_candidates(
         &self,
-        query: &Query,
-        filters: &PreparedFilters,
-        excluded_bm: &RoaringBitmap,
-        modifies_scores: bool,
-        resolved_sorts: &[ResolvedSort],
-        needs_rerank: bool,
-    ) -> Result<RetrievalResult> {
-        let eligible = self.compute_browse_eligible_bitmap(filters, excluded_bm)?;
-
-        let total_hits = eligible.len();
-        let agg = self.compute_all_aggregations(&eligible, query)?;
-        let top_k = compute_retrieval_top_k(query, total_hits, needs_rerank);
-
+        plan: &SearchPlan<'_>,
+    ) -> Result<(MatchSummary, Vec<WandHit>)> {
+        let eligible = self.compute_browse_eligible_bitmap(plan.filters, plan.excluded)?;
+        let summary = self.summarize(&eligible, plan.query)?;
+        let top_k = retrieval_top_k(plan, summary.total_hits);
         let candidates = self
-            .select_browse_candidates(query, &eligible, resolved_sorts, modifies_scores, top_k)?
+            .select_browse_candidates(plan, &eligible, top_k)?
             .into_iter()
             .map(|doc_id| WandHit {
                 doc_id,
@@ -2295,291 +2044,239 @@ impl Index {
                 terms: Vec::new(),
             })
             .collect();
-
-        Ok(RetrievalResult {
-            total_hits,
-            facets: agg.facets,
-            facets_stats: agg.facets_stats,
-            rating_facets: agg.rating_facets,
-            candidates,
-        })
+        Ok((summary, candidates))
     }
 
     /// Returns the documents that take part in re-ranking: the first `top_k` in sort order, and those
     /// tied with the last one if the final scores still have to decide between them.
     fn select_browse_candidates(
         &self,
-        query: &Query,
+        plan: &SearchPlan<'_>,
         eligible: &RoaringBitmap,
-        resolved_sorts: &[ResolvedSort],
-        modifies_scores: bool,
         top_k: usize,
     ) -> Result<Vec<DocId>> {
         let score_matters =
-            modifies_scores && !matches!(resolved_sorts.first(), Some(ResolvedSort::Score(_)));
+            plan.modifies_scores && !matches!(plan.sorts.first(), Some(ResolvedSort::Score(_)));
         // Without text all documents have the same text score, so clauses on it decide nothing.
         let decides =
             |sort: &&ResolvedSort| score_matters || !matches!(sort, ResolvedSort::Score(_));
-        let sorts: Vec<ResolvedSort> = resolved_sorts.iter().filter(decides).copied().collect();
+        let sorts: Vec<ResolvedSort> = plan.sorts.iter().filter(decides).copied().collect();
         if sorts.is_empty() {
             return Ok(eligible.iter().take(top_k).map(DocId).collect());
         }
         let selection =
-            self.select_top_k_by_fast_sort(query, eligible, &sorts, top_k, score_matters)?;
+            self.select_top_k_by_fast_sort(plan.query, eligible, &sorts, top_k, score_matters)?;
         Ok(selection.chosen.into_iter().chain(selection.tied).collect())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "re-ranking combines organic candidates, active tokens, affinities, optional filters, rules, and sort specs"
-    )]
-    fn rerank_organic(
-        &self,
+    fn resolve_score_modifiers<'a>(
+        &'a self,
         query: &Query,
-        active_tokens: &[String],
-        organic_raw: Vec<WandHit>,
-        resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
-        resolved_optional: &[ResolvedOptionalGroup<'_>],
-        rules: &EvaluatedRules,
-        resolved_sorts: &[ResolvedSort],
-        needs_rerank: bool,
-    ) -> Result<Vec<RankedCandidate>> {
-        let boosts = self.resolve_business_boosts(&query.boost);
-        let mut ranked = Vec::with_capacity(organic_raw.len());
-        for hit in organic_raw {
-            let external_id = self.read_external_id(hit.doc_id)?;
-            let business_boost = self.compute_business_boost(hit.doc_id, &boosts)?;
-            let affinity_boost = compute_affinity_boost(hit.doc_id, resolved_affinities);
-            let (optional_filter_boost, optional_filter_matches) =
-                compute_optional_filter_boost_and_count(
-                    hit.doc_id,
-                    resolved_optional,
-                    query.sum_or_filters_scores,
-                );
-            let rule_boost = rules.rule_boosts.get(&external_id).copied().unwrap_or(0.0);
-            let rule_penalty = rules
-                .rule_penalties
-                .get(&external_id)
-                .copied()
-                .unwrap_or(0.0);
-            let total =
-                hit.score + business_boost + affinity_boost + optional_filter_boost + rule_boost
-                    - rule_penalty;
-
-            let ranking_info = if query.get_ranking_info {
-                let mut ri = build_ranking_info(
-                    active_tokens,
-                    &hit.terms,
-                    optional_filter_matches,
-                    false,
-                    rule_boost,
-                    total,
-                );
-                if query.has_geo_params() {
-                    attach_geo_ranking_info(&mut ri, query, self.read_geo_point(hit.doc_id)?);
-                }
-                Some(ri)
-            } else {
-                None
-            };
-            let explain = query.explain.then_some(ScoreExplain {
-                text_score: hit.score,
-                business_boost,
-                affinity_boost,
-                optional_filter_boost,
-                rule_boost,
-                rule_penalty,
-                total,
-                terms: hit.terms,
-            });
-            ranked.push(RankedCandidate {
-                doc_id: hit.doc_id,
-                external_id,
-                score: total,
-                explain: explain.map(Box::new),
-                ranking_info: ranking_info.map(Box::new),
-            });
-        }
-
-        if !resolved_sorts.is_empty() {
-            let mut keys = Vec::with_capacity(ranked.len().saturating_mul(resolved_sorts.len()));
-            for cand in &ranked {
-                self.append_sort_keys(query, cand.doc_id, cand.score, resolved_sorts, &mut keys)?;
-            }
-            let mut rows: Vec<(usize, RankedCandidate)> = ranked.into_iter().enumerate().collect();
-            rows.sort_by(|(row_a, a), (row_b, b)| {
-                compare_sort_rows(&keys, *row_a, *row_b, resolved_sorts)
-                    .then_with(|| b.score.total_cmp(&a.score))
-                    .then_with(|| a.doc_id.cmp(&b.doc_id))
-            });
-            return Ok(rows.into_iter().map(|(_, cand)| cand).collect());
-        }
-
-        if needs_rerank {
-            ranked.sort_unstable_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| a.doc_id.cmp(&b.doc_id))
-            });
-        }
-        Ok(ranked)
+        rules: &'a EvaluatedRules,
+    ) -> Result<ScoreModifiers<'a>> {
+        let affinities = parse_affinity_entries(&query.affinity)?;
+        Ok(ScoreModifiers {
+            boosts: self.resolve_business_boosts(&query.boost),
+            affinities: self.resolve_affinity_bitmaps(&affinities)?,
+            optional_groups: self.resolve_optional_filter_groups(&query.optional_filters)?,
+            sum_or_filters_scores: query.sum_or_filters_scores,
+            rules,
+        })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "pinning combines organic hits, active tokens, expanded terms, rules, affinities, optional filters, and mandatory filters"
-    )]
+    fn score_parts(
+        &self,
+        doc_id: DocId,
+        text_score: f64,
+        modifiers: &ScoreModifiers<'_>,
+    ) -> Result<ScoreParts> {
+        let (optional_filter, optional_filter_matches) = compute_optional_filter_boost_and_count(
+            doc_id,
+            &modifiers.optional_groups,
+            modifiers.sum_or_filters_scores,
+        );
+        let rules = modifiers.rules;
+        let (rule_boost, rule_penalty) = if rules.has_score_modifiers() {
+            let external_id = self.read_external_id(doc_id)?;
+            let given = |scores: &HashMap<i64, f64>| scores.get(&external_id).copied();
+            (
+                given(&rules.rule_boosts).unwrap_or(0.0),
+                given(&rules.rule_penalties).unwrap_or(0.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        Ok(ScoreParts {
+            text: text_score,
+            business: self.compute_business_boost(doc_id, &modifiers.boosts)?,
+            affinity: compute_affinity_boost(doc_id, &modifiers.affinities),
+            optional_filter,
+            optional_filter_matches,
+            rule_boost,
+            rule_penalty,
+        })
+    }
+
+    /// Computes the final scores and sort keys of documents from their text scores.
+    fn rank_candidates<'p>(
+        &self,
+        plan: &SearchPlan<'p>,
+        text_scores: impl Iterator<Item = (DocId, f64)>,
+    ) -> Result<(Vec<RankedCandidate>, CandidateOrder<'p>)> {
+        let mut candidates = Vec::with_capacity(text_scores.size_hint().0);
+        for (row, (doc_id, text_score)) in (0_u32..).zip(text_scores) {
+            let score = if plan.modifies_scores {
+                self.score_parts(doc_id, text_score, plan.modifiers)?
+                    .total()
+            } else {
+                text_score
+            };
+            candidates.push(RankedCandidate {
+                doc_id,
+                row,
+                text_score,
+                score,
+            });
+        }
+        let scores = candidates.iter().map(|cand| (cand.doc_id, cand.score));
+        let order = CandidateOrder {
+            sorts: plan.sorts,
+            keys: self.sort_keys(plan.query, scores, plan.sorts)?,
+        };
+        Ok((candidates, order))
+    }
+
+    /// Puts the pinned documents in front of `organic`. Returns whether each document is pinned.
     fn apply_pinning(
         &self,
         query: &Query,
         organic: Vec<RankedCandidate>,
-        active_tokens: &[String],
         expanded_groups: &[ExpandedGroup],
-        rules: &EvaluatedRules,
-        resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
-        resolved_optional: &[ResolvedOptionalGroup<'_>],
+        modifiers: &ScoreModifiers<'_>,
         prepared_filters: Option<&PreparedFilters>,
-    ) -> Result<Vec<SearchHit>> {
-        if query.pin.is_empty() {
-            return Ok(organic
-                .into_iter()
-                .map(|cand| cand.into_hit(false))
-                .collect());
-        }
-
-        let organic_by_ext: HashMap<i64, &RankedCandidate> = organic
-            .iter()
-            .map(|cand| (cand.external_id, cand))
-            .collect();
-
-        let mut pinned_hits = Vec::new();
-        let mut pinned_set = BTreeSet::new();
-
-        for &pin_ext_id in &query.pin {
-            if rules.excluded_external_ids.contains(&pin_ext_id) || !pinned_set.insert(pin_ext_id) {
+    ) -> Result<Vec<(RankedCandidate, bool)>> {
+        let mut pinned_ids = BTreeSet::new();
+        let mut pinned = Vec::new();
+        for &external_id in &query.pin {
+            if modifiers.rules.excluded_external_ids.contains(&external_id)
+                || !pinned_ids.insert(external_id)
+            {
                 continue;
             }
-            let Some(doc_id) = self.lookup_doc_id_by_external_id(pin_ext_id)? else {
+            let Some(doc_id) = self.lookup_doc_id_by_external_id(external_id)? else {
                 continue;
             };
-            if !query.pin_ignore_filters {
-                let Some(filters) = prepared_filters else {
-                    continue;
+            let accepted = query.pin_ignore_filters
+                || match prepared_filters {
+                    Some(filters) => self.doc_passes_filters(doc_id, filters)?,
+                    None => false,
                 };
-                if !self.doc_passes_filters(doc_id, filters)? {
-                    continue;
-                }
-            }
-
-            if let Some(&existing) = organic_by_ext.get(&pin_ext_id) {
-                let mut hit = existing.clone().into_hit(true);
-                if let Some(info) = &mut hit.ranking_info {
-                    info.promoted = true;
-                }
-                pinned_hits.push(hit);
-            } else {
-                pinned_hits.push(self.score_unranked_pinned_doc(
-                    query,
-                    doc_id,
-                    pin_ext_id,
-                    active_tokens,
-                    expanded_groups,
-                    rules,
-                    resolved_affinities,
-                    resolved_optional,
-                )?);
+            if accepted {
+                pinned.push(doc_id);
             }
         }
 
-        let mut final_hits = pinned_hits;
-        final_hits.extend(
-            organic
-                .into_iter()
-                .filter(|cand| !pinned_set.contains(&cand.external_id))
-                .map(|cand| cand.into_hit(false)),
-        );
-        Ok(final_hits)
+        let mut page = Vec::with_capacity(organic.len().saturating_add(pinned.len()));
+        if !pinned.is_empty() {
+            let pinned_docs = pinned.iter().map(|doc_id| doc_id.as_u32()).collect();
+            let hits = if expanded_groups.is_empty() {
+                Vec::new()
+            } else {
+                let cursors = self.build_group_cursors(expanded_groups)?;
+                score_bitmap_docs(
+                    cursors,
+                    &pinned_docs,
+                    self,
+                    false,
+                    &mut WandStats::default(),
+                )?
+            };
+            for doc_id in pinned {
+                let hit = hits.iter().find(|hit| hit.doc_id == doc_id);
+                let text_score = hit.map_or(0.0, |hit| hit.score);
+                let candidate = RankedCandidate {
+                    doc_id,
+                    row: 0,
+                    text_score,
+                    score: self.score_parts(doc_id, text_score, modifiers)?.total(),
+                };
+                page.push((candidate, true));
+            }
+        }
+        for candidate in organic {
+            if pinned_ids.is_empty()
+                || !pinned_ids.contains(&self.read_external_id(candidate.doc_id)?)
+            {
+                page.push((candidate, false));
+            }
+        }
+        Ok(page)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "scoring a pinned document outside organic Top-K requires query, active tokens, expanded terms, rules, affinities, and optional filters"
-    )]
-    fn score_unranked_pinned_doc(
+    /// Turns the documents of a page into hits, explaining their scores if the query asks for it.
+    fn describe_hits(
         &self,
         query: &Query,
-        doc_id: DocId,
-        pin_ext_id: i64,
-        active_tokens: &[String],
-        expanded_groups: &[ExpandedGroup],
-        rules: &EvaluatedRules,
-        resolved_affinities: &[(Option<&RoaringBitmap>, f64)],
-        resolved_optional: &[ResolvedOptionalGroup<'_>],
-    ) -> Result<SearchHit> {
-        let want_term_details = query.explain || query.get_ranking_info;
-        let (text_score, term_explains) = if expanded_groups.is_empty() {
-            (0.0, Vec::new())
-        } else {
-            let cursors = self.build_group_cursors(expanded_groups)?;
-            score_single_doc(cursors, doc_id, self, want_term_details)?
-        };
-        let boosts = self.resolve_business_boosts(&query.boost);
-        let business_boost = self.compute_business_boost(doc_id, &boosts)?;
-        let affinity_boost = compute_affinity_boost(doc_id, resolved_affinities);
-        let (optional_filter_boost, optional_filter_matches) =
-            compute_optional_filter_boost_and_count(
-                doc_id,
-                resolved_optional,
-                query.sum_or_filters_scores,
-            );
-        let rule_boost = rules.rule_boosts.get(&pin_ext_id).copied().unwrap_or(0.0);
-        let rule_penalty = rules
-            .rule_penalties
-            .get(&pin_ext_id)
-            .copied()
-            .unwrap_or(0.0);
-        let total =
-            text_score + business_boost + affinity_boost + optional_filter_boost + rule_boost
-                - rule_penalty;
+        page: &[(RankedCandidate, bool)],
+        text_plan: &ResolvedTextPlan,
+        modifiers: &ScoreModifiers<'_>,
+    ) -> Result<Vec<SearchHit>> {
+        let wants_details = query.explain || query.get_ranking_info;
+        let mut terms_by_doc = HashMap::new();
+        if wants_details && !page.is_empty() && !text_plan.expanded_groups.is_empty() {
+            let docs = page.iter().map(|(cand, _)| cand.doc_id.as_u32()).collect();
+            let cursors = self.build_group_cursors(&text_plan.expanded_groups)?;
+            let explained =
+                score_bitmap_docs(cursors, &docs, self, true, &mut WandStats::default())?;
+            terms_by_doc.extend(explained.into_iter().map(|hit| (hit.doc_id, hit.terms)));
+        }
 
-        let ranking_info = if query.get_ranking_info {
-            let mut ri = build_ranking_info(
-                active_tokens,
-                &term_explains,
-                optional_filter_matches,
-                true,
-                rule_boost,
-                total,
-            );
-            if query.has_geo_params() {
-                attach_geo_ranking_info(&mut ri, query, self.read_geo_point(doc_id)?);
+        let mut hits = Vec::with_capacity(page.len());
+        for &(candidate, pinned) in page {
+            let RankedCandidate { doc_id, score, .. } = candidate;
+            let mut hit = SearchHit {
+                doc_id,
+                external_id: self.read_external_id(doc_id)?,
+                score,
+                pinned,
+                explain: None,
+                ranking_info: None,
+                fields: None,
+                highlights: None,
+                highlight_result: None,
+                snippet_result: None,
+            };
+            if wants_details {
+                let parts = self.score_parts(doc_id, candidate.text_score, modifiers)?;
+                let terms = terms_by_doc.remove(&doc_id).unwrap_or_default();
+                if query.get_ranking_info {
+                    let mut info = build_ranking_info(
+                        &text_plan.active_tokens,
+                        &terms,
+                        parts.optional_filter_matches,
+                        pinned,
+                        parts.rule_boost,
+                        score,
+                    );
+                    if query.has_geo_params() {
+                        attach_geo_ranking_info(&mut info, query, self.read_geo_point(doc_id)?);
+                    }
+                    hit.ranking_info = Some(info);
+                }
+                hit.explain = query.explain.then_some(ScoreExplain {
+                    text_score: parts.text,
+                    business_boost: parts.business,
+                    affinity_boost: parts.affinity,
+                    optional_filter_boost: parts.optional_filter,
+                    rule_boost: parts.rule_boost,
+                    rule_penalty: parts.rule_penalty,
+                    total: score,
+                    terms,
+                });
             }
-            Some(ri)
-        } else {
-            None
-        };
-        let explain = query.explain.then_some(ScoreExplain {
-            text_score,
-            business_boost,
-            affinity_boost,
-            optional_filter_boost,
-            rule_boost,
-            rule_penalty,
-            total,
-            terms: term_explains,
-        });
-        Ok(SearchHit {
-            doc_id,
-            external_id: pin_ext_id,
-            score: total,
-            pinned: true,
-            explain,
-            ranking_info,
-            fields: None,
-            highlights: None,
-            highlight_result: None,
-            snippet_result: None,
-        })
+            hits.push(hit);
+        }
+        Ok(hits)
     }
 
     fn build_group_cursors<'a>(
@@ -3512,24 +3209,18 @@ impl Index {
         Ok(true)
     }
 
-    fn compute_all_aggregations(
-        &self,
-        matched: &RoaringBitmap,
-        query: &Query,
-    ) -> Result<FacetAggregations> {
-        let facets = self.compute_facets(
-            matched,
-            &query.facets,
-            query.facet_limit,
-            query.facet_query.as_deref(),
-            query.sort_facet_values_by,
-        )?;
-        let facets_stats = self.compute_facets_stats(matched, &query.facet_stats)?;
-        let rating_facets = self.compute_rating_facets(matched, &query.rating_facets)?;
-        Ok(FacetAggregations {
-            facets,
-            facets_stats,
-            rating_facets,
+    fn summarize(&self, matched: &RoaringBitmap, query: &Query) -> Result<MatchSummary> {
+        Ok(MatchSummary {
+            total_hits: matched.len(),
+            facets: self.compute_facets(
+                matched,
+                &query.facets,
+                query.facet_limit,
+                query.facet_query.as_deref(),
+                query.sort_facet_values_by,
+            )?,
+            facets_stats: self.compute_facets_stats(matched, &query.facet_stats)?,
+            rating_facets: self.compute_rating_facets(matched, &query.rating_facets)?,
         })
     }
 
@@ -3790,28 +3481,20 @@ impl Index {
 
     /// Scores the documents that take part in re-ranking: the first `top_k` in sort order, and those
     /// tied with the last one if the final scores still have to decide between them.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "sorted candidate scoring requires query, matched bitmap, expanded terms, sorts, top_k, and stats"
-    )]
     fn score_sorted_candidates(
         &self,
-        query: &Query,
+        plan: &SearchPlan<'_>,
         matched: &RoaringBitmap,
-        expanded_groups: &[ExpandedGroup],
-        resolved_sorts: &[ResolvedSort],
-        modifies_scores: bool,
         top_k: usize,
-        want_explain: bool,
         stats: &mut WandStats,
     ) -> Result<Vec<WandHit>> {
-        let selected = self.first_in_sort_order(query, matched, resolved_sorts, top_k)?;
+        let selected = self.first_in_sort_order(plan.query, matched, plan.sorts, top_k)?;
         // One pass over all selected documents: preparing the cursors again for each of them would
         // multiply the cost of a token that expands to thousands of terms.
-        let cursors = self.build_group_cursors(expanded_groups)?;
-        let mut hits = score_bitmap_docs(cursors, &selected, self, want_explain, stats)?;
-        if !modifies_scores {
-            self.truncate_in_sort_order(query, &mut hits, resolved_sorts, top_k)?;
+        let cursors = self.build_group_cursors(&plan.text.expanded_groups)?;
+        let mut hits = score_bitmap_docs(cursors, &selected, self, false, stats)?;
+        if !plan.modifies_scores {
+            self.truncate_in_sort_order(plan.query, &mut hits, plan.sorts, top_k)?;
         }
         Ok(hits)
     }
@@ -3842,10 +3525,8 @@ impl Index {
         if hits.len() <= top_k {
             return Ok(());
         }
-        let mut keys = Vec::with_capacity(hits.len().saturating_mul(resolved_sorts.len()));
-        for hit in hits.iter() {
-            self.append_sort_keys(query, hit.doc_id, hit.score, resolved_sorts, &mut keys)?;
-        }
+        let scores = hits.iter().map(|hit| (hit.doc_id, hit.score));
+        let keys = self.sort_keys(query, scores, resolved_sorts)?;
         let score = |row: usize| hits.get(row).map_or(0.0, |hit| hit.score);
         let mut rows: Vec<usize> = (0..hits.len()).collect();
         rows.select_nth_unstable_by(top_k, |&a, &b| {
@@ -3863,15 +3544,6 @@ impl Index {
             keep
         });
         Ok(())
-    }
-
-    fn empty_facet_map(&self, requested_facets: &[String]) -> BTreeMap<String, Vec<FacetBucket>> {
-        let mut facets = BTreeMap::new();
-        for field in requested_facets {
-            facets.insert(field.clone(), Vec::new());
-        }
-        let _ = self.header.doc_count;
-        facets
     }
 
     /// Reads the stored field map for `doc_id` from the optional stored documents section.
@@ -4065,49 +3737,33 @@ impl Index {
         Ok(resolved)
     }
 
-    fn read_fast_sort_key(&self, col: RuntimeFastColumn, doc_id: DocId) -> Result<SortKey> {
-        if doc_id.as_u32() >= self.header.doc_count {
-            return Err(SiltError::InvalidFormat(format!(
-                "doc_id {} out of bounds",
-                doc_id.as_u32()
-            )));
-        }
-        let bytes = self.backing.as_bytes();
-        let slice = col.range.slice(bytes)?;
-        let elem = usize::try_from(col.kind.element_size()).unwrap_or(8);
-        let offset = doc_id
-            .as_usize()
-            .checked_mul(elem)
-            .ok_or_else(|| SiltError::InvalidFormat("fast field offset overflow".to_owned()))?;
-        match col.kind {
-            FastFieldKind::I64 => Ok(SortKey::I64(read_i64_le(slice, offset)?)),
-            FastFieldKind::U32 => Ok(SortKey::I64(i64::from(read_u32_le(slice, offset)?))),
-            FastFieldKind::F32 => Ok(SortKey::F64(f64::from(read_f32_le(slice, offset)?))),
-            FastFieldKind::F64 => Ok(SortKey::F64(f64::from_bits(read_u64_le(slice, offset)?))),
-        }
-    }
-
-    /// Appends one key per sort clause to `keys`, so that callers keep the keys of all documents in a
-    /// single allocation.
-    fn append_sort_keys(
+    /// Reads one key per sort clause for each of the scored documents into a single allocation.
+    fn sort_keys(
         &self,
         query: &Query,
-        doc_id: DocId,
-        score: f64,
+        scores: impl Iterator<Item = (DocId, f64)>,
         resolved_sorts: &[ResolvedSort],
-        keys: &mut Vec<SortKey>,
-    ) -> Result<()> {
-        for &spec in resolved_sorts {
-            keys.push(match spec {
-                ResolvedSort::Score(_) => SortKey::F64(score),
-                ResolvedSort::FastField(col, _) => self.read_fast_sort_key(col, doc_id)?,
-                ResolvedSort::GeoDistance(_) => {
-                    let origin = query.around_lat_lng.map(GeoOrigin::new);
-                    SortKey::GeoDist(self.bucketed_geo_distance(query, origin, doc_id)?)
-                }
-            });
+    ) -> Result<Vec<SortKey>> {
+        if resolved_sorts.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(())
+        let origin = query.around_lat_lng.map(GeoOrigin::new);
+        let docs = scores.size_hint().0;
+        let mut keys = Vec::with_capacity(docs.saturating_mul(resolved_sorts.len()));
+        for (doc_id, score) in scores {
+            for &spec in resolved_sorts {
+                keys.push(match spec {
+                    ResolvedSort::Score(_) => SortKey::F64(score),
+                    ResolvedSort::FastField(col, _) => {
+                        self.read_fast_value(col, doc_id, SortKey::I64, SortKey::F64)?
+                    }
+                    ResolvedSort::GeoDistance(_) => {
+                        SortKey::GeoDist(self.bucketed_geo_distance(query, origin, doc_id)?)
+                    }
+                });
+            }
+        }
+        Ok(keys)
     }
 
     /// Returns the distance from `origin`, the query center, rounded to the query precision, or `None`
@@ -4207,10 +3863,7 @@ impl Index {
         chosen: &mut Vec<DocId>,
         spec: ResolvedSort,
     ) -> Result<Vec<DocId>> {
-        let mut keys = Vec::with_capacity(chosen.len());
-        for &doc_id in chosen.iter() {
-            self.append_sort_keys(query, doc_id, 0.0, &[spec], &mut keys)?;
-        }
+        let keys = self.sort_keys(query, chosen.iter().map(|&doc_id| (doc_id, 0.0)), &[spec])?;
         let last = chosen.len().saturating_sub(1);
         let first_tie = (0..last)
             .find(|&row| compare_sort_rows(&keys, row, last, &[spec]).is_eq())
@@ -4225,10 +3878,7 @@ impl Index {
         doc_ids: &mut Vec<DocId>,
         sorts: &[ResolvedSort],
     ) -> Result<()> {
-        let mut keys = Vec::with_capacity(doc_ids.len().saturating_mul(sorts.len()));
-        for &doc_id in doc_ids.iter() {
-            self.append_sort_keys(query, doc_id, 0.0, sorts, &mut keys)?;
-        }
+        let keys = self.sort_keys(query, doc_ids.iter().map(|&doc_id| (doc_id, 0.0)), sorts)?;
         let mut order: Vec<(usize, DocId)> = doc_ids.iter().copied().enumerate().collect();
         order.sort_unstable_by(|a, b| {
             compare_sort_rows(&keys, a.0, b.0, sorts).then_with(|| a.1.cmp(&b.1))
@@ -4300,25 +3950,34 @@ impl Index {
     }
 
     fn read_fast_value_f64(&self, col: RuntimeFastColumn, doc_id: DocId) -> Result<f64> {
+        self.read_fast_value(col, doc_id, i64_to_f64, |value| value)
+    }
+
+    fn read_fast_value<T>(
+        &self,
+        col: RuntimeFastColumn,
+        doc_id: DocId,
+        integer: impl FnOnce(i64) -> T,
+        float: impl FnOnce(f64) -> T,
+    ) -> Result<T> {
         if doc_id.as_u32() >= self.header.doc_count {
             return Err(SiltError::InvalidFormat(format!(
                 "doc_id {} out of bounds",
                 doc_id.as_u32()
             )));
         }
-        let bytes = self.backing.as_bytes();
-        let slice = col.range.slice(bytes)?;
+        let slice = col.range.slice(self.backing.as_bytes())?;
         let elem = usize::try_from(col.kind.element_size()).unwrap_or(8);
         let offset = doc_id
             .as_usize()
             .checked_mul(elem)
             .ok_or_else(|| SiltError::InvalidFormat("fast field offset overflow".to_owned()))?;
-        match col.kind {
-            FastFieldKind::I64 => Ok(i64_to_f64(read_i64_le(slice, offset)?)),
-            FastFieldKind::U32 => Ok(f64::from(read_u32_le(slice, offset)?)),
-            FastFieldKind::F32 => Ok(f64::from(read_f32_le(slice, offset)?)),
-            FastFieldKind::F64 => Ok(f64::from_bits(read_u64_le(slice, offset)?)),
-        }
+        Ok(match col.kind {
+            FastFieldKind::I64 => integer(read_i64_le(slice, offset)?),
+            FastFieldKind::U32 => integer(i64::from(read_u32_le(slice, offset)?)),
+            FastFieldKind::F32 => float(f64::from(read_f32_le(slice, offset)?)),
+            FastFieldKind::F64 => float(f64::from_bits(read_u64_le(slice, offset)?)),
+        })
     }
 
     fn find_text_field(&self, field_id: FieldId) -> Option<&RuntimeTextField> {
@@ -5046,23 +4705,28 @@ fn merge_doc_ids(target: &mut RoaringBitmap, doc_ids: &mut Vec<u32>) -> Result<(
     Ok(())
 }
 
-fn compute_retrieval_top_k(query: &Query, total_hits: u64, needs_rerank: bool) -> usize {
-    let total_usize = usize::try_from(total_hits).unwrap_or(usize::MAX);
-    if needs_rerank {
-        if query.candidate_limit > 0 {
-            query.candidate_limit.min(total_usize)
-        } else {
-            total_usize
-        }
+/// Returns how many of the first organic candidates the response can depend on.
+fn organic_window(query: &Query) -> usize {
+    // Diversity moves candidates back by an amount that depends on the ones behind them.
+    let wanted = if query.diversity.is_some() {
+        usize::MAX
     } else {
-        let target_end = query.offset.saturating_add(query.limit);
-        let cap = if query.candidate_limit > 0 {
-            query.candidate_limit.min(target_end)
-        } else {
-            target_end
-        };
-        cap.min(total_usize)
+        query.offset.saturating_add(query.limit)
+    };
+    match query.candidate_limit {
+        0 => wanted,
+        limit => wanted.min(limit),
     }
+}
+
+/// Returns how many of the `total_hits` matches have to be retrieved to find those that end up first.
+fn retrieval_top_k(plan: &SearchPlan<'_>, total_hits: u64) -> usize {
+    let candidates = match plan.query.candidate_limit {
+        _ if !plan.modifies_scores => organic_window(plan.query),
+        0 => usize::MAX,
+        limit => limit,
+    };
+    candidates.min(usize::try_from(total_hits).unwrap_or(usize::MAX))
 }
 
 fn all_docs_bitmap(doc_count: u32) -> RoaringBitmap {
@@ -5444,27 +5108,11 @@ fn compute_applied_relevancy_strictness(query: &Query, has_text_tokens: bool) ->
     }
 }
 
-fn filter_wand_hits_by_strictness(
-    scored: Vec<WandHit>,
-    strictness: u32,
-) -> Result<(RoaringBitmap, Vec<WandHit>)> {
-    if scored.is_empty() {
-        return Ok((RoaringBitmap::new(), Vec::new()));
-    }
-    let max_score = scored.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+/// Drops the hits that score too low compared to the best one.
+fn retain_relevant(hits: &mut Vec<WandHit>, strictness: u32) {
+    let max_score = hits.iter().map(|hit| hit.score).fold(0.0_f64, f64::max);
     let threshold = relevancy_score_threshold(max_score, strictness);
-    let mut kept_hits = Vec::with_capacity(scored.len());
-    let mut kept_ids = Vec::with_capacity(scored.len());
-    for hit in scored {
-        if hit.score >= threshold {
-            kept_ids.push(hit.doc_id.as_u32());
-            kept_hits.push(hit);
-        }
-    }
-    kept_ids.sort_unstable();
-    let bm = RoaringBitmap::from_sorted_iter(kept_ids)
-        .map_err(|_| SiltError::InvalidFormat("failed to build strictness bitmap".to_owned()))?;
-    Ok((bm, kept_hits))
+    hits.retain(|hit| hit.score >= threshold);
 }
 
 /// Returns whether anything besides text relevance contributes to the score of a document.
@@ -5478,14 +5126,6 @@ fn modifies_scores(query: &Query, rules: &EvaluatedRules) -> bool {
 /// Returns whether text scores choose the candidates. Further clauses only decide between equal ones.
 const fn orders_by_score_first(resolved_sorts: &[ResolvedSort]) -> bool {
     matches!(resolved_sorts, [] | [ResolvedSort::Score(_), ..])
-}
-
-fn query_needs_rerank(
-    query: &Query,
-    rules: &EvaluatedRules,
-    resolved_sorts: &[ResolvedSort],
-) -> bool {
-    modifies_scores(query, rules) || query.diversity.is_some() || !resolved_sorts.is_empty()
 }
 
 fn empty_rating_facet_map(specs: &[RatingFacetSpec]) -> BTreeMap<String, Vec<FacetBucket>> {
@@ -5544,13 +5184,103 @@ fn top_facet_buckets(
         .collect()
 }
 
-/// Counts one more document of a group, or returns `false` if the group already has `max` of them.
-const fn admit_to_group(count: &mut usize, max: usize) -> bool {
-    if *count >= max {
-        return false;
+/// Keeps the first `count` of `items` in the given order and sorts them.
+fn sort_first<T>(items: &mut Vec<T>, count: usize, compare: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if count < items.len() {
+        items.select_nth_unstable_by(count, &compare);
+        items.truncate(count);
     }
-    *count = count.saturating_add(1);
-    true
+    items.sort_unstable_by(compare);
+}
+
+/// Candidates of one group that may be among its first ones.
+#[derive(Default)]
+struct GroupFinalists {
+    /// Where the group keeps the positions of its finalists.
+    start: usize,
+    len: usize,
+    size: usize,
+    /// A candidate that enough others of the group come before.
+    bound: Option<usize>,
+}
+
+/// Keeps the first `max` candidates of every group by `order`, without changing how `candidates` are
+/// arranged. A group past `group_count` marks candidates that belong to none and are all kept.
+///
+/// Like [`select_top_k`], each group collects up to twice as many finalists as it keeps before it
+/// cuts them back, so most candidates cost a single comparison.
+fn keep_first_per_group(
+    candidates: &mut Vec<RankedCandidate>,
+    groups: &[u32],
+    group_count: usize,
+    max: usize,
+    order: &CandidateOrder<'_>,
+) {
+    let mut finalists: Vec<GroupFinalists> = Vec::new();
+    finalists.resize_with(group_count, GroupFinalists::default);
+    for &group in groups {
+        if let Some(group) = finalists.get_mut(to_index(group)) {
+            group.size = group.size.saturating_add(1);
+        }
+    }
+    let trim_len = max.saturating_mul(2);
+    let mut slots = 0_usize;
+    for group in &mut finalists {
+        group.start = slots;
+        slots = slots.saturating_add(group.size.min(trim_len));
+    }
+
+    let compare = |a: usize, b: usize| match (candidates.get(a), candidates.get(b)) {
+        (Some(a), Some(b)) => order.compare(a, b),
+        _ => std::cmp::Ordering::Equal,
+    };
+    let last_kept = max.saturating_sub(1);
+    let mut positions = vec![0_usize; slots];
+    let mut kept = vec![false; candidates.len()];
+    for ((position, &group), kept) in groups.iter().enumerate().zip(&mut kept) {
+        let Some(group) = finalists.get_mut(to_index(group)) else {
+            *kept = true;
+            continue;
+        };
+        if group
+            .bound
+            .is_some_and(|bound| compare(bound, position).is_lt())
+        {
+            continue;
+        }
+        let slots = positions.get_mut(group.start..).unwrap_or(&mut []);
+        if let Some(slot) = slots.get_mut(group.len) {
+            *slot = position;
+        }
+        group.len = group.len.saturating_add(1);
+        if group.len == trim_len
+            && let Some(full) = slots.get_mut(..trim_len)
+        {
+            let (_, bound, _) = full.select_nth_unstable_by(last_kept, |&a, &b| compare(a, b));
+            group.bound = Some(*bound);
+            group.len = max;
+        }
+    }
+    for group in finalists {
+        let slots = positions.get_mut(group.start..).unwrap_or(&mut []);
+        let finalists = slots.get_mut(..group.len).unwrap_or(&mut []);
+        if finalists.len() > max {
+            finalists.select_nth_unstable_by(last_kept, |&a, &b| compare(a, b));
+        }
+        for &position in finalists.iter().take(max) {
+            if let Some(kept) = kept.get_mut(position) {
+                *kept = true;
+            }
+        }
+    }
+    let mut kept = kept.into_iter();
+    candidates.retain(|_| kept.next().unwrap_or(false));
+}
+
+/// Builds a bitmap from documents in ascending order.
+fn doc_id_bitmap(doc_ids: impl Iterator<Item = DocId>) -> Result<RoaringBitmap> {
+    RoaringBitmap::from_sorted_iter(doc_ids.map(DocId::as_u32))
+        .map_err(|_| SiltError::InvalidFormat("scored documents are not ascending".to_owned()))
 }
 
 fn canonical_f64_bits(v: f64) -> u64 {
@@ -5622,6 +5352,49 @@ mod tests {
             let without_ties = select_top_k(&matched, top_k, false, key).unwrap();
             assert_eq!(without_ties.chosen, got.chosen, "top_k={top_k}");
             assert!(without_ties.tied.is_empty(), "top_k={top_k}");
+        }
+    }
+
+    #[test]
+    fn keep_first_per_group_equals_sorting_everything() {
+        let sorts = [ResolvedSort::Score(SortOrder::Asc)];
+        // Few distinct scores and keys, so that ties reach the document id.
+        let mut candidates = Vec::new();
+        let mut keys = Vec::new();
+        for (row, hash) in (0..3_000_u32).map(|row| (row, row.wrapping_mul(2_654_435_761))) {
+            candidates.push(RankedCandidate {
+                doc_id: DocId(row.saturating_mul(3)),
+                row,
+                text_score: 0.0,
+                score: f64::from(hash >> 29),
+            });
+            keys.push(SortKey::F64(f64::from((hash >> 20) & 3)));
+        }
+        let groups: Vec<u32> = (0..3_000_u32).map(|row| row * row % 7).collect();
+        let group_count = 5;
+        for sorts in [&sorts[..], &[]] {
+            let order = CandidateOrder {
+                sorts,
+                keys: keys.clone(),
+            };
+            for max in [1, 2, 3, 10, 400, 1_000, usize::MAX] {
+                let mut sorted = candidates.clone();
+                sorted.sort_by(|a, b| order.compare(a, b));
+                let mut counts = vec![0_usize; group_count];
+                sorted.retain(|cand| {
+                    let group = to_index(groups[to_index(cand.row)]);
+                    counts.get_mut(group).is_none_or(|count| {
+                        *count += 1;
+                        *count <= max
+                    })
+                });
+                sorted.sort_by_key(|cand| cand.doc_id);
+
+                let mut kept = candidates.clone();
+                keep_first_per_group(&mut kept, &groups, group_count, max, &order);
+                let rows = |of: &[RankedCandidate]| of.iter().map(|c| c.row).collect::<Vec<_>>();
+                assert_eq!(rows(&kept), rows(&sorted), "max={max}");
+            }
         }
     }
 }

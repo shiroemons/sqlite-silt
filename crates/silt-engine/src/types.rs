@@ -75,6 +75,10 @@ pub struct CharSpan {
     /// Number of characters.
     pub len: usize,
 }
+/// Converts an index for a slice access, where an unrepresentable one is simply out of range.
+pub(crate) fn to_index(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
 
 #[cfg(test)]
 mod tests {
