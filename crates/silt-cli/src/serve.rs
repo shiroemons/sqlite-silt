@@ -184,7 +184,8 @@ impl ServeRegistry {
         })
     }
 
-    /// Validates a new `.silt` snapshot before atomically swapping `alias`.
+    /// Validates a new `.silt` snapshot before atomically swapping `alias`. The answer tells no more
+    /// about it than searches under `policy` may.
     ///
     /// # Errors
     /// Returns `(status, reason, message)` if `alias` is empty, `path` escapes `reload_dir`,
@@ -194,6 +195,7 @@ impl ServeRegistry {
         alias: &str,
         path: &str,
         reload_dir: Option<&Path>,
+        policy: &SearchPolicy,
     ) -> std::result::Result<serde_json::Value, (u16, &'static str, String)> {
         if alias.trim().is_empty() {
             return Err((
@@ -232,8 +234,7 @@ impl ServeRegistry {
                 format!("reload failed for `{alias}`: {err}"),
             )
         })?);
-        let doc_count = next.doc_count();
-        let term_count = next.term_count();
+        let info = next.info_with_policy(policy);
         // Unmapping or wiping the previous index takes a while, so it has to wait until readers can
         // continue.
         let previous = {
@@ -250,8 +251,8 @@ impl ServeRegistry {
             "status": "reloaded",
             "alias": alias,
             "replaced": previous.is_some(),
-            "doc_count": doc_count,
-            "term_count": term_count,
+            "doc_count": info.doc_count,
+            "term_count": info.term_count,
         }))
     }
 
@@ -966,7 +967,7 @@ fn dispatch_request(
                 "reload without an API key is refused for pages of other sites",
             );
         }
-        return handle_reload(alias, &req.body, registry, config.reload_dir.as_deref());
+        return handle_reload(alias, &req.body, registry, config);
     }
 
     // All remaining API endpoints require search API key when configured.
@@ -1127,7 +1128,7 @@ fn handle_reload(
     alias: &str,
     body: &[u8],
     registry: &ServeRegistry,
-    reload_dir: Option<&Path>,
+    config: &ServeConfig,
 ) -> HttpResponse {
     let parsed: serde_json::Value = match serde_json::from_slice(body) {
         Ok(p) => p,
@@ -1142,7 +1143,8 @@ fn handle_reload(
     let Some(path) = parsed.get("path").and_then(serde_json::Value::as_str) else {
         return HttpResponse::error(400, "Bad Request", "expected JSON field `path` (string)");
     };
-    match registry.reload(alias, path, reload_dir) {
+    let reload_dir = config.reload_dir.as_deref();
+    match registry.reload(alias, path, reload_dir, &config.search_policy) {
         Ok(val) => HttpResponse::json(200, "OK", &val),
         Err((status, reason, msg)) => HttpResponse::error(status, reason, &msg),
     }
@@ -2223,6 +2225,23 @@ separator = " > "
             assert!(!tells_secret(&answer), "{answer}");
             assert!(answer.contains("brand"), "{answer}");
         }
+
+        // Without an admin key, everyone who may search may also reload.
+        let body = json!({ "path": path.display().to_string() }).to_string();
+        let reload = |config: &ServeConfig| -> Result<String> {
+            let config = ServeConfig {
+                allow_reload: true,
+                ..config.clone()
+            };
+            let url = "/indexes/default/reload";
+            let req = test_req("POST", url, "", body.clone().into_bytes());
+            Ok(String::from_utf8(
+                dispatch_request(&req, &reg, &config).body,
+            )?)
+        };
+        assert!(reload(&everything)?.contains(&term_count));
+        let answer = reload(&public)?;
+        assert!(answer.contains(r#""term_count":0"#), "{answer}");
 
         drop(reg);
         std::fs::remove_file(&path)?;

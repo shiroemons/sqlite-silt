@@ -630,3 +630,26 @@ fn a_text_with_an_excluded_phrase_is_not_read_again() -> TestResult {
     assert_eq!((response.total_hits, stats.phrase_docs_read), (0, 1));
     Ok(())
 }
+
+#[test]
+fn an_order_of_hidden_facets_leaves_no_trace() -> TestResult {
+    let only_hidden = "[rendering_content.facetOrdering.facets]\norder = [\"supplier\"]\n";
+    let ordered = SCHEMA
+        .replace(
+            "order = [\"supplier\", \"brand\"]",
+            "order = [\"supplier\"]",
+        )
+        .replace("values.supplier", "values.brand");
+    let unordered = ordered.replace(only_hidden, "");
+    assert_ne!(ordered, unordered);
+    let content = |tag: &str, schema: &str| -> Result<_, Box<dyn Error>> {
+        let index = build_index_from(tag, schema, DOCUMENTS)?;
+        let response = search(&index, &public_policy(), &json!({}))?;
+        let info = index.info_with_policy(&public_policy());
+        Ok((response.rendering_content, info.rendering_content))
+    };
+    let trace = content("hidden_order", &ordered)?;
+    assert!(trace.0.is_some(), "the order of the brands is public");
+    assert_eq!(trace, content("no_order", &unordered)?);
+    Ok(())
+}

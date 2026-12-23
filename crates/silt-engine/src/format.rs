@@ -661,15 +661,15 @@ impl RenderingContent {
     /// left.
     pub(crate) fn restricted_to(self, policy: &SearchPolicy) -> Option<Self> {
         let mut ordering = self.facet_ordering?;
-        if let Some(facets) = &mut ordering.facets {
+        // An empty list would tell that the index orders facets that are hidden.
+        ordering.facets.take_if(|facets| {
             facets.order.retain(|name| policy.allows_attribute(name));
-        }
+            facets.order.is_empty()
+        });
         ordering
             .values
             .retain(|name, _| policy.allows_attribute(name));
-        let names_facets =
-            (ordering.facets.as_ref()).is_some_and(|facets| !facets.order.is_empty());
-        (names_facets || !ordering.values.is_empty()).then_some(Self {
+        (ordering.facets.is_some() || !ordering.values.is_empty()).then_some(Self {
             facet_ordering: Some(ordering),
         })
     }
