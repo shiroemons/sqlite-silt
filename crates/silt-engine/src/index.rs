@@ -198,6 +198,14 @@ enum ResolvedSort {
     GeoDistance(SortOrder),
 }
 
+/// Business boost clause on an existing Fast Field column.
+#[derive(Debug, Clone, Copy)]
+struct ResolvedBoost {
+    col: RuntimeFastColumn,
+    norm: BoostNorm,
+    weight: f64,
+}
+
 /// Comparable Fast Field or geo-distance value preserving exact precision.
 #[derive(Debug, Clone, Copy)]
 enum SortKey {
@@ -1296,13 +1304,13 @@ impl Index {
                     terms: Vec::new(),
                 })
                 .collect();
-            (eligible, raw)
+            (Cow::Owned(eligible), raw)
         } else {
             let eligible = if let Some(ref pre) = text_plan.precomputed_eligible {
-                pre.clone()
+                Cow::Borrowed(pre)
             } else {
                 let matched = self.collect_matched_doc_ids(&text_plan.expanded_groups, scratch)?;
-                self.apply_filters_to_bitmap(matched, filters, excluded_bm)?
+                Cow::Owned(self.apply_filters_to_bitmap(matched, filters, excluded_bm)?)
             };
             let cursors = self.build_group_cursors(&text_plan.expanded_groups)?;
             let want_term_details = query.explain || query.get_ranking_info;
@@ -1310,7 +1318,8 @@ impl Index {
             if let Some(strictness) = applied_relevancy_strictness
                 && strictness > 0
             {
-                filter_wand_hits_by_strictness(raw, strictness)?
+                let (relevant, raw) = filter_wand_hits_by_strictness(raw, strictness)?;
+                (Cow::Owned(relevant), raw)
             } else {
                 (eligible, raw)
             }
@@ -1425,9 +1434,7 @@ impl Index {
         if let Some(ref allowed) = filters.facet_allowed {
             matched &= allowed;
         }
-        for excluded_doc in excluded_bm {
-            matched.remove(excluded_doc);
-        }
+        subtract_docs(&mut matched, excluded_bm);
         if !filters.range_filters.is_empty() {
             matched = self.filter_bitmap_by_ranges(&matched, &filters.range_filters)?;
         }
@@ -1477,9 +1484,7 @@ impl Index {
             }
         };
 
-        for excluded_doc in excluded_bm {
-            eligible.remove(excluded_doc);
-        }
+        subtract_docs(&mut eligible, excluded_bm);
         if let Some(ref gf) = filters.geo_filter {
             eligible = self.filter_bitmap_by_geo(&eligible, gf)?;
         }
@@ -1772,7 +1777,7 @@ impl Index {
             return Ok(RoaringBitmap::new());
         }
         let mut term_ids = Vec::with_capacity(phrase.len());
-        let mut candidate: Option<RoaringBitmap> = scope.cloned();
+        let mut candidate: Option<RoaringBitmap> = None;
 
         for tok in phrase {
             let Some((term_id, entry)) = self.lookup_term(tok)? else {
@@ -1792,18 +1797,14 @@ impl Index {
                 entry,
                 field_mask: allowed_field_mask,
             };
-            let bm = self.collect_group_doc_ids(std::slice::from_ref(&item), scratch)?;
-            if let Some(acc) = candidate.as_mut() {
-                *acc &= &bm;
-                if acc.is_empty() {
-                    return Ok(RoaringBitmap::new());
-                }
-            } else {
-                if bm.is_empty() {
-                    return Ok(RoaringBitmap::new());
-                }
-                candidate = Some(bm);
+            let mut bm = self.collect_group_doc_ids(std::slice::from_ref(&item), scratch)?;
+            if let Some(narrowed) = candidate.as_ref().or(scope) {
+                bm &= narrowed;
             }
+            if bm.is_empty() {
+                return Ok(RoaringBitmap::new());
+            }
+            candidate = Some(bm);
         }
 
         let Some(candidate_bm) = candidate else {
@@ -2067,10 +2068,10 @@ impl Index {
 
         let (total_hits, facets, facets_stats, rating_facets, matched) = if need_matched_bitmap {
             let matched = if let Some(ref pre) = text_plan.precomputed_eligible {
-                pre.clone()
+                Cow::Borrowed(pre)
             } else {
                 let raw_matched = self.collect_matched_doc_ids(expanded_groups, scratch)?;
-                self.apply_filters_to_bitmap(raw_matched, filters, excluded_bm)?
+                Cow::Owned(self.apply_filters_to_bitmap(raw_matched, filters, excluded_bm)?)
             };
             let hits_count = matched.len();
             let agg = self.compute_all_aggregations(&matched, query)?;
@@ -2114,7 +2115,7 @@ impl Index {
         let candidates = self.retrieve_scored_text_candidates(
             query,
             expanded_groups,
-            matched.as_ref(),
+            matched.as_deref(),
             restricts_candidates,
             resolved_sorts,
             modifies_scores,
@@ -2149,10 +2150,10 @@ impl Index {
         stats: &mut WandStats,
     ) -> Result<RetrievalResult> {
         let matched = if let Some(ref pre) = text_plan.precomputed_eligible {
-            pre.clone()
+            Cow::Borrowed(pre)
         } else {
             let raw_matched = self.collect_matched_doc_ids(&text_plan.expanded_groups, scratch)?;
-            self.apply_filters_to_bitmap(raw_matched, filters, excluded_bm)?
+            Cow::Owned(self.apply_filters_to_bitmap(raw_matched, filters, excluded_bm)?)
         };
         if matched.is_empty() {
             return Ok(RetrievalResult {
@@ -2325,10 +2326,11 @@ impl Index {
         resolved_sorts: &[ResolvedSort],
         needs_rerank: bool,
     ) -> Result<Vec<RankedCandidate>> {
+        let boosts = self.resolve_business_boosts(&query.boost);
         let mut ranked = Vec::with_capacity(organic_raw.len());
         for hit in organic_raw {
             let external_id = self.read_external_id(hit.doc_id)?;
-            let business_boost = self.compute_business_boost(hit.doc_id, &query.boost)?;
+            let business_boost = self.compute_business_boost(hit.doc_id, &boosts)?;
             let affinity_boost = compute_affinity_boost(hit.doc_id, resolved_affinities);
             let (optional_filter_boost, optional_filter_matches) =
                 compute_optional_filter_boost_and_count(
@@ -2427,11 +2429,10 @@ impl Index {
                 .collect());
         }
 
-        let mut organic_by_ext: HashMap<i64, RankedCandidate> =
-            HashMap::with_capacity(organic.len());
-        for cand in &organic {
-            organic_by_ext.insert(cand.external_id, cand.clone());
-        }
+        let organic_by_ext: HashMap<i64, &RankedCandidate> = organic
+            .iter()
+            .map(|cand| (cand.external_id, cand))
+            .collect();
 
         let mut pinned_hits = Vec::new();
         let mut pinned_set = BTreeSet::new();
@@ -2452,7 +2453,7 @@ impl Index {
                 }
             }
 
-            if let Some(existing) = organic_by_ext.get(&pin_ext_id) {
+            if let Some(&existing) = organic_by_ext.get(&pin_ext_id) {
                 let mut hit = existing.clone().into_hit(true);
                 if let Some(info) = &mut hit.ranking_info {
                     info.promoted = true;
@@ -2504,7 +2505,8 @@ impl Index {
             let cursors = self.build_group_cursors(expanded_groups)?;
             score_single_doc(cursors, doc_id, self, want_term_details)?
         };
-        let business_boost = self.compute_business_boost(doc_id, &query.boost)?;
+        let boosts = self.resolve_business_boosts(&query.boost);
+        let business_boost = self.compute_business_boost(doc_id, &boosts)?;
         let affinity_boost = compute_affinity_boost(doc_id, resolved_affinities);
         let (optional_filter_boost, optional_filter_matches) =
             compute_optional_filter_boost_and_count(
@@ -2948,13 +2950,13 @@ impl Index {
                     }
                 }
 
-                let mut current: Option<RoaringBitmap> = scope.cloned();
+                let mut current: Option<RoaringBitmap> = None;
                 for child in positive_non_numeric
                     .into_iter()
                     .chain(negated_children)
                     .chain(numeric_children)
                 {
-                    let next = self.eval_filter_expr_scoped(child, current.as_ref())?;
+                    let next = self.eval_filter_expr_scoped(child, current.as_ref().or(scope))?;
                     if next.is_empty() {
                         return Ok(RoaringBitmap::new());
                     }
@@ -2977,13 +2979,7 @@ impl Index {
                     RoaringBitmap::clone,
                 );
                 let excluded = self.eval_filter_expr_scoped(filter, Some(&base))?;
-                #[expect(
-                    clippy::arithmetic_side_effects,
-                    reason = "RoaringBitmap SubAssign performs set difference (andnot) without integer overflow"
-                )]
-                {
-                    base -= &excluded;
-                }
+                subtract_docs(&mut base, &excluded);
                 Ok(base)
             }
             FilterExpr::Facet { field, value } => {
@@ -3120,20 +3116,26 @@ impl Index {
         Ok(out)
     }
 
-    fn compute_business_boost(&self, doc_id: DocId, boosts: &BTreeMap<String, f64>) -> Result<f64> {
+    /// Looks up the column of every boosted field once, so that scoring a document does not have to.
+    fn resolve_business_boosts(&self, boosts: &BTreeMap<String, f64>) -> Vec<ResolvedBoost> {
+        let norms = &self.metadata.fast_field_norms;
+        boosts
+            .iter()
+            .filter_map(|(field, &weight)| {
+                Some(ResolvedBoost {
+                    col: *self.fast_columns.get(field)?,
+                    norm: norms.get(field).copied().unwrap_or(BoostNorm::Log1p),
+                    weight,
+                })
+            })
+            .collect()
+    }
+
+    fn compute_business_boost(&self, doc_id: DocId, boosts: &[ResolvedBoost]) -> Result<f64> {
         let mut sum = 0.0_f64;
-        for (field, &weight) in boosts {
-            let Some(&col) = self.fast_columns.get(field) else {
-                continue;
-            };
-            let raw = self.read_fast_value_f64(col, doc_id)?;
-            let norm = self
-                .metadata
-                .fast_field_norms
-                .get(field)
-                .copied()
-                .unwrap_or(BoostNorm::Log1p);
-            sum = weight.mul_add(norm.apply(raw), sum);
+        for boost in boosts {
+            let raw = self.read_fast_value_f64(boost.col, doc_id)?;
+            sum = boost.weight.mul_add(boost.norm.apply(raw), sum);
         }
         Ok(sum)
     }
@@ -5362,6 +5364,17 @@ fn detect_geo_columns(
             (Some(lat), Some(lng))
         }
         _ => (None, None),
+    }
+}
+
+/// Removes every document of `excluded` from `docs`.
+fn subtract_docs(docs: &mut RoaringBitmap, excluded: &RoaringBitmap) {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "RoaringBitmap SubAssign performs set difference (andnot) without integer overflow"
+    )]
+    {
+        *docs -= excluded;
     }
 }
 
