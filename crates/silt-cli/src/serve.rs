@@ -87,8 +87,12 @@ impl ServeConfig {
     /// Validates security configuration invariants before starting the listener.
     ///
     /// # Errors
-    /// Returns an error if `reload_dir` cannot be canonicalized or is not a directory.
+    /// Returns an error if `reload_dir` cannot be canonicalized or is not a directory, or if
+    /// `search_policy` is not valid.
     pub(crate) fn validate(mut self) -> Result<Self> {
+        self.search_policy
+            .validate()
+            .context("--allowed-attributes and --allowed-query-attributes need attribute names")?;
         if let Some(dir) = self.reload_dir {
             let canonical = std::fs::canonicalize(&dir).with_context(|| {
                 format!("--reload-dir `{}` could not be resolved", dir.display())
@@ -262,7 +266,11 @@ impl ServeRegistry {
             .ok_or_else(|| format!("index alias `{alias}` not found"))
     }
 
-    fn list_summaries(&self) -> std::result::Result<Vec<serde_json::Value>, String> {
+    /// Describes every index, without the attributes that `policy` hides.
+    fn list_summaries(
+        &self,
+        policy: &SearchPolicy,
+    ) -> std::result::Result<Vec<serde_json::Value>, String> {
         let mut pairs: Vec<(String, Arc<Index>)> = {
             let guard = self
                 .indices
@@ -280,15 +288,17 @@ impl ServeRegistry {
                 .fast_field_bounds()
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|(field, _)| policy.allows_attribute(field))
                 .map(|(field, (min, max))| (field, json!({ "min": min, "max": max })))
                 .collect();
+            let info = idx.info_with_policy(policy);
             out.push(json!({
                 "alias": alias,
                 "doc_count": idx.doc_count(),
                 "term_count": idx.term_count(),
-                "fast_fields": idx.fast_field_names(),
+                "fast_fields": info.fast_fields,
                 "fast_field_ranges": fast_field_ranges,
-                "info": idx.info(),
+                "info": info,
             }));
         }
         Ok(out)
@@ -540,6 +550,11 @@ pub(crate) fn run_server(
         config.search_policy.max_total_window,
         config.search_policy.allow_explain
     )?;
+    writeln!(
+        out,
+        "  Attributes : {}",
+        describe_public_attributes(&config.search_policy)
+    )?;
     writeln!(out, "  Health     : GET  http://{addr}/health")?;
     out.flush()?;
 
@@ -577,6 +592,18 @@ pub(crate) fn run_server(
         });
     }
     Ok(())
+}
+
+/// Says at startup what clients can see, because by default that is everything in the index.
+fn describe_public_attributes(policy: &SearchPolicy) -> String {
+    let Some(returned) = &policy.allowed_attributes else {
+        return "all public (pass --allowed-attributes to restrict them)".to_owned();
+    };
+    let returned = returned.join(", ");
+    policy.allowed_query_attributes.as_ref().map_or_else(
+        || format!("[{returned}]"),
+        |used| format!("[{returned}], in queries also [{}]", used.join(", ")),
+    )
 }
 
 /// Stream of one connection that stops reading a request once its time is up.
@@ -938,7 +965,7 @@ fn dispatch_request(
         if config.disable_introspection {
             return HttpResponse::error(404, "Not Found", "index introspection is disabled");
         }
-        return match registry.list_summaries() {
+        return match registry.list_summaries(&config.search_policy) {
             Ok(indexes) => HttpResponse::json(200, "OK", &json!({ "indexes": indexes })),
             Err(msg) => HttpResponse::error(500, "Internal Server Error", &msg),
         };
@@ -950,7 +977,7 @@ fn dispatch_request(
                 if config.disable_introspection {
                     HttpResponse::error(404, "Not Found", "index introspection is disabled")
                 } else {
-                    handle_info(alias, registry)
+                    handle_info(alias, registry, &config.search_policy)
                 }
             }
             ("POST", "search") => {
@@ -991,21 +1018,23 @@ fn dispatch_request(
     HttpResponse::error(404, "Not Found", "endpoint not found")
 }
 
-fn handle_info(alias: &str, registry: &ServeRegistry) -> HttpResponse {
-    match registry.get(alias) {
-        Ok(idx) => HttpResponse::json(
-            200,
-            "OK",
-            &json!({
-                "alias": alias,
-                "doc_count": idx.doc_count(),
-                "term_count": idx.term_count(),
-                "fast_fields": idx.fast_field_names(),
-                "info": idx.info(),
-            }),
-        ),
-        Err(msg) => HttpResponse::error(404, "Not Found", &msg),
-    }
+fn handle_info(alias: &str, registry: &ServeRegistry, policy: &SearchPolicy) -> HttpResponse {
+    let idx = match registry.get(alias) {
+        Ok(idx) => idx,
+        Err(msg) => return HttpResponse::error(404, "Not Found", &msg),
+    };
+    let info = idx.info_with_policy(policy);
+    HttpResponse::json(
+        200,
+        "OK",
+        &json!({
+            "alias": alias,
+            "doc_count": idx.doc_count(),
+            "term_count": idx.term_count(),
+            "fast_fields": info.fast_fields,
+            "info": info,
+        }),
+    )
 }
 
 fn handle_post_search(
@@ -1205,7 +1234,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use silt_builder::export_synthetic_dataset_with_options;
+    use silt_builder::{SchemaConfig, build_from_jsonl, export_synthetic_dataset_with_options};
     use silt_engine::CatalogPreset;
 
     fn test_req(method: &str, path: &str, query_string: &str, body: Vec<u8>) -> HttpRequest {
@@ -1706,7 +1735,7 @@ mod tests {
             ),
         )?;
 
-        let schema_cfg = silt_builder::SchemaConfig::from_toml_str(
+        let schema_cfg = SchemaConfig::from_toml_str(
             r#"
 [source]
 id_column = "id"
@@ -2091,6 +2120,191 @@ separator = " > "
 
         drop(reg);
         std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    /// Serves an index in which customers must not learn about `supplier` and `margin`.
+    fn shop(name: &str) -> Result<(PathBuf, ServeRegistry, ServeConfig)> {
+        let schema = r#"
+            attribute_for_distinct = "supplier"
+            source.id_column = "id"
+            tokenizer.preset = "ja_en_default"
+            fields.stored = ["brand", "supplier", "price", "margin"]
+            [[fields.text]]
+            name = "title"
+            weight = 1.0
+            store = true
+            [[fields.facet]]
+            name = "brand"
+            type = "string"
+            [[fields.facet]]
+            name = "supplier"
+            type = "string"
+            [[fields.fast]]
+            name = "price"
+            type = "i64"
+            [[fields.fast]]
+            name = "margin"
+            type = "i64"
+        "#;
+        let items = concat!(
+            r#"{"id":1,"title":"Red mug","brand":"Hario","supplier":"Kakushi","price":900,"margin":41}"#,
+            "\n",
+            r#"{"id":2,"title":"Blue mug","brand":"Kinto","supplier":"Mitsu","price":1200,"margin":27}"#,
+            "\n",
+        );
+        let path = std::env::temp_dir().join(format!("silt_{name}_{}.silt", std::process::id()));
+        let source = path.with_extension("jsonl");
+        std::fs::write(&source, items)?;
+        build_from_jsonl(&SchemaConfig::from_toml_str(schema)?, &source, &path)?;
+        std::fs::remove_file(&source)?;
+        let registry = ServeRegistry::open_initial("default", &path, None)?;
+        let config = ServeConfig {
+            search_policy: SearchPolicy::strict_public()
+                .with_allowed_attributes(vec!["title".to_owned(), "brand".to_owned()])
+                .with_allowed_query_attributes(vec!["price".to_owned()]),
+            ..ServeConfig::default()
+        };
+        Ok((path, registry, config.validate()?))
+    }
+
+    #[test]
+    fn responses_leave_out_attributes_that_are_not_public() -> Result<()> {
+        let (path, reg, public) = shop("serve_public_attributes")?;
+        let everything = ServeConfig::default();
+        let (search, instant) = ("/indexes/default/search", "/1/indexes/default/query");
+        for (url, params, body) in [
+            ("/indexes", "", ""),
+            ("/indexes/default/info", "", ""),
+            (search, "q=mug&attributes=*&highlight=true", ""),
+            (
+                search,
+                "",
+                r#"{"q":"mug","attributes_to_retrieve":["*"],"facet_stats":["*"]}"#,
+            ),
+            (instant, "", r#"{"query":"mug"}"#),
+            (
+                instant,
+                "",
+                r#"{"query":"mug","facets":["*"],"attributesToSnippet":["*:5"]}"#,
+            ),
+        ] {
+            let method = if body.is_empty() { "GET" } else { "POST" };
+            let answer = |config: &ServeConfig| -> Result<String> {
+                let req = test_req(method, url, params, body.as_bytes().to_vec());
+                let resp = dispatch_request(&req, &reg, config);
+                assert_eq!(resp.status, 200, "{url} {params} {body}");
+                Ok(String::from_utf8(resp.body)?)
+            };
+            let secrets = ["supplier", "margin", "Kakushi", "Mitsu"];
+            let tells_secret = |text: &str| secrets.iter().any(|secret| text.contains(secret));
+            assert!(tells_secret(&answer(&everything)?), "{url} {body}");
+            let answer = answer(&public)?;
+            assert!(!tells_secret(&answer), "{answer}");
+            assert!(answer.contains("brand"), "{answer}");
+        }
+
+        drop(reg);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn refusals_do_not_tell_hidden_attributes_from_unknown_ones() -> Result<()> {
+        let (path, reg, config) = shop("serve_refused_attributes")?;
+        let ask = |url: &str, params: &str, body: &str| -> Result<(u16, String)> {
+            let method = if body.is_empty() { "GET" } else { "POST" };
+            let req = test_req(method, url, params, body.as_bytes().to_vec());
+            let resp = dispatch_request(&req, &reg, &config);
+            Ok((resp.status, String::from_utf8(resp.body)?))
+        };
+        let (search, instant) = ("/indexes/default/search", "/1/indexes/default/query");
+        let mut requests = vec![
+            (search, "q=mug&facets=NAME", String::new()),
+            (search, "q=mug&sort=NAME:asc", String::new()),
+            (search, "q=mug&attributes=NAME", String::new()),
+        ];
+        let own_parameters = [r#""filter":{"NAME":{"gte":30}}"#, r#""boost":{"NAME":1.0}"#];
+        requests.extend(own_parameters.map(|own| (search, "", format!(r#"{{"q":"mug",{own}}}"#))));
+        for (url, parameters) in [
+            (instant, r#""facets":["brand","NAME"]"#),
+            (instant, r#""facetFilters":[["NAME:Mitsu","NAME:41"]]"#),
+            (instant, r#""numericFilters":["NAME>=30"]"#),
+            (instant, r#""filters":"brand:Hario OR NAME:Mitsu""#),
+            (instant, r#""optionalFilters":["NAME:Mitsu"]"#),
+            (instant, r#""ratingFacets":["NAME"]"#),
+            (instant, r#""attributesToRetrieve":["NAME"]"#),
+            (instant, r#""attributesToHighlight":["NAME"]"#),
+            (instant, r#""attributesToSnippet":["NAME:5"]"#),
+            (instant, r#""restrictSearchableAttributes":["NAME"]"#),
+            (instant, r#""distinct":true,"attributeForDistinct":"NAME""#),
+            (instant, r#""type":"facet","facet":"NAME""#),
+            ("/1/indexes/default:NAME:desc/query", r#""page":0"#),
+            (
+                "/1/indexes/default/facets/NAME/query",
+                r#""facetQuery":"K""#,
+            ),
+        ] {
+            requests.push((url, "", format!(r#"{{"query":"mug",{parameters}}}"#)));
+        }
+        for (url, params, body) in requests {
+            let refusal = |name: &str| -> Result<String> {
+                let [url, params, body] =
+                    [url, params, &body].map(|text| text.replace("NAME", name));
+                let (status, message) = ask(&url, &params, &body)?;
+                assert_eq!(status, 400, "{url} {params} {body}: {message}");
+                Ok(message.replace(name, "NAME"))
+            };
+            let unknown = refusal("nowhere")?;
+            assert!(
+                unknown.contains("not permitted by search policy"),
+                "{unknown}"
+            );
+            assert_eq!(refusal("supplier")?, unknown, "{url} {params} {body}");
+            assert_eq!(refusal("margin")?, unknown, "{url} {params} {body}");
+        }
+
+        // The index has an attribute for this, which the client did not know about.
+        let (status, message) = ask(instant, "", r#"{"query":"mug","distinct":true}"#)?;
+        assert_eq!(status, 400);
+        assert!(!message.contains("supplier"), "{message}");
+        // A public attribute that has no facet is skipped, as it is without an allowlist.
+        let (status, body) = ask(instant, "", r#"{"query":"mug","facets":["title","price"]}"#)?;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""facets_stats":{"price""#), "{body}");
+
+        drop(reg);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn attribute_lists_that_would_not_restrict_anything_are_startup_errors() -> Result<()> {
+        let names = |list: &[&str]| list.iter().map(|&name| name.to_owned()).collect();
+        let start = |search_policy: SearchPolicy| {
+            let config = ServeConfig {
+                search_policy,
+                ..ServeConfig::default()
+            };
+            config.validate()
+        };
+        let strict = SearchPolicy::strict_public;
+        for list in [&["*"][..], &["*", "-margin"], &["title", "-margin"]] {
+            let listed = strict().with_allowed_attributes(names(list));
+            assert!(start(listed).is_err(), "{list:?}");
+        }
+        assert!(start(strict().with_allowed_query_attributes(names(&["price"]))).is_err());
+
+        let all = start(strict())?;
+        let described = describe_public_attributes(&all.search_policy);
+        assert!(described.starts_with("all public"), "{described}");
+        let title = start(strict().with_allowed_attributes(names(&["title"])))?.search_policy;
+        assert_eq!(describe_public_attributes(&title), "[title]");
+        let both = title.with_allowed_query_attributes(names(&["price"]));
+        assert_eq!(
+            describe_public_attributes(&both),
+            "[title], in queries also [price]"
+        );
         Ok(())
     }
 }

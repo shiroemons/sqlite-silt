@@ -259,7 +259,7 @@ fn execute_algolia_facet_request(
     };
 
     let mut silt_query =
-        build_silt_query(params, &idx, None).map_err(|msg| (400, "Bad Request", msg))?;
+        build_silt_query(params, &idx, policy, None).map_err(|msg| (400, "Bad Request", msg))?;
     silt_query.limit = 0;
     silt_query.offset = 0;
     silt_query.facets = vec![facet_name.to_owned()];
@@ -381,8 +381,8 @@ fn execute_single_algolia_request(
         (off, lim, hits_per_page, page)
     };
 
-    let mut silt_query =
-        build_silt_query(&params, &idx, replica_sort).map_err(|msg| (400, "Bad Request", msg))?;
+    let mut silt_query = build_silt_query(&params, &idx, policy, replica_sort)
+        .map_err(|msg| (400, "Bad Request", msg))?;
     silt_query.offset = query_offset;
     silt_query.limit = query_limit;
     // `nbPages` counts pages up to `max_total_window`, so the pool has to fill them all. Its size must
@@ -422,7 +422,7 @@ fn execute_single_algolia_request(
         reported_page,
         effective_hpp,
         offset_length,
-        policy.max_total_window,
+        policy,
         processing_ms,
         &idx,
         explicit_sort_facets.then_some(silt_query.sort_facet_values_by),
@@ -518,6 +518,7 @@ fn parse_urlencoded_algolia_params(qs: &str) -> Map<String, Value> {
 fn build_silt_query(
     params: &Map<String, Value>,
     idx: &Index,
+    policy: &silt_engine::SearchPolicy,
     replica_sort: Option<SortSpec>,
 ) -> Result<Query, String> {
     let mut query = Query::default();
@@ -541,12 +542,18 @@ fn build_silt_query(
 
     let requested_facets = parse_requested_facets(params);
     if requested_facets.iter().any(|f| f == "*") {
-        query.facets = schema.facet_fields.iter().map(|f| f.name.clone()).collect();
-        query.facet_stats.clone_from(&fast_fields);
+        let public_names = |names: &BTreeSet<&str>| {
+            let public = names.iter().filter(|name| policy.allows_attribute(name));
+            public.map(|&name| name.to_owned()).collect()
+        };
+        query.facets = public_names(&facet_names);
+        query.facet_stats = public_names(&fast_names);
     } else {
+        // Unknown names are skipped, but not if the policy refuses them: the difference between the two
+        // would tell which hidden attributes the index has.
         query.facets = requested_facets
             .iter()
-            .filter(|f| facet_names.contains(f.as_str()))
+            .filter(|f| facet_names.contains(f.as_str()) || !policy.allows_attribute(f))
             .cloned()
             .collect();
         query.facet_stats = requested_facets
@@ -1149,7 +1156,7 @@ fn format_algolia_response(
     page: usize,
     hits_per_page: usize,
     offset_length: Option<(usize, usize)>,
-    max_total_window: usize,
+    policy: &silt_engine::SearchPolicy,
     processing_ms: u64,
     idx: &Index,
     explicit_sort_facets: Option<FacetSortOrder>,
@@ -1200,7 +1207,7 @@ fn format_algolia_response(
         );
     }
 
-    let max_window_u64 = u64::try_from(max_total_window).unwrap_or(u64::MAX);
+    let max_window_u64 = u64::try_from(policy.max_total_window).unwrap_or(u64::MAX);
     let capped_hits = resp.total_hits.min(max_window_u64);
     let nb_pages = if hits_per_page == 0 || max_window_u64 == 0 {
         0_u64
@@ -1210,10 +1217,9 @@ fn format_algolia_response(
     };
 
     let rendering_content = build_algolia_rendering_content(
-        resp.rendering_content
-            .as_ref()
-            .or_else(|| idx.metadata().rendering_content.as_ref()),
+        resp.rendering_content.as_ref(),
         idx,
+        policy,
         &facets,
         explicit_sort_facets,
     );
@@ -1276,6 +1282,7 @@ fn cumulative_to_per_star_buckets(cumulative: &[FacetBucket]) -> Vec<(String, u6
 fn build_algolia_rendering_content(
     base: Option<&RenderingContent>,
     idx: &Index,
+    policy: &silt_engine::SearchPolicy,
     facets: &BTreeMap<String, OrderedCountMap>,
     explicit_sort_facets: Option<FacetSortOrder>,
 ) -> Option<RenderingContent> {
@@ -1287,11 +1294,11 @@ fn build_algolia_rendering_content(
         .facets
         .as_ref()
         .is_some_and(|f| !f.order.is_empty());
-    let facet_fields = &idx.metadata().facet_fields;
-    if !has_configured_order && !facet_fields.is_empty() {
-        ordering.facets = Some(FacetOrderingFacets {
-            order: facet_fields.iter().map(|f| f.name.clone()).collect(),
-        });
+    if !has_configured_order {
+        let names = idx.metadata().facet_fields.iter().map(|f| &f.name);
+        let public = names.filter(|name| policy.allows_attribute(name));
+        let order: Vec<String> = public.cloned().collect();
+        ordering.facets = (!order.is_empty()).then_some(FacetOrderingFacets { order });
     }
 
     if let Some(sort_order) = explicit_sort_facets {

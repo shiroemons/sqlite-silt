@@ -360,9 +360,12 @@ struct ServeArgs {
     /// Maximum pagination offset / window (`SearchPolicy::max_offset` and `max_total_window`; raises `max_candidate_limit` when it is smaller).
     #[arg(long)]
     max_offset: Option<usize>,
-    /// Comma-separated allowlist of stored fields retrievable via `attributes_to_retrieve`.
+    /// Comma-separated attributes that clients may see. Queries that use any other attribute are refused, and responses never name one (default: every attribute is public).
     #[arg(long)]
     allowed_attributes: Option<String>,
+    /// Comma-separated attributes that queries may use too, although hits leave them out. Facets, statistics, and scores still tell their values, so never list a secret one.
+    #[arg(long, requires = "allowed_attributes")]
+    allowed_query_attributes: Option<String>,
     /// Disable `explain: true` score internals in search responses.
     #[arg(long)]
     disable_explain: bool,
@@ -403,14 +406,12 @@ fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
     if args.disable_empty_query {
         search_policy.allow_empty_query = false;
     }
-    if let Some(raw_attrs) = args.allowed_attributes {
-        let list: Vec<String> = raw_attrs
-            .split(',')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
-        search_policy.allowed_attributes = Some(list);
-    }
+    let parse_names = |list: String| -> Vec<String> {
+        let names = list.split(',').map(|name| name.trim().to_owned());
+        names.filter(|name| !name.is_empty()).collect()
+    };
+    search_policy.allowed_attributes = args.allowed_attributes.map(parse_names);
+    search_policy.allowed_query_attributes = args.allowed_query_attributes.map(parse_names);
     let api_key_resolved = args.api_key.or_else(|| {
         std::env::var("SILT_API_KEY")
             .ok()
@@ -1249,6 +1250,23 @@ mod tests {
             None
         );
         assert_eq!(parse_tasklist_csv_rss_kb(""), None);
+    }
+
+    #[test]
+    fn attributes_for_queries_alone_are_an_error_because_every_other_one_is_public() {
+        let parses = |lists: &[&str]| {
+            let args = ["silt", "serve", "catalog.silt"].iter().chain(lists);
+            Cli::try_parse_from(args).is_ok()
+        };
+        assert!(parses(&[]));
+        assert!(parses(&["--allowed-attributes", "title"]));
+        assert!(!parses(&["--allowed-query-attributes", "sales"]));
+        assert!(parses(&[
+            "--allowed-query-attributes",
+            "sales",
+            "--allowed-attributes",
+            "title"
+        ]));
     }
 
     #[test]
