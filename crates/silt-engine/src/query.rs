@@ -1367,6 +1367,11 @@ impl Query {
     /// # Errors
     /// Returns [`SiltError::InvalidQuery`] if any field violates query invariants.
     pub fn validate(&self) -> Result<()> {
+        self.validate_and_parse_filters().map(drop)
+    }
+
+    /// Like [`Self::validate`], but returns what [`Self::filters`] was parsed to.
+    pub(crate) fn validate_and_parse_filters(&self) -> Result<Option<FilterExpr>> {
         for (field, predicate) in &self.filter {
             if let FilterPredicate::Range(range) = predicate {
                 range.validate(field)?;
@@ -1375,9 +1380,10 @@ impl Query {
         if let Some(expr) = &self.filter_expr {
             expr.validate()?;
         }
-        if let Some(raw_filters) = &self.filters {
-            let _parsed = parse_algolia_filters(raw_filters)?;
-        }
+        let parsed_filters = match &self.filters {
+            Some(raw_filters) => parse_algolia_filters(raw_filters)?,
+            None => None,
+        };
         for group in &self.optional_filters {
             group.validate()?;
         }
@@ -1441,7 +1447,7 @@ impl Query {
             ));
         }
         self.validate_geo_and_ratings()?;
-        Ok(())
+        Ok(parsed_filters)
     }
 
     fn validate_geo_and_ratings(&self) -> Result<()> {

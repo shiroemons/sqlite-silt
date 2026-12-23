@@ -23,7 +23,7 @@ use crate::error::{Result, SiltError};
 use crate::facets::FacetStore;
 use crate::filter::{
     ColumnTest, FilterExpr, FilterValue, OptionalFilterGroup, doc_id_bitmap, filter_docs,
-    parse_algolia_filters, visit_docs, visit_elements,
+    visit_docs, visit_elements,
 };
 use crate::format::{
     EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
@@ -517,6 +517,41 @@ impl MinFrequencies {
             MatchKind::Typo2 => self.typo2,
         }
     }
+}
+
+/// The text part of a query with everything that all attempts to match it share.
+struct TextRequest<'q> {
+    query: &'q Query,
+    parsed: &'q ParsedAdvancedQuery,
+    optional_words: HashSet<String>,
+    /// Text fields that phrases and excluded words are looked for in.
+    allowed_field_mask: u16,
+    /// The allowed text fields that count towards the score.
+    scoring_field_mask: u16,
+    /// Text fields that only match without typos.
+    disable_typo_field_mask: u16,
+    uses_field_mask: bool,
+}
+
+impl TextRequest<'_> {
+    /// Returns a plan for `active` tokens that matches no term yet.
+    fn plan(&self, active: &[QueryTokenSpec]) -> ResolvedTextPlan {
+        ResolvedTextPlan {
+            active_tokens: active.iter().map(|token| token.text.clone()).collect(),
+            expanded_groups: Vec::new(),
+            total_expanded_terms: 0,
+            precomputed_eligible: None,
+            uses_field_mask: self.uses_field_mask,
+        }
+    }
+}
+
+/// Vocabulary terms matched by several query tokens.
+struct ExpandedTokens {
+    groups: Vec<ExpandedGroup>,
+    total_terms: usize,
+    /// For each group whether a document has to match it.
+    required: Vec<bool>,
 }
 
 /// Resolved query text execution plan after applying `restrict_searchable_attributes`,
@@ -1169,7 +1204,7 @@ impl Index {
         query: &Query,
         scratch: &mut SearchScratch,
     ) -> Result<(SearchResponse, WandStats)> {
-        query.validate()?;
+        let parsed_filters = query.validate_and_parse_filters()?;
         scratch.clear();
 
         let mut stats = WandStats::default();
@@ -1184,23 +1219,13 @@ impl Index {
         let mut excluded_bm = self.resolve_excluded_bitmap(&rules)?;
         let modifiers = self.resolve_score_modifiers(query, &rules)?;
         let resolved_sorts = self.resolve_sort_specs(query)?;
-        let prepared = self.prepare_filters(query)?;
+        let prepared = self.prepare_filters(query, parsed_filters)?;
 
         let parsed_query = parse_query_tokens(query);
-        if !parsed_query.excluded_tokens.is_empty() || !parsed_query.excluded_phrases.is_empty() {
-            let (allowed_field_mask, _) = self.resolve_text_field_masks(query);
-            self.extend_excluded_with_query_exclusions(
-                &mut excluded_bm,
-                &parsed_query.excluded_tokens,
-                &parsed_query.excluded_phrases,
-                allowed_field_mask,
-                scratch,
-            )?;
-        }
-
+        let request = self.text_request(query, &parsed_query);
+        self.extend_excluded_with_query_exclusions(&mut excluded_bm, &request, scratch)?;
         let text_plan = self.resolve_text_plan(
-            query,
-            &parsed_query,
+            &request,
             prepared.as_ref(),
             &excluded_bm,
             scratch,
@@ -1459,7 +1484,11 @@ impl Index {
         }
     }
 
-    fn resolve_text_field_masks(&self, query: &Query) -> (u16, u16) {
+    fn text_request<'q>(
+        &self,
+        query: &'q Query,
+        parsed: &'q ParsedAdvancedQuery,
+    ) -> TextRequest<'q> {
         let allowed = match &query.restrict_searchable_attributes {
             None => u16::MAX,
             Some(attrs) if attrs.iter().any(|a| a == "*") => u16::MAX,
@@ -1485,7 +1514,16 @@ impl Index {
                 }
             }
         }
-        (allowed, disable_typo)
+        let scoring_field_mask = allowed & self.scoring_field_mask();
+        TextRequest {
+            query,
+            parsed,
+            optional_words: build_optional_word_set(&query.optional_words),
+            allowed_field_mask: allowed,
+            scoring_field_mask,
+            disable_typo_field_mask: disable_typo,
+            uses_field_mask: scoring_field_mask != u16::MAX || disable_typo != 0,
+        }
     }
 
     /// Returns the fields in which a match counts. Fields without weight add nothing to the score, so
@@ -1499,76 +1537,36 @@ impl Index {
 
     fn resolve_text_plan(
         &self,
-        query: &Query,
-        parsed: &ParsedAdvancedQuery,
+        request: &TextRequest<'_>,
         prepared: Option<&PreparedFilters>,
         excluded_bm: &RoaringBitmap,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<ResolvedTextPlan> {
-        let query_tokens = &parsed.positive_tokens;
-        if query_tokens.is_empty() {
-            return Ok(ResolvedTextPlan {
-                active_tokens: Vec::new(),
-                expanded_groups: Vec::new(),
-                total_expanded_terms: 0,
-                precomputed_eligible: None,
-                uses_field_mask: false,
-            });
-        }
-        let active_strings: Vec<String> = query_tokens.iter().map(|t| t.text.clone()).collect();
-        let (allowed_field_mask, disable_typo_field_mask) = self.resolve_text_field_masks(query);
-        let uses_field_mask = allowed_field_mask & self.scoring_field_mask() != u16::MAX
-            || disable_typo_field_mask != 0;
-
-        if allowed_field_mask == 0 || prepared.is_none() {
-            return Ok(ResolvedTextPlan {
-                active_tokens: active_strings,
-                expanded_groups: Vec::new(),
-                total_expanded_terms: 0,
-                precomputed_eligible: None,
-                uses_field_mask,
-            });
+        let query = request.query;
+        let query_tokens = request.parsed.positive_tokens.as_slice();
+        let Some(filters) = prepared else {
+            return Ok(request.plan(query_tokens));
+        };
+        if query_tokens.is_empty() || request.allowed_field_mask == 0 {
+            return Ok(request.plan(query_tokens));
         }
 
-        let optional_set = build_optional_word_set(&query.optional_words);
         let use_and = query.uses_and_matching();
-        let has_phrases = !parsed.phrases.is_empty();
         let needs_precompute = use_and
-            || has_phrases
+            || !request.parsed.phrases.is_empty()
             || matches!(
                 query.typo_tolerance,
                 TypoToleranceMode::Min | TypoToleranceMode::Strict
             );
-
         if !needs_precompute {
-            let (expanded_groups, total_expanded_terms, _) = self.expand_query_groups_configured(
-                query,
-                query_tokens,
-                None,
-                allowed_field_mask,
-                disable_typo_field_mask,
-                &optional_set,
-                true,
-            )?;
+            let expanded = self.expand_query_groups(request, query_tokens, None, true)?;
             return Ok(ResolvedTextPlan {
-                active_tokens: active_strings,
-                expanded_groups,
-                total_expanded_terms,
-                precomputed_eligible: None,
-                uses_field_mask,
+                expanded_groups: expanded.groups,
+                total_expanded_terms: expanded.total_terms,
+                ..request.plan(query_tokens)
             });
         }
-
-        let Some(filters) = prepared else {
-            return Ok(ResolvedTextPlan {
-                active_tokens: active_strings,
-                expanded_groups: Vec::new(),
-                total_expanded_terms: 0,
-                precomputed_eligible: None,
-                uses_field_mask,
-            });
-        };
 
         let slices = build_fallback_slices(
             query_tokens.len(),
@@ -1581,14 +1579,9 @@ impl Index {
                 continue;
             }
             if let Some(plan) = self.try_resolve_slice(
-                query,
+                request,
                 active,
-                &parsed.phrases,
                 force_all_optional,
-                allowed_field_mask,
-                disable_typo_field_mask,
-                uses_field_mask,
-                &optional_set,
                 filters,
                 excluded_bm,
                 scratch,
@@ -1599,34 +1592,27 @@ impl Index {
         }
 
         Ok(ResolvedTextPlan {
-            active_tokens: active_strings,
-            expanded_groups: Vec::new(),
-            total_expanded_terms: 0,
             precomputed_eligible: Some(RoaringBitmap::new()),
-            uses_field_mask,
+            ..request.plan(query_tokens)
         })
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "slice evaluation combines typo tiering, phrases, field masks, optional words, filters, and WAND stats"
+        reason = "slice evaluation combines the request with filters, exclusions, and reused buffers"
     )]
     fn try_resolve_slice(
         &self,
-        query: &Query,
+        request: &TextRequest<'_>,
         active: &[QueryTokenSpec],
-        phrases: &[Vec<String>],
         force_all_optional: bool,
-        allowed_field_mask: u16,
-        disable_typo_field_mask: u16,
-        uses_field_mask: bool,
-        optional_set: &HashSet<String>,
         filters: &PreparedFilters,
         excluded_bm: &RoaringBitmap,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<Option<ResolvedTextPlan>> {
-        let caps: &[Option<usize>] = match query.typo_tolerance {
+        let typo_tolerance = request.query.typo_tolerance;
+        let caps: &[Option<usize>] = match typo_tolerance {
             TypoToleranceMode::True => &[None],
             TypoToleranceMode::False => &[Some(0)],
             TypoToleranceMode::Min => &[Some(0), Some(1), Some(2)],
@@ -1634,91 +1620,60 @@ impl Index {
         };
 
         for &cap in caps {
-            let (expanded_groups, total_expanded_terms, per_group_required) = self
-                .expand_query_groups_configured(
-                    query,
-                    active,
-                    cap,
-                    allowed_field_mask,
-                    disable_typo_field_mask,
-                    optional_set,
-                    force_all_optional,
-                )?;
-            let Some(matched) = self.collect_matched_doc_ids_by_mode(
-                &expanded_groups,
-                &per_group_required,
-                scratch,
-            )?
-            else {
+            let expanded = self.expand_query_groups(request, active, cap, force_all_optional)?;
+            let Some(matched) = self.collect_matched_doc_ids_by_mode(&expanded, scratch)? else {
                 continue;
             };
             let mut eligible = self.apply_filters(Some(matched), filters, excluded_bm)?;
+            for phrase in &request.parsed.phrases {
+                if eligible.is_empty() {
+                    break;
+                }
+                let field_mask = request.allowed_field_mask;
+                eligible =
+                    self.match_phrase_bitmap(phrase, Some(&eligible), field_mask, scratch)?;
+            }
             if eligible.is_empty() {
                 continue;
             }
-            if !phrases.is_empty() {
-                eligible =
-                    self.apply_phrases_to_bitmap(eligible, phrases, allowed_field_mask, scratch)?;
-                if eligible.is_empty() {
-                    continue;
-                }
-            }
-            if query.typo_tolerance == TypoToleranceMode::Strict && cap != Some(0) {
-                eligible = self.filter_strict_min_typos(&expanded_groups, &eligible, stats)?;
+            if typo_tolerance == TypoToleranceMode::Strict && cap != Some(0) {
+                eligible = self.filter_strict_min_typos(&expanded.groups, &eligible, stats)?;
                 if eligible.is_empty() {
                     continue;
                 }
             }
             return Ok(Some(ResolvedTextPlan {
-                active_tokens: active.iter().map(|t| t.text.clone()).collect(),
-                expanded_groups,
-                total_expanded_terms,
+                expanded_groups: expanded.groups,
+                total_expanded_terms: expanded.total_terms,
                 precomputed_eligible: Some(eligible),
-                uses_field_mask,
+                ..request.plan(active)
             }));
         }
 
         Ok(None)
     }
 
+    /// Adds the documents that match an excluded word or phrase of the query to `excluded_bm`.
     fn extend_excluded_with_query_exclusions(
         &self,
         excluded_bm: &mut RoaringBitmap,
-        excluded_tokens: &[String],
-        excluded_phrases: &[Vec<String>],
-        allowed_field_mask: u16,
+        request: &TextRequest<'_>,
         scratch: &mut SearchScratch,
     ) -> Result<()> {
+        let allowed_field_mask = request.allowed_field_mask;
         if allowed_field_mask == 0 {
             return Ok(());
         }
-        for token in excluded_tokens {
+        for token in &request.parsed.excluded_tokens {
             if let Some(item) = self.exact_term(token, allowed_field_mask)? {
                 *excluded_bm |= self.collect_group_doc_ids(std::slice::from_ref(&item), scratch)?;
             }
         }
-        for phrase in excluded_phrases {
+        for phrase in &request.parsed.excluded_phrases {
             let matched = self.match_phrase_bitmap(phrase, None, allowed_field_mask, scratch)?;
             *excluded_bm |= matched;
         }
         Ok(())
-    }
-
-    fn apply_phrases_to_bitmap(
-        &self,
-        mut eligible: RoaringBitmap,
-        phrases: &[Vec<String>],
-        allowed_field_mask: u16,
-        scratch: &mut SearchScratch,
-    ) -> Result<RoaringBitmap> {
-        for phrase in phrases {
-            if eligible.is_empty() {
-                break;
-            }
-            eligible =
-                self.match_phrase_bitmap(phrase, Some(&eligible), allowed_field_mask, scratch)?;
-        }
-        Ok(eligible)
     }
 
     /// Returns the documents of `scope`, or of the whole index without one, that contain `phrase` in an
@@ -1851,20 +1806,15 @@ impl Index {
         doc_id_bitmap(doc_typos.into_iter().map(|(doc_id, _)| doc_id))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "token expansion combines query controls, typo cap, field masks, and optional word flags"
-    )]
-    fn expand_query_groups_configured(
+    /// Looks up the terms that each of `query_tokens` matches.
+    fn expand_query_groups(
         &self,
-        query: &Query,
+        request: &TextRequest<'_>,
         query_tokens: &[QueryTokenSpec],
         typo_cap: Option<usize>,
-        allowed_field_mask: u16,
-        disable_typo_field_mask: u16,
-        optional_set: &HashSet<String>,
         force_all_optional: bool,
-    ) -> Result<(Vec<ExpandedGroup>, usize, Vec<bool>)> {
+    ) -> Result<ExpandedTokens> {
+        let query = request.query;
         let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
         let fst_map = Map::new(vocab_bytes)
             .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
@@ -1876,7 +1826,6 @@ impl Index {
             .min_word_size_for_2_typos
             .unwrap_or(DEFAULT_MIN_WORD_SIZE_2_TYPOS);
         let plural_langs = query.ignore_plurals.resolve(&query.query_languages);
-        let allowed_field_mask = allowed_field_mask & self.scoring_field_mask();
 
         let mut expanded_groups = Vec::with_capacity(query_tokens.len());
         let mut per_group_required = Vec::with_capacity(query_tokens.len());
@@ -1940,37 +1889,53 @@ impl Index {
                 )?;
             }
 
-            let mut with_entries = Vec::with_capacity(matches.len());
-            for m in matches {
-                let field_mask =
-                    effective_term_field_mask(m.kind, allowed_field_mask, disable_typo_field_mask);
-                if field_mask == 0 {
-                    continue;
-                }
-                let entry = self.read_term_entry(m.term_id)?;
-                if entry.df > 0 && entry.block_count > 0 {
-                    with_entries.push(ExpandedTermItem {
-                        matched: m,
-                        entry,
-                        field_mask,
-                    });
-                }
-            }
-
+            let terms = self.scorable_terms(request, matches)?;
             let is_required = !force_all_optional
-                && (token_spec.from_phrase || !optional_set.contains(token.as_str()));
-            total_expanded_terms = total_expanded_terms.saturating_add(with_entries.len());
-            if !with_entries.is_empty() || is_required {
+                && (token_spec.from_phrase || !request.optional_words.contains(token.as_str()));
+            total_expanded_terms = total_expanded_terms.saturating_add(terms.len());
+            if !terms.is_empty() || is_required {
                 expanded_groups.push(ExpandedGroup {
                     query_term: token.clone(),
                     allow_prefix,
-                    terms: with_entries,
+                    terms,
                 });
                 per_group_required.push(is_required);
             }
         }
 
-        Ok((expanded_groups, total_expanded_terms, per_group_required))
+        Ok(ExpandedTokens {
+            groups: expanded_groups,
+            total_terms: total_expanded_terms,
+            required: per_group_required,
+        })
+    }
+
+    /// Keeps the `matches` that occur in a text field where a match of their kind counts.
+    fn scorable_terms(
+        &self,
+        request: &TextRequest<'_>,
+        matches: Vec<VocabMatch>,
+    ) -> Result<Vec<ExpandedTermItem>> {
+        let mut terms = Vec::with_capacity(matches.len());
+        for matched in matches {
+            let field_mask = effective_term_field_mask(
+                matched.kind,
+                request.scoring_field_mask,
+                request.disable_typo_field_mask,
+            );
+            if field_mask == 0 {
+                continue;
+            }
+            let entry = self.read_term_entry(matched.term_id)?;
+            if entry.df > 0 && entry.block_count > 0 {
+                terms.push(ExpandedTermItem {
+                    matched,
+                    entry,
+                    field_mask,
+                });
+            }
+        }
+        Ok(terms)
     }
 
     fn retrieve_text_candidates(
@@ -2369,7 +2334,13 @@ impl Index {
         Ok(group_cursors)
     }
 
-    fn prepare_filters(&self, query: &Query) -> Result<Option<PreparedFilters>> {
+    /// Resolves all filters of `query`, where `parsed_filters` comes from its `filters`. Returns `None` if
+    /// no document can pass them.
+    fn prepare_filters(
+        &self,
+        query: &Query,
+        parsed_filters: Option<FilterExpr>,
+    ) -> Result<Option<PreparedFilters>> {
         let mut facet_allowed: Option<RoaringBitmap> = None;
         let mut column_tests = Vec::new();
         let facets_sec = self.facets_section_slice()?;
@@ -2413,16 +2384,8 @@ impl Index {
             facet_allowed = Some(with_value);
         }
 
-        let mut expr_parts = Vec::new();
-        if let Some(expr) = &query.filter_expr {
-            expr_parts.push(expr.clone());
-        }
-        if let Some(raw_filters) = &query.filters
-            && let Some(parsed) = parse_algolia_filters(raw_filters)?
-        {
-            expr_parts.push(parsed);
-        }
-        let filter_expr = FilterExpr::and_all(expr_parts);
+        let filter_expr = query.filter_expr.clone().into_iter().chain(parsed_filters);
+        let filter_expr = FilterExpr::and_all(filter_expr.collect());
         let geo_filter = match self.prepare_geo_filter(query) {
             GeoFilterPlan::Unfiltered => None,
             GeoFilterPlan::Unsatisfiable => return Ok(None),
@@ -2978,18 +2941,16 @@ impl Index {
 
     fn collect_matched_doc_ids_by_mode(
         &self,
-        expanded_groups: &[ExpandedGroup],
-        per_group_required: &[bool],
+        expanded: &ExpandedTokens,
         scratch: &mut SearchScratch,
     ) -> Result<Option<RoaringBitmap>> {
-        let has_required = per_group_required.iter().any(|&req| req);
-        if !has_required {
-            let union = self.collect_matched_doc_ids(expanded_groups, scratch)?;
+        if !expanded.required.contains(&true) {
+            let union = self.collect_matched_doc_ids(&expanded.groups, scratch)?;
             return Ok((!union.is_empty()).then_some(union));
         }
 
         let mut intersected: Option<RoaringBitmap> = None;
-        for (group, &is_req) in expanded_groups.iter().zip(per_group_required.iter()) {
+        for (group, &is_req) in expanded.groups.iter().zip(&expanded.required) {
             if !is_req {
                 continue;
             }
