@@ -1361,6 +1361,8 @@ mod tests {
                    "current_date" TEXT, "full name" TEXT, "a""b" TEXT, 商品名 TEXT);
                INSERT INTO "order" VALUES (1, 't', 'g', 'd', 'f', 'q', 'n');"#,
         )?;
+        // Windows cannot delete the file at the end of the test while a connection is open.
+        drop(conn);
         let inferred = infer_schema_from_sqlite(&db_path, None)?;
         assert_eq!(
             inferred.query,
