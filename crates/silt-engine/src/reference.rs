@@ -193,6 +193,8 @@ struct IndexedDoc {
 struct ExpandedTerm {
     term: String,
     kind: MatchKind,
+    /// Document frequency that counts for the score.
+    counted_df: u32,
     field_mask: u16,
 }
 
@@ -1115,7 +1117,7 @@ impl ReferenceEngine {
             self.expand_infix(&mut best_by_term, token, allow_prefix, max_dist);
         }
 
-        best_by_term
+        let mut expanded: Vec<ExpandedTerm> = best_by_term
             .into_iter()
             .filter_map(|(term, kind)| {
                 let field_mask = match kind {
@@ -1127,13 +1129,27 @@ impl ReferenceEngine {
                     | MatchKind::Synonym
                     | MatchKind::Infix => allowed_field_mask,
                 };
+                let counted_df = self.doc_freqs.get(&term).copied().unwrap_or(0);
                 (field_mask != 0).then_some(ExpandedTerm {
                     term,
                     kind,
+                    counted_df,
                     field_mask,
                 })
             })
-            .collect()
+            .collect();
+
+        // No term counts as rarer than a closer match. Synonyms are neither closer nor further.
+        let own: Vec<(MatchKind, u32)> = expanded.iter().map(|t| (t.kind, t.counted_df)).collect();
+        for item in &mut expanded {
+            for &(kind, df) in &own {
+                let comparable = item.kind != MatchKind::Synonym && kind != MatchKind::Synonym;
+                if comparable && kind.decay() > item.kind.decay() {
+                    item.counted_df = item.counted_df.max(df);
+                }
+            }
+        }
+        expanded
     }
 
     /// Scans every suffix of every vocabulary term for an eligible `token`, mirroring
@@ -1184,10 +1200,9 @@ impl ReferenceEngine {
 
         for group in expanded_groups {
             let mut best: Option<TermExplain> = None;
-            let exact_df = self.exact_df(group);
 
             for expanded in &group.candidates {
-                let bm25 = self.bm25f_term_masked(doc, expanded, exact_df);
+                let bm25 = self.bm25f_term_masked(doc, expanded);
                 if bm25 <= 0.0 {
                     continue;
                 }
@@ -1224,27 +1239,9 @@ impl ReferenceEngine {
         (has_required || matched_any).then_some((total_text, explains))
     }
 
-    /// Number of documents with the query token itself, or with its most frequent plural form.
-    fn exact_df(&self, group: &ReferenceTokenGroup) -> u32 {
-        let mut exact_df = 0;
-        for expanded in &group.candidates {
-            if expanded.kind == MatchKind::Exact {
-                let df = self.doc_freqs.get(&expanded.term).copied();
-                exact_df = exact_df.max(df.unwrap_or(0));
-            }
-        }
-        exact_df
-    }
-
-    fn bm25f_term_masked(&self, doc: &IndexedDoc, expanded: &ExpandedTerm, exact_df: u32) -> f64 {
+    fn bm25f_term_masked(&self, doc: &IndexedDoc, expanded: &ExpandedTerm) -> f64 {
         let (term, allowed_field_mask) = (expanded.term.as_str(), expanded.field_mask);
-        if allowed_field_mask == 0 {
-            return 0.0;
-        }
-        let Some(&df) = self.doc_freqs.get(term) else {
-            return 0.0;
-        };
-        if df == 0 {
+        if allowed_field_mask == 0 || expanded.counted_df == 0 {
             return 0.0;
         }
 
@@ -1284,14 +1281,7 @@ impl ReferenceEngine {
         }
 
         let n = usize_to_f64(self.docs.len());
-        // A term that only resembles the token counts as at least as common as the token.
-        let counted_df = match expanded.kind {
-            MatchKind::Exact | MatchKind::Synonym => df,
-            MatchKind::Prefix | MatchKind::Infix | MatchKind::Typo1 | MatchKind::Typo2 => {
-                df.max(exact_df)
-            }
-        };
-        let df_f64 = f64::from(counted_df);
+        let df_f64 = f64::from(expanded.counted_df);
         let idf = ((n - df_f64 + 0.5) / (df_f64 + 0.5)).ln_1p();
         let k1 = self.schema.bm25_k1;
         idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1)
@@ -1488,9 +1478,8 @@ impl ReferenceEngine {
         let mut explains = Vec::new();
         for group in expanded_groups {
             let mut best: Option<TermExplain> = None;
-            let exact_df = self.exact_df(group);
             for expanded in &group.candidates {
-                let bm25 = self.bm25f_term_masked(doc, expanded, exact_df);
+                let bm25 = self.bm25f_term_masked(doc, expanded);
                 if bm25 <= 0.0 {
                     continue;
                 }

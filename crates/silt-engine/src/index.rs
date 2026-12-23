@@ -340,12 +340,51 @@ struct ExpandedGroup {
     terms: Vec<ExpandedTermItem>,
 }
 
-impl ExpandedGroup {
-    /// Number of documents with the token itself, or with the most frequent of its forms if plurals
-    /// match as well. Zero when only other terms match.
-    fn exact_df(&self) -> u32 {
-        let exact = (self.terms.iter()).filter(|item| item.matched.kind == MatchKind::Exact);
-        exact.map(|item| item.entry.df).max().unwrap_or(0)
+/// Number of documents that a term counts as being in at least, by how it matched the token.
+///
+/// A term that only resembles the token never counts as rarer than a closer match. Otherwise
+/// `saori-machi` would outrank every document about `machi`, and `koharu` those about `ohara` while
+/// `ohar` is typed.
+#[derive(Debug, Default)]
+struct MinFrequencies {
+    prefix: u32,
+    infix: u32,
+    typo1: u32,
+    typo2: u32,
+}
+
+impl MinFrequencies {
+    fn new(terms: &[ExpandedTermItem]) -> Self {
+        let (mut exact, mut prefix, mut infix, mut typo1) = (0, 0, 0, 0);
+        for item in terms {
+            let highest = match item.matched.kind {
+                MatchKind::Exact => &mut exact,
+                MatchKind::Prefix => &mut prefix,
+                MatchKind::Infix => &mut infix,
+                MatchKind::Typo1 => &mut typo1,
+                MatchKind::Typo2 | MatchKind::Synonym => continue,
+            };
+            *highest = item.entry.df.max(*highest);
+        }
+        let up_to_prefix = prefix.max(exact);
+        let up_to_infix = infix.max(up_to_prefix);
+        Self {
+            prefix: exact,
+            infix: up_to_prefix,
+            typo1: up_to_infix,
+            typo2: typo1.max(up_to_infix),
+        }
+    }
+
+    /// Synonyms mean the same as the token, so they keep their own rarity.
+    const fn of(&self, kind: MatchKind) -> u32 {
+        match kind {
+            MatchKind::Exact | MatchKind::Synonym => 0,
+            MatchKind::Prefix => self.prefix,
+            MatchKind::Infix => self.infix,
+            MatchKind::Typo1 => self.typo1,
+            MatchKind::Typo2 => self.typo2,
+        }
     }
 }
 
@@ -2521,7 +2560,7 @@ impl Index {
         let doc_count = self.header.doc_count;
         for (query_pos, group) in expanded_groups.iter().enumerate() {
             let mut term_cursors = Vec::with_capacity(group.terms.len());
-            let exact_df = group.exact_df();
+            let min_frequencies = MinFrequencies::new(&group.terms);
             // Terms of a broad token mostly share a handful of frequencies, often the same in a row.
             let mut last_df = (0_u32, 0_u32);
             let mut last_rarity = Rarity::new(0, 0, doc_count);
@@ -2532,11 +2571,7 @@ impl Index {
                     postings_sec.len(),
                 )?;
                 let pbytes = rel.slice(postings_sec)?;
-                let min_df = if item.matched.kind.is_partial() {
-                    exact_df
-                } else {
-                    0
-                };
+                let min_df = min_frequencies.of(item.matched.kind);
                 if last_df != (item.entry.df, min_df) {
                     last_df = (item.entry.df, min_df);
                     last_rarity = Rarity::new(item.entry.df, min_df, doc_count);

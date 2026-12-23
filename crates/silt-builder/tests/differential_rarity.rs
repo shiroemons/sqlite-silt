@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
-//! Verification that terms which only resemble a query token never count as rarer than the token.
+//! Verification that no term counts as rarer than a closer match of the same query token.
 //!
 //! - Verifies 100% agreement between `Index` and the brute-force `ReferenceEngine` on a catalog
 //!   where the searched words are common and the terms around them are rare.
-//! - Verifies the resulting order: the word itself, then longer words, then typos.
+//! - Verifies the resulting order: the word itself, longer words, words around it, then typos.
 
 use std::collections::BTreeMap;
 
@@ -15,8 +15,9 @@ use silt_engine::{
     TypoToleranceMode,
 };
 
-/// Words that resemble `book` or `カップ`, each of which only a few documents contain.
-const LOOKALIKES: [&str; 10] = [
+/// Words that resemble `book`, `カップ`, or a part or misspelling of `watchband`. Only a few
+/// documents contain each of them.
+const LOOKALIKES: [&str; 15] = [
     "macbook",
     "books",
     "bookcase",
@@ -27,6 +28,11 @@ const LOOKALIKES: [&str; 10] = [
     "boot",
     "e-book",
     "マグカップル",
+    "mywatchbox",
+    "watch",
+    "watchbox",
+    "techband",
+    "wicthbond",
 ];
 
 fn catalog() -> Vec<SyntheticItem> {
@@ -35,7 +41,12 @@ fn catalog() -> Vec<SyntheticItem> {
     items
         .enumerate()
         .map(|(idx, mut item)| {
-            for (every, word) in [(3, "book"), (4, "カップ"), (5, "ノートパソコン")] {
+            for (every, word) in [
+                (3, "book"),
+                (4, "カップ"),
+                (5, "ノートパソコン"),
+                (7, "watchband"),
+            ] {
                 if idx.is_multiple_of(every) {
                     item.title = format!("{} {word}", item.title);
                 }
@@ -75,6 +86,10 @@ fn cases() -> Result<Vec<(&'static str, Query)>> {
         ("both", query("book カップ")),
         ("token_is_not_in_the_index", query("ebook")),
         ("token_is_rarer_than_its_lookalikes", query("boot")),
+        ("unfinished_word", query("watchb")),
+        ("end_of_a_word", query("tchband")),
+        ("one_typo", query("wacthband")),
+        ("two_typos", query("wacthbadn")),
         ("synonym_keeps_its_rarity", query("ノートパソコン")),
         (
             "every_token_as_prefix",
@@ -234,4 +249,25 @@ fn words_keep_their_own_rarity_when_the_token_is_not_indexed() {
     let ranked = ranked_words(&index, "book").unwrap();
     let ranked: Vec<&str> = ranked.iter().map(|(word, _)| word.as_str()).collect();
     assert_eq!(ranked, ["notebook", "macbook"]);
+}
+
+/// Without the word itself, for example while it is typed, the closest matches take its place. They
+/// stay ahead of rare words that match less closely.
+#[test]
+fn a_common_word_ranks_above_rare_words_that_match_less_closely() {
+    let common = std::iter::repeat_n("watchband", 40);
+    let index = index_of_words(LOOKALIKES.into_iter().chain(common)).unwrap();
+    for (q, expected) in [
+        (
+            "watchb",
+            vec![MatchKind::Prefix, MatchKind::Infix, MatchKind::Typo1],
+        ),
+        ("tchband", vec![MatchKind::Infix, MatchKind::Typo1]),
+        ("wacthband", vec![MatchKind::Typo1, MatchKind::Typo2]),
+    ] {
+        let words = ranked_words(&index, q).unwrap();
+        let mut kinds: Vec<MatchKind> = words.iter().map(|(_, kind)| *kind).collect();
+        kinds.dedup();
+        assert_eq!(kinds, expected, "{q}: {words:?}");
+    }
 }

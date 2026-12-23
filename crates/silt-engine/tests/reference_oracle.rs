@@ -138,21 +138,20 @@ fn typo_prefix_and_infix_decay_work_as_specified() {
     assert_eq!(first_explain.terms[0].match_kind, MatchKind::Typo1);
     assert!((first_explain.terms[0].decay - 0.70).abs() <= f64::EPSILON);
 
-    let q_prefix = Query {
-        q: "まぐか".to_owned(),
-        explain: true,
-        ..Query::default()
-    };
-    // `耐熱ガラス製のまぐかっぷ` joins the particle to the noun, so only `のまぐかっぷ` is a term.
-    let r_prefix = ENGINE_10K.search(&q_prefix).unwrap();
-    for (kind, decay) in [(MatchKind::Prefix, 0.85), (MatchKind::Infix, 0.75)] {
-        let term = r_prefix
-            .hits
-            .iter()
-            .filter_map(|hit| hit.explain.as_ref()?.terms.first())
-            .find(|term| term.match_kind == kind)
-            .unwrap();
-        assert!((term.decay - decay).abs() <= f64::EPSILON, "{kind:?}");
+    for (q, kind, decay) in [
+        ("まぐか", MatchKind::Prefix, 0.85),
+        ("かっぷ", MatchKind::Infix, 0.75),
+    ] {
+        let query = Query {
+            q: q.to_owned(),
+            explain: true,
+            ..Query::default()
+        };
+        let response = ENGINE_10K.search(&query).unwrap();
+        let first_explain = response.hits[0].explain.as_ref().unwrap();
+        let term = &first_explain.terms[0];
+        assert_eq!(term.match_kind, kind, "{q}");
+        assert!((term.decay - decay).abs() <= f64::EPSILON, "{q}");
     }
 }
 

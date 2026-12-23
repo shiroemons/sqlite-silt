@@ -196,10 +196,10 @@ Match kind decay multipliers:
 - Synonym: `0.60`
 
 ### Rarity of Partial Matches
-BM25F gives rare terms a higher score. A longer word or a typo is often rarer than the word that was searched, so on its own the multiplier above would not keep `saori-machi` below `machi`:
-- Prefix, infix, and typo matches count as at least as common as the query token itself: `df = max(df(term), df(token))`. With `ignore_plurals`, the most frequent matching form of the token counts.
-- Documents with the word itself therefore rank first when they are otherwise alike. Field weights, term frequency, and field length still apply, so a short title with `macbook` can outrank a long one with `book`.
-- A token that is not in the index sets no limit, and synonyms always keep their own rarity.
+BM25F gives rare terms a higher score. A longer word or a typo is often rarer than the word that was searched, so on their own the multipliers above would not keep `saori-machi` below `machi`:
+- A term counts as at least as common as every closer match of the same query token: `df = max(df(term), df(closer matches))`. From closest to furthest, matches are exact (including the forms added by `ignore_plurals`), prefix, infix, and typos of distance 1 and 2.
+- Documents with the word itself therefore rank first when they are otherwise alike, followed by longer words that start with it. While `ohar` is typed, `ohara` stays ahead of `koharu`. Field weights, term frequency, and field length still apply, so a short title with `macbook` can outrank a long one with `book`.
+- Terms that match equally closely are compared by their own rarity, and synonyms always keep theirs.
 - The rule applies at query time, so existing indexes do not need to be rebuilt. v0.8.0 and older rank partial matches by their own rarity.
 
 ### Matching Inside Kana Compounds (`Infix`)

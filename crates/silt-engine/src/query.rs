@@ -84,15 +84,6 @@ pub enum MatchKind {
 }
 
 impl MatchKind {
-    /// Whether the term only resembles the query token. Such a term never counts as rarer than the
-    /// token itself, or `saori-machi` would outrank every document about `machi`.
-    pub(crate) const fn is_partial(self) -> bool {
-        match self {
-            Self::Prefix | Self::Typo1 | Self::Typo2 | Self::Infix => true,
-            Self::Exact | Self::Synonym => false,
-        }
-    }
-
     /// Returns the relevance decay multiplier defined in `docs/query-spec.md`.
     #[must_use]
     pub const fn decay(self) -> f64 {
