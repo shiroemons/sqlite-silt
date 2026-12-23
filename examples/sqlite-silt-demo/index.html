@@ -559,21 +559,109 @@
         border-color: var(--accent);
       }
 
-      .controls-row {
+      .query-options {
         display: flex;
         flex-wrap: wrap;
-        gap: 0.85rem 1.2rem;
-        align-items: center;
+        gap: 0.75rem 2rem;
         margin-top: 0.85rem;
         padding-top: 0.85rem;
         border-top: 1px solid var(--border);
         font-size: 0.85rem;
       }
 
-      .controls-row label {
+      .query-options label {
+        display: inline-flex;
+        align-items: flex-start;
+        gap: 0.6rem;
+        cursor: pointer;
+      }
+
+      .query-options small {
+        display: block;
+        font-size: 0.75rem;
+        color: var(--muted);
+      }
+
+      .sidebar-card .ctrl-select {
+        width: 100%;
+      }
+
+      .segmented {
+        display: flex;
+        min-width: 0;
+        margin: 0.65rem 0 0;
+        padding: 0;
+        border: 0;
+        font-size: 0.78rem;
+      }
+
+      .segmented legend {
+        padding: 0 0 0.3rem;
+        color: var(--muted);
+      }
+
+      .segmented label {
+        position: relative;
+        flex: 1 1 auto;
+        padding: 0.35rem 0.25rem;
+        border: 1px solid var(--border);
+        margin-left: -1px;
+        text-align: center;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+
+      .segmented label:first-of-type {
+        margin-left: 0;
+        border-radius: 8px 0 0 8px;
+      }
+
+      .segmented label:last-of-type {
+        border-radius: 0 8px 8px 0;
+      }
+
+      .segmented input {
+        position: absolute;
+        inset: 0;
+        margin: 0;
+        opacity: 0;
+        cursor: inherit;
+      }
+
+      .segmented label:has(:checked) {
+        z-index: 1;
+        border-color: var(--accent);
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 700;
+      }
+
+      .segmented label:has(:focus-visible) {
+        z-index: 2;
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      .segmented:disabled label {
+        border-color: var(--border);
+        background: var(--surface-subtle);
+        color: var(--muted);
+        cursor: not-allowed;
+      }
+
+      .sort-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem 1rem;
+        margin-left: auto;
+      }
+
+      .sort-controls label:not([hidden]) {
         display: inline-flex;
         align-items: center;
-        gap: 0.4rem;
+        gap: 0.45rem;
+        font-size: 0.85rem;
       }
 
       .sidebar-check {
@@ -997,13 +1085,33 @@
             <button type="button" class="chip" data-is-query="shibyua">shibyua（タイポ許容）</button>
             <button type="button" class="chip" data-is-query="温泉 -北海道">温泉 -北海道（除外検索）</button>
             <button type="button" class="chip" data-is-query="東京 の 駅 を">東京 の 駅 を（ストップワード除去）</button>
-            <button type="button" class="chip" data-is-query='"Mount Fuji"'>"Mount Fuji"（フレーズ）</button>
+            <button type="button" class="chip" data-is-query='"東京タワー"'>"東京タワー"（フレーズ）</button>
+            <button type="button" class="chip" data-is-query='"Mount Fuji"'>"Mount Fuji"（英語フレーズ）</button>
             <button type="button" class="chip" data-is-query="清水寺">清水寺</button>
           </div>
-          <div class="controls-row">
+          <div class="query-options" role="group" aria-label="キーワードの解釈">
             <label>
-              周辺検索 (<code>geoSearch</code>):
-              <select id="is-geo-hub" class="ctrl-select">
+              <input id="is-adv-syntax" class="switch" type="checkbox" role="switch" checked />
+              <span>
+                フレーズ・除外検索
+                <small><code>"東京タワー"</code> は語順どおりに一致、<code>温泉 -北海道</code> は北海道を除外（<code>advancedSyntax</code>）</small>
+              </span>
+            </label>
+            <label>
+              <input id="is-lang-norm" class="switch" type="checkbox" role="switch" checked />
+              <span>
+                ストップワード・表記揺れ
+                <small>「の」「を」などを無視し、単複や長音の違いを同一視（<code>removeStopWords</code> / <code>ignorePlurals</code>）</small>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="grid-layout">
+          <aside class="sidebar">
+            <div class="panel sidebar-card">
+              <h2 id="is-geo-heading">周辺検索 (GeoSearch)</h2>
+              <select id="is-geo-hub" class="ctrl-select" aria-labelledby="is-geo-heading">
                 <option value="">全国（指定なし）</option>
                 <option value="35.6812,139.7671">東京駅周辺</option>
                 <option value="34.7025,135.4959">大阪駅周辺</option>
@@ -1011,37 +1119,14 @@
                 <option value="43.0687,141.3508">札幌駅周辺</option>
                 <option value="33.5902,130.4017">博多駅周辺</option>
               </select>
-            </label>
-            <label>
-              半径:
-              <select id="is-geo-radius" class="ctrl-select">
-                <option value="20000">20 km</option>
-                <option value="50000" selected>50 km</option>
-                <option value="150000">150 km</option>
-                <option value="all">全国（距離順）</option>
-              </select>
-            </label>
-            <label>
-              関連度しきい値 (<code>relevantSort</code>):
-              <select id="is-rel-strictness" class="ctrl-select">
-                <option value="80" selected>厳しめ (80)</option>
-                <option value="50">標準 (50)</option>
-                <option value="0">全件 (0)</option>
-              </select>
-            </label>
-            <label>
-              <input id="is-adv-syntax" type="checkbox" checked />
-              <code>advancedSyntax</code>
-            </label>
-            <label>
-              <input id="is-lang-norm" type="checkbox" checked />
-              ストップワード・表記揺れ
-            </label>
-          </div>
-        </div>
-
-        <div class="grid-layout">
-          <aside class="sidebar">
+              <fieldset id="is-geo-radius" class="segmented" disabled>
+                <legend>半径</legend>
+                <label><input type="radio" name="is-geo-radius" value="20000" />20 km</label>
+                <label><input type="radio" name="is-geo-radius" value="50000" checked />50 km</label>
+                <label><input type="radio" name="is-geo-radius" value="150000" />150 km</label>
+                <label><input type="radio" name="is-geo-radius" value="all" />無制限</label>
+              </fieldset>
+            </div>
             <div class="panel sidebar-card" id="is-hier-card">
               <h2>エリア階層 (HierarchicalMenu)</h2>
               <div id="is-hier-area"></div>
@@ -1064,7 +1149,17 @@
             <div id="is-breadcrumb" class="breadcrumb-wrap"></div>
             <div class="toolbar">
               <div id="is-stats"></div>
-              <div id="is-sort-by"></div>
+              <div class="sort-controls">
+                <label id="is-rel-strictness-wrap" hidden>
+                  関連度しきい値
+                  <select id="is-rel-strictness" class="ais-SortBy-select">
+                    <option value="80" selected>厳しめ (80)</option>
+                    <option value="50">標準 (50)</option>
+                    <option value="0">全件 (0)</option>
+                  </select>
+                </label>
+                <div id="is-sort-by"></div>
+              </div>
             </div>
             <div class="refinements-bar">
               <div id="is-current-refinements"></div>
@@ -1393,37 +1488,9 @@
           badge.textContent = `${opened.doc_count.toLocaleString("ja-JP")} 件 / open ${openMs.toFixed(0)} ms`;
           badge.classList.add("ok");
 
-          const baseClient = createSiltWasmSearchClient(silt);
-          const searchClient = {
-            ...baseClient,
-            search(requests) {
-              const list = Array.isArray(requests) ? requests : (requests?.requests ?? []);
-              // Guard `_geo` virtual replica sort if user selects it before picking a hub:
-              // automatically default to Tokyo Station with `aroundRadius: "all"`.
-              const patched = list.map((req) => {
-                const idxName = String(req?.indexName ?? "");
-                if (/:_geo:(asc|desc)$/i.test(idxName) && !req?.params?.aroundLatLng) {
-                  if (geoHubEl && !geoHubEl.value) {
-                    geoHubEl.value = "35.6812,139.7671";
-                    if (geoRadiusEl) geoRadiusEl.value = "all";
-                  }
-                  return {
-                    ...req,
-                    params: {
-                      ...(req.params ?? {}),
-                      aroundLatLng: geoHubEl?.value || "35.6812,139.7671",
-                      aroundRadius: "all",
-                    },
-                  };
-                }
-                return req;
-              });
-              return baseClient.search(patched);
-            },
-          };
           const search = window.instantsearch({
             indexName: "places",
-            searchClient,
+            searchClient: createSiltWasmSearchClient(silt),
           });
 
           const hierDefs = getHierarchicalFacets(silt.info("places"));
@@ -1441,7 +1508,8 @@
 
           const buildPhase3Configure = () => {
             const hub = geoHubEl?.value ?? "";
-            const rad = geoRadiusEl?.value ?? "50000";
+            const rad = geoRadiusEl.querySelector(":checked").value;
+            geoRadiusEl.disabled = !hub;
             const langOn = Boolean(langNormEl?.checked);
             return {
               advancedSyntax: Boolean(advSyntaxEl?.checked),
@@ -1650,8 +1718,25 @@
 
           search.addWidgets(widgets);
 
+          // relevancyStrictness は関連度順と距離順では効かないため、効く並び順のときだけ選ばせる。
+          const relStrictWrap = document.getElementById("is-rel-strictness-wrap");
+          search.on("render", () => {
+            relStrictWrap.hidden = !/:(?!_geo:)\w+:(asc|desc)$/.test(search.helper?.state.index ?? "");
+          });
+
           search.start();
           instantSearchInstance = search;
+
+          // 距離順には起点が要る。拠点が未選択なら東京駅・無制限を選び、検索条件にも同じ値を入れる。
+          search.helper.on("change", ({ state }) => {
+            if (!/:_geo:(asc|desc)$/i.test(state.index) || state.aroundLatLng) return;
+            geoHubEl.value = "35.6812,139.7671";
+            geoRadiusEl.querySelector('[value="all"]').checked = true;
+            const { aroundLatLng, aroundRadius } = buildPhase3Configure();
+            search.helper
+              .setQueryParameter("aroundLatLng", aroundLatLng)
+              .setQueryParameter("aroundRadius", aroundRadius);
+          });
 
           for (const btn of document.querySelectorAll("[data-is-query]")) {
             btn.addEventListener("click", () => {
