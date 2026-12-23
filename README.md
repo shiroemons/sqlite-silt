@@ -6,6 +6,11 @@
 </p>
 
 <p align="center">
+  <strong>English</strong> ·
+  <a href="https://github.com/shiroemons/sqlite-silt/blob/main/README.ja.md">日本語</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/shiroemons/sqlite-silt/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/shiroemons/sqlite-silt/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/shiroemons/sqlite-silt/actions/workflows/ci-macos.yml"><img alt="macOS CI" src="https://github.com/shiroemons/sqlite-silt/actions/workflows/ci-macos.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/shiroemons/sqlite-silt/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/shiroemons/sqlite-silt?logo=github"></a>
@@ -27,7 +32,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-Silt compiles your data into a single immutable `.silt` file and searches it from inside your app. On a catalog of 1 million products, a filtered query with three facet counts takes 2.3 ms (p99) and 8.5 MB of private memory.
+Silt compiles your data into a single immutable `.silt` file and searches it from inside your app. On a catalog of 1 million products, a filtered query with three facet counts takes 2.0 ms (p99) and 8.6 MB of private memory.
 
 ```mermaid
 flowchart LR
@@ -247,19 +252,19 @@ If the page comes from another origin, start `silt serve` with `--cors-origin`. 
 
 ## Performance
 
-Measured on Apple silicon with a synthetic Japanese and English product catalog of about 450 bytes per document, with a warm page cache:
+Measured with v0.9.0 on Apple silicon, using a synthetic Japanese and English product catalog of about 450 bytes per document and a warm page cache. Query and build times are medians of repeated runs:
 
 | | Target (1M) | 1M plaintext | 1M encrypted | 5M plaintext |
 | :--- | ---: | ---: | ---: | ---: |
-| Query with filter and 3 facets, p99 | < 10 ms | **2.30 ms** | **2.20 ms** | **14.10 ms** |
-| Query with 1–2 typos, p99 | < 15 ms | **1.01 ms** | **1.09 ms** | **4.99 ms** |
-| Opening the file | < 10 ms ⁵ | **0.13 ms** | **122 ms** | **0.08–0.48 ms** |
-| Memory while querying ⁶ | ≤ 128 MB | **8.5 MB** | **63 MB** | **32.1 MB** |
-| Building the index | ≤ 30 s | **3.83 s** | **3.94 s** | **19.89 s** |
+| Query with filter and 3 facets, p99 | < 10 ms | **2.02 ms** | **1.67 ms** | **9.95 ms** |
+| Query with 1–2 typos, p99 | < 15 ms | **0.94 ms** | **0.92 ms** | **4.89 ms** |
+| Opening the file | < 10 ms ⁵ | **0.12 ms** | **119 ms** | **0.08–0.17 ms** |
+| Memory while querying ⁶ | ≤ 128 MB | **8.6 MB** | **74.9 MB** | **31.8 MB** |
+| Building the index | ≤ 30 s | **3.80 s** | **3.90 s** | **20.77 s** |
 | File size ⁷ | ≤ 1.5x source | **66.1 MB** (0.15x) | **66.2 MB** (0.15x) | **330.4 MB** (0.15x) |
 
-- ⁵ For plaintext files. Encrypted files are decrypted into memory when they are opened, so the time grows with file size: 12.6 ms at 100K documents.
-- ⁶ Private memory. Plaintext files also use the operating system's page cache.
+- ⁵ For plaintext files. Encrypted files are decrypted into memory when they are opened, so the time grows with file size: 12.3 ms at 100K documents.
+- ⁶ Peak private memory of a process that only opens and queries the file. Plaintext files also use the operating system's page cache.
 - ⁷ Without stored fields. The synthetic catalog has a small vocabulary, so expect a larger file for real data.
 
 Run `just bench-encrypted 1m` or `just bench-5m` to reproduce these numbers. [Benchmarks][benchmarks] has the full results.
