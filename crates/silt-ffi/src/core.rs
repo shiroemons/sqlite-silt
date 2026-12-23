@@ -271,7 +271,8 @@ impl FfiIndex {
         query_json: &str,
         policy_json: Option<&str>,
     ) -> FfiResult<String> {
-        let query = Query::from_json_str(query_json).map_err(|err| {
+        // `Query::from_json_str` would parse `filters` before the policy can refuse its length.
+        let query: Query = serde_json::from_slice(query_json.as_bytes()).map_err(|err| {
             FfiError::new(StatusCode::Query, format!("invalid query JSON: {err}"))
         })?;
         let policy = match policy_json {
@@ -638,6 +639,15 @@ type = "i64"
             Some(r#"{"max_limit":20}"#),
         );
         assert!(blocked.is_err());
+
+        // Only parsing `filters` tells that these parentheses are nested too deeply.
+        let refusal = |length: usize| {
+            let query = json!({ "filters": "(".repeat(length) }).to_string();
+            idx.search_with_policy_json(&query, Some(r#"{"max_query_bytes":256}"#))
+                .unwrap_or_else(|err| err.message)
+        };
+        assert!(refusal(1_024).contains("nesting depth"));
+        assert!(refusal(1_025).contains("length 1025"));
         Ok(())
     }
 

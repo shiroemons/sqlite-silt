@@ -1050,9 +1050,13 @@ fn handle_post_search(
             return HttpResponse::error(400, "Bad Request", &format!("invalid UTF-8: {err}"));
         }
     };
-    let query = match Query::from_json_str(body_str) {
+    // `Query::from_json_str` would parse `filters` before the policy can refuse its length.
+    let query: Query = match serde_json::from_slice(body_str.as_bytes()) {
         Ok(q) => q,
-        Err(err) => return HttpResponse::error(400, "Bad Request", &err.to_string()),
+        Err(err) => {
+            let msg = format!("invalid query: JSON parse error: {err}");
+            return HttpResponse::error(400, "Bad Request", &msg);
+        }
     };
     execute_search(alias, &query, registry, policy)
 }
@@ -2272,6 +2276,29 @@ separator = " > "
         let (status, body) = ask(instant, "", r#"{"query":"mug","facets":["title","price"]}"#)?;
         assert_eq!(status, 200, "{body}");
         assert!(body.contains(r#""facets_stats":{"price""#), "{body}");
+
+        drop(reg);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn filters_that_are_too_long_are_not_parsed() -> Result<()> {
+        let (path, reg, config) = shop("serve_long_filters")?;
+        for (url, text) in [
+            ("/indexes/default/search", "q"),
+            ("/1/indexes/default/query", "query"),
+        ] {
+            // Only parsing `filters` tells that these parentheses are nested too deeply.
+            for (length, reason) in [(1_024, "nesting depth"), (1_025, "length 1025")] {
+                let body = json!({ text: "mug", "filters": "(".repeat(length) }).to_string();
+                let req = test_req("POST", url, "", body.into_bytes());
+                let resp = dispatch_request(&req, &reg, &config);
+                assert_eq!(resp.status, 400, "{url} {length}");
+                let message = String::from_utf8(resp.body)?;
+                assert!(message.contains(reason), "{url} {length}: {message}");
+            }
+        }
 
         drop(reg);
         std::fs::remove_file(&path)?;

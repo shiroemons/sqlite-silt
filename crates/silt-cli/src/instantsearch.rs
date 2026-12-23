@@ -616,7 +616,7 @@ fn build_silt_query(
     apply_matching_control_params(params, &mut query)?;
     apply_stored_and_highlight_params(params, idx, &mut query);
 
-    query.validate().map_err(|e| e.to_string())?;
+    // The search validates the query, after `policy` has limited how long `filters` may be.
     Ok(query)
 }
 
