@@ -87,6 +87,9 @@ const MIN_POLICY_WORD_SIZE_FOR_1_TYPO: usize = 2;
 /// Smallest `min_word_size_for_2_typos` under [`SearchPolicy`], for the same reason.
 const MIN_POLICY_WORD_SIZE_FOR_2_TYPOS: usize = 3;
 
+/// Name that geographic parameters and the `_geo` sort stand for in the lists of a [`SearchPolicy`].
+pub(crate) const GEO_ATTRIBUTE: &str = "_geoloc";
+
 /// How a query token matched a vocabulary term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -702,7 +705,11 @@ const fn default_true() -> bool {
 /// [`SearchPolicy::strict_public`] for internet-facing search endpoints where bulk dataset
 /// extraction, deep pagination, score-explain leakage, and custom HTML highlight tags must
 /// be blocked.
+///
+/// Neither of them hides an attribute: set [`Self::allowed_attributes`] if the index has any that
+/// callers must not see.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SearchPolicy {
     /// Maximum UTF-8 byte length of `Query::q`.
     #[serde(default = "default_policy_max_query_bytes")]
@@ -762,12 +769,24 @@ pub struct SearchPolicy {
     /// Whether callers may override `highlight_pre_tag` / `highlight_post_tag`.
     #[serde(default = "default_true")]
     pub allow_custom_highlight_tags: bool,
-    /// Optional allowlist of stored fields callers may request via `attributes_to_retrieve`.
+    /// Optional allowlist of the attributes that callers may see. `None` lets them see every attribute.
     ///
-    /// When `Some(list)`, wildcard `["*"]` expands strictly to `list`, and requesting any
-    /// field not present in `list` is rejected with [`SiltError::InvalidQuery`].
+    /// When `Some(list)`, wildcard `["*"]` expands strictly to `list`, and a query that names any
+    /// other attribute is rejected with [`SiltError::InvalidQuery`], no matter what it would use it
+    /// for: filters, facets, sorting, and boosts tell values as well as retrieving them does. An entry
+    /// also covers what is nested in it, such as `author.name` for `author`. Geographic parameters
+    /// need `_geoloc`.
+    ///
+    /// Words in the indexed text fields can still be found by searching for them.
     #[serde(default)]
     pub allowed_attributes: Option<Vec<String>>,
+    /// Attributes besides [`Self::allowed_attributes`] that queries may use, although hits leave them
+    /// out.
+    ///
+    /// This only shortens the hits. Facets, statistics, and scores tell the values of these attributes,
+    /// so none of them may be secret.
+    #[serde(default)]
+    pub allowed_query_attributes: Option<Vec<String>>,
 }
 
 impl Default for SearchPolicy {
@@ -792,6 +811,7 @@ impl Default for SearchPolicy {
             allow_explain: true,
             allow_custom_highlight_tags: true,
             allowed_attributes: None,
+            allowed_query_attributes: None,
         }
     }
 }
@@ -823,31 +843,80 @@ impl SearchPolicy {
             allow_explain: false,
             allow_custom_highlight_tags: false,
             allowed_attributes: None,
+            allowed_query_attributes: None,
         }
     }
 
     /// Parses a [`SearchPolicy`] from JSON, filling any omitted fields with [`Self::default`].
     ///
     /// # Errors
-    /// Returns [`SiltError::InvalidQuery`] if the JSON is malformed.
+    /// Returns [`SiltError::InvalidQuery`] if the JSON is malformed or has an unknown key, or if the
+    /// policy is not [valid](Self::validate).
     pub fn from_json_str(input: &str) -> Result<Self> {
-        serde_json::from_slice(input.as_bytes())
-            .map_err(|err| SiltError::InvalidQuery(format!("policy JSON parse error: {err}")))
+        let policy: Self = serde_json::from_slice(input.as_bytes())
+            .map_err(|err| SiltError::InvalidQuery(format!("policy JSON parse error: {err}")))?;
+        policy.validate()?;
+        Ok(policy)
     }
 
-    /// Restricts stored attributes retrievable through this policy to `attributes`.
+    /// Restricts the attributes that callers of this policy may see to `attributes`.
     #[must_use]
     pub fn with_allowed_attributes(mut self, attributes: Vec<String>) -> Self {
         self.allowed_attributes = Some(attributes);
         self
     }
 
+    /// Lets queries use `attributes` too, although hits leave them out.
+    #[must_use]
+    pub fn with_allowed_query_attributes(mut self, attributes: Vec<String>) -> Self {
+        self.allowed_query_attributes = Some(attributes);
+        self
+    }
+
+    /// Checks that the attribute lists of this policy restrict what they seem to restrict.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidQuery`] if [`Self::allowed_query_attributes`] is set without
+    /// [`Self::allowed_attributes`], or if either has an entry that is not the name of an attribute.
+    pub fn validate(&self) -> Result<()> {
+        if self.allowed_query_attributes.is_some() && self.allowed_attributes.is_none() {
+            return Err(SiltError::InvalidQuery(
+                "allowed_query_attributes has no effect without allowed_attributes".to_owned(),
+            ));
+        }
+        let is_name = |entry: &String| !entry.is_empty() && entry != "*" && !entry.starts_with('-');
+        if let Some(entry) = self.listed_attributes().find(|entry| !is_name(entry)) {
+            return Err(SiltError::InvalidQuery(format!(
+                "search policy cannot allow `{entry}`: list attributes by name, or set no list to allow all"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns whether queries may name `attribute`, be it to retrieve it, to filter or sort by it, or
+    /// for anything else.
+    #[must_use]
+    pub fn allows_attribute(&self, attribute: &str) -> bool {
+        self.allowed_attributes.is_none()
+            || self
+                .listed_attributes()
+                .any(|entry| covers_attribute(entry, attribute))
+    }
+
+    fn listed_attributes(&self) -> impl Iterator<Item = &String> {
+        let lists = [&self.allowed_attributes, &self.allowed_query_attributes];
+        lists.into_iter().flatten().flatten()
+    }
+
     /// Validates `query` against this policy and returns a constrained [`Query`] ready for
     /// execution.
     ///
+    /// Prefer [`crate::Index::search_with_policy`], which also restricts what a query gets from the
+    /// index without naming it.
+    ///
     /// # Errors
     /// Returns [`SiltError::InvalidQuery`] if `query` violates any policy bound or attempts to
-    /// access a disallowed capability or stored attribute.
+    /// access a disallowed capability or attribute.
     pub fn apply(&self, query: &Query) -> Result<Query> {
         let (constrained, _parsed) = self.apply_and_parse(query)?;
         Ok(constrained)
@@ -855,6 +924,7 @@ impl SearchPolicy {
 
     /// Like [`Self::apply`], but also returns the parsed query.
     pub(crate) fn apply_and_parse(&self, query: &Query) -> Result<(Query, ParsedQuery)> {
+        self.validate()?;
         // Parsing takes time in proportion to these lengths.
         self.check_text_lengths(query)?;
         let parsed = query.parse()?;
@@ -864,9 +934,19 @@ impl SearchPolicy {
         self.check_filter_expressions(query, parsed.filters.as_ref())?;
         self.check_geo_parameters(query)?;
         self.check_output_capabilities(query)?;
+        if self.allowed_attributes.is_some() {
+            query.visit_attributes(parsed.filters.as_ref(), &mut |attribute| {
+                self.require_attribute(attribute)
+            })?;
+        }
 
         let mut constrained = query.clone();
         if let Some(allowlist) = &self.allowed_attributes {
+            if query.facet_stats.iter().any(|name| name == "*") {
+                let listed = self.listed_attributes().cloned();
+                constrained.facet_stats.retain(|name| name != "*");
+                constrained.facet_stats.extend(listed);
+            }
             if let Some(requested) = &query.attributes_to_retrieve {
                 constrained.attributes_to_retrieve =
                     Some(constrain_attributes_with_allowlist(requested, allowlist)?);
@@ -884,6 +964,17 @@ impl SearchPolicy {
             }
         }
         Ok((constrained, parsed))
+    }
+
+    /// Fails if `attribute` is not public. The message is the same for one that the index does not
+    /// have, because the difference would tell which hidden attributes exist.
+    fn require_attribute(&self, attribute: &str) -> Result<()> {
+        if self.allows_attribute(attribute) {
+            return Ok(());
+        }
+        Err(SiltError::InvalidQuery(format!(
+            "attribute `{attribute}` is not permitted by search policy"
+        )))
     }
 
     fn check_text_lengths(&self, query: &Query) -> Result<()> {
@@ -1570,6 +1661,111 @@ impl Query {
         parsed
     }
 
+    /// Calls `visit` with every attribute this query names and stops at the first error. The lists of
+    /// attributes to return are left out, and `parsed_filters` is what [`Self::filters`] was parsed to.
+    fn visit_attributes(
+        &self,
+        parsed_filters: Option<&FilterExpr>,
+        visit: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        // There is no `..`, so that a new field does not compile before it is clear if it names any.
+        let Self {
+            filter,
+            filter_expr,
+            optional_filters,
+            facets,
+            facet_stats,
+            rating_facets,
+            sort,
+            boost,
+            affinity,
+            diversity,
+            distinct,
+            attribute_for_distinct,
+            restrict_searchable_attributes,
+            disable_typo_tolerance_on_attributes,
+            // `parsed_filters` has the names in it.
+            filters: _,
+            // `has_geo_params` covers the location, which the other parameters need.
+            around_lat_lng: _,
+            around_radius: _,
+            around_precision: _,
+            minimum_around_radius: _,
+            inside_bounding_box: _,
+            inside_polygon: _,
+            // Returned attributes.
+            attributes_to_retrieve: _,
+            attributes_to_highlight: _,
+            attributes_to_snippet: _,
+            // No attributes.
+            q: _,
+            sum_or_filters_scores: _,
+            facet_limit: _,
+            facet_query: _,
+            sort_facet_values_by: _,
+            pin: _,
+            exclude: _,
+            pin_ignore_filters: _,
+            limit: _,
+            offset: _,
+            candidate_limit: _,
+            explain: _,
+            highlight: _,
+            highlight_pre_tag: _,
+            highlight_post_tag: _,
+            snippet_ellipsis_text: _,
+            typo_tolerance: _,
+            min_word_size_for_1_typo: _,
+            min_word_size_for_2_typos: _,
+            query_type: _,
+            match_all_terms: _,
+            remove_words_if_no_results: _,
+            optional_words: _,
+            enable_synonyms: _,
+            enable_rules: _,
+            rule_contexts: _,
+            get_ranking_info: _,
+            click_analytics: _,
+            advanced_syntax: _,
+            relevancy_strictness: _,
+            remove_stop_words: _,
+            ignore_plurals: _,
+            query_languages: _,
+        } = self;
+
+        for expr in filter_expr.iter().chain(parsed_filters) {
+            expr.visit_attributes(visit)?;
+        }
+        for key in affinity.keys() {
+            visit(parse_affinity_key(key)?.0)?;
+        }
+        if self.has_geo_params() {
+            visit(GEO_ATTRIBUTE)?;
+        }
+        for spec in sort {
+            match spec.field.as_str() {
+                "_score" => {}
+                "_geo" => visit(GEO_ATTRIBUTE)?,
+                field => visit(field)?,
+            }
+        }
+        let distinct = distinct.iter().filter_map(|config| config.field.as_deref());
+        for field in distinct.chain(attribute_for_distinct.as_deref()) {
+            visit(field.trim())?;
+        }
+        let searched = restrict_searchable_attributes.iter().flatten();
+        let with_wildcard = facet_stats.iter().chain(searched);
+        let optional = optional_filters.iter().flat_map(|group| &group.filters);
+        (filter.keys().chain(boost.keys()))
+            .chain(facets)
+            .chain(disable_typo_tolerance_on_attributes)
+            .chain(rating_facets.iter().map(|spec| &spec.field))
+            .chain(diversity.iter().map(|config| &config.field))
+            .chain(optional.map(|clause| &clause.field))
+            .chain(with_wildcard.filter(|field| *field != "*"))
+            .try_for_each(|field| visit(field))
+    }
+
     /// Like [`Self::validate`], but returns what [`Self::filters`] was parsed to.
     fn validate_and_parse_filters(&self) -> Result<Option<FilterExpr>> {
         for (field, predicate) in &self.filter {
@@ -1755,6 +1951,14 @@ impl Query {
     }
 }
 
+/// Returns whether an `entry` of an allowlist stands for `attribute`, which it also does if `attribute`
+/// is nested in it.
+fn covers_attribute(entry: &str, attribute: &str) -> bool {
+    attribute
+        .strip_prefix(entry)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 /// Constrains an attribute list (`["*"]`, `["title"]`, `["*", "-secret"]`, `["author.name"]`)
 /// against a [`SearchPolicy::allowed_attributes`] allowlist.
 fn constrain_attributes_with_allowlist(
@@ -1776,11 +1980,7 @@ fn constrain_attributes_with_allowlist(
                 exclusions.push(excluded);
             }
         } else {
-            let root = raw.split('.').next().unwrap_or(raw.as_str());
-            if !allowlist
-                .iter()
-                .any(|allowed| allowed == root || allowed == raw)
-            {
+            if !allowlist.iter().any(|entry| covers_attribute(entry, raw)) {
                 return Err(SiltError::InvalidQuery(format!(
                     "attribute `{raw}` is not permitted by search policy"
                 )));
@@ -1823,11 +2023,8 @@ fn constrain_snippet_attributes_with_allowlist(
                 exclusions.push(excluded);
             }
         } else {
-            let root = attr_part.split('.').next().unwrap_or(attr_part);
-            if !allowlist
-                .iter()
-                .any(|allowed| allowed == root || allowed == attr_part)
-            {
+            let is_covered = |entry: &String| covers_attribute(entry, attr_part);
+            if !allowlist.iter().any(is_covered) {
                 return Err(SiltError::InvalidQuery(format!(
                     "snippet attribute `{raw}` is not permitted by search policy"
                 )));
@@ -1885,7 +2082,8 @@ pub fn parse_affinity_key(key: &str) -> Result<(&str, i64)> {
 pub struct TermExplain {
     /// Normalized query token.
     pub query_term: String,
-    /// Normalized vocabulary term that matched in the document.
+    /// Normalized vocabulary term that matched in the document. Empty if the document has it only in
+    /// text fields that are missing from [`SearchPolicy::allowed_attributes`].
     pub matched_term: String,
     /// How the vocabulary term matched the query token.
     pub match_kind: MatchKind,
@@ -2308,6 +2506,50 @@ mod tests {
         assert_eq!(parsed.max_limit, 25);
         assert!(!parsed.allow_explain);
         assert_eq!(parsed.max_offset, DEFAULT_POLICY_MAX_OFFSET);
+        Ok(())
+    }
+
+    #[test]
+    fn policies_that_would_not_restrict_anything_are_invalid() -> Result<()> {
+        for json in [
+            // A misspelled key would leave its limit at the default.
+            r#"{ "max_sort": 1 }"#,
+            r#"{ "allowed_attribute": ["title"] }"#,
+            r#"{ "allowed_query_attributes": ["sales"] }"#,
+            // There is no way to exclude an attribute, although this looks like one.
+            r#"{ "allowed_attributes": ["*", "-cost"] }"#,
+            r#"{ "allowed_attributes": ["*"] }"#,
+            r#"{ "allowed_attributes": ["title", ""] }"#,
+            r#"{ "allowed_attributes": ["title"], "allowed_query_attributes": ["-cost"] }"#,
+        ] {
+            assert!(SearchPolicy::from_json_str(json).is_err(), "{json}");
+        }
+
+        let both = r#"{
+            "allowed_attributes": ["title", "shop.area"],
+            "allowed_query_attributes": ["sales"]
+        }"#;
+        let policy = SearchPolicy::from_json_str(both)?;
+        for name in ["title", "title.en", "shop.area", "shop.area.lvl0", "sales"] {
+            assert!(policy.allows_attribute(name), "{name}");
+        }
+        for name in [
+            "cost",
+            "titles",
+            "",
+            "*",
+            "__external_id",
+            "en.title",
+            "shop",
+            "shop.areas",
+        ] {
+            assert!(!policy.allows_attribute(name), "{name}");
+            assert!(SearchPolicy::default().allows_attribute(name), "{name}");
+        }
+
+        // Policies that were not read from JSON are checked when they are used.
+        let wildcard = SearchPolicy::default().with_allowed_attributes(vec!["*".to_owned()]);
+        assert!(wildcard.apply(&Query::default()).is_err());
         Ok(())
     }
 

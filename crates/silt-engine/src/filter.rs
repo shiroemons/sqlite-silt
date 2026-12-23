@@ -250,6 +250,19 @@ impl FilterExpr {
     pub const fn is_numeric_leaf(&self) -> bool {
         matches!(self, Self::Numeric { .. } | Self::NumericRange { .. })
     }
+
+    /// Calls `visit` with the attribute of every predicate and stops at the first error.
+    pub(crate) fn visit_attributes(&self, visit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        match self {
+            Self::And { filters } | Self::Or { filters } => filters
+                .iter()
+                .try_for_each(|child| child.visit_attributes(visit)),
+            Self::Not { filter } => filter.visit_attributes(visit),
+            Self::Facet { field, .. }
+            | Self::Numeric { field, .. }
+            | Self::NumericRange { field, .. } => visit(field),
+        }
+    }
 }
 
 /// Number of nodes in filter trees by what evaluating them costs, which `SearchPolicy` limits.

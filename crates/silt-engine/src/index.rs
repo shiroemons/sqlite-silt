@@ -50,10 +50,10 @@ use crate::mmap::MappedFile;
 use crate::positions::{filter_bitmap_by_phrase, validate_positions_section};
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids_masked};
 use crate::query::{
-    FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, ParsedQuery, Query,
-    QueryType, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy,
-    SearchResponse, SortOrder, TypoToleranceMode, attach_geo_ranking_info, build_ranking_info,
-    generate_query_id, relevancy_score_threshold,
+    FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, GEO_ATTRIBUTE, MatchKind,
+    ParsedQuery, Query, QueryType, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain,
+    SearchHit, SearchPolicy, SearchResponse, SortOrder, TermExplain, TypoToleranceMode,
+    attach_geo_ranking_info, build_ranking_info, generate_query_id, relevancy_score_threshold,
 };
 use crate::stored::{StoredDocsReader, any_stored_text, parse_stored_fields};
 use crate::text::{
@@ -951,6 +951,38 @@ impl Index {
         }
     }
 
+    /// Like [`Self::info`], but without the attributes that `policy` hides from its callers.
+    #[must_use]
+    pub fn info_with_policy(&self, policy: &SearchPolicy) -> IndexInfo {
+        let mut info = self.info();
+        let Some(returned) = &policy.allowed_attributes else {
+            return info;
+        };
+        info.text_fields
+            .retain(|field| policy.allows_attribute(&field.name));
+        info.facet_fields
+            .retain(|field| policy.allows_attribute(&field.name));
+        info.facet_dictionaries
+            .retain(|name, _| policy.allows_attribute(name));
+        info.hierarchical_facets.retain_mut(|facet| {
+            facet
+                .attributes
+                .retain(|name| policy.allows_attribute(name));
+            !facet.attributes.is_empty()
+        });
+        info.fast_fields
+            .retain(|name| policy.allows_attribute(name));
+        info.stored_fields.retain(|name| returned.contains(name));
+        info.attribute_for_distinct
+            .take_if(|name| !policy.allows_attribute(name));
+        info.rendering_content = info
+            .rendering_content
+            .take()
+            .and_then(|content| content.restricted_to(policy));
+        info.has_geo &= policy.allows_attribute(GEO_ATTRIBUTE);
+        info
+    }
+
     /// Returns `true` when this index stores geographic `_geoloc` columns (`__geo_lat`/`__geo_lng`).
     #[must_use]
     pub const fn has_geo(&self) -> bool {
@@ -1174,24 +1206,121 @@ impl Index {
         policy: &SearchPolicy,
         scratch: &mut SearchScratch,
     ) -> Result<SearchResponse> {
-        let (constrained, parsed) = policy.apply_and_parse(query)?;
+        let query = self.expand_facet_stats(query, policy);
+        let (constrained, parsed) = policy.apply_and_parse(&query)?;
+        if let Some((field, _)) = self.resolve_distinct_target(&constrained)
+            && !policy.allows_attribute(field)
+        {
+            // The query left the attribute to the index, so naming it would tell the caller about it.
+            return Err(SiltError::InvalidQuery(
+                "`distinct` needs an attribute that is permitted by search policy".to_owned(),
+            ));
+        }
         let (mut resp, _stats) = self.search_parsed(&constrained, parsed, scratch)?;
         if let Some(allowlist) = &policy.allowed_attributes {
-            for hit in &mut resp.hits {
-                if let Some(highlights) = &mut hit.highlights {
-                    highlights.retain(|field, _| allowlist.iter().any(|allowed| allowed == field));
-                }
-                if let Some(highlight_result) = &mut hit.highlight_result {
-                    highlight_result
-                        .retain(|field, _| allowlist.iter().any(|allowed| allowed == field));
-                }
-                if let Some(snippet_result) = &mut hit.snippet_result {
-                    snippet_result
-                        .retain(|field, _| allowlist.iter().any(|allowed| allowed == field));
-                }
-            }
+            self.redact_response(&mut resp, policy, allowlist)?;
         }
         Ok(resp)
+    }
+
+    /// Replaces `"*"` in `facet_stats` with the numeric attributes that `policy` allows. Only the index
+    /// knows them, and the policy limits their number.
+    fn expand_facet_stats<'q>(&self, query: &'q Query, policy: &SearchPolicy) -> Cow<'q, Query> {
+        if !query.facet_stats.iter().any(|name| name == "*") {
+            return Cow::Borrowed(query);
+        }
+        let mut names: BTreeSet<String> = query.facet_stats.iter().cloned().collect();
+        names.remove("*");
+        let public = self.fast_field_names().into_iter();
+        names.extend(public.filter(|name| policy.allows_attribute(name)));
+        Cow::Owned(Query {
+            facet_stats: names.into_iter().collect(),
+            ..query.clone()
+        })
+    }
+
+    /// Removes what the index adds to a response although the query did not name it, as far as the
+    /// `allowlist` of `policy` does not cover it.
+    fn redact_response(
+        &self,
+        resp: &mut SearchResponse,
+        policy: &SearchPolicy,
+        allowlist: &[String],
+    ) -> Result<()> {
+        let is_visible = |field: &String| allowlist.contains(field);
+        let shows_location = allowlist.iter().any(|name| name == GEO_ATTRIBUTE);
+        for hit in &mut resp.hits {
+            if let Some(highlights) = &mut hit.highlights {
+                highlights.retain(|field, _| is_visible(field));
+            }
+            if let Some(highlight_result) = &mut hit.highlight_result {
+                highlight_result.retain(|field, _| is_visible(field));
+            }
+            if let Some(snippet_result) = &mut hit.snippet_result {
+                snippet_result.retain(|field, _| is_visible(field));
+            }
+            if let Some(explain) = &mut hit.explain {
+                self.redact_matched_terms(&mut explain.terms, hit.doc_id, allowlist)?;
+            }
+            if let Some(ranking_info) = &mut hit.ranking_info
+                && !shows_location
+            {
+                ranking_info.matched_geo_location = None;
+            }
+        }
+        resp.rendering_content = resp
+            .rendering_content
+            .take()
+            .and_then(|content| content.restricted_to(policy));
+        Ok(())
+    }
+
+    /// Clears every matched word of `doc_id` that none of its text fields in `allowlist` contains.
+    fn redact_matched_terms(
+        &self,
+        terms: &mut [TermExplain],
+        doc_id: DocId,
+        allowlist: &[String],
+    ) -> Result<()> {
+        let (mut visible, mut hidden) = (0_u16, 0_u16);
+        for field in &self.metadata.text_fields {
+            let mask = if allowlist.contains(&field.name) {
+                &mut visible
+            } else {
+                &mut hidden
+            };
+            *mask |= 1_u16 << field.id.as_u16();
+        }
+        if hidden == 0 {
+            return Ok(());
+        }
+        for term in terms {
+            if self.fields_with_term(&term.matched_term, doc_id)? & visible == 0 {
+                term.matched_term.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the mask of the text fields of `doc_id` that contain the normalized `term`.
+    fn fields_with_term(&self, term: &str, doc_id: DocId) -> Result<u16> {
+        let Some((_, entry)) = self.lookup_term(term)? else {
+            return Ok(0);
+        };
+        let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
+        let range = ByteRange::from_offset_len(
+            entry.posting_offset,
+            u64::from(entry.posting_len),
+            postings_sec.len(),
+        )?;
+        TermCursor::open(
+            Cow::Borrowed(""),
+            MatchKind::Exact,
+            entry,
+            range.slice(postings_sec)?,
+            Rarity::new(entry.df, 0, self.header.doc_count),
+        )?
+        .field_mask_at(doc_id)
     }
 
     /// Executes a full 6-stage search query and returns Block-Max WAND pruning statistics.

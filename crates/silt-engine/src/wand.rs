@@ -369,6 +369,18 @@ impl<'a> TermCursor<'a> {
         self
     }
 
+    /// Moves to `doc_id` and returns the mask of its text fields that contain the term.
+    pub(crate) fn field_mask_at(&mut self, doc_id: DocId) -> Result<u16> {
+        let mut stats = WandStats::default();
+        self.advance_to(doc_id.as_u32(), 0.0, &AllowAllFilter, &mut stats)?;
+        if self.cur_doc_id != doc_id.as_u32() {
+            return Ok(0);
+        }
+        self.decode_current_block(&mut stats)?;
+        let mask = self.decoded.field_masks.get(self.pos_in_block).copied();
+        mask.ok_or_else(|| SiltError::InvalidFormat("missing decoded field_mask".to_owned()))
+    }
+
     const fn doc_id(&self) -> u32 {
         self.cur_doc_id
     }

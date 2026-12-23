@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, SiltError};
 use crate::infix::InfixScripts;
 use crate::merchandising::{BoostNorm, MerchandisingRule};
+use crate::query::SearchPolicy;
 use crate::types::{ByteOffset, FieldId, write_slice};
 use crate::{FOOTER_MAGIC, FOOTER_SIZE, FORMAT_MAGIC, FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE};
 
@@ -653,6 +654,25 @@ pub struct RenderingContent {
     /// Facet and facet-value ordering directives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facet_ordering: Option<FacetOrdering>,
+}
+
+impl RenderingContent {
+    /// Drops the facets that queries under `policy` may not name, and returns `None` if no other is
+    /// left.
+    pub(crate) fn restricted_to(self, policy: &SearchPolicy) -> Option<Self> {
+        let mut ordering = self.facet_ordering?;
+        if let Some(facets) = &mut ordering.facets {
+            facets.order.retain(|name| policy.allows_attribute(name));
+        }
+        ordering
+            .values
+            .retain(|name, _| policy.allows_attribute(name));
+        let names_facets =
+            (ordering.facets.as_ref()).is_some_and(|facets| !facets.order.is_empty());
+        (names_facets || !ordering.values.is_empty()).then_some(Self {
+            facet_ordering: Some(ordering),
+        })
+    }
 }
 
 /// Canonical JSON metadata persisted in [`SectionKind::Metadata`].
