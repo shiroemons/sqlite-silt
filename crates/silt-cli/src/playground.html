@@ -632,7 +632,9 @@
         state.rangeBounds = entry.fast_field_ranges || {};
         state.rangeFilters = {};
 
-        el.meta.textContent = `${entry.alias} | ${entry.doc_count.toLocaleString()} docs | ${entry.term_count.toLocaleString()} terms`;
+        // The server does not tell the number of terms if the attribute allowlist hides some of them.
+        const terms = entry.term_count ? ` | ${entry.term_count.toLocaleString()} terms` : "";
+        el.meta.textContent = `${entry.alias} | ${entry.doc_count.toLocaleString()} docs${terms}`;
 
         const sortOpts = ['<option value="">Sort: Relevance</option>'];
         for (const f of entry.fast_fields || []) {

@@ -295,7 +295,7 @@ impl ServeRegistry {
             out.push(json!({
                 "alias": alias,
                 "doc_count": idx.doc_count(),
-                "term_count": idx.term_count(),
+                "term_count": info.term_count,
                 "fast_fields": info.fast_fields,
                 "fast_field_ranges": fast_field_ranges,
                 "info": info,
@@ -555,6 +555,19 @@ pub(crate) fn run_server(
         "  Attributes : {}",
         describe_public_attributes(&config.search_policy)
     )?;
+    let grouping = registry
+        .get(alias)
+        .ok()
+        .and_then(|index| index.metadata().attribute_for_distinct.clone());
+    if let Some(name) = grouping
+        && !config.search_policy.allows_attribute(&name)
+    {
+        // Searches do not tell their callers why results are not grouped.
+        writeln!(
+            out,
+            "  Distinct   : `\"distinct\": true` has no effect, because `{name}` is not an allowed attribute"
+        )?;
+    }
     writeln!(out, "  Health     : GET  http://{addr}/health")?;
     out.flush()?;
 
@@ -1030,7 +1043,7 @@ fn handle_info(alias: &str, registry: &ServeRegistry, policy: &SearchPolicy) -> 
         &json!({
             "alias": alias,
             "doc_count": idx.doc_count(),
-            "term_count": idx.term_count(),
+            "term_count": info.term_count,
             "fast_fields": info.fast_fields,
             "info": info,
         }),
@@ -2177,6 +2190,9 @@ separator = " > "
         let (path, reg, public) = shop("serve_public_attributes")?;
         let everything = ServeConfig::default();
         let (search, instant) = ("/indexes/default/search", "/1/indexes/default/query");
+        // The words of hidden attributes count as terms, too.
+        let term_count = reg.get("default").map_err(anyhow::Error::msg)?.term_count();
+        let term_count = format!(r#""term_count":{term_count}"#);
         for (url, params, body) in [
             ("/indexes", "", ""),
             ("/indexes/default/info", "", ""),
@@ -2200,7 +2216,7 @@ separator = " > "
                 assert_eq!(resp.status, 200, "{url} {params} {body}");
                 Ok(String::from_utf8(resp.body)?)
             };
-            let secrets = ["supplier", "margin", "Kakushi", "Mitsu"];
+            let secrets = ["supplier", "margin", "Kakushi", "Mitsu", &term_count];
             let tells_secret = |text: &str| secrets.iter().any(|secret| text.contains(secret));
             assert!(tells_secret(&answer(&everything)?), "{url} {body}");
             let answer = answer(&public)?;
@@ -2268,10 +2284,10 @@ separator = " > "
             assert_eq!(refusal("margin")?, unknown, "{url} {params} {body}");
         }
 
-        // The index has an attribute for this, which the client did not know about.
-        let (status, message) = ask(instant, "", r#"{"query":"mug","distinct":true}"#)?;
-        assert_eq!(status, 400);
-        assert!(!message.contains("supplier"), "{message}");
+        // The index has a hidden attribute for this, so it has no effect.
+        let (status, body) = ask(instant, "", r#"{"query":"mug","distinct":true}"#)?;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(r#""nbHits":2"#), "{body}");
         // A public attribute that has no facet is skipped, as it is without an allowlist.
         let (status, body) = ask(instant, "", r#"{"query":"mug","facets":["title","price"]}"#)?;
         assert_eq!(status, 200, "{body}");

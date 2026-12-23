@@ -614,7 +614,10 @@ fn build_silt_query(
     }
 
     apply_matching_control_params(params, &mut query)?;
-    apply_stored_and_highlight_params(params, idx, &mut query);
+    let stored_fields = &schema.stored_fields;
+    if stored_fields.iter().any(|name| policy.returns_field(name)) {
+        apply_stored_and_highlight_params(params, &mut query);
+    }
 
     // The search validates the query, after `policy` has limited how long `filters` may be.
     Ok(query)
@@ -808,10 +811,9 @@ fn parse_remove_words_param(raw: &str) -> Result<RemoveWordsIfNoResults, String>
     }
 }
 
-fn apply_stored_and_highlight_params(params: &Map<String, Value>, idx: &Index, query: &mut Query) {
-    if idx.metadata().stored_fields.is_empty() {
-        return;
-    }
+/// Sets what hits contain. An index without stored fields that the policy returns ignores these
+/// parameters.
+fn apply_stored_and_highlight_params(params: &Map<String, Value>, query: &mut Query) {
     let explicit_empty_attrs = matches!(
         params.get("attributesToRetrieve"),
         Some(Value::Array(arr)) if arr.is_empty()

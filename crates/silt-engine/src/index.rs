@@ -954,16 +954,30 @@ impl Index {
     }
 
     /// Like [`Self::info`], but without the attributes that `policy` hides from its callers.
+    ///
+    /// Values that depend on all attributes are blank then: `term_count`, `file_bytes`,
+    /// `schema_hash_hex`, and `sections`. Anyone could check a guess about the hidden attributes by
+    /// building an index from it and comparing these. The IDs of the fields count the visible ones only.
     #[must_use]
     pub fn info_with_policy(&self, policy: &SearchPolicy) -> IndexInfo {
         let mut info = self.info();
-        let Some(returned) = &policy.allowed_attributes else {
+        if policy.allowed_attributes.is_none() {
             return info;
-        };
+        }
+        info.term_count = 0;
+        info.file_bytes = 0;
+        info.schema_hash_hex.clear();
+        info.sections.clear();
         info.text_fields
             .retain(|field| policy.allows_attribute(&field.name));
         info.facet_fields
             .retain(|field| policy.allows_attribute(&field.name));
+        for (id, field) in (0..=u16::MAX).zip(&mut info.text_fields) {
+            field.id = FieldId(id);
+        }
+        for (id, field) in (0..=u16::MAX).zip(&mut info.facet_fields) {
+            field.id = FieldId(id);
+        }
         info.facet_dictionaries
             .retain(|name, _| policy.allows_attribute(name));
         info.hierarchical_facets.retain_mut(|facet| {
@@ -974,7 +988,7 @@ impl Index {
         });
         info.fast_fields
             .retain(|name| policy.allows_attribute(name));
-        info.stored_fields.retain(|name| returned.contains(name));
+        info.stored_fields.retain(|name| policy.returns_field(name));
         info.attribute_for_distinct
             .take_if(|name| !policy.allows_attribute(name));
         info.rendering_content = info
@@ -1209,14 +1223,13 @@ impl Index {
         scratch: &mut SearchScratch,
     ) -> Result<SearchResponse> {
         let query = self.expand_facet_stats(query, policy);
-        let (constrained, parsed) = policy.apply_and_parse(&query)?;
+        let (mut constrained, parsed) = policy.apply_and_parse(&query)?;
         if let Some((field, _)) = self.resolve_distinct_target(&constrained)
             && !policy.allows_attribute(field)
         {
-            // The query left the attribute to the index, so naming it would tell the caller about it.
-            return Err(SiltError::InvalidQuery(
-                "`distinct` needs an attribute that is permitted by search policy".to_owned(),
-            ));
+            // Only the default of the index can get here. It has no effect rather than being refused,
+            // because an index without a default does not refuse the query either.
+            constrained.distinct = None;
         }
         let (mut resp, _stats) = self.search_parsed(&constrained, parsed, scratch)?;
         if let Some(allowlist) = &policy.allowed_attributes {
@@ -1251,7 +1264,15 @@ impl Index {
     ) -> Result<()> {
         let is_visible = |field: &String| allowlist.contains(field);
         let shows_location = allowlist.iter().any(|name| name == GEO_ATTRIBUTE);
+        let returns_fields = self.metadata.stored_fields.iter().any(is_visible);
         for hit in &mut resp.hits {
+            if !returns_fields {
+                // Hits of an index that stores nothing do not have these parts at all.
+                hit.fields = None;
+                hit.highlights = None;
+                hit.highlight_result = None;
+                hit.snippet_result = None;
+            }
             if let Some(highlights) = &mut hit.highlights {
                 highlights.retain(|field, _| is_visible(field));
             }

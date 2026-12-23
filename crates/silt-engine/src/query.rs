@@ -910,6 +910,13 @@ impl SearchPolicy {
                 .any(|entry| covers_attribute(entry, attribute))
     }
 
+    /// Returns whether hits may contain the stored field `name`.
+    #[must_use]
+    pub fn returns_field(&self, name: &str) -> bool {
+        let returned = self.allowed_attributes.as_ref();
+        returned.is_none_or(|entries| entries.iter().any(|entry| entry == name))
+    }
+
     fn listed_attributes(&self) -> impl Iterator<Item = &String> {
         let lists = [&self.allowed_attributes, &self.allowed_query_attributes];
         lists.into_iter().flatten().flatten()

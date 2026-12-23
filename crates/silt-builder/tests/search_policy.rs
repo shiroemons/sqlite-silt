@@ -410,12 +410,15 @@ fn distinct_does_not_fall_back_to_a_hidden_attribute() -> TestResult {
         2
     );
 
-    let Err(err) = search(&index, &public_policy(), &query) else {
-        return Err("grouping by a hidden attribute was accepted".into());
+    // An index without a default does not group either, so callers cannot tell that there is one.
+    let ungrouped = SCHEMA.replace("attribute_for_distinct = \"supplier\"", "");
+    let ungrouped = build_index_from("no_distinct", &ungrouped, DOCUMENTS)?;
+    let answer = |index: &Index| -> Result<Value, Box<dyn Error>> {
+        let response = search(index, &public_policy(), &query)?;
+        Ok(serde_json::to_value(&response)?)
     };
-    let message = err.to_string();
-    assert!(message.contains("permitted by search policy"), "{message}");
-    assert_has_no_secret(&message);
+    assert_eq!(answer(&index)?, answer(&ungrouped)?);
+    assert_eq!(search(&index, &public_policy(), &query)?.total_hits, 3);
 
     let mut with_supplier = public_policy();
     with_supplier.allowed_query_attributes = Some(names(&["supplier"]));
@@ -448,6 +451,56 @@ fn index_information_leaves_out_hidden_attributes() -> TestResult {
         index.info_with_policy(&SearchPolicy::default()),
         index.info()
     );
+    Ok(())
+}
+
+#[test]
+fn index_information_does_not_confirm_guesses_about_hidden_attributes() -> TestResult {
+    let index = build_index("guess")?;
+    let wrong_guess = DOCUMENTS
+        .replace("Mitsu Boeki", "Itsutsu Boeki")
+        .replace("urakata", "omote");
+    let guess = build_index_from("wrong_guess", SCHEMA, &wrong_guess)?;
+    assert_ne!(index.info(), guess.info());
+    assert_eq!(
+        index.info_with_policy(&public_policy()),
+        guess.info_with_policy(&public_policy())
+    );
+
+    // The IDs of the visible fields do not count the hidden ones either.
+    let memo_and_area =
+        SearchPolicy::default().with_allowed_attributes(names(&["memo", "stock_area"]));
+    let info = index.info_with_policy(&memo_and_area);
+    let text_ids: Vec<u16> = info.text_fields.iter().map(|field| field.id.0).collect();
+    let facet_ids: Vec<u16> = info.facet_fields.iter().map(|field| field.id.0).collect();
+    assert_eq!((text_ids, facet_ids), (vec![0], vec![0, 1]));
+    Ok(())
+}
+
+#[test]
+fn hits_do_not_tell_that_every_stored_attribute_is_hidden() -> TestResult {
+    let schema = |stored: &str| {
+        format!(
+            "[source]\nid_column = \"id\"\n[tokenizer]\npreset = \"ja_en_default\"\n\
+             [[fields.text]]\nname = \"title\"\nweight = 1.0\n{stored}"
+        )
+    };
+    let documents = r#"{"id":1,"title":"mug","cost":611}"#;
+    let hidden =
+        schema("[[fields.fast]]\nname = \"cost\"\ntype = \"i64\"\n[fields]\nstored = [\"cost\"]\n");
+    let hidden = build_index_from("hidden_fields", &hidden, documents)?;
+    let nothing = build_index_from("no_fields", &schema(""), documents)?;
+    let title_only = SearchPolicy::default().with_allowed_attributes(names(&["title"]));
+    let query = json!({
+        "q": "mug", "highlight": true, "attributes_to_retrieve": ["*"], "attributes_to_snippet": ["*:5"],
+    });
+    let hit = |index: &Index| -> Result<Value, Box<dyn Error>> {
+        let response = search(index, &title_only, &query)?;
+        Ok(serde_json::to_value(
+            response.hits.first().ok_or("no hit")?,
+        )?)
+    };
+    assert_eq!(hit(&hidden)?, hit(&nothing)?);
     Ok(())
 }
 
