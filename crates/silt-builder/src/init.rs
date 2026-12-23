@@ -239,7 +239,8 @@ fn write_schema_footer(
         for col in live_sqlite_columns {
             let _ = writeln!(
                 out,
-                "# - {col} (volatile/visibility state; filter in SQL WHERE after JOIN)"
+                "# - {} (volatile/visibility state; filter in SQL WHERE after JOIN)",
+                comment_text(col)
             );
         }
         let _ = writeln!(out);
@@ -248,7 +249,7 @@ fn write_schema_footer(
     if !skipped_columns.is_empty() {
         let _ = writeln!(out, "# --- Skipped columns ---");
         for (col, reason) in skipped_columns {
-            let _ = writeln!(out, "# - {col}: {reason}");
+            let _ = writeln!(out, "# - {}: {reason}", comment_text(col));
         }
         let _ = writeln!(out);
     }
@@ -597,26 +598,21 @@ fn build_inferred_schema(table_name: &str, cols: &[RawColumn]) -> Result<Inferre
         ));
     }
 
-    let mut select_cols = Vec::new();
-    select_cols.push(id_column.clone());
-    for (name, _) in &text_fields {
-        select_cols.push(name.clone());
-    }
-    for (name, _) in &facet_fields {
-        select_cols.push(name.clone());
-    }
-    for (name, _) in &fast_fields {
-        select_cols.push(name.clone());
-    }
-
+    let columns: Vec<String> = std::iter::once(&id_column)
+        .chain(text_fields.iter().map(|(name, _)| name))
+        .chain(facet_fields.iter().map(|(name, _)| name))
+        .chain(fast_fields.iter().map(|(name, _)| name))
+        .map(|name| sql_identifier(name))
+        .collect();
     let where_clause = if has_is_deleted {
         " WHERE is_deleted = 0"
     } else {
         ""
     };
     let query = format!(
-        "SELECT {} FROM {table_name}{where_clause}",
-        select_cols.join(", ")
+        "SELECT {} FROM {}{where_clause}",
+        columns.join(", "),
+        sql_identifier(table_name)
     );
 
     Ok(InferredSchema {
@@ -926,9 +922,198 @@ fn infer_text_weight(lower: &str) -> f32 {
     }
 }
 
+/// Escapes `s` for a basic TOML string. Spreadsheet headers often contain line breaks, which TOML does
+/// not accept there.
 fn escape_toml_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            ch if ch.is_control() => {
+                let _ = write!(out, "\\u{:04X}", u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
 }
+
+/// Keeps `s` on its comment line, so that a column name cannot add settings to the file.
+fn comment_text(s: &str) -> String {
+    s.replace(char::is_control, " ")
+}
+
+/// Quotes `name` for SQL unless it is a plain identifier.
+fn sql_identifier(name: &str) -> String {
+    let is_plain = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii())
+        && !name.starts_with(|ch: char| ch.is_ascii_digit())
+        && !name.is_empty();
+    if is_plain && !SQL_KEYWORDS.contains(&name.to_ascii_uppercase().as_str()) {
+        name.to_owned()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+/// Every keyword of SQLite. Without quotes, a column with such a name is a syntax error, or reads
+/// something else, as `current_date` does.
+const SQL_KEYWORDS: &[&str] = &[
+    "ABORT",
+    "ACTION",
+    "ADD",
+    "AFTER",
+    "ALL",
+    "ALTER",
+    "ALWAYS",
+    "ANALYZE",
+    "AND",
+    "AS",
+    "ASC",
+    "ATTACH",
+    "AUTOINCREMENT",
+    "BEFORE",
+    "BEGIN",
+    "BETWEEN",
+    "BY",
+    "CASCADE",
+    "CASE",
+    "CAST",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "COMMIT",
+    "CONFLICT",
+    "CONSTRAINT",
+    "CREATE",
+    "CROSS",
+    "CURRENT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "DATABASE",
+    "DEFAULT",
+    "DEFERRABLE",
+    "DEFERRED",
+    "DELETE",
+    "DESC",
+    "DETACH",
+    "DISTINCT",
+    "DO",
+    "DROP",
+    "EACH",
+    "ELSE",
+    "END",
+    "ESCAPE",
+    "EXCEPT",
+    "EXCLUDE",
+    "EXCLUSIVE",
+    "EXISTS",
+    "EXPLAIN",
+    "FAIL",
+    "FALSE",
+    "FILTER",
+    "FIRST",
+    "FOLLOWING",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "GENERATED",
+    "GLOB",
+    "GROUP",
+    "GROUPS",
+    "HAVING",
+    "IF",
+    "IGNORE",
+    "IMMEDIATE",
+    "IN",
+    "INDEX",
+    "INDEXED",
+    "INITIALLY",
+    "INNER",
+    "INSERT",
+    "INSTEAD",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "ISNULL",
+    "JOIN",
+    "KEY",
+    "LAST",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "MATCH",
+    "MATERIALIZED",
+    "NATURAL",
+    "NO",
+    "NOT",
+    "NOTHING",
+    "NOTNULL",
+    "NULL",
+    "NULLS",
+    "OF",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ORDER",
+    "OTHERS",
+    "OUTER",
+    "OVER",
+    "PARTITION",
+    "PLAN",
+    "PRAGMA",
+    "PRECEDING",
+    "PRIMARY",
+    "QUERY",
+    "RAISE",
+    "RANGE",
+    "RECURSIVE",
+    "REFERENCES",
+    "REGEXP",
+    "REINDEX",
+    "RELEASE",
+    "RENAME",
+    "REPLACE",
+    "RESTRICT",
+    "RETURNING",
+    "RIGHT",
+    "ROLLBACK",
+    "ROW",
+    "ROWS",
+    "SAVEPOINT",
+    "SELECT",
+    "SET",
+    "TABLE",
+    "TEMP",
+    "TEMPORARY",
+    "THEN",
+    "TIES",
+    "TO",
+    "TRANSACTION",
+    "TRIGGER",
+    "TRUE",
+    "UNBOUNDED",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "USING",
+    "VACUUM",
+    "VALUES",
+    "VIEW",
+    "VIRTUAL",
+    "WHEN",
+    "WHERE",
+    "WINDOW",
+    "WITH",
+    "WITHOUT",
+];
 
 const TEMPLATE_EC: &str = r#"# Silt schema template: E-Commerce Product Search
 # Guide: docs/schema-guide.md
@@ -1159,6 +1344,57 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(&tmp_silt);
         let _ = std::fs::remove_file(&built_silt);
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_names_that_need_quotes_are_read_from_their_columns()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let db_path = std::env::temp_dir().join(format!(
+            "silt_infer_quoted_names_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            r#"CREATE TABLE "order" (id INTEGER PRIMARY KEY, title TEXT, "group" TEXT,
+                   "current_date" TEXT, "full name" TEXT, "a""b" TEXT, 商品名 TEXT);
+               INSERT INTO "order" VALUES (1, 't', 'g', 'd', 'f', 'q', 'n');"#,
+        )?;
+        let inferred = infer_schema_from_sqlite(&db_path, None)?;
+        assert_eq!(
+            inferred.query,
+            r#"SELECT id, title, "group", "current_date", "full name", "a""b", 商品名 FROM "order""#
+        );
+        let config = SchemaConfig::from_toml_str(&inferred.render_toml())?;
+        let (bytes, stats) = crate::compile_sqlite(&config, &db_path)?;
+        assert_eq!(stats.doc_count, 1);
+        let index = Index::from_bytes(bytes)?;
+        for word in ["t", "g", "d", "f", "q", "n"] {
+            let query = Query::from_json_str(&format!(r#"{{"q":"{word}","typo":false}}"#))?;
+            assert_eq!(index.search(&query)?.total_hits, 1, "{word}");
+        }
+        std::fs::remove_file(&db_path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn control_characters_in_names_stay_inside_their_value() -> Result<()> {
+        let name = "line\nbreak\t\"\\\r\u{1}";
+        let mut out = String::new();
+        write_schema_header(&mut out, "", name, None, None);
+        write_schema_footer(
+            &mut out,
+            &["stock\nid_column = \"x\"".to_owned()],
+            &[("a\r\nb".to_owned(), "reason".to_owned())],
+        );
+        let parsed: toml::Table =
+            toml::from_str(&out).map_err(|err| BuildError::InvalidSchema(err.to_string()))?;
+        let id_column = parsed
+            .get("source")
+            .and_then(|source| source.get("id_column"))
+            .and_then(toml::Value::as_str);
+        assert_eq!(id_column, Some(name));
         Ok(())
     }
 }
