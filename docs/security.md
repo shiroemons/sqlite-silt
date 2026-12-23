@@ -41,6 +41,7 @@ Silt provides built-in defenses against every one of these server-side vectors.
 - **`allow_explain = false`**: Prevents leaking internal BM25F weights, synonyms, and merchandising rules.
 - **`allowed_attributes`**: Restricts `attributes_to_retrieve` to an explicit public allowlist; `"*"` expands strictly to the allowlist and unlisted fields are rejected.
 - **`allow_custom_highlight_tags = false`**: Prevents callers from injecting arbitrary HTML tags (`<script>`, etc.) through `highlight_pre_tag` / `highlight_post_tag`.
+- **Short highlight tags**: `highlight_pre_tag`, `highlight_post_tag`, and `snippet_ellipsis_text` can be at most 64 bytes each, so a small request cannot inflate the response. In `silt serve`, the limit also covers the tags of facet value searches.
 - **`max_query_bytes`, `max_query_tokens`, `max_facets`, `max_filters`, `max_filter_values`, `max_pin_ids`, `max_exclude_ids`**: Prevents CPU and memory amplification DoS.
 
 ### Hardened HTTP Server (`silt serve`)
