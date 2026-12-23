@@ -1,5 +1,9 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# The SDKs look for release builds first, so an old one would be tested instead of the code at hand
+debug_dir := justfile_directory() / "target/debug"
+debug_ext := debug_dir / (if os() == "macos" { "libsilt.dylib" } else if os() == "windows" { "silt.dll" } else { "libsilt.so" })
+
 # Single quality gate: must pass with zero warnings before every commit
 check:
 	cargo fmt --all -- --check
@@ -35,7 +39,7 @@ build-android:
 	bash scripts/build-android.sh
 
 # Run Swift SDK smoke test against locally compiled libsilt_ffi.a (macOS)
-test-swift:
+test-swift $SILT_FFI_LIB_DIR=debug_dir:
 	cargo build -p silt-ffi -p silt-cli
 	cd sdks/swift && CLANG_MODULE_CACHE_PATH=/tmp/silt-clang-cache swift run --disable-sandbox --scratch-path /tmp/silt-swift-build -Xswiftc -module-cache-path -Xswiftc /tmp/silt-clang-cache -Xcc -fmodules-cache-path=/tmp/silt-clang-cache SiltSmokeTest
 
@@ -54,7 +58,7 @@ test-docker:
 	docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65532:65532 --memory=128m silt-e2e:local
 
 # Run all language SDK test suites (JS/TS, InstantSearch, Go, Ruby, Rust)
-test-sdks:
+test-sdks $SILT_LIB_PATH=debug_ext:
 	cargo build -p silt-sqlite -p silt-cli
 	node --test sdks/js/test/silt.test.mjs
 	node --test sdks/instantsearch/test/instantsearch.test.mjs
@@ -70,23 +74,23 @@ example-cli:
 example-rust-engine:
 	cargo run -p silt-rusqlite --example pure_engine
 
-example-rust-sqlite:
+example-rust-sqlite $SILT_LIB_PATH=debug_ext:
 	cargo build -p silt-sqlite
 	cargo run -p silt-rusqlite --example sqlite_join
 
-example-node:
+example-node $SILT_LIB_PATH=debug_ext:
 	cargo build -p silt-sqlite -p silt-cli
 	node examples/js/node-demo.mjs
 
-example-bun:
+example-bun $SILT_LIB_PATH=debug_ext:
 	cargo build -p silt-sqlite -p silt-cli
 	bun examples/js/bun-demo.mjs
 
-example-go:
+example-go $SILT_LIB_PATH=debug_ext:
 	cargo build -p silt-sqlite -p silt-cli
 	cd examples/go && go run .
 
-example-ruby:
+example-ruby $SILT_LIB_PATH=debug_ext:
 	cargo build -p silt-sqlite -p silt-cli
 	ruby examples/ruby/demo.rb
 

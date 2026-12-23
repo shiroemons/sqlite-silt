@@ -24,11 +24,12 @@ const repoRoot = path.resolve(__dirname, "..", "..", "..");
 const wasmFilePath = path.resolve(__dirname, "..", "pkg", "silt_wasm_bg.wasm");
 
 function findSiltCli() {
-  for (const profile of ["release", "debug"]) {
-    const bin = path.join(repoRoot, "target", profile, "silt");
-    if (fs.existsSync(bin)) return bin;
-  }
-  return null;
+  const candidates = ["debug", "release"]
+    .map((profile) => path.join(repoRoot, "target", profile, "silt"))
+    .filter((bin) => fs.existsSync(bin))
+    .map((bin) => ({ bin, mtimeMs: fs.statSync(bin).mtimeMs }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0]?.bin ?? null;
 }
 
 /**

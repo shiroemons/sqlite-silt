@@ -13,9 +13,11 @@ let workspaceRoot = packageRoot
     .deletingLastPathComponent()
 let releaseLibDir = workspaceRoot.appendingPathComponent("target/release-ext").path
 let debugLibDir = workspaceRoot.appendingPathComponent("target/debug").path
-let localLibDir = FileManager.default.fileExists(atPath: "\(releaseLibDir)/libsilt_ffi.a")
-    ? releaseLibDir
-    : debugLibDir
+// `just test-swift` names the build it just made, as an older release build may still be around.
+let localLibDir = Context.environment["SILT_FFI_LIB_DIR"]
+    ?? (FileManager.default.fileExists(atPath: "\(releaseLibDir)/libsilt_ffi.a")
+        ? releaseLibDir
+        : debugLibDir)
 
 var targets: [Target] = []
 
