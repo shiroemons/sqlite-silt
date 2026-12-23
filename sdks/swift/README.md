@@ -58,7 +58,7 @@ for hit in response.hits {
 
 ## Security Best Practices on Apple Platforms
 
-1. **Public vs. Sensitive Data**: Never bundle proprietary or sensitive secrets inside an app `.ipa`/`.app` — any file embedded in an app bundle can be extracted by an attacker with physical device access. Keep sensitive catalogs behind `silt serve --strict-public --api-key ...` on a server, or omit `StoredDocs` and fetch sensitive fields over authenticated APIs by `external_id`.
+1. **Public vs. Sensitive Data**: Never bundle proprietary or sensitive secrets inside an app `.ipa`/`.app` — any file embedded in an app bundle can be extracted by an attacker with physical device access. Keep sensitive catalogs behind `silt serve --strict-public --allowed-attributes ... --api-key ...` on a server, or omit `StoredDocs` and fetch sensitive fields over authenticated APIs by `external_id`.
 2. **Downloaded User Indexes**: Store downloaded `.silt` snapshots inside `Application Support` with `URLFileProtection.complete` (iOS/iPadOS) and `isExcludedFromBackup = true`.
 3. **Encrypted-at-Rest Pattern**: Encrypt the `.silt` file with `CryptoKit` (`AES.GCM`) using a Keychain-backed key, decrypt into `Data` in memory, and open with `SiltIndex(data: decryptedData, verify: true)` so plaintext never touches flash storage.
 

@@ -169,11 +169,44 @@ LIMIT 20;
 - `attributes_to_snippet` & `snippet_ellipsis_text`: Extracts match-centered token windows (e.g. `["description:20", "author.bio:12"]`, default 10 words when `:N` is omitted) from short-to-medium stored fields into `hit.snippet_result` (Algolia `_snippetResult`) with HTML-escaped text and ellipsis (default `"…"`) and `SearchPolicy::allowed_attributes` enforcement.
 - Searches that go through a `SearchPolicy`, such as those of `silt serve`, accept at most 64 bytes each for `highlight_pre_tag`, `highlight_post_tag`, and `snippet_ellipsis_text`.
 
+### Search Policy (`SearchPolicy`)
+A policy limits what a query may ask for. `silt serve` applies one to every query, which the flags below set, and answers a query beyond a limit with `400 Bad Request`. In Rust, use `Index::search_with_policy`. In Swift and Android, pass a `policy` to the search: without one, nothing is limited. In a policy written as JSON, omitted keys keep their default and unknown keys are an error.
+
+| Key | Default | `strict_public` | Limits |
+| :--- | ---: | ---: | :--- |
+| `max_query_bytes` | 1,024 | 256 | Bytes in `q` and `facet_query`. `filters` may have four times as many, but at least 1,024 |
+| `max_query_tokens` | 32 | 16 | Tokens in `q`, entries in `optional_words` |
+| `max_limit` | 100 | 50 | `limit` |
+| `max_offset` | 1,000 | 500 | `offset` |
+| `max_total_window` | 1,000 | 500 | `offset + limit` |
+| `max_candidate_limit` | 2,000 | 1,000 | `candidate_limit`, including `0` for no limit |
+| `max_facet_limit` | 100 | 50 | `facet_limit` |
+| `max_facets` | 20 | 10 | Entries each in `facets`, `facet_stats`, and `rating_facets`. `"*"` counts as every attribute it stands for |
+| `max_filters` | 32 | 16 | Entries each in `filter`, `optional_filters`, and `rule_contexts` |
+| `max_filter_values` | 128 | 64 | Values per entry of `filter`. Numeric comparisons in `filters` and `filter_expr` together |
+| `max_pin_ids` | 100 | 20 | `pin` |
+| `max_exclude_ids` | 100 | 50 | `exclude` |
+| `max_sorts` | 8 | 4 | `sort` |
+| `max_boosts` | 128 | 32 | Entries in `boost` and `affinity` and clauses in `optional_filters`, together |
+| `max_polygon_vertices` | 1,024 | 256 | Vertices in `inside_polygon`, together |
+| `allow_empty_query` | `true` | `false` | Queries without a word to search for: `""`, `"-"`, or only `-term` exclusions |
+| `allow_explain` | `true` | `false` | `explain`, `get_ranking_info` |
+| `allow_custom_highlight_tags` | `true` | `false` | `highlight_pre_tag`, `highlight_post_tag` |
+| `allowed_attributes` | all | all | Attributes that callers may see. Queries that use any other attribute fail |
+| `allowed_query_attributes` | none | none | More attributes that queries may use, although hits leave them out |
+
+Every policy also has these limits:
+- `filters` and `filter_expr` together may have `max_filters * max_filter_values` predicates, and as many `AND`, `OR`, and `NOT` nodes.
+- `attributes_to_retrieve`, `attributes_to_highlight`, and `attributes_to_snippet` may have 256 entries each, `around_precision` 32 ranges.
+- `min_word_size_for_1_typo` must be at least 2, and `min_word_size_for_2_typos` at least 3. Shorter words would match most of the vocabulary.
+
+The [security guide](security.md#engine-level-anti-scraping--anti-dos-searchpolicy) explains what the attribute lists protect and what they do not.
+
 ### Embedded HTTP API (`silt serve`)
 Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-dependency HTTP/1.1 API and embedded browser playground (`GET /`):
 - `GET /health` — Server liveness & loaded alias count
 - `GET /indexes` — List loaded aliases, doc/term counts, facets, hierarchical facets, fast fields, and stored fields
-- `GET /indexes/:alias/info` — Index metadata (including `hierarchical_facets` and `fast_fields`) and section inventory
+- `GET /indexes/:alias/info` — Index metadata (including `hierarchical_facets` and `fast_fields`) and section inventory. With `--allowed-attributes`, this and `GET /indexes` leave out every attribute that queries may not use
 - `POST /indexes/:alias/search` — Accepts the Query JSON body above and returns `SearchResponse` + `processing_time_ms`
 - `GET /indexes/:alias/search?q=...&limit=...&sort=...` — Convenience query-string search endpoint. Accepts only `q`, `limit`, `offset`, `facets`, `sort`, `attributes_to_retrieve` (alias `attributes`), `highlight`, and `explain`; list values are comma-separated. Any other parameter (e.g. `filter`) returns `400 Bad Request` instead of being ignored — use `POST` for filters and all other options
 - `POST /indexes/:alias/reload` — Zero-downtime hot reload (`{ "path": "/data/catalog_v2.silt" }`); **disabled by default** — requires `--allow-reload` (and optionally `--reload-dir <DIR>` and `--admin-key`). Without an admin or API key, requests from pages of another origin return `403 Forbidden`, except for the `--cors-origin`
@@ -181,7 +214,7 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
 - `POST /1/indexes/:indexName/query` — Algolia single-index search endpoint accepting the same parameters and returning a single result payload directly
 - `POST /1/indexes/:indexName/facets/:facetName/query` — Algolia InstantSearch `searchForFacetValues` endpoint scanning all facet buckets before truncating to `maxFacetHits` (for `refinementList({ searchable: true })`)
 - Connections stay open for further requests (HTTP/1.1 keep-alive; HTTP/1.0 clients opt in with `Connection: keep-alive`). Request bodies need a `Content-Length`; `Transfer-Encoding: chunked` returns `501 Not Implemented`. A request has to arrive completely within 30 seconds
-- Security & anti-scraping flags: `--key-file`, `--key-hex` (`SILT_KEY`), `--passphrase` (`SILT_PASSPHRASE`), `--strict-public`, `--api-key` (`SILT_API_KEY`), `--admin-key` (`SILT_ADMIN_KEY`), `--max-limit`, `--max-offset`, `--allowed-attributes`, `--disable-explain`, `--disable-empty-query`, `--disable-playground`, `--disable-introspection`, `--cors-origin` (see [`docs/security.md`](security.md))
+- Security & anti-scraping flags: `--key-file`, `--key-hex` (`SILT_KEY`), `--passphrase` (`SILT_PASSPHRASE`), `--strict-public`, `--api-key` (`SILT_API_KEY`), `--admin-key` (`SILT_ADMIN_KEY`), `--max-limit`, `--max-offset`, `--allowed-attributes`, `--allowed-query-attributes`, `--disable-explain`, `--disable-empty-query`, `--disable-playground`, `--disable-introspection`, `--cors-origin` (see [`docs/security.md`](security.md))
 
 ## Staged Typo Tolerance Defaults (Damerau-Levenshtein)
 | Token Char Length | Max Edit Distance | Prefix Match |

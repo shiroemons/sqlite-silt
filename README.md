@@ -311,7 +311,7 @@ COPY --from=ghcr.io/shiroemons/sqlite-silt:0.10 /usr/local/lib/libsilt.so /usr/l
 The [deployment guide][deployment] shows how to build the index in the same Dockerfile and run with a read-only file system.
 
 > [!WARNING]
-> Before you expose `silt serve` to the internet, turn on `--strict-public`, `--api-key`, `--disable-playground`, and `--disable-introspection`. The [security guide][security] explains what they protect and how to handle keys in mobile apps.
+> Before you expose `silt serve` to the internet, turn on `--strict-public`, `--api-key`, `--disable-playground`, and `--disable-introspection`. If the index has fields that visitors must not see, list only the public ones in `--allowed-attributes`; without it, all of them are public. The [security guide][security] explains what these options protect and how to handle keys in mobile apps.
 
 ## Examples
 

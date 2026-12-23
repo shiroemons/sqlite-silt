@@ -57,7 +57,7 @@ SELECT silt_close('catalog');
 
 Call `silt_open*`, `silt_reload*`, and `silt_close` directly, as above. Since `v0.10.0`, SQLite 3.30+ rejects them in views and triggers (`unsafe use of silt_open()`). `silt_hits` still works there (see [`docs/query-spec.md`](query-spec.md)).
 
-> **Production container tip**: Set `SILT_ALLOWED_DIR=/data` to confine `silt_open*` / `silt_reload*` paths strictly to `/data`, and inject `SILT_KEY` (or `SILT_PASSPHRASE`) via your container secret manager rather than embedding keys in SQL strings or images. If your container runtime already enforces disk-level KMS encryption and you need sub-millisecond O(1) `mmap` cold starts (e.g. Cloud Run scale-to-zero), pass `--no-encrypt` to `silt build`. For internet-facing `silt serve`, combine `--strict-public`, `--api-key` (`SILT_API_KEY`), `--disable-playground`, and `--disable-introspection` (see [`docs/security.md`](security.md)).
+> **Production container tip**: Set `SILT_ALLOWED_DIR=/data` to confine `silt_open*` / `silt_reload*` paths strictly to `/data`, and inject `SILT_KEY` (or `SILT_PASSPHRASE`) via your container secret manager rather than embedding keys in SQL strings or images. If your container runtime already enforces disk-level KMS encryption and you need sub-millisecond O(1) `mmap` cold starts (e.g. Cloud Run scale-to-zero), pass `--no-encrypt` to `silt build`. For internet-facing `silt serve`, combine `--strict-public`, `--allowed-attributes` (without it every attribute is public), `--api-key` (`SILT_API_KEY`), `--disable-playground`, and `--disable-introspection` (see [`docs/security.md`](security.md)).
 
 ---
 

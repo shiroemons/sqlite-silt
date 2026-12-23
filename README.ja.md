@@ -313,7 +313,7 @@ COPY --from=ghcr.io/shiroemons/sqlite-silt:0.10 /usr/local/lib/libsilt.so /usr/l
 同じ Dockerfile でインデックスを作る方法と、読み取り専用のファイルシステムで動かす方法は、[デプロイガイド][deployment]にあります。
 
 > [!WARNING]
-> `silt serve` をインターネットに公開する前に、`--strict-public`、`--api-key`、`--disable-playground`、`--disable-introspection` を有効にしてください。各オプションで守れる範囲と、モバイルアプリでの鍵の扱い方は[セキュリティガイド][security]にあります。
+> `silt serve` をインターネットに公開する前に、`--strict-public`、`--api-key`、`--disable-playground`、`--disable-introspection` を有効にしてください。見せたくないフィールドがインデックスにあるときは、公開するフィールドだけを `--allowed-attributes` に並べます。指定しなければ、すべてのフィールドを外から読めます。各オプションで守れる範囲と、モバイルアプリでの鍵の扱い方は[セキュリティガイド][security]にあります。
 
 ## サンプル
 

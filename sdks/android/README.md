@@ -60,5 +60,5 @@ index.close()
 
 1. **Private App Storage**: Store downloaded `.silt` snapshots in `context.filesDir` (mode `0600` app-private), never on shared external storage (`/sdcard`).
 2. **Encrypted-at-Rest Pattern**: Encrypt `.silt` snapshots with Android Keystore (`AES/GCM/NoPadding`), decrypt in memory into a `ByteArray`, open with `SiltIndex.openBytes(bytes, verify = true)`, and zero the temporary `ByteArray` (`bytes.fill(0)`) immediately afterward.
-3. **Never Bundle Proprietary Secrets in APK/AAB**: Any file inside `assets/` can be extracted from an APK. Keep confidential catalogs on a backend running `silt serve --strict-public --api-key ...`.
+3. **Never Bundle Proprietary Secrets in APK/AAB**: Any file inside `assets/` can be extracted from an APK. Keep confidential catalogs on a backend running `silt serve --strict-public --allowed-attributes ... --api-key ...`.
 4. **R8 / ProGuard**: `consumer-rules.pro` automatically preserves `io.siltsearch.SiltNative` JNI methods.

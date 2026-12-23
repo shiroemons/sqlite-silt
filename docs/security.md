@@ -24,11 +24,12 @@ Starting with encrypted-by-default `silt build`, every generated `.silt` file is
 When `.silt` stays on a backend server (Docker / Cloud Run / Fly.io / VPS) behind `silt serve`, external attackers **never touch the `.silt` file**. Instead, their primary extraction vectors are:
 1. **Bulk scraping** (`{"q": "", "limit": 10000000}` or deep pagination `offset: 0, 100, 200, ...`).
 2. **Metadata / dictionary enumeration** (`GET /indexes`, `GET /indexes/:alias/info`, `explain: true`).
-3. **Unauthenticated reload / arbitrary file probing** (`POST /indexes/:alias/reload` with arbitrary paths).
-4. **Cross-origin browser requests** (wildcard CORS exposing local or internal search endpoints).
-5. **Resource exhaustion (DoS)** (oversized headers, unbounded connection threads, huge query strings or Algolia batches).
+3. **Attributes that are not meant for the public** (a filter, sort order, or boost on a purchase price tells its value even if no hit contains it).
+4. **Unauthenticated reload / arbitrary file probing** (`POST /indexes/:alias/reload` with arbitrary paths).
+5. **Cross-origin browser requests** (wildcard CORS exposing local or internal search endpoints).
+6. **Resource exhaustion (DoS)** (oversized headers, unbounded connection threads, huge query strings or Algolia batches, small queries that take a lot of work per document).
 
-Silt provides built-in defenses against every one of these server-side vectors.
+Silt provides built-in defenses against every one of these server-side vectors. They have limits, which [What a `SearchPolicy` Cannot Do](#what-a-searchpolicy-cannot-do) lists.
 
 ---
 
@@ -37,12 +38,26 @@ Silt provides built-in defenses against every one of these server-side vectors.
 ### Engine-Level Anti-Scraping & Anti-DoS (`SearchPolicy`)
 `silt_engine::SearchPolicy` (invoked via `Index::search_with_policy` / `search_with_policy_and_scratch`, `silt serve`, and `silt-ffi`) enforces strict bounds before query execution:
 - **`max_limit` / `max_offset` / `max_total_window`**: Caps page size and total reachable pagination depth (e.g. `max_total_window = 500` in `SearchPolicy::strict_public()`), stopping single-request dumps and deep-pagination scraping.
-- **`allow_empty_query = false`**: Blocks browse-all `q: ""` extraction queries.
+- **`allow_empty_query = false`**: Blocks browse-all extraction queries: `q: ""` and every other query without a word to search for, such as `"-"` or only `-term` exclusions.
 - **`allow_explain = false`**: Prevents leaking internal BM25F weights, synonyms, and merchandising rules.
-- **`allowed_attributes`**: Restricts `attributes_to_retrieve` to an explicit public allowlist; `"*"` expands strictly to the allowlist and unlisted fields are rejected.
+- **`allowed_attributes`**: Lists the attributes that callers may see. **Without it every attribute is public, even in `SearchPolicy::strict_public()`.**
+  - Any other attribute is refused wherever a query can name one: to return or highlight it, in filters, facets, statistics, sorting, boosts, and `distinct`, as a searched attribute, and as `_geoloc` in geographic search. The message is the same as for an attribute that does not exist.
+  - What the index adds by itself leaves these attributes out as well: `rendering_content`, index information, the matched words in `explain`, and the coordinates in the ranking information.
+  - An entry also covers what is nested in it (`author` covers `author.name`, and `area` covers `area.lvl0`). For hits to contain a nested value, list the stored field that holds it: `author.name` alone only lets queries use this part of `author`.
+  - `"*"` in a query stands for the listed attributes.
+- **`allowed_query_attributes`**: Lists attributes that queries may use in addition, although hits leave them out. This keeps hits short, for example without the popularity they are sorted by. It does not keep a secret: facets, statistics, scores, and the order of hits tell the values.
 - **`allow_custom_highlight_tags = false`**: Prevents callers from injecting arbitrary HTML tags (`<script>`, etc.) through `highlight_pre_tag` / `highlight_post_tag`.
 - **Short highlight tags**: `highlight_pre_tag`, `highlight_post_tag`, and `snippet_ellipsis_text` can be at most 64 bytes each, so a small request cannot inflate the response. In `silt serve`, the limit also covers the tags of facet value searches.
-- **`max_query_bytes`, `max_query_tokens`, `max_facets`, `max_filters`, `max_filter_values`, `max_pin_ids`, `max_exclude_ids`**: Prevents CPU and memory amplification DoS.
+- **`max_query_bytes`, `max_query_tokens`, `max_candidate_limit`, `max_facets`, `max_filters`, `max_filter_values`, `max_pin_ids`, `max_exclude_ids`, `max_sorts`, `max_boosts`, `max_polygon_vertices`**: Prevents CPU and memory amplification DoS. The [query specification](query-spec.md#search-policy-searchpolicy) lists what each of them limits and its default.
+
+The SQLite extension and `silt-wasm` do not take a policy. Whoever writes the query JSON there can read every attribute and ask for any number of hits, so build the query in your own code instead of passing on JSON from a client.
+
+### What a `SearchPolicy` Cannot Do
+Leave data out of the index if one of these would expose it:
+- **Hide the words of a text field**: A search looks into every `[[fields.text]]` field, so it tells which documents contain a word even if the field is not in `allowed_attributes`.
+- **Hide documents**: Callers choose the filters, `pin` returns any document by its ID, and `enable_rules: false` turns off `exclude` rules.
+- **Hide the ID and `user_data` of a rule**: Every query that triggers the rule gets them, and a caller can send any `rule_contexts`.
+- **Limit the request rate or the time of a search**: `silt serve` finishes every search it starts, and one InstantSearch request holds up to 32 of them. Limit the rate in the reverse proxy or gateway in front of it.
 
 ### Hardened HTTP Server (`silt serve`)
 Recommended production flags for internet-facing deployments:
@@ -63,8 +78,10 @@ silt serve /data/catalog.silt \
   --reload-dir /data
 ```
 
+List every attribute that your search page shows, filters, or sorts by in `--allowed-attributes`. Those that hits do not need can go into `--allowed-query-attributes` instead. Requests that use any other attribute return `400 Bad Request`.
+
 Key protections in `silt serve`:
-- **Reload disabled by default**: `POST /indexes/:alias/reload` returns `403 Forbidden` unless `--allow-reload` is passed.
+- **Reload disabled by default**: `POST /indexes/:alias/reload` returns `403 Forbidden` unless `--allow-reload` is passed. Set an admin key together with it: without one, the search key also reloads the index, and visitors of a web page can read that key.
 - **No reload from other websites**: Without an admin or API key, a reload request whose `Origin` is neither the server itself nor the `--cors-origin` is rejected with `403 Forbidden`, so a page open in a browser on the same machine cannot swap the index.
 - **Directory confinement**: `--reload-dir <DIR>` canonicalizes paths and rejects any `../` traversal or out-of-root target with `403 Forbidden`.
 - **Constant-time API key verification**: `--api-key` / `SILT_API_KEY` (and separate `--admin-key` / `SILT_ADMIN_KEY` for reloads) accept `Authorization: Bearer`, `X-API-Key`, and `x-algolia-api-key` using constant-time comparison.
@@ -94,6 +111,6 @@ Choose the architecture matching your data sensitivity:
 
 | Data Classification | Recommended Architecture |
 | :--- | :--- |
-| **Confidential / Proprietary / Paid-only data** (must not be extractable) | **Keep `.silt` on a server** behind `silt serve --strict-public --api-key ... --disable-introspection --disable-playground` (or an authenticated backend using `silt-engine` / `silt-sqlite` with `SearchPolicy::strict_public()`). Never ship confidential `.silt` files in the app bundle. |
+| **Confidential / Proprietary / Paid-only data** (must not be extractable) | **Keep `.silt` on a server** behind `silt serve --strict-public --allowed-attributes ... --api-key ... --disable-introspection --disable-playground` (or an authenticated backend using `silt-engine` with `SearchPolicy::strict_public()` and `with_allowed_attributes(...)`). Never ship confidential `.silt` files in the app bundle. |
 | **Per-user private or bundled offline search** | Encrypt `.silt` (default in `silt build`) with **XChaCha20-Poly1305**. **Mode 1 (Recommended)**: bundle/download the encrypted `.silt`, fetch the 32-byte key after login and store it in **iOS Keychain / Android Keystore**, then open via `SiltIndex(fileURL: url, key: keyData, verify: true)` / `SiltIndex.openFile(file, key, verify = true)` (HKDF-SHA256, zeroized RAM on `close()`). **Mode 2 (Offline Passphrase)**: open via `SiltIndex(fileURL: url, passphrase: ..., verify: true)` / `SiltIndex.openFile(file, passphrase, verify = true)` (Argon2id). |
 | **Public offline catalog** (open data, product catalog, dictionary, docs) | Bundle or download `.silt` and open directly via O(1) `mmap` (`SiltIndex(fileURL:)` / `SiltIndex.openFile(...)`). Omit `StoredDocs` (default) if display rows live in an encrypted local DB (e.g. SQLCipher) or server API, and join by `external_id`. |
