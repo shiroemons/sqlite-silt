@@ -21,12 +21,49 @@ enum CharClass {
 #[must_use]
 pub fn normalize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    let mut previous = (0, 0);
+    for (start, ch) in input.char_indices() {
+        let Some(normalized) = normalize_simple_char(ch) else {
+            // A combining mark changes the character before it, so that one is taken back.
+            let (input_start, out_len) = previous;
+            out.truncate(out_len);
+            normalize_any(input.get(input_start..).unwrap_or(""), &mut out);
+            return out;
+        };
+        previous = (start, out.len());
+        out.push(normalized);
+    }
+    out
+}
+
+fn normalize_any(input: &str, out: &mut String) {
     for ch in input.nfkc() {
         for lower in ch.to_lowercase() {
             out.push(fold_katakana_to_hiragana(lower));
         }
     }
-    out
+}
+
+/// Returns the normalized form of a character that has a single one and never combines with the
+/// character before it, which spares most Japanese and English text the Unicode tables.
+const fn normalize_simple_char(ch: char) -> Option<char> {
+    match ch {
+        '\0'..='\x7F' => Some(ch.to_ascii_lowercase()),
+        // Hiragana, Katakana, `・`, `ー`, unified ideographs, and `、。〃々「」『』【】`.
+        '\u{3041}'..='\u{3096}'
+        | '\u{30A1}'..='\u{30FC}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{3001}'..='\u{3003}'
+        | '\u{3005}'
+        | '\u{300C}'..='\u{3011}' => Some(fold_katakana_to_hiragana(ch)),
+        '\u{3000}' => Some(' '),
+        // Full-width ASCII.
+        '\u{FF01}'..='\u{FF5E}' => match char::from_u32((ch as u32).saturating_sub(0xFEE0)) {
+            Some(ascii) => Some(ascii.to_ascii_lowercase()),
+            None => None,
+        },
+        _ => None,
+    }
 }
 
 /// Folds standard Katakana codepoints (`U+30A1..=U+30F6`) to Hiragana (`U+3041..=U+3096`).
@@ -76,56 +113,33 @@ const fn is_ascii_connector(ch: char) -> bool {
     matches!(ch, '-' | '_')
 }
 
-/// Tokenizes normalized text into character-class runs, optionally adding CJK 2-grams
-/// for Kanji runs of 3 or more characters (used during document indexing).
-fn tokenize_inner(input: &str, emit_kanji_bigrams: bool) -> Vec<String> {
-    let normalized = normalize_text(input);
-    let chars: Vec<char> = normalized.chars().collect();
-    let mut tokens = Vec::new();
-    let mut i = 0_usize;
-
-    while let Some(&ch) = chars.get(i) {
-        let class = classify_char(ch);
-        if class == CharClass::Delimiter {
-            i = i.saturating_add(1);
-            continue;
+/// Splits normalized characters into the runs of one character class that become tokens.
+fn token_runs<T>(
+    chars: &[T],
+    char_of: impl Fn(&T) -> char,
+) -> impl Iterator<Item = (CharClass, &[T])> {
+    let mut next = 0_usize;
+    std::iter::from_fn(move || {
+        let class_at = |idx: usize| chars.get(idx).map(|item| classify_char(char_of(item)));
+        while class_at(next)? == CharClass::Delimiter {
+            next = next.saturating_add(1);
         }
-
-        let start = i;
-        i = i.saturating_add(1);
-        while let Some(&next) = chars.get(i) {
-            let next_class = classify_char(next);
-            if next_class == class {
-                i = i.saturating_add(1);
-                continue;
-            }
+        let start = next;
+        let class = class_at(start)?;
+        next = next.saturating_add(1);
+        while let Some(item) = chars.get(next) {
+            let ch = char_of(item);
             // Keep internal `-` or `_` inside ASCII/alphanumeric model numbers (e.g. `wh-1000xm5`).
-            if class == CharClass::AsciiAlnum
-                && is_ascii_connector(next)
-                && chars
-                    .get(i.saturating_add(1))
-                    .is_some_and(|&after| classify_char(after) == CharClass::AsciiAlnum)
-            {
-                i = i.saturating_add(1);
-                continue;
+            let connects = class == CharClass::AsciiAlnum
+                && is_ascii_connector(ch)
+                && class_at(next.saturating_add(1)) == Some(CharClass::AsciiAlnum);
+            if !connects && classify_char(ch) != class {
+                break;
             }
-            break;
+            next = next.saturating_add(1);
         }
-
-        if let Some(slice) = chars.get(start..i) {
-            let run: String = slice.iter().collect();
-            tokens.push(run);
-
-            if emit_kanji_bigrams && class == CharClass::Kanji && slice.len() >= 3 {
-                for pair in slice.windows(2) {
-                    let bigram: String = pair.iter().collect();
-                    tokens.push(bigram);
-                }
-            }
-        }
-    }
-
-    tokens
+        chars.get(start..next).map(|run| (class, run))
+    })
 }
 
 /// A normalized character-class token run together with original UTF-8 byte spans per character.
@@ -160,10 +174,16 @@ pub(crate) fn normalize_with_char_spans(input: &str) -> Vec<(char, usize, usize)
     let mut out = Vec::with_capacity(input.len());
     let mut iter = input.char_indices().peekable();
 
-    while let Some((cluster_start, _)) = iter.next() {
-        let mut cluster_end = iter
-            .peek()
-            .map_or(input.len(), |&(next_start, _)| next_start);
+    while let Some((cluster_start, ch)) = iter.next() {
+        let next = iter.peek().copied();
+        let mut cluster_end = next.map_or(input.len(), |(next_start, _)| next_start);
+        // The next character is only certain not to combine with this one if it is simple as well.
+        if let Some(normalized) = normalize_simple_char(ch)
+            && next.is_none_or(|(_, next_ch)| normalize_simple_char(next_ch).is_some())
+        {
+            out.push((normalized, cluster_start, cluster_end));
+            continue;
+        }
 
         while let Some(&(_, next_ch)) = iter.peek() {
             if !attaches_to_prev_nfkc_cluster(next_ch) {
@@ -190,53 +210,14 @@ pub(crate) fn normalize_with_char_spans(input: &str) -> Vec<(char, usize, usize)
 /// normalized character's byte span in `input` for accurate match highlighting.
 #[must_use]
 pub(crate) fn tokenize_with_spans(input: &str) -> Vec<TokenRun> {
-    let norm_chars = normalize_with_char_spans(input);
-    let mut runs = Vec::new();
-    let mut i = 0_usize;
-
-    while let Some(&(ch, _, _)) = norm_chars.get(i) {
-        let class = classify_char(ch);
-        if class == CharClass::Delimiter {
-            i = i.saturating_add(1);
-            continue;
-        }
-
-        let start = i;
-        i = i.saturating_add(1);
-        while let Some(&(next, _, _)) = norm_chars.get(i) {
-            let next_class = classify_char(next);
-            if next_class == class {
-                i = i.saturating_add(1);
-                continue;
-            }
-            if class == CharClass::AsciiAlnum
-                && is_ascii_connector(next)
-                && norm_chars
-                    .get(i.saturating_add(1))
-                    .is_some_and(|&(after, _, _)| classify_char(after) == CharClass::AsciiAlnum)
-            {
-                i = i.saturating_add(1);
-                continue;
-            }
-            break;
-        }
-
-        if let Some(slice) = norm_chars.get(start..i) {
-            let mut text = String::with_capacity(slice.len());
-            let mut char_spans = Vec::with_capacity(slice.len());
-            for &(c, orig_start, orig_end) in slice {
-                text.push(c);
-                char_spans.push((orig_start, orig_end));
-            }
-            runs.push(TokenRun {
-                text,
-                char_spans,
-                is_kanji: class == CharClass::Kanji,
-            });
-        }
-    }
-
-    runs
+    let chars = normalize_with_char_spans(input);
+    token_runs(&chars, |&(ch, _, _)| ch)
+        .map(|(class, run)| TokenRun {
+            text: run.iter().map(|&(ch, _, _)| ch).collect(),
+            char_spans: run.iter().map(|&(_, start, end)| (start, end)).collect(),
+            is_kanji: class == CharClass::Kanji,
+        })
+        .collect()
 }
 
 /// Tokenizes document text for indexing together with zero-based token run positions.
@@ -246,53 +227,15 @@ pub(crate) fn tokenize_with_spans(input: &str) -> Vec<TokenRun> {
 /// adjacent words seamlessly across both English and Japanese text.
 #[must_use]
 pub fn tokenize_document_with_positions(input: &str) -> Vec<(String, u32)> {
-    let normalized = normalize_text(input);
-    let chars: Vec<char> = normalized.chars().collect();
+    let chars: Vec<char> = normalize_text(input).chars().collect();
     let mut tokens = Vec::new();
-    let mut i = 0_usize;
-    let mut pos = 0_u32;
-
-    while let Some(&ch) = chars.get(i) {
-        let class = classify_char(ch);
-        if class == CharClass::Delimiter {
-            i = i.saturating_add(1);
-            continue;
-        }
-
-        let start = i;
-        i = i.saturating_add(1);
-        while let Some(&next) = chars.get(i) {
-            let next_class = classify_char(next);
-            if next_class == class {
-                i = i.saturating_add(1);
-                continue;
-            }
-            if class == CharClass::AsciiAlnum
-                && is_ascii_connector(next)
-                && chars
-                    .get(i.saturating_add(1))
-                    .is_some_and(|&after| classify_char(after) == CharClass::AsciiAlnum)
-            {
-                i = i.saturating_add(1);
-                continue;
-            }
-            break;
-        }
-
-        if let Some(slice) = chars.get(start..i) {
-            let run: String = slice.iter().collect();
-            tokens.push((run, pos));
-
-            if class == CharClass::Kanji && slice.len() >= 3 {
-                for pair in slice.windows(2) {
-                    let bigram: String = pair.iter().collect();
-                    tokens.push((bigram, pos));
-                }
-            }
-            pos = pos.saturating_add(1);
+    for (position, (class, run)) in (0_u32..).zip(token_runs(&chars, |&ch| ch)) {
+        tokens.push((run.iter().collect(), position));
+        if class == CharClass::Kanji && run.len() >= 3 {
+            let bigrams = run.windows(2).map(|pair| (pair.iter().collect(), position));
+            tokens.extend(bigrams);
         }
     }
-
     tokens
 }
 
@@ -485,13 +428,17 @@ fn consume_unquoted_segment(chars: &[char], idx: &mut usize) -> String {
 /// Tokenizes document text for indexing (character-class runs + 2-grams for 3+ char Kanji runs).
 #[must_use]
 pub fn tokenize_document(input: &str) -> Vec<String> {
-    tokenize_inner(input, true)
+    let tokens = tokenize_document_with_positions(input);
+    tokens.into_iter().map(|(token, _)| token).collect()
 }
 
 /// Tokenizes a user search query (character-class runs without expanding into extra 2-grams).
 #[must_use]
 pub fn tokenize_query(input: &str) -> Vec<String> {
-    tokenize_inner(input, false)
+    let chars: Vec<char> = normalize_text(input).chars().collect();
+    token_runs(&chars, |&ch| ch)
+        .map(|(_, run)| run.iter().collect())
+        .collect()
 }
 
 /// Default minimum token character length for 1-typo Damerau-Levenshtein matching.
@@ -617,12 +564,66 @@ pub fn damerau_levenshtein_within(left: &str, right: &str, max_dist: usize) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::to_index;
 
     #[test]
     fn normalizes_kana_and_fullwidth_ascii() {
         assert_eq!(normalize_text("マグカップ"), "まぐかっぷ");
         assert_eq!(normalize_text("ﾏｸﾞｶｯﾌﾟ"), "まぐかっぷ");
         assert_eq!(normalize_text("ＷＨ－１０００ＸＭ５"), "wh-1000xm5");
+    }
+
+    /// Normalizes without the shortcut for simple characters.
+    fn normalize_with_tables(input: &str) -> String {
+        let mut out = String::new();
+        normalize_any(input, &mut out);
+        out
+    }
+
+    #[test]
+    fn simple_characters_normalize_like_all_others() {
+        let mut simple = 0;
+        for ch in '\0'..=char::MAX {
+            if let Some(normalized) = normalize_simple_char(ch) {
+                assert_eq!(
+                    normalize_with_tables(&ch.to_string()),
+                    normalized.to_string()
+                );
+                assert!(!attaches_to_prev_nfkc_cluster(ch), "{ch:?}");
+                simple += 1;
+            }
+        }
+        assert!(simple > 20_000);
+    }
+
+    #[test]
+    fn mixed_characters_normalize_like_whole_strings() {
+        // Combining marks, half-width Katakana, Hangul, ligatures, and characters that grow or shrink.
+        let pool: Vec<char> =
+            "aZ9 -カかハはガ漢々・ー、Ａｚ９～\u{3000}ｶﾊﾞﾟﾞ\u{3099}\u{309A}\u{301}éÅİßﬁ㌔㍿①각\u{1100}\u{1161}\u{11A8}😀\u{200D}"
+                .chars()
+                .collect();
+        let mut seed = 1_u32;
+        for round in 0..20_000 {
+            let text: String = (0..round % 7)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    pool[to_index(seed >> 16) % pool.len()]
+                })
+                .collect();
+            let expected = normalize_with_tables(&text);
+            assert_eq!(normalize_text(&text), expected, "{text:?}");
+            let spans = normalize_with_char_spans(&text);
+            assert_eq!(
+                spans.iter().map(|&(ch, _, _)| ch).collect::<String>(),
+                expected
+            );
+            assert!(
+                spans
+                    .iter()
+                    .all(|&(_, start, end)| text.get(start..end).is_some())
+            );
+        }
     }
 
     #[test]
