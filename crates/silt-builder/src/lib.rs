@@ -18,12 +18,14 @@ pub mod init;
 pub mod tabular;
 pub mod writer;
 
+use writer::{compile_documents, write_file_atomically};
+
 pub use init::{InferredSchema, SchemaTemplate, infer_schema_from_jsonl, infer_schema_from_sqlite};
 pub use tabular::{
     AUTO_ROW_ID_COLUMN, ImportOptions, SourceFormat, build_from_csv, build_from_delimited,
-    build_from_path, build_from_tsv, build_from_xlsx, infer_schema_from_csv,
-    infer_schema_from_delimited, infer_schema_from_path, infer_schema_from_tsv,
-    infer_schema_from_xlsx, parse_delimiter_str,
+    build_from_path, build_from_path_encrypted, build_from_tsv, build_from_xlsx,
+    infer_schema_from_csv, infer_schema_from_delimited, infer_schema_from_path,
+    infer_schema_from_tsv, infer_schema_from_xlsx, parse_delimiter_str,
 };
 pub use writer::{
     BuildDocument, BuildFacetField, BuildFastField, BuildGeoField, BuildHierarchicalField,
@@ -521,6 +523,15 @@ pub fn build_from_sqlite(
     sqlite_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
+    let (bytes, stats) = compile_sqlite(config, sqlite_path.as_ref())?;
+    write_file_atomically(out_path.as_ref(), &bytes)?;
+    Ok(stats)
+}
+
+pub(crate) fn compile_sqlite(
+    config: &SchemaConfig,
+    sqlite_path: &Path,
+) -> Result<(Vec<u8>, BuildStats)> {
     if config.source.query.trim().is_empty() {
         return Err(BuildError::InvalidSchema(
             "source.query must not be empty for SQLite sources".to_owned(),
@@ -533,12 +544,11 @@ pub fn build_from_sqlite(
     let plan = SqliteColumnPlan::resolve(&stmt, config, &schema)?;
 
     let mut rows = stmt.query([])?;
-    let mut docs = Vec::new();
-    while let Some(row) = rows.next()? {
-        docs.push(plan.extract_row(row, schema.facet_fields.len())?);
-    }
-
-    build_to_file(&schema, &docs, out_path)
+    let docs = std::iter::from_fn(|| match rows.next() {
+        Ok(row) => row.map(|row| plan.extract_row(row, schema.facet_fields.len())),
+        Err(err) => Some(Err(err.into())),
+    });
+    compile_documents(&schema, docs)
 }
 
 /// Extracts documents from a JSONL file and writes a `.silt` file atomically.
@@ -550,41 +560,56 @@ pub fn build_from_jsonl(
     jsonl_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
+    let (bytes, stats) = compile_jsonl(config, jsonl_path.as_ref())?;
+    write_file_atomically(out_path.as_ref(), &bytes)?;
+    Ok(stats)
+}
+
+pub(crate) fn compile_jsonl(
+    config: &SchemaConfig,
+    jsonl_path: &Path,
+) -> Result<(Vec<u8>, BuildStats)> {
     let schema = BuildSchema::from_config(config)?;
-    let file = File::open(jsonl_path)?;
-    let reader = BufReader::new(file);
-    let mut docs = Vec::new();
+    let reader = BufReader::new(File::open(jsonl_path)?);
 
     let mut row_num = 0_usize;
-    for (line_idx, line_res) in reader.lines().enumerate() {
-        let raw_line = line_res?;
+    let docs = reader.lines().enumerate().filter_map(|(line_idx, line)| {
+        let raw_line = match line {
+            Ok(raw_line) => raw_line,
+            Err(err) => return Some(Err(err.into())),
+        };
         let line = if line_idx == 0 {
             raw_line.strip_prefix('\u{feff}').unwrap_or(&raw_line)
         } else {
             &raw_line
         };
         if line.trim().is_empty() {
-            continue;
+            return None;
         }
         row_num = row_num.saturating_add(1);
-        let value: serde_json::Value = serde_json::from_str(line)?;
-        let obj = value.as_object().ok_or_else(|| {
-            BuildError::InvalidSchema(format!(
-                "JSONL line {} is not a JSON object",
-                line_idx.saturating_add(1)
-            ))
-        })?;
+        let id_column = &config.source.id_column;
+        Some(parse_jsonl_document(
+            line, &schema, id_column, line_idx, row_num,
+        ))
+    });
+    compile_documents(&schema, docs)
+}
 
-        docs.push(extract_jsonl_document(
-            obj,
-            &schema,
-            &config.source.id_column,
-            line_idx,
-            row_num,
-        )?);
-    }
-
-    build_to_file(&schema, &docs, out_path)
+fn parse_jsonl_document(
+    line: &str,
+    schema: &BuildSchema,
+    id_column: &str,
+    line_idx: usize,
+    row_num: usize,
+) -> Result<BuildDocument> {
+    let value: serde_json::Value = serde_json::from_str(line)?;
+    let obj = value.as_object().ok_or_else(|| {
+        BuildError::InvalidSchema(format!(
+            "JSONL line {} is not a JSON object",
+            line_idx.saturating_add(1)
+        ))
+    })?;
+    extract_jsonl_document(obj, schema, id_column, line_idx, row_num)
 }
 
 fn extract_jsonl_document(

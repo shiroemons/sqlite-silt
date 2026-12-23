@@ -978,6 +978,15 @@ pub fn build_iter_to_bytes(
     schema: &BuildSchema,
     documents: impl IntoIterator<Item = BuildDocument>,
 ) -> Result<(Vec<u8>, BuildStats)> {
+    compile_documents(schema, documents.into_iter().map(Ok))
+}
+
+/// Compiles documents while they are read from their source, which never holds more than one batch of
+/// them in memory. Stops at the first document that cannot be read.
+pub(crate) fn compile_documents(
+    schema: &BuildSchema,
+    documents: impl IntoIterator<Item = Result<BuildDocument>>,
+) -> Result<(Vec<u8>, BuildStats)> {
     if schema.text_fields.is_empty() || schema.text_fields.len() > 16 {
         return Err(BuildError::InvalidSchema(
             "BuildSchema must define 1..=16 text fields".to_owned(),
@@ -988,7 +997,7 @@ pub fn build_iter_to_bytes(
     let mut batch = Vec::with_capacity(TOKENIZE_BATCH_SIZE);
 
     for doc in documents {
-        batch.push(doc);
+        batch.push(doc?);
         if batch.len() >= TOKENIZE_BATCH_SIZE {
             acc.ingest_batch(schema, &batch)?;
             batch.clear();
@@ -1063,20 +1072,18 @@ pub fn build_iter_to_bytes(
     let metadata_bytes = serde_json::to_vec(&metadata)?;
     let schema_hash = compute_schema_hash(&metadata_bytes);
 
-    let buf = assemble_file_image(
-        doc_count,
-        term_count,
-        schema_hash,
-        &metadata_bytes,
-        &vocab_bytes,
-        &term_table_bytes,
-        &postings_bytes,
-        &facets_bytes,
-        &fast_fields_bytes,
-        stored_docs.as_ref(),
-        positions_bytes.as_deref(),
-        infix.as_ref().map(|(_, bytes)| bytes.as_slice()),
-    )?;
+    let mut sections = vec![
+        (SectionKind::Metadata, metadata_bytes),
+        (SectionKind::Vocabulary, vocab_bytes),
+        (SectionKind::TermTable, term_table_bytes),
+        (SectionKind::Postings, postings_bytes),
+        (SectionKind::RoaringFacets, facets_bytes),
+        (SectionKind::FastFields, fast_fields_bytes),
+    ];
+    sections.extend(stored_docs);
+    sections.extend(positions_bytes.map(|bytes| (SectionKind::Positions, bytes)));
+    sections.extend(infix.map(|(_, bytes)| (SectionKind::KanaInfix, bytes)));
+    let buf = assemble_file_image(doc_count, term_count, schema_hash, sections)?;
 
     let file_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
     Ok((
@@ -2034,46 +2041,17 @@ fn compute_posting_bm25f(
     idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "assembling the v1 file image takes each already-encoded section slice directly"
-)]
+/// Joins the encoded sections into one file image, and frees each of them as soon as it is copied.
 fn assemble_file_image(
     doc_count: u32,
     term_count: u32,
     schema_hash: [u8; 16],
-    metadata_bytes: &[u8],
-    vocab_bytes: &[u8],
-    term_table_bytes: &[u8],
-    postings_bytes: &[u8],
-    facets_bytes: &[u8],
-    fast_fields_bytes: &[u8],
-    stored_docs: Option<&(SectionKind, Vec<u8>)>,
-    positions_bytes: Option<&[u8]>,
-    kana_infix_bytes: Option<&[u8]>,
+    sections: Vec<(SectionKind, Vec<u8>)>,
 ) -> Result<Vec<u8>> {
     let mut buf = vec![0_u8; HEADER_SIZE];
-    let mut toc = Vec::with_capacity(8);
-
-    append_section(&mut buf, &mut toc, SectionKind::Metadata, metadata_bytes)?;
-    append_section(&mut buf, &mut toc, SectionKind::Vocabulary, vocab_bytes)?;
-    append_section(&mut buf, &mut toc, SectionKind::TermTable, term_table_bytes)?;
-    append_section(&mut buf, &mut toc, SectionKind::Postings, postings_bytes)?;
-    append_section(&mut buf, &mut toc, SectionKind::RoaringFacets, facets_bytes)?;
-    append_section(
-        &mut buf,
-        &mut toc,
-        SectionKind::FastFields,
-        fast_fields_bytes,
-    )?;
-    if let Some((kind, stored)) = stored_docs {
-        append_section(&mut buf, &mut toc, *kind, stored)?;
-    }
-    if let Some(positions) = positions_bytes {
-        append_section(&mut buf, &mut toc, SectionKind::Positions, positions)?;
-    }
-    if let Some(kana_infix) = kana_infix_bytes {
-        append_section(&mut buf, &mut toc, SectionKind::KanaInfix, kana_infix)?;
+    let mut toc = Vec::with_capacity(sections.len());
+    for (kind, payload) in sections {
+        append_section(&mut buf, &mut toc, kind, &payload)?;
     }
 
     let toc_offset = pad_to_8(&mut buf)?;
@@ -2130,40 +2108,54 @@ fn pad_to_8(buf: &mut Vec<u8>) -> Result<ByteOffset> {
     Ok(ByteOffset(aligned))
 }
 
-fn write_file_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// File written next to its destination that has not replaced it yet. Removed unless committed.
+pub(crate) struct StagedFile<'a> {
+    tmp_path: PathBuf,
+    dest: &'a Path,
+}
 
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+impl<'a> StagedFile<'a> {
+    pub(crate) fn write(dest: &'a Path, bytes: &[u8]) -> Result<Self> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    let pid = std::process::id();
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("index.silt");
-    let tmp_path = dest.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("index.silt");
+        let staged = Self {
+            tmp_path: dest.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}")),
+            dest,
+        };
+        let mut file = File::create(&staged.tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        Ok(staged)
+    }
+
+    /// Replaces the destination in one step.
+    pub(crate) fn commit(self) -> Result<()> {
+        fs::rename(&self.tmp_path, self.dest)?;
         Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
     }
+}
 
-    if let Err(err) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        // Fails after a commit, when the file has already been moved away.
+        let _ = fs::remove_file(&self.tmp_path);
     }
-    Ok(())
+}
+
+pub(crate) fn write_file_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
+    StagedFile::write(dest, bytes)?.commit()
 }
 
 fn u64_to_f64(value: u64) -> f64 {

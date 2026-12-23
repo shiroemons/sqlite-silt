@@ -8,17 +8,19 @@ use std::io::BufReader;
 use std::path::Path;
 
 use calamine::{Data, Reader, open_workbook_auto};
+use silt_engine::crypto::{SiltKey, encrypt_silt_bytes};
 use silt_engine::{FastFieldKind, GeoPoint};
 
 use crate::init::{
     InferredSchema, infer_schema_from_jsonl, infer_schema_from_sqlite,
     infer_schema_from_tabular_sample,
 };
+use crate::writer::{StagedFile, compile_documents, write_file_atomically};
 use crate::{
-    BuildDocument, BuildError, BuildHierarchicalField, BuildSchema, FacetFieldKind, FacetInput,
-    FastFieldValue, GeoSource, HierarchicalSource, Result, SchemaConfig, build_from_jsonl,
-    build_from_sqlite, build_to_file, parse_geo_point_from_str, parse_hierarchical_path_list,
-    parse_int_list_str, parse_string_list_str,
+    BuildDocument, BuildError, BuildHierarchicalField, BuildSchema, BuildStats, FacetFieldKind,
+    FacetInput, FastFieldValue, GeoSource, HierarchicalSource, Result, SchemaConfig, compile_jsonl,
+    compile_sqlite, parse_geo_point_from_str, parse_hierarchical_path_list, parse_int_list_str,
+    parse_string_list_str, write_key_file_restricted,
 };
 
 /// Reserved `source.id_column` value that assigns 1-based sequential row numbers (`1, 2, 3, ...`)
@@ -318,7 +320,7 @@ pub fn build_from_csv(
     config: &SchemaConfig,
     csv_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
-) -> Result<crate::BuildStats> {
+) -> Result<BuildStats> {
     build_from_delimited(config, csv_path, b',', out_path)
 }
 
@@ -330,7 +332,7 @@ pub fn build_from_tsv(
     config: &SchemaConfig,
     tsv_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
-) -> Result<crate::BuildStats> {
+) -> Result<BuildStats> {
     build_from_delimited(config, tsv_path, b'\t', out_path)
 }
 
@@ -344,7 +346,17 @@ pub fn build_from_delimited(
     path: impl AsRef<Path>,
     delimiter: u8,
     out_path: impl AsRef<Path>,
-) -> Result<crate::BuildStats> {
+) -> Result<BuildStats> {
+    let (bytes, stats) = compile_delimited(config, path.as_ref(), delimiter)?;
+    write_file_atomically(out_path.as_ref(), &bytes)?;
+    Ok(stats)
+}
+
+fn compile_delimited(
+    config: &SchemaConfig,
+    path: &Path,
+    delimiter: u8,
+) -> Result<(Vec<u8>, BuildStats)> {
     let schema = BuildSchema::from_config(config)?;
     let file = File::open(path)?;
     let mut reader = csv::ReaderBuilder::new()
@@ -357,20 +369,24 @@ pub fn build_from_delimited(
     let headers = normalize_headers(raw_headers.iter());
     let plan = TabularColumnPlan::resolve(config, &schema, &headers)?;
 
-    let mut docs = Vec::new();
     let mut record = csv::StringRecord::new();
     let mut row_num = 0_usize;
-
-    while reader.read_record(&mut record)? {
-        if record.iter().all(|f| f.trim().is_empty()) {
-            continue;
+    let docs = std::iter::from_fn(|| {
+        loop {
+            match reader.read_record(&mut record) {
+                Ok(true) if record.iter().all(|f| f.trim().is_empty()) => {}
+                Ok(true) => {
+                    row_num = row_num.saturating_add(1);
+                    let cells: Vec<CellValue> =
+                        record.iter().map(CellValue::from_csv_field).collect();
+                    return Some(plan.extract_document(row_num, &cells));
+                }
+                Ok(false) => return None,
+                Err(err) => return Some(Err(err.into())),
+            }
         }
-        row_num = row_num.saturating_add(1);
-        let cells: Vec<CellValue> = record.iter().map(CellValue::from_csv_field).collect();
-        docs.push(plan.extract_document(row_num, &cells)?);
-    }
-
-    build_to_file(&schema, &docs, out_path)
+    });
+    compile_documents(&schema, docs)
 }
 
 /// Extracts documents from an Excel / `OpenDocument` spreadsheet (`.xlsx`, `.xls`, `.xlsb`, `.ods`)
@@ -387,19 +403,27 @@ pub fn build_from_xlsx(
     xlsx_path: impl AsRef<Path>,
     sheet: Option<&str>,
     out_path: impl AsRef<Path>,
-) -> Result<crate::BuildStats> {
+) -> Result<BuildStats> {
+    let (bytes, stats) = compile_xlsx(config, xlsx_path.as_ref(), sheet)?;
+    write_file_atomically(out_path.as_ref(), &bytes)?;
+    Ok(stats)
+}
+
+fn compile_xlsx(
+    config: &SchemaConfig,
+    xlsx_path: &Path,
+    sheet: Option<&str>,
+) -> Result<(Vec<u8>, BuildStats)> {
     let schema = BuildSchema::from_config(config)?;
     let requested_sheet = sheet.or(config.source.sheet.as_deref());
-    let (_sheet_name, headers, rows) = read_spreadsheet_rows(xlsx_path.as_ref(), requested_sheet)?;
+    let (_sheet_name, headers, rows) = read_spreadsheet_rows(xlsx_path, requested_sheet)?;
     let plan = TabularColumnPlan::resolve(config, &schema, &headers)?;
 
-    let mut docs = Vec::with_capacity(rows.len());
-    for (idx, cells) in rows.iter().enumerate() {
-        let row_num = idx.saturating_add(1);
-        docs.push(plan.extract_document(row_num, cells)?);
-    }
-
-    build_to_file(&schema, &docs, out_path)
+    let docs = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, cells)| plan.extract_document(idx.saturating_add(1), &cells));
+    compile_documents(&schema, docs)
 }
 
 /// Auto-detects the source format from `source_path` and compiles a `.silt` snapshot atomically.
@@ -414,19 +438,58 @@ pub fn build_from_path(
     source_path: impl AsRef<Path>,
     options: &ImportOptions,
     out_path: impl AsRef<Path>,
-) -> Result<crate::BuildStats> {
-    let path = source_path.as_ref();
+) -> Result<BuildStats> {
+    let (bytes, stats) = compile_path(config, source_path.as_ref(), options)?;
+    write_file_atomically(out_path.as_ref(), &bytes)?;
+    Ok(stats)
+}
+
+/// Compiles like [`build_from_path`] and encrypts in memory, so that plaintext never touches disk.
+///
+/// `key_out` receives the raw key of the new file. It is written once the encrypted index is on disk
+/// and just before that replaces the file at `out_path`, so a failure leaves neither an index without
+/// its key nor a new key next to an old index.
+///
+/// # Errors
+/// Returns [`BuildError`] like [`build_from_path`], and if encryption fails or `key_out` cannot be
+/// written.
+pub fn build_from_path_encrypted(
+    config: &SchemaConfig,
+    source_path: impl AsRef<Path>,
+    options: &ImportOptions,
+    key: &SiltKey,
+    key_out: Option<&Path>,
+    out_path: impl AsRef<Path>,
+) -> Result<BuildStats> {
+    let (plain, mut stats) = compile_path(config, source_path.as_ref(), options)?;
+    let encrypted = encrypt_silt_bytes(&plain, key)?;
+    drop(plain);
+    stats.file_bytes = u64::try_from(encrypted.len()).unwrap_or(u64::MAX);
+
+    let staged = StagedFile::write(out_path.as_ref(), &encrypted)?;
+    if let Some(key_out) = key_out {
+        write_key_file_restricted(key_out, key)?;
+    }
+    staged.commit()?;
+    Ok(stats)
+}
+
+fn compile_path(
+    config: &SchemaConfig,
+    path: &Path,
+    options: &ImportOptions,
+) -> Result<(Vec<u8>, BuildStats)> {
     let format = SourceFormat::from_path(path);
     match format {
-        SourceFormat::Sqlite => build_from_sqlite(config, path, out_path),
-        SourceFormat::Jsonl => build_from_jsonl(config, path, out_path),
+        SourceFormat::Sqlite => compile_sqlite(config, path),
+        SourceFormat::Jsonl => compile_jsonl(config, path),
         SourceFormat::Csv | SourceFormat::Tsv => {
             let delimiter = resolve_delimiter(format, options, config)?;
-            build_from_delimited(config, path, delimiter, out_path)
+            compile_delimited(config, path, delimiter)
         }
         SourceFormat::Spreadsheet => {
             let sheet = options.sheet.as_deref().or(config.source.sheet.as_deref());
-            build_from_xlsx(config, path, sheet, out_path)
+            compile_xlsx(config, path, sheet)
         }
     }
 }
