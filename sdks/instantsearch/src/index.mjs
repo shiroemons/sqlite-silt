@@ -288,6 +288,11 @@ function parseTagFiltersExpr(raw) {
   return null;
 }
 
+// The same spellings of a number that `silt serve` accepts, such as `.5` and `1e3`.
+const NUMBER = String.raw`([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)`;
+const RANGE_FILTER = new RegExp(String.raw`^([^:]+):\s*${NUMBER}\s+to\s+${NUMBER}$`, "i");
+const COMPARISON_FILTER = new RegExp(String.raw`^([^<>!=]+)(>=|<=|!=|=|>|<)\s*${NUMBER}$`, "i");
+
 /**
  * Parses a single Algolia `numericFilters` atom (`"price >= 100"`, `"price != 500"`, `"price:100 to 500"`).
  * @param {string} raw
@@ -296,7 +301,7 @@ function parseTagFiltersExpr(raw) {
 function parseNumericFilterAtomExpr(raw) {
   const expr = String(raw ?? "").trim();
   if (!expr) return null;
-  const rangeMatch = /^([^:]+):\s*(-?\d+(?:\.\d+)?)\s+to\s+(-?\d+(?:\.\d+)?)$/i.exec(expr);
+  const rangeMatch = RANGE_FILTER.exec(expr);
   if (rangeMatch) {
     const field = unquote(rangeMatch[1].trim());
     const lo = Number(rangeMatch[2]);
@@ -304,7 +309,7 @@ function parseNumericFilterAtomExpr(raw) {
     if (!field || !Number.isFinite(lo) || !Number.isFinite(hi)) return null;
     return { op: "numeric_range", field, gte: lo, lte: hi };
   }
-  const opMatch = /^([^<>!=]+?)\s*(>=|<=|!=|=|>|<)\s*(-?\d+(?:\.\d+)?)$/.exec(expr);
+  const opMatch = COMPARISON_FILTER.exec(expr);
   if (opMatch) {
     const field = unquote(opMatch[1].trim());
     const rawOp = opMatch[2];
@@ -334,7 +339,7 @@ function parseOptionalFilterAtom(raw, stringFacetSet) {
   if (!trimmed) return null;
   let body = trimmed;
   let score = 1.0;
-  const scoreMatch = /<\s*score\s*=\s*([^>]+)\s*>$/i.exec(trimmed);
+  const scoreMatch = /<\s*score\s*=\s*([^>]+)>$/i.exec(trimmed);
   if (scoreMatch) {
     const parsedScore = Number(scoreMatch[1].trim());
     if (!Number.isFinite(parsedScore)) {
@@ -637,8 +642,10 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     siltFacetStats = requestedFacets.filter((f) => !facetFieldSet.has(f));
   }
 
-  /** @type {Record<string, any>} */
-  const filter = {};
+  // A map, because field names come from the request: `__proto__` as an object key would change the
+  // prototype of every object in the process.
+  /** @type {Map<string, any>} */
+  const filter = new Map();
   /** @type {Record<string, any>[]} */
   const filterExprParts = [];
 
@@ -692,7 +699,7 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
         for (const atom of group) {
           if (!values.includes(atom.value)) values.push(atom.value);
         }
-        filter[field] = values;
+        filter.set(field, values);
       }
     } else {
       for (const group of parsedGroups) {
@@ -746,23 +753,29 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
 
     if (canUseSimpleNumeric) {
       for (const [expr] of parsedNumGroups) {
+        const known = filter.get(expr.field);
+        if (Array.isArray(known)) {
+          // The compact map has one entry per field, and the facet values already use it.
+          filterExprParts.push(expr);
+          continue;
+        }
+        const cur = known ?? {};
         if (expr.op === "numeric_range") {
-          const cur = filter[expr.field] && !Array.isArray(filter[expr.field]) ? filter[expr.field] : {};
           cur.gte = cur.gte != null ? Math.max(cur.gte, expr.gte) : expr.gte;
           cur.lte = cur.lte != null ? Math.min(cur.lte, expr.lte) : expr.lte;
-          filter[expr.field] = cur;
-        } else if (expr.op === "numeric") {
-          const cur = filter[expr.field] && !Array.isArray(filter[expr.field]) ? filter[expr.field] : {};
-          if (expr.cmp === "gte") cur.gte = cur.gte != null ? Math.max(cur.gte, expr.value) : expr.value;
-          else if (expr.cmp === "gt") cur.gt = cur.gt != null ? Math.max(cur.gt, expr.value) : expr.value;
-          else if (expr.cmp === "lte") cur.lte = cur.lte != null ? Math.min(cur.lte, expr.value) : expr.value;
-          else if (expr.cmp === "lt") cur.lt = cur.lt != null ? Math.min(cur.lt, expr.value) : expr.value;
-          else if (expr.cmp === "eq") {
-            cur.gte = cur.gte != null ? Math.max(cur.gte, expr.value) : expr.value;
-            cur.lte = cur.lte != null ? Math.min(cur.lte, expr.value) : expr.value;
-          }
-          filter[expr.field] = cur;
+        } else if (expr.cmp === "gte") {
+          cur.gte = cur.gte != null ? Math.max(cur.gte, expr.value) : expr.value;
+        } else if (expr.cmp === "gt") {
+          cur.gt = cur.gt != null ? Math.max(cur.gt, expr.value) : expr.value;
+        } else if (expr.cmp === "lte") {
+          cur.lte = cur.lte != null ? Math.min(cur.lte, expr.value) : expr.value;
+        } else if (expr.cmp === "lt") {
+          cur.lt = cur.lt != null ? Math.min(cur.lt, expr.value) : expr.value;
+        } else if (expr.cmp === "eq") {
+          cur.gte = cur.gte != null ? Math.max(cur.gte, expr.value) : expr.value;
+          cur.lte = cur.lte != null ? Math.min(cur.lte, expr.value) : expr.value;
         }
+        filter.set(expr.field, cur);
       }
     } else {
       for (const group of parsedNumGroups) {
@@ -820,8 +833,8 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     }
   }
 
-  if (Object.keys(filter).length > 0) {
-    siltQuery.filter = filter;
+  if (filter.size > 0) {
+    siltQuery.filter = Object.fromEntries(filter);
   }
 
   const combinedFilterExpr = collapseAndExpr(filterExprParts);
@@ -1717,11 +1730,27 @@ function createInProcessSearchClient(driver, options = {}) {
   const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
   /**
+   * Reads the metadata of each index once per call, however many requests a batch has for it.
+   * @returns {(alias: string) => any}
+   */
+  function indexInfoReader() {
+    const known = new Map();
+    return (alias) => {
+      if (!known.has(alias)) {
+        const raw = driver.info(alias);
+        known.set(alias, raw?.info && typeof raw.info === "object" ? raw.info : raw);
+      }
+      return known.get(alias);
+    };
+  }
+
+  /**
    * Executes a single `searchForFacetValues` or Algolia v5 `type: "facet"` batch request.
    * @param {Record<string, any>} req
    * @param {Set<string>} knownAliases
+   * @param {(alias: string) => any} readInfo
    */
-  function executeFacetValuesRequest(req, knownAliases) {
+  function executeFacetValuesRequest(req, knownAliases, readInfo) {
     const rawIndexName = String(req.indexName ?? options.defaultAlias ?? "default");
     const { alias: parsedAlias } = parseIndexNameAndSort(rawIndexName, knownAliases);
     const alias = knownAliases.has(parsedAlias)
@@ -1736,8 +1765,7 @@ function createInProcessSearchClient(driver, options = {}) {
     const preTag = params.highlightPreTag != null ? String(params.highlightPreTag) : "<em>";
     const postTag = params.highlightPostTag != null ? String(params.highlightPostTag) : "</em>";
 
-    const rawInfo = driver.info(alias);
-    const indexInfo = rawInfo?.info && typeof rawInfo.info === "object" ? rawInfo.info : rawInfo;
+    const indexInfo = readInfo(alias);
     const translated = translateAlgoliaRequestToSiltQuery(req, { indexInfo });
     /** @type {Record<string, any>} */
     const siltQuery = {
@@ -1792,10 +1820,11 @@ function createInProcessSearchClient(driver, options = {}) {
     async search(requestsOrEnvelope) {
       const requests = normalizeRequestsArray(requestsOrEnvelope);
       const knownAliases = new Set(driver.aliases());
+      const readInfo = indexInfoReader();
 
       const results = requests.map((req) => {
         if (String(req?.type ?? "").toLowerCase() === "facet") {
-          return executeFacetValuesRequest(req, knownAliases);
+          return executeFacetValuesRequest(req, knownAliases, readInfo);
         }
 
         const rawIndexName = String(req.indexName ?? options.defaultAlias ?? "default");
@@ -1804,8 +1833,7 @@ function createInProcessSearchClient(driver, options = {}) {
           ? parsedAlias
           : (options.defaultAlias ?? parsedAlias);
 
-        const rawInfo = driver.info(alias);
-        const indexInfo = rawInfo?.info && typeof rawInfo.info === "object" ? rawInfo.info : rawInfo;
+        const indexInfo = readInfo(alias);
         const translated = translateAlgoliaRequestToSiltQuery(req, {
           indexInfo,
           sort,
@@ -1817,7 +1845,10 @@ function createInProcessSearchClient(driver, options = {}) {
         const elapsedMs = now() - t0;
 
         let fastFieldBounds;
-        if (typeof driver.fastFieldBounds === "function") {
+        // Reading the bounds can scan whole columns, and only an answer without its own statistics needs
+        // them.
+        const lacksStats = Object.keys(siltResp?.facets_stats ?? {}).length === 0;
+        if (lacksStats && siltResp?.total_hits > 0 && typeof driver.fastFieldBounds === "function") {
           try {
             fastFieldBounds = driver.fastFieldBounds(alias);
           } catch {
@@ -1850,7 +1881,8 @@ function createInProcessSearchClient(driver, options = {}) {
     async searchForFacetValues(requests) {
       const list = normalizeRequestsArray(requests);
       const knownAliases = new Set(driver.aliases());
-      return list.map((req) => executeFacetValuesRequest(req, knownAliases));
+      const readInfo = indexInfoReader();
+      return list.map((req) => executeFacetValuesRequest(req, knownAliases, readInfo));
     },
   };
 }

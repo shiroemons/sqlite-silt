@@ -75,6 +75,64 @@ async function waitForHealth(url, timeoutMs = 5000) {
   throw new Error(`Timed out waiting for ${url}/health`);
 }
 
+test("field names from a request cannot change the prototype of other objects", () => {
+  const { siltQuery } = translateAlgoliaRequestToSiltQuery({
+    params: { numericFilters: ["__proto__>=5"], facetFilters: ["constructor:x"] },
+  });
+  assert.equal({}.gte, undefined);
+  assert.equal(
+    JSON.stringify(siltQuery.filter),
+    '{"constructor":["x"],"__proto__":{"gte":5}}',
+  );
+});
+
+test("facet and numeric filters on the same field both apply", () => {
+  const { siltQuery } = translateAlgoliaRequestToSiltQuery({
+    params: { facetFilters: ["size:10"], numericFilters: ["size>=5", "price<100"] },
+  });
+  assert.deepEqual(siltQuery.filter, { size: [10], price: { lt: 100 } });
+  assert.deepEqual(siltQuery.filter_expr, { op: "numeric", field: "size", cmp: "gte", value: 5 });
+});
+
+test("numeric filters accept the same numbers as the server", () => {
+  const filterOf = (atom) =>
+    translateAlgoliaRequestToSiltQuery({ params: { numericFilters: [atom] } }).siltQuery.filter;
+  assert.deepEqual(filterOf("price >= 1e3"), { price: { gte: 1000 } });
+  assert.deepEqual(filterOf("price<.5"), { price: { lt: 0.5 } });
+  assert.deepEqual(filterOf("price > -2.50"), { price: { gt: -2.5 } });
+  assert.deepEqual(filterOf("price:-1 TO 2E1"), { price: { gte: -1, lte: 20 } });
+  assert.equal(filterOf("price>=abc"), undefined);
+});
+
+test("a batch reads index metadata once and bounds only without statistics", async () => {
+  const calls = { info: 0, bounds: 0 };
+  const client = createSiltWasmSearchClient({
+    aliases: () => ["a"],
+    info: () => {
+      calls.info += 1;
+      return { facet_fields: [], fast_fields: ["price"] };
+    },
+    fastFieldBounds: () => {
+      calls.bounds += 1;
+      return { price: { min: 1, max: 3 } };
+    },
+    search: (_alias, query) => ({
+      total_hits: 1,
+      hits: [],
+      facets_stats: query.q === "stats" ? { price: { min: 1, max: 2, avg: 1.5, sum: 3 } } : {},
+    }),
+  });
+  const request = (query) => ({ indexName: "a", params: { query, facets: ["price"] } });
+
+  const withStats = await client.search([request("stats"), request("stats")]);
+  assert.deepEqual(calls, { info: 1, bounds: 0 });
+  assert.equal(withStats.results[0].facets_stats.price.max, 2);
+
+  const without = await client.search([request("")]);
+  assert.deepEqual(calls, { info: 2, bounds: 1 });
+  assert.equal(without.results[0].facets_stats.price.max, 3);
+});
+
 test("parseIndexNameAndSort & translateAlgoliaRequestToSiltQuery", () => {
   assert.deepEqual(parseIndexNameAndSort("places:population:desc"), {
     alias: "places",
