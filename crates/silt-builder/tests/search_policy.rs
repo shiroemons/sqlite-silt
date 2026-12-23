@@ -450,3 +450,56 @@ fn index_information_leaves_out_hidden_attributes() -> TestResult {
     );
     Ok(())
 }
+
+/// Titles that contain both words, half of them in the order of the phrase.
+fn mugs(count: usize) -> String {
+    let titles = ["coffee mug", "mug coffee"].into_iter().cycle();
+    let lines: Vec<String> = (1..=count)
+        .zip(titles)
+        .map(|(id, title)| json!({ "id": id, "title": title }).to_string())
+        .collect();
+    lines.join("\n")
+}
+
+const MUG_SCHEMA: &str = r#"
+[source]
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 1.0
+store = true
+"#;
+
+#[test]
+fn a_policy_limits_how_many_texts_are_read_to_find_phrases() -> TestResult {
+    let index = build_index_from("phrases", MUG_SCHEMA, &mugs(150))?;
+    let phrase =
+        |q: &str| json!({ "q": q, "advanced_syntax": true, "candidate_limit": 1, "limit": 1 });
+    let policy = |max_candidate_limit| SearchPolicy {
+        max_candidate_limit,
+        ..SearchPolicy::default()
+    };
+    let one = phrase("\"coffee mug\"");
+    assert_eq!(search(&index, &policy(2), &one)?.total_hits, 75);
+
+    // Every phrase of a query counts, whether it is searched for or excluded.
+    let two = phrase("\"coffee mug\" -\"mug coffee\"");
+    for (limit, query) in [(1, &one), (2, &two)] {
+        let Err(err) = search(&index, &policy(limit), query) else {
+            return Err(format!("read more texts than allowed for {query}").into());
+        };
+        assert!(err.to_string().contains("store_positions = true"), "{err}");
+    }
+    assert_eq!(search(&index, &policy(3), &two)?.total_hits, 75);
+    let unlimited = index.search(&Query::from_json_str(&two.to_string())?)?;
+    assert_eq!(unlimited.total_hits, 75);
+
+    let with_positions = format!("store_positions = true\n{MUG_SCHEMA}");
+    let index = build_index_from("positions", &with_positions, &mugs(150))?;
+    assert_eq!(search(&index, &policy(1), &two)?.total_hits, 75);
+    Ok(())
+}

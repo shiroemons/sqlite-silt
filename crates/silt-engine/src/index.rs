@@ -523,6 +523,8 @@ impl MinFrequencies {
 struct TextRequest<'q> {
     query: &'q Query,
     parsed: &'q ParsedAdvancedQuery,
+    /// Most documents whose stored text may be read to find phrases.
+    max_phrase_docs: u64,
     optional_words: HashSet<String>,
     /// Text fields that phrases and excluded words are looked for in.
     allowed_field_mask: u16,
@@ -1359,8 +1361,13 @@ impl Index {
         let resolved_sorts = self.resolve_sort_specs(query)?;
         let prepared = self.prepare_filters(query, parsed.filters)?;
 
-        let request = self.text_request(query, &parsed.text);
-        self.extend_excluded_with_query_exclusions(&mut excluded_bm, &request, scratch)?;
+        let request = self.text_request(query, &parsed.text, parsed.max_phrase_docs);
+        self.extend_excluded_with_query_exclusions(
+            &mut excluded_bm,
+            &request,
+            scratch,
+            &mut stats,
+        )?;
         let text_plan = self.resolve_text_plan(
             &request,
             prepared.as_ref(),
@@ -1625,6 +1632,7 @@ impl Index {
         &self,
         query: &'q Query,
         parsed: &'q ParsedAdvancedQuery,
+        max_phrase_docs: u64,
     ) -> TextRequest<'q> {
         let allowed = match &query.restrict_searchable_attributes {
             None => u16::MAX,
@@ -1655,6 +1663,7 @@ impl Index {
         TextRequest {
             query,
             parsed,
+            max_phrase_docs,
             optional_words: build_optional_word_set(&query.optional_words),
             allowed_field_mask: allowed,
             scoring_field_mask,
@@ -1766,9 +1775,8 @@ impl Index {
                 if eligible.is_empty() {
                     break;
                 }
-                let field_mask = request.allowed_field_mask;
                 eligible =
-                    self.match_phrase_bitmap(phrase, Some(&eligible), field_mask, scratch)?;
+                    self.match_phrase_bitmap(phrase, Some(&eligible), request, scratch, stats)?;
             }
             if eligible.is_empty() {
                 continue;
@@ -1796,6 +1804,7 @@ impl Index {
         excluded_bm: &mut RoaringBitmap,
         request: &TextRequest<'_>,
         scratch: &mut SearchScratch,
+        stats: &mut WandStats,
     ) -> Result<()> {
         let allowed_field_mask = request.allowed_field_mask;
         if allowed_field_mask == 0 {
@@ -1807,7 +1816,7 @@ impl Index {
             }
         }
         for phrase in &request.parsed.excluded_phrases {
-            let matched = self.match_phrase_bitmap(phrase, None, allowed_field_mask, scratch)?;
+            let matched = self.match_phrase_bitmap(phrase, None, request, scratch, stats)?;
             *excluded_bm |= matched;
         }
         Ok(())
@@ -1819,9 +1828,11 @@ impl Index {
         &self,
         phrase: &[String],
         scope: Option<&RoaringBitmap>,
-        allowed_field_mask: u16,
+        request: &TextRequest<'_>,
         scratch: &mut SearchScratch,
+        stats: &mut WandStats,
     ) -> Result<RoaringBitmap> {
+        let allowed_field_mask = request.allowed_field_mask;
         if phrase.is_empty() || allowed_field_mask == 0 {
             return Ok(RoaringBitmap::new());
         }
@@ -1876,6 +1887,14 @@ impl Index {
             && self.all_allowed_text_fields_stored(allowed_field_mask)
             && let Some(mut stored) = self.stored_docs_reader()?
         {
+            stats.phrase_docs_read = stats.phrase_docs_read.saturating_add(candidates.len());
+            if stats.phrase_docs_read > request.max_phrase_docs {
+                return Err(SiltError::InvalidQuery(format!(
+                    "the phrases would have to be looked up in the text of {} documents, which exceeds \
+                     policy limit {} (an index with `store_positions = true` does not read any text)",
+                    stats.phrase_docs_read, request.max_phrase_docs
+                )));
+            }
             let allowed_names: Vec<&str> = self
                 .metadata
                 .text_fields

@@ -87,6 +87,10 @@ const MIN_POLICY_WORD_SIZE_FOR_1_TYPO: usize = 2;
 /// Smallest `min_word_size_for_2_typos` under [`SearchPolicy`], for the same reason.
 const MIN_POLICY_WORD_SIZE_FOR_2_TYPOS: usize = 3;
 
+/// Number of documents whose stored text a search may read to find phrases, for each candidate that
+/// [`SearchPolicy::max_candidate_limit`] allows. Reading one takes some microseconds.
+const POLICY_PHRASE_DOCS_PER_CANDIDATE: u64 = 100;
+
 /// Name that geographic parameters and the `_geo` sort stand for in the lists of a [`SearchPolicy`].
 pub(crate) const GEO_ATTRIBUTE: &str = "_geoloc";
 
@@ -728,6 +732,9 @@ pub struct SearchPolicy {
     pub max_total_window: usize,
     /// Maximum organic candidate pool size (`Query::candidate_limit`), which also rules out `0` for a
     /// pool without a limit.
+    ///
+    /// In an index without positions, a search may read the stored text of 100 times as many documents
+    /// to find the phrases of `Query::q`.
     #[serde(default = "default_policy_max_candidate_limit")]
     pub max_candidate_limit: usize,
     /// Maximum facet buckets returned per field (`Query::facet_limit`).
@@ -927,7 +934,10 @@ impl SearchPolicy {
         self.validate()?;
         // Parsing takes time in proportion to these lengths.
         self.check_text_lengths(query)?;
-        let parsed = query.parse()?;
+        let mut parsed = query.parse()?;
+        parsed.max_phrase_docs = u64::try_from(self.max_candidate_limit)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(POLICY_PHRASE_DOCS_PER_CANDIDATE);
         self.check_query_text(query, &parsed.text)?;
         self.check_pagination_and_facets(query)?;
         self.check_filters_and_merchandising(query)?;
@@ -1534,6 +1544,8 @@ pub(crate) struct ParsedQuery {
     pub(crate) filters: Option<FilterExpr>,
     /// Words and phrases of [`Query::q`].
     pub(crate) text: ParsedAdvancedQuery,
+    /// Most documents whose stored text may be read to find the phrases.
+    pub(crate) max_phrase_docs: u64,
 }
 
 const fn language_option_is_disabled(opt: &LanguageOption) -> bool {
@@ -1631,6 +1643,7 @@ impl Query {
         Ok(ParsedQuery {
             filters: self.validate_and_parse_filters()?,
             text: self.parse_text(),
+            max_phrase_docs: u64::MAX,
         })
     }
 

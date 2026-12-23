@@ -199,6 +199,7 @@ Every policy also has these limits:
 - `filters` and `filter_expr` together may have `max_filters * max_filter_values` predicates, and as many `AND`, `OR`, and `NOT` nodes.
 - `attributes_to_retrieve`, `attributes_to_highlight`, and `attributes_to_snippet` may have 256 entries each, `around_precision` 32 ranges.
 - `min_word_size_for_1_typo` must be at least 2, and `min_word_size_for_2_typos` at least 3. Shorter words would match most of the vocabulary.
+- If the index has no positions but stores its text fields, a search with phrases may read the stored text of `100 * max_candidate_limit` documents, which are those that contain every word of a phrase. A query that would have to read more fails. Build the index with `store_positions = true` to find phrases without reading any text.
 
 The [security guide](security.md#engine-level-anti-scraping--anti-dos-searchpolicy) explains what the attribute lists protect and what they do not.
 

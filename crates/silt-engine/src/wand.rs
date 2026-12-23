@@ -33,6 +33,8 @@ pub struct WandStats {
     pub blocks_decoded: u64,
     /// Number of candidate documents scored.
     pub docs_scored: u64,
+    /// Number of documents whose stored text was read to find a phrase.
+    pub phrase_docs_read: u64,
 }
 
 /// Callback trait computing exact BM25F score for a single `(doc_id, field_mask, field_tfs)` posting.
