@@ -357,7 +357,7 @@ struct ServeArgs {
     /// Maximum hits returned per request (`SearchPolicy::max_limit`).
     #[arg(long)]
     max_limit: Option<usize>,
-    /// Maximum pagination offset / window (`SearchPolicy::max_offset` and `max_total_window`).
+    /// Maximum pagination offset / window (`SearchPolicy::max_offset` and `max_total_window`; raises `max_candidate_limit` when it is smaller).
     #[arg(long)]
     max_offset: Option<usize>,
     /// Comma-separated allowlist of stored fields retrievable via `attributes_to_retrieve`.
@@ -393,6 +393,10 @@ fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
         search_policy.max_offset = off;
         search_policy.max_total_window = off.max(search_policy.max_limit);
     }
+    // Pages past the candidate pool are empty, so a wider window needs a pool of at least its size.
+    search_policy.max_candidate_limit = search_policy
+        .max_candidate_limit
+        .max(search_policy.max_total_window);
     if args.disable_explain {
         search_policy.allow_explain = false;
     }

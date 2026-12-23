@@ -385,6 +385,13 @@ fn execute_single_algolia_request(
         build_silt_query(&params, &idx, replica_sort).map_err(|msg| (400, "Bad Request", msg))?;
     silt_query.offset = query_offset;
     silt_query.limit = query_limit;
+    // `nbPages` counts pages up to `max_total_window`, so the pool has to fill them all. Its size must
+    // not depend on the page: boosts re-rank the pool, and pages cut from pools of different sizes
+    // would repeat some records and skip others.
+    silt_query.candidate_limit = silt_query
+        .candidate_limit
+        .max(policy.max_total_window)
+        .min(policy.max_candidate_limit);
     silt_query.facet_limit = silt_query.facet_limit.min(policy.max_facet_limit);
     if query_limit == 0 {
         silt_query.attributes_to_retrieve = None;

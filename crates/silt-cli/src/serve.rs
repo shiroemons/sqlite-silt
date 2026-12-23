@@ -1936,6 +1936,52 @@ separator = " > "
     }
 
     #[test]
+    fn instantsearch_fills_every_page_that_nb_pages_counts() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("silt_serve_pages_{}.silt", std::process::id()));
+        let preset = CatalogPreset::Custom(1_200);
+        let _ = export_synthetic_dataset_with_options(preset, None, &path, true)?;
+        let reg = ServeRegistry::open_initial("default", &path, None)?;
+        let cfg = ServeConfig::default();
+
+        for index_name in ["default", "default:price_yen:desc"] {
+            let requests: Vec<serde_json::Value> = (0..10)
+                .map(|page| {
+                    json!({
+                        "indexName": index_name,
+                        "params": { "query": "", "page": page, "hitsPerPage": 100 }
+                    })
+                })
+                .collect();
+            let body = serde_json::to_vec(&json!({ "requests": requests }))?;
+            let req = test_req("POST", "/1/indexes/*/queries", "", body);
+            let resp = dispatch_request(&req, &reg, &cfg);
+            assert_eq!(resp.status, 200);
+
+            let parsed: serde_json::Value = serde_json::from_slice(&resp.body)?;
+            let results = parsed
+                .get("results")
+                .and_then(serde_json::Value::as_array)
+                .context("missing results array")?;
+            let mut ids = std::collections::BTreeSet::new();
+            for result in results {
+                assert_eq!(result.get("nbPages"), Some(&json!(10)), "{index_name}");
+                let hits = result
+                    .get("hits")
+                    .and_then(serde_json::Value::as_array)
+                    .context("missing hits array")?;
+                assert_eq!(hits.len(), 100, "{index_name}");
+                ids.extend(hits.iter().filter_map(|hit| hit.get("objectID")?.as_str()));
+            }
+            assert_eq!(ids.len(), 1_000, "{index_name}");
+        }
+
+        drop(reg);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
     fn request_that_arrives_too_slowly_is_given_up() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let mut client = TcpStream::connect(listener.local_addr()?)?;
