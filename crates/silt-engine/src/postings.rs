@@ -9,7 +9,7 @@
 
 use crate::error::{Result, SiltError};
 use crate::format::{read_f32_le, read_u16_le, read_u32_le};
-use crate::types::DocId;
+use crate::types::{DocId, write_slice};
 
 /// Maximum number of documents encoded in a single compressed posting block.
 pub const BLOCK_DOCS: usize = 128;
@@ -37,11 +37,11 @@ impl BlockHeader {
     #[must_use]
     pub fn encode(&self) -> [u8; BLOCK_HEADER_SIZE] {
         let mut buf = [0_u8; BLOCK_HEADER_SIZE];
-        copy_at(&mut buf, 0, &self.last_doc_id.as_u32().to_le_bytes());
-        copy_at(&mut buf, 4, &self.doc_count.to_le_bytes());
-        copy_at(&mut buf, 6, &self.max_tf.to_le_bytes());
-        copy_at(&mut buf, 8, &self.max_block_score.to_le_bytes());
-        copy_at(&mut buf, 12, &self.byte_len.to_le_bytes());
+        write_slice(&mut buf, 0, &self.last_doc_id.as_u32().to_le_bytes());
+        write_slice(&mut buf, 4, &self.doc_count.to_le_bytes());
+        write_slice(&mut buf, 6, &self.max_tf.to_le_bytes());
+        write_slice(&mut buf, 8, &self.max_block_score.to_le_bytes());
+        write_slice(&mut buf, 12, &self.byte_len.to_le_bytes());
         buf
     }
 
@@ -661,12 +661,6 @@ fn ceil_f64_to_f32(score: f64) -> f32 {
         approx.next_up()
     } else {
         approx
-    }
-}
-
-fn copy_at(dest: &mut [u8], offset: usize, src: &[u8]) {
-    if let Some(target) = dest.get_mut(offset..offset.saturating_add(src.len())) {
-        target.copy_from_slice(src);
     }
 }
 

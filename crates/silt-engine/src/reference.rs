@@ -33,7 +33,7 @@ use crate::text::{
     QueryTokenSpec, damerau_levenshtein_within, max_typo_distance_with_thresholds, normalize_text,
     parse_advanced_query, tokenize_document_with_positions, tokenize_query,
 };
-use crate::types::{DocId, FieldId};
+use crate::types::{DocId, FieldId, i64_to_f64, u64_to_f64};
 
 /// Default BM25F `k1` term saturation parameter (`docs/query-spec.md`).
 pub const DEFAULT_BM25_K1: f64 = 1.2;
@@ -393,7 +393,7 @@ impl ReferenceEngine {
             string_facet_label_to_id.insert(field, label_map);
         }
 
-        let doc_count_f64 = usize_to_f64(docs.len()).max(1.0);
+        let doc_count_f64 = u64_to_f64(u64::try_from(docs.len()).unwrap_or(u64::MAX)).max(1.0);
         let mut avg_field_lengths = BTreeMap::new();
         for field in &schema.text_fields {
             let total = field_len_totals.get(&field.id).copied().unwrap_or(0);
@@ -1280,7 +1280,7 @@ impl ReferenceEngine {
             return 0.0;
         }
 
-        let n = usize_to_f64(self.docs.len());
+        let n = u64_to_f64(u64::try_from(self.docs.len()).unwrap_or(u64::MAX));
         let df_f64 = f64::from(expanded.counted_df);
         let idf = ((n - df_f64 + 0.5) / (df_f64 + 0.5)).ln_1p();
         let k1 = self.schema.bm25_k1;
@@ -2181,46 +2181,4 @@ fn compare_in_sort_order(
     b.score
         .total_cmp(&a.score)
         .then_with(|| a.doc_id.cmp(&b.doc_id))
-}
-
-fn usize_to_f64(value: usize) -> f64 {
-    u32::try_from(value).map_or_else(
-        |_| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "document counts above u32::MAX do not occur in Silt (DocId is u32)"
-            )]
-            let v = value as f64;
-            v
-        },
-        f64::from,
-    )
-}
-
-fn u64_to_f64(value: u64) -> f64 {
-    u32::try_from(value).map_or_else(
-        |_| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "BM25F average field length denominator tolerates f64 rounding above 2^32"
-            )]
-            let v = value as f64;
-            v
-        },
-        f64::from,
-    )
-}
-
-fn i64_to_f64(value: i64) -> f64 {
-    i32::try_from(value).map_or_else(
-        |_| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "catalog integer attributes beyond i32 range are represented as f64 for range/boost evaluation"
-            )]
-            let v = value as f64;
-            v
-        },
-        f64::from,
-    )
 }

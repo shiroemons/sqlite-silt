@@ -9,6 +9,7 @@ use std::path::Path;
 
 use calamine::{Data, Reader, open_workbook_auto};
 use silt_engine::crypto::{SiltKey, encrypt_silt_bytes};
+use silt_engine::types::i64_to_f64;
 use silt_engine::{FastFieldKind, GeoPoint};
 
 use crate::init::{
@@ -1134,18 +1135,4 @@ fn parse_tabular_int_list(raw: &str) -> Vec<i64> {
         .split(sep)
         .filter_map(|s| s.trim().parse::<i64>().ok())
         .collect()
-}
-
-fn i64_to_f64(value: i64) -> f64 {
-    i32::try_from(value).map_or_else(
-        |_| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "tabular numeric f64 representation tolerates rounding above 2^53"
-            )]
-            let v = value as f64;
-            v
-        },
-        f64::from,
-    )
 }

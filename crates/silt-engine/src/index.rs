@@ -61,7 +61,7 @@ use crate::text::{
     QueryTokenSpec, max_typo_distance_with_thresholds, normalize_text, parse_advanced_query,
     text_contains_exact_phrase, tokenize_query,
 };
-use crate::types::{ByteOffset, DocId, FieldId, TermId, to_index};
+use crate::types::{ByteOffset, DocId, FieldId, TermId, i64_to_f64, to_index, u64_to_f64};
 use crate::wand::{
     BitmapFilter, GroupCursor, PostingScorer, Rarity, TermCursor, WandHit, WandStats,
     block_max_wand, first_by_score_with_ties, score_bitmap_docs,
@@ -4977,15 +4977,6 @@ fn subtract_docs(docs: &mut RoaringBitmap, excluded: &RoaringBitmap) {
     }
 }
 
-const fn i64_to_f64(value: i64) -> f64 {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "Fast Field values are compared and aggregated as f64"
-    )]
-    let v = value as f64;
-    v
-}
-
 fn compute_applied_relevancy_strictness(query: &Query, has_text_tokens: bool) -> Option<u32> {
     let strictness = query.relevancy_strictness?;
     if !query.has_virtual_replica_sort() {
@@ -5173,20 +5164,6 @@ fn canonical_f64_bits(v: f64) -> u64 {
     } else {
         v.to_bits()
     }
-}
-
-fn u64_to_f64(value: u64) -> f64 {
-    u32::try_from(value).map_or_else(
-        |_| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "matched document counts above u32::MAX do not occur in Silt (DocId is u32)"
-            )]
-            let v = value as f64;
-            v
-        },
-        f64::from,
-    )
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ use silt_builder::{
     encrypt_silt_file_atomically, export_synthetic_dataset_with_options, infer_schema_from_path,
     parse_delimiter_str, write_key_file_restricted,
 };
+use silt_engine::types::u64_to_f64;
 use silt_engine::{
     CatalogPreset, CipherKind, ENCRYPTED_HEADER_SIZE, EncryptedHeader, FilterPredicate, Index,
     NumericRange, Query, SearchPolicy, SearchScratch, SiltKey, SyntheticCatalogIter, WandStats,
@@ -1215,20 +1216,6 @@ fn temp_bench_path() -> PathBuf {
         .map_or(0, |d| d.as_nanos());
     let pid = std::process::id();
     std::env::temp_dir().join(format!("silt_bench_{pid}_{nanos}.silt"))
-}
-
-fn u64_to_f64(value: u64) -> f64 {
-    u32::try_from(value).map_or_else(
-        |_| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "benchmark metric display tolerates f64 rounding above 2^32"
-            )]
-            let v = value as f64;
-            v
-        },
-        f64::from,
-    )
 }
 
 #[cfg(test)]

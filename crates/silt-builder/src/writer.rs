@@ -29,6 +29,7 @@ use silt_engine::positions::{PositionEntryInput, encode_positions_section, encod
 use silt_engine::postings::{PostingInput, encode_posting_list};
 use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
 use silt_engine::text::{normalize_text, tokenize_document, tokenize_document_with_positions};
+use silt_engine::types::{i64_to_f64, u64_to_f64};
 use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SyntheticItem};
 
 mod stored;
@@ -2156,32 +2157,4 @@ impl Drop for StagedFile<'_> {
 
 pub(crate) fn write_file_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
     StagedFile::write(dest, bytes)?.commit()
-}
-
-fn u64_to_f64(value: u64) -> f64 {
-    u32::try_from(value).map_or_else(
-        |_| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "average field length denominator tolerates f64 rounding above 2^32"
-            )]
-            let v = value as f64;
-            v
-        },
-        f64::from,
-    )
-}
-
-fn i64_to_f64(value: i64) -> f64 {
-    i32::try_from(value).map_or_else(
-        |_| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "i64 values beyond i32 range are converted to f64 when stored in f64 fast field"
-            )]
-            let v = value as f64;
-            v
-        },
-        f64::from,
-    )
 }

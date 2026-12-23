@@ -75,6 +75,38 @@ pub struct CharSpan {
     /// Number of characters.
     pub len: usize,
 }
+
+/// Converts `value` to the nearest `f64`, which is exact up to 2^53.
+#[must_use]
+#[inline]
+pub const fn i64_to_f64(value: i64) -> f64 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "scores, bounds, and statistics are computed as f64 and tolerate rounding above 2^53"
+    )]
+    let converted = value as f64;
+    converted
+}
+
+/// Converts `value` to the nearest `f64`, which is exact up to 2^53.
+#[must_use]
+#[inline]
+pub const fn u64_to_f64(value: u64) -> f64 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "document counts and lengths stay far below 2^53"
+    )]
+    let converted = value as f64;
+    converted
+}
+
+/// Copies `src` to `offset` in `dest` if it fits there.
+pub(crate) fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {
+    if let Some(target) = dest.get_mut(offset..offset.saturating_add(src.len())) {
+        target.copy_from_slice(src);
+    }
+}
+
 /// Converts an index for a slice access, where an unrepresentable one is simply out of range.
 pub(crate) fn to_index(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)

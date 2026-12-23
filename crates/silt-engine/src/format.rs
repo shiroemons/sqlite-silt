@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, SiltError};
 use crate::infix::InfixScripts;
 use crate::merchandising::{BoostNorm, MerchandisingRule};
-use crate::types::{ByteOffset, FieldId};
+use crate::types::{ByteOffset, FieldId, write_slice};
 use crate::{FOOTER_MAGIC, FOOTER_SIZE, FORMAT_MAGIC, FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE};
 
 /// Fixed byte size of a single TOC entry (`section_kind`, `crc32c`, `offset`, `len`).
@@ -705,12 +705,6 @@ pub struct IndexMetadata {
     /// written up to v0.8.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infix_scripts: Option<InfixScripts>,
-}
-
-fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {
-    if let Some(target) = dest.get_mut(offset..offset.saturating_add(src.len())) {
-        target.copy_from_slice(src);
-    }
 }
 
 /// Kept out of line because the reads below are inlined into every scan, where building the message

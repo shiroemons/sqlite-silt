@@ -32,6 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{Result, SiltError};
 use crate::format::{read_u16_le, read_u32_le, read_u64_le};
+use crate::types::write_slice;
 
 /// Magic bytes at the start of every encrypted `.silt` v1 envelope.
 pub const ENCRYPTED_MAGIC: [u8; 8] = *b"SILTENC\0";
@@ -689,12 +690,6 @@ fn build_chunk_nonce(prefix: &[u8; 16], chunk_index: u64, is_final: bool) -> Res
 fn fill_random(dest: &mut [u8]) -> Result<()> {
     getrandom::fill(dest)
         .map_err(|err| SiltError::DecryptionFailed(format!("OS CSPRNG error: {err}")))
-}
-
-fn write_slice(dest: &mut [u8], offset: usize, src: &[u8]) {
-    if let Some(target) = dest.get_mut(offset..offset.saturating_add(src.len())) {
-        target.copy_from_slice(src);
-    }
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {
