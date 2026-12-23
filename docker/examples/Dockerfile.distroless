@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.10
 
 # Pin @sha256 digests in production for reproducible, tamper-resistant builds
-FROM ghcr.io/shiroemons/sqlite-silt:0.9 AS silt
+FROM ghcr.io/shiroemons/sqlite-silt:0.10 AS silt
 
 # 1) Build & verify immutable .silt snapshot in a scratch stage
 FROM scratch AS index-builder
