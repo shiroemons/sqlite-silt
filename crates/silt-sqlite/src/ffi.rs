@@ -23,13 +23,15 @@ pub(crate) const SQLITE_OK: c_int = 0;
 pub(crate) const SQLITE_ERROR: c_int = 1;
 pub(crate) const SQLITE_CONSTRAINT: c_int = 19;
 pub(crate) const SQLITE_UTF8: c_int = 1;
+const SQLITE_DIRECTONLY: c_int = 0x0008_0000;
 pub(crate) const SQLITE_NULL: c_int = 5;
 pub(crate) const SQLITE_INDEX_CONSTRAINT_EQ: c_uchar = 2;
-pub(crate) const SQLITE_VTAB_INNOCUOUS: c_int = 4;
+pub(crate) const SQLITE_VTAB_INNOCUOUS: c_int = 2;
 
 const MIN_SQLITE_VERSION: c_int = 3_003_007;
 const SQLITE_VERSION_VTAB_CONFIG: c_int = 3_007_007;
 const SQLITE_VERSION_ESTIMATED_ROWS: c_int = 3_008_002;
+const SQLITE_VERSION_DIRECTONLY: c_int = 3_030_000;
 const SQLITE_VERSION_VTAB_INNOCUOUS: c_int = 3_031_000;
 
 /// Opaque SQLite database handle.
@@ -389,6 +391,15 @@ pub(crate) fn api() -> Result<SqliteApi, String> {
 impl SqliteApi {
     pub(crate) const fn supports_estimated_rows(&self) -> bool {
         self.version >= SQLITE_VERSION_ESTIMATED_ROWS
+    }
+
+    /// Text encoding of a function that views, triggers and other parts of a schema must not call.
+    pub(crate) const fn direct_only_flags(&self) -> c_int {
+        if self.version >= SQLITE_VERSION_DIRECTONLY {
+            SQLITE_UTF8 | SQLITE_DIRECTONLY
+        } else {
+            SQLITE_UTF8
+        }
     }
 
     pub(crate) unsafe fn create_scalar_function(

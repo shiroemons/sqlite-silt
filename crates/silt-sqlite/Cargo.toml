@@ -20,6 +20,7 @@ workspace = true
 [dependencies]
 serde_json.workspace = true
 silt-engine.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 fst.workspace = true

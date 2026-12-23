@@ -475,3 +475,49 @@ fn real_sqlite_load_extension_hybrid_join_and_reload() {
     let _ = fs::remove_file(&v1_path);
     let _ = fs::remove_file(&v2_path);
 }
+
+/// Reading a view of an untrusted database must not open files or drop an index.
+#[test]
+fn views_can_search_but_not_manage_indexes() {
+    let sqlite3_bin = find_loadable_sqlite3().expect("no `sqlite3` CLI with `.load` support found");
+    let cdylib_path = find_cdylib_path()
+        .expect("SQLite extension library not found; run `cargo build -p silt-sqlite` first");
+    let silt_path = temp_path("view", "silt");
+    write_minimal_silt(&silt_path, &[(101, "陶器 マグカップ")]).unwrap();
+    let script = format!(
+        ".load '{}' sqlite3_silt_init
+PRAGMA trusted_schema = OFF;
+SELECT silt_open('catalog', '{path}') IS NOT NULL;
+CREATE VIEW searches AS
+    SELECT doc_id FROM silt_hits('catalog', '{{\"q\":\"マグカップ\"}}');
+SELECT doc_id FROM searches;
+PRAGMA trusted_schema = ON;
+CREATE VIEW opens AS SELECT silt_open('other', '{path}');
+CREATE VIEW closes AS SELECT silt_close('catalog');
+SELECT * FROM opens;
+SELECT * FROM closes;
+SELECT silt_info('other');
+",
+        cdylib_path.display(),
+        path = silt_path.display(),
+    );
+
+    let mut child = Command::new(sqlite3_bin)
+        .arg(":memory:")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(script.as_bytes()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stdout, "1\n101\n", "stderr: {stderr}");
+    assert!(stderr.contains("unsafe use of silt_open()"), "{stderr}");
+    assert!(stderr.contains("unsafe use of silt_close()"), "{stderr}");
+    assert!(stderr.contains("`other` is not open"), "{stderr}");
+    let _ = fs::remove_file(&silt_path);
+}

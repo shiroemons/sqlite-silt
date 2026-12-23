@@ -6,6 +6,8 @@
 use std::ffi::{c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use zeroize::Zeroizing;
+
 mod ffi;
 pub mod registry;
 mod vtab;
@@ -87,42 +89,45 @@ unsafe fn register_scalar_functions(
     db: *mut Sqlite3,
     sqlite: &ffi::SqliteApi,
 ) -> Result<(), String> {
-    let flags = ffi::SQLITE_UTF8;
+    let read_only = ffi::SQLITE_UTF8;
+    // A database file from an untrusted source must not be able to open files or replace an index just
+    // because somebody reads from one of its views.
+    let direct_only = sqlite.direct_only_flags();
     // SAFETY: `db` is valid and all callbacks are static `extern "C"` functions wrapped in `ffi_panic_boundary`.
     unsafe {
-        sqlite.create_scalar_function(db, c"silt_open", 2, flags, sql_silt_open)?;
+        sqlite.create_scalar_function(db, c"silt_open", 2, direct_only, sql_silt_open)?;
         sqlite.create_scalar_function(
             db,
             c"silt_open_encrypted",
             3,
-            flags,
+            direct_only,
             sql_silt_open_encrypted,
         )?;
         sqlite.create_scalar_function(
             db,
             c"silt_open_passphrase",
             3,
-            flags,
+            direct_only,
             sql_silt_open_passphrase,
         )?;
-        sqlite.create_scalar_function(db, c"silt_reload", 2, flags, sql_silt_reload)?;
+        sqlite.create_scalar_function(db, c"silt_reload", 2, direct_only, sql_silt_reload)?;
         sqlite.create_scalar_function(
             db,
             c"silt_reload_encrypted",
             3,
-            flags,
+            direct_only,
             sql_silt_reload_encrypted,
         )?;
         sqlite.create_scalar_function(
             db,
             c"silt_reload_passphrase",
             3,
-            flags,
+            direct_only,
             sql_silt_reload_passphrase,
         )?;
-        sqlite.create_scalar_function(db, c"silt_info", 1, flags, sql_silt_info)?;
-        sqlite.create_scalar_function(db, c"silt_close", 1, flags, sql_silt_close)?;
-        sqlite.create_scalar_function(db, c"silt_search", 2, flags, sql_silt_search)?;
+        sqlite.create_scalar_function(db, c"silt_info", 1, read_only, sql_silt_info)?;
+        sqlite.create_scalar_function(db, c"silt_close", 1, direct_only, sql_silt_close)?;
+        sqlite.create_scalar_function(db, c"silt_search", 2, read_only, sql_silt_search)?;
     }
     Ok(())
 }
@@ -178,7 +183,12 @@ unsafe extern "C" fn sql_silt_open_encrypted(
         dispatch_text_scalar(ctx, |sqlite| {
             let alias = sqlite.arg_string(args, arg_count, 0, "silt_open_encrypted alias")?;
             let path = sqlite.arg_string(args, arg_count, 1, "silt_open_encrypted path")?;
-            let key_hex = sqlite.arg_string(args, arg_count, 2, "silt_open_encrypted key_hex")?;
+            let key_hex = Zeroizing::new(sqlite.arg_string(
+                args,
+                arg_count,
+                2,
+                "silt_open_encrypted key_hex",
+            )?);
             let key = silt_engine::SiltKey::from_hex(&key_hex)
                 .map_err(|err| format!("silt_open_encrypted invalid key: {err}"))?;
             global_registry().open_with_key(&alias, &path, &key)
@@ -197,7 +207,12 @@ unsafe extern "C" fn sql_silt_reload_encrypted(
         dispatch_text_scalar(ctx, |sqlite| {
             let alias = sqlite.arg_string(args, arg_count, 0, "silt_reload_encrypted alias")?;
             let path = sqlite.arg_string(args, arg_count, 1, "silt_reload_encrypted path")?;
-            let key_hex = sqlite.arg_string(args, arg_count, 2, "silt_reload_encrypted key_hex")?;
+            let key_hex = Zeroizing::new(sqlite.arg_string(
+                args,
+                arg_count,
+                2,
+                "silt_reload_encrypted key_hex",
+            )?);
             let key = silt_engine::SiltKey::from_hex(&key_hex)
                 .map_err(|err| format!("silt_reload_encrypted invalid key: {err}"))?;
             global_registry().reload_with_key(&alias, &path, &key)

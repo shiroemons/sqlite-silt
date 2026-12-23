@@ -77,6 +77,8 @@ Key protections in `silt serve`:
 ### SQLite Extension Path Confinement (`silt-sqlite`)
 Set `SILT_ALLOWED_DIR=/data` in the container environment (or construct `IndexRegistry::with_allowed_dir("/data")`) so `silt_open(alias, path)` and `silt_reload(alias, path)` canonicalize paths and fail closed if any path escapes `/data`.
 
+The functions that open, reload, or close an index can only be called directly (`SQLITE_DIRECTONLY`, SQLite 3.30+). Views and triggers cannot call them, so reading from an untrusted database file does not open files. `silt_hits` still works in views, and so do `silt_search` and `silt_info` unless `PRAGMA trusted_schema` is off.
+
 ### Memory Safety & Untrusted Binary Defense
 - `#![forbid(unsafe_code)]` across `silt-builder`, `silt-cli`, `silt-wasm`, `silt-ffi/src/core.rs`, and all of `silt-engine` except `src/mmap.rs`.
 - Zero `unwrap()`, `expect()`, `panic!()`, or unchecked slice indexing across library/FFI code.

@@ -1144,6 +1144,7 @@ dependencies = [
  "fst",
  "serde_json",
  "silt-engine",
+ "zeroize",
 ]
 
 [[package]]

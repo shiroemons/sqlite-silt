@@ -12,6 +12,8 @@
 - `silt_search(alias TEXT, query_json TEXT) -> TEXT` (Full JSON response with hits, facets, explain)
 - `silt_hits(alias TEXT, query_json TEXT)` (Table-valued function yielding `rank INTEGER, doc_id INTEGER, score REAL, pinned INTEGER`)
 
+`silt_open*`, `silt_reload*`, and `silt_close` have side effects, so SQLite 3.30+ rejects them in views and triggers (`unsafe use of silt_open()`). Call them directly instead. `silt_hits` works in views, and `silt_search` and `silt_info` do unless `PRAGMA trusted_schema` is off.
+
 ### Example: Hybrid Live-Stock JOIN
 ```sql
 SELECT i.id, i.name, i.live_price, i.stock, h.score, h.rank

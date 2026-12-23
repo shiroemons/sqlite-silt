@@ -158,19 +158,21 @@ impl IndexRegistry {
         let term_count = index.term_count();
         let encrypted = index.is_encrypted();
 
-        let replaced = {
+        // Unmapping or wiping the previous index takes a while, so it has to wait until readers can
+        // continue.
+        let previous = {
             let mut guard = self
                 .indices
                 .write()
                 .map_err(|_| "silt registry write lock poisoned".to_owned())?;
-            guard.insert(alias.to_owned(), index).is_some()
+            guard.insert(alias.to_owned(), index)
         };
 
         let payload = if is_reload {
             json!({
                 "status": "reloaded",
                 "alias": alias,
-                "replaced": replaced,
+                "replaced": previous.is_some(),
                 "doc_count": doc_count,
                 "term_count": term_count,
                 "encrypted": encrypted,
@@ -228,11 +230,12 @@ impl IndexRegistry {
     /// # Errors
     /// Returns an error string if the registry lock is poisoned.
     pub fn close(&self, alias: &str) -> Result<i64, String> {
-        let mut guard = self
+        let removed = self
             .indices
             .write()
-            .map_err(|_| "silt registry write lock poisoned".to_owned())?;
-        Ok(i64::from(guard.remove(alias).is_some()))
+            .map_err(|_| "silt registry write lock poisoned".to_owned())?
+            .remove(alias);
+        Ok(i64::from(removed.is_some()))
     }
 
     /// Executes `query_json` against the snapshot registered under `alias` completely lock-free
