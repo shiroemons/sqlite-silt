@@ -1604,6 +1604,18 @@ impl Index {
         filters: &PreparedFilters,
         excluded: &RoaringBitmap,
     ) -> Result<RoaringBitmap> {
+        let docs = self.apply_filters_per_doc(scope, filters, excluded)?;
+        self.apply_minimum_radius(docs, filters)
+    }
+
+    /// Like [`Self::apply_filters`] without the minimum radius. Every other filter gives the same answer
+    /// for a document whatever `scope` it is in.
+    fn apply_filters_per_doc(
+        &self,
+        scope: Option<RoaringBitmap>,
+        filters: &PreparedFilters,
+        excluded: &RoaringBitmap,
+    ) -> Result<RoaringBitmap> {
         let mut docs = match (scope, &filters.facet_allowed) {
             (Some(mut docs), Some(allowed)) => {
                 docs &= allowed;
@@ -1623,8 +1635,23 @@ impl Index {
         }
         let docs = docs.unwrap_or_else(all_docs);
         match &filters.geo_filter {
+            None | Some(PreparedGeoFilter::MinimumRadius { .. }) => Ok(docs),
             Some(filter) => self.filter_bitmap_by_geo(&docs, filter),
-            None => Ok(docs),
+        }
+    }
+
+    /// Keeps the documents within the minimum radius of a query, which grows until it holds enough of
+    /// `docs`. This has to come after everything else that rules out documents.
+    fn apply_minimum_radius(
+        &self,
+        docs: RoaringBitmap,
+        filters: &PreparedFilters,
+    ) -> Result<RoaringBitmap> {
+        match &filters.geo_filter {
+            Some(filter @ PreparedGeoFilter::MinimumRadius { .. }) => {
+                self.filter_bitmap_by_geo(&docs, filter)
+            }
+            _ => Ok(docs),
         }
     }
 
@@ -1719,6 +1746,8 @@ impl Index {
             use_and,
             query.remove_words_if_no_results,
         );
+        let has_retries = slices.len() > 1 || typo_caps(query.typo_tolerance).len() > 1;
+        let mut ruled_out = has_retries.then(RoaringBitmap::new);
         for (start, end, force_all_optional) in slices {
             let active = query_tokens.get(start..end).unwrap_or(&[]);
             if active.is_empty() {
@@ -1730,6 +1759,7 @@ impl Index {
                 force_all_optional,
                 filters,
                 excluded_bm,
+                &mut ruled_out,
                 scratch,
                 stats,
             )? {
@@ -1743,6 +1773,11 @@ impl Index {
         })
     }
 
+    /// Matches the `active` tokens with more and more typos until a document passes.
+    ///
+    /// The attempts of a query find mostly the same documents, and checking a document takes longer than
+    /// finding it. If there can be more than one attempt, `ruled_out` therefore collects the documents
+    /// that none of them can return.
     #[expect(
         clippy::too_many_arguments,
         reason = "slice evaluation combines the request with filters, exclusions, and reused buffers"
@@ -1754,23 +1789,22 @@ impl Index {
         force_all_optional: bool,
         filters: &PreparedFilters,
         excluded_bm: &RoaringBitmap,
+        ruled_out: &mut Option<RoaringBitmap>,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<Option<ResolvedTextPlan>> {
         let typo_tolerance = request.query.typo_tolerance;
-        let caps: &[Option<usize>] = match typo_tolerance {
-            TypoToleranceMode::True => &[None],
-            TypoToleranceMode::False => &[Some(0)],
-            TypoToleranceMode::Min => &[Some(0), Some(1), Some(2)],
-            TypoToleranceMode::Strict => &[Some(0), Some(2)],
-        };
-
-        for &cap in caps {
+        for &cap in typo_caps(typo_tolerance) {
             let expanded = self.expand_query_groups(request, active, cap, force_all_optional)?;
-            let Some(matched) = self.collect_matched_doc_ids_by_mode(&expanded, scratch)? else {
+            let Some(mut matched) = self.collect_matched_doc_ids_by_mode(&expanded, scratch)?
+            else {
                 continue;
             };
-            let mut eligible = self.apply_filters(Some(matched), filters, excluded_bm)?;
+            if let Some(ruled_out) = ruled_out {
+                subtract_docs(&mut matched, ruled_out);
+            }
+            let checked = ruled_out.is_some().then(|| matched.clone());
+            let mut eligible = self.apply_filters_per_doc(Some(matched), filters, excluded_bm)?;
             for phrase in &request.parsed.phrases {
                 if eligible.is_empty() {
                     break;
@@ -1778,7 +1812,11 @@ impl Index {
                 eligible =
                     self.match_phrase_bitmap(phrase, Some(&eligible), request, scratch, stats)?;
             }
+            eligible = self.apply_minimum_radius(eligible, filters)?;
             if eligible.is_empty() {
+                if let (Some(ruled_out), Some(checked)) = (&mut *ruled_out, checked) {
+                    *ruled_out |= checked;
+                }
                 continue;
             }
             if typo_tolerance == TypoToleranceMode::Strict && cap != Some(0) {
@@ -4476,6 +4514,17 @@ fn build_optional_word_set(optional_words: &[String]) -> HashSet<String> {
         }
     }
     set
+}
+
+/// Returns the numbers of typos to try one after the other. `None` leaves the number to the length of
+/// each word.
+const fn typo_caps(mode: TypoToleranceMode) -> &'static [Option<usize>] {
+    match mode {
+        TypoToleranceMode::True => &[None],
+        TypoToleranceMode::False => &[Some(0)],
+        TypoToleranceMode::Min => &[Some(0), Some(1), Some(2)],
+        TypoToleranceMode::Strict => &[Some(0), Some(2)],
+    }
 }
 
 fn build_fallback_slices(

@@ -6,7 +6,7 @@ use std::error::Error;
 
 use serde_json::{Value, json};
 use silt_builder::{SchemaConfig, build_from_jsonl};
-use silt_engine::{Index, Query, SearchPolicy, SearchResponse, SiltError};
+use silt_engine::{Index, Query, SearchPolicy, SearchResponse, SearchScratch, SiltError};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -501,5 +501,19 @@ fn a_policy_limits_how_many_texts_are_read_to_find_phrases() -> TestResult {
     let with_positions = format!("store_positions = true\n{MUG_SCHEMA}");
     let index = build_index_from("positions", &with_positions, &mugs(150))?;
     assert_eq!(search(&index, &policy(1), &two)?.total_hits, 75);
+    Ok(())
+}
+
+#[test]
+fn retries_read_each_text_only_once_to_find_a_phrase() -> TestResult {
+    let index = build_index_from("retries", MUG_SCHEMA, &mugs(150))?;
+    // All documents have these words, but none has the phrase, whatever words the query gives up.
+    let query = json!({
+        "q": "\"mug mug\" coffee mug coffee", "advanced_syntax": true, "typo_tolerance": "min",
+        "remove_words_if_no_results": "lastWords",
+    });
+    let query = Query::from_json_str(&query.to_string())?;
+    let (response, stats) = index.search_with_stats(&query, &mut SearchScratch::default())?;
+    assert_eq!((response.total_hits, stats.phrase_docs_read), (0, 150));
     Ok(())
 }

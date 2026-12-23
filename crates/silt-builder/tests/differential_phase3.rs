@@ -19,7 +19,7 @@ use silt_engine::{
     AroundPrecision, AroundPrecisionRange, AroundRadius, DistinctConfig, DocId, FacetStats,
     FieldId, GeoBoundingBox, GeoPoint, GeoPolygon, Index, LanguageOption, Query, QueryType,
     RankingInfo, ReferenceDocument, ReferenceEngine, ReferenceSchema, ReferenceTextField,
-    SearchResponse, SearchScratch, SortSpec, TypoToleranceMode,
+    RemoveWordsIfNoResults, SearchResponse, SearchScratch, SortSpec, TypoToleranceMode,
 };
 
 const PHASE3_SCHEMA_TOML: &str = r#"
@@ -741,6 +741,94 @@ fn differential_advanced_syntax_phrases_and_exclusions() -> silt_builder::Result
         &adv_query("WH-1000XM5 -budget"),
     )?;
     assert_eq!(hit_ids(&r_model), vec![104]);
+    Ok(())
+}
+
+/// A query without results is retried with fewer words and more typos. These attempts skip the documents
+/// that earlier ones have ruled out, which must not change what they find.
+#[test]
+fn differential_retries_with_filters_phrases_and_geo() -> silt_builder::Result<()> {
+    let (index, reference) = build_fixture()?;
+    let tokyo = pt(35.6812, 139.7671);
+    let kansai = [(34.5, 135.3), (34.5, 136.0), (35.2, 136.0), (35.2, 135.3)];
+    let filtered = |filters: &str| Query {
+        filters: Some(filters.to_owned()),
+        ..Query::default()
+    };
+    let nearest = Query {
+        around_lat_lng: Some(tokyo),
+        minimum_around_radius: Some(1_000),
+        limit: 2,
+        ..Query::default()
+    };
+    let restrictions = [
+        Query::default(),
+        filtered("price < 3000"),
+        filtered("category:music OR (category:audio AND NOT price < 50000)"),
+        Query {
+            inside_polygon: vec![GeoPolygon {
+                points: kansai.map(|(lat, lng)| pt(lat, lng)).to_vec(),
+            }],
+            ..Query::default()
+        },
+        Query {
+            around_lat_lng: Some(tokyo),
+            around_radius: Some(AroundRadius::Meters(7_000)),
+            ..Query::default()
+        },
+        nearest.clone(),
+        Query {
+            filters: Some("price > 1000".to_owned()),
+            ..nearest.clone()
+        },
+    ];
+    for q in [
+        "coffee mug tokyo sapporo",
+        "cofee mag hedphones",
+        "\"coffee mug\" handle ceramic",
+        "travel \"coffee mug\" brewing cancelling",
+        "\"mug coffee\" \"coffee mug\"",
+        "coffee -\"coffee mug\" guide travel",
+        "陶器 サーバー バイオリン",
+    ] {
+        for typo_tolerance in [
+            TypoToleranceMode::True,
+            TypoToleranceMode::Min,
+            TypoToleranceMode::Strict,
+            TypoToleranceMode::False,
+        ] {
+            for retry in [
+                RemoveWordsIfNoResults::None,
+                RemoveWordsIfNoResults::LastWords,
+                RemoveWordsIfNoResults::FirstWords,
+                RemoveWordsIfNoResults::AllOptional,
+            ] {
+                for (number, restriction) in restrictions.iter().enumerate() {
+                    let label = format!("{q} / {typo_tolerance:?} / {retry:?} / {number}");
+                    let query = Query {
+                        q: q.to_owned(),
+                        advanced_syntax: true,
+                        match_all_terms: true,
+                        typo_tolerance,
+                        remove_words_if_no_results: Some(retry),
+                        facets: vec!["brand".to_owned()],
+                        ..restriction.clone()
+                    };
+                    run_diff(&label, &index, &reference, &query)?;
+                }
+            }
+        }
+    }
+
+    // 102 is closer than 107 but does not contain the phrase, so the radius has to grow past it.
+    let nearest_mugs = Query {
+        q: "\"coffee mug\"".to_owned(),
+        advanced_syntax: true,
+        match_all_terms: true,
+        ..nearest
+    };
+    let found = run_diff("nearest_phrase", &index, &reference, &nearest_mugs)?;
+    assert_eq!(sorted_hit_ids(&found), vec![101, 107]);
     Ok(())
 }
 
