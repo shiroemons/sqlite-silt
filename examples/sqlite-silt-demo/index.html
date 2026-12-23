@@ -1273,7 +1273,7 @@
               </tbody>
             </table>
             <p class="bench-note">
-              同じキーワードと絞り込みで、ブラウザ内の SQLite を <code>LIKE '%語%'</code> で全件走査した場合と比べています。silt は単語の区切り・かな表記の違い・タイポを考慮するため、一致件数は LIKE と異なります。<span class="bench-motion-note">バーは、実際の検索時間の比をそのまま引き延ばしたスローモーションで伸びます。</span>
+              同じキーワードと絞り込みで、ブラウザ内の SQLite を <code>LIKE '%語%'</code> で全件走査した場合と比べています。silt は単語の区切り・かな表記の違い・タイポを考慮するため、一致件数は LIKE と異なります。<span class="bench-motion-note">バーは、実際の検索時間に合わせて伸びます（最大 10 倍のスローモーション）。</span>
             </p>
           </section>
         </div>
@@ -2011,8 +2011,11 @@
       // タイマーの分解能が 1 ms のブラウザでも差が出るよう、速い silt は回数を増やして平均を取る。
       const BENCH_SILT_RUNS = 10;
       const BENCH_ROUNDS = 3;
-      // 遅いほうのバーが伸び切るまでの時間。
-      const BENCH_RACE_MS = 1500;
+      // 等速では数フレームで終わって見えないため、実際の検索時間の 10 倍かけてバーを伸ばす。
+      // 秒数を固定すると、30 ms の検索も 100 ms の検索も同じ遅さに見えてしまう。
+      const BENCH_SLOWDOWN = 10;
+      // 検索の遅い端末で待たされないよう、長くてもこの時間で伸び切らせる。
+      const BENCH_RACE_MAX_MS = 1000;
       const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
       function buildLikeQuery({ q, filter = {} }) {
@@ -2040,17 +2043,17 @@
         row.querySelector(".bench-hits").textContent = result
           ? `${result.hits.toLocaleString("ja-JP")} 件`
           : "—";
-        raceBenchBar(bar, time, ratio);
+        const longestRaceMs = Math.min(longestMs * BENCH_SLOWDOWN, BENCH_RACE_MAX_MS);
+        raceBenchBar(bar, time, longestRaceMs * ratio);
       }
 
       // 2 本を同時に同じ速さで伸ばし、検索時間の差を「止まるまでの時間の差」としても見せる。
       // 幅を動かすと時間の表示まで毎フレーム動いて読みにくいため、できあがったバーを左から現す。
-      function raceBenchBar(bar, time, ratio) {
+      function raceBenchBar(bar, time, duration) {
         for (const el of [bar, time]) {
           for (const animation of el.getAnimations()) animation.cancel();
         }
-        if (ratio === 0 || reducedMotion.matches) return;
-        const duration = BENCH_RACE_MS * ratio;
+        if (duration === 0 || reducedMotion.matches) return;
         bar.animate({ clipPath: ["inset(0 100% 0 0)", "inset(0)"] }, { duration, easing: "linear" });
         time.animate({ opacity: [0, 1] }, { duration: 150, delay: duration, fill: "backwards" });
       }
