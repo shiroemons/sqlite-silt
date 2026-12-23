@@ -3381,6 +3381,32 @@ impl Index {
         Ok(())
     }
 
+    /// Calls `visit` with the value of `col` for every document of `docs`, in document order.
+    ///
+    /// Like [`Self::retain_column_matches`], resolves the value type once per column.
+    fn for_each_value(
+        &self,
+        col: RuntimeFastColumn,
+        docs: &RoaringBitmap,
+        mut visit: impl FnMut(f64),
+    ) -> Result<()> {
+        let column = col.range.slice(self.backing.as_bytes())?;
+        match col.kind {
+            FastFieldKind::I64 => visit_elements(column, docs, |raw| {
+                visit(i64_to_f64(i64::from_le_bytes(raw)));
+            }),
+            FastFieldKind::U32 => visit_elements(column, docs, |raw| {
+                visit(f64::from(u32::from_le_bytes(raw)));
+            }),
+            FastFieldKind::F32 => visit_elements(column, docs, |raw| {
+                visit(f64::from(f32::from_le_bytes(raw)));
+            }),
+            FastFieldKind::F64 => {
+                visit_elements(column, docs, |raw| visit(f64::from_le_bytes(raw)))
+            }
+        }
+    }
+
     /// Returns every document inside all `range_filters`.
     fn scan_ranges(
         &self,
@@ -3549,7 +3575,7 @@ impl Index {
             .filter(|q| !q.is_empty());
 
         for field_name in requested {
-            let mut buckets = Vec::new();
+            let mut counted = Vec::new();
             let dict = self.metadata.facet_dictionaries.get(field_name);
             if let Some(&field_id) = self.facet_name_to_id.get(field_name) {
                 let entries = self.facet_store.entries_for_field(field_id);
@@ -3581,17 +3607,18 @@ impl Index {
                         None => matched.intersection_len(entry.bitmap(facets_sec)?),
                     };
                     if count > 0 {
-                        buckets.push(FacetBucket {
+                        counted.push(CountedFacetValue {
                             value: entry.value_key,
-                            label: label.cloned(),
+                            label,
                             count,
                         });
                     }
                 }
             }
-            sort_facet_buckets(&mut buckets, sort_by);
-            buckets.truncate(facet_limit);
-            out.insert(field_name.clone(), buckets);
+            out.insert(
+                field_name.clone(),
+                top_facet_buckets(counted, sort_by, facet_limit),
+            );
         }
 
         Ok(out)
@@ -3609,7 +3636,6 @@ impl Index {
         if matched.is_empty() {
             return Ok(empty_rating_facet_map(specs));
         }
-        let bytes = self.backing.as_bytes();
         let facets_sec = self.facets_section_slice()?;
 
         for spec in specs {
@@ -3617,35 +3643,25 @@ impl Index {
             let mut counts = vec![0_u64; max_stars];
 
             if let Some(&col) = self.fast_columns.get(&spec.field) {
-                let slice = col.range.slice(bytes)?;
-                let elem = usize::try_from(col.kind.element_size()).unwrap_or(8);
-                for raw_id in matched {
-                    if raw_id >= self.header.doc_count {
-                        return Err(SiltError::InvalidFormat(format!(
-                            "doc_id {raw_id} out of bounds"
-                        )));
-                    }
-                    let doc_usize = usize::try_from(raw_id).map_err(|_| {
-                        SiltError::InvalidFormat("doc_id usize overflow".to_owned())
-                    })?;
-                    let offset = doc_usize.checked_mul(elem).ok_or_else(|| {
-                        SiltError::InvalidFormat("fast field offset overflow".to_owned())
-                    })?;
-                    let val = match col.kind {
-                        FastFieldKind::I64 => i64_to_f64(read_i64_le(slice, offset)?),
-                        FastFieldKind::U32 => f64::from(read_u32_le(slice, offset)?),
-                        FastFieldKind::F32 => f64::from(read_f32_le(slice, offset)?),
-                        FastFieldKind::F64 => f64::from_bits(read_u64_le(slice, offset)?),
-                    };
-                    if val.is_finite() && val >= 1.0 {
-                        for (idx, slot) in counts.iter_mut().enumerate() {
-                            let threshold =
-                                u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
-                            if val >= f64::from(threshold) {
-                                *slot = slot.saturating_add(1);
-                            }
+                let highest = f64::from(spec.max);
+                self.for_each_value(col, matched, |value| {
+                    if value.is_finite() && value >= 1.0 {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "the value is at least one and at most `spec.max`"
+                        )]
+                        let stars = value.min(highest) as usize;
+                        if let Some(slot) = counts.get_mut(stars.saturating_sub(1)) {
+                            *slot = slot.saturating_add(1);
                         }
                     }
+                })?;
+                // A value also counts for every threshold below the highest one it reaches.
+                let mut reached = 0_u64;
+                for slot in counts.iter_mut().rev() {
+                    reached = reached.saturating_add(*slot);
+                    *slot = reached;
                 }
             } else if !self.metadata.facet_dictionaries.contains_key(&spec.field)
                 && let Some(&field_id) = self.facet_name_to_id.get(&spec.field)
@@ -3711,43 +3727,24 @@ impl Index {
             return Ok(out);
         }
 
-        let bytes = self.backing.as_bytes();
         for field_name in target_fields {
             let Some(&col) = self.fast_columns.get(&field_name) else {
                 continue;
             };
-            let slice = col.range.slice(bytes)?;
-            let elem = usize::try_from(col.kind.element_size()).unwrap_or(8);
 
             let mut min_v = f64::INFINITY;
             let mut max_v = f64::NEG_INFINITY;
             let mut sum = 0.0_f64;
             let mut count = 0_u64;
 
-            for raw_id in matched {
-                if raw_id >= self.header.doc_count {
-                    return Err(SiltError::InvalidFormat(format!(
-                        "doc_id {raw_id} out of bounds"
-                    )));
-                }
-                let doc_usize = usize::try_from(raw_id)
-                    .map_err(|_| SiltError::InvalidFormat("doc_id usize overflow".to_owned()))?;
-                let offset = doc_usize.checked_mul(elem).ok_or_else(|| {
-                    SiltError::InvalidFormat("fast field offset overflow".to_owned())
-                })?;
-                let val = match col.kind {
-                    FastFieldKind::I64 => i64_to_f64(read_i64_le(slice, offset)?),
-                    FastFieldKind::U32 => f64::from(read_u32_le(slice, offset)?),
-                    FastFieldKind::F32 => f64::from(read_f32_le(slice, offset)?),
-                    FastFieldKind::F64 => f64::from_bits(read_u64_le(slice, offset)?),
-                };
-                if val.is_finite() {
-                    min_v = min_v.min(val);
-                    max_v = max_v.max(val);
-                    sum += val;
+            self.for_each_value(col, matched, |value| {
+                if value.is_finite() {
+                    min_v = min_v.min(value);
+                    max_v = max_v.max(value);
+                    sum += value;
                     count = count.saturating_add(1);
                 }
-            }
+            })?;
 
             if count > 0 && min_v.is_finite() && max_v.is_finite() {
                 out.insert(
@@ -5391,18 +5388,30 @@ fn retain_bits<const N: usize>(column: &[u8], bits: &mut [u8], accepts: impl Fn(
     }
 }
 
-fn i64_to_f64(value: i64) -> f64 {
-    i32::try_from(value).map_or_else(
-        |_| {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "i64 fast field values beyond i32 range are converted to f64 for range comparisons"
-            )]
-            let v = value as f64;
-            v
-        },
-        f64::from,
-    )
+/// Calls `visit` with element `i` of `column` for every `i` in `docs`.
+fn visit_elements<const N: usize>(
+    column: &[u8],
+    docs: &RoaringBitmap,
+    mut visit: impl FnMut([u8; N]),
+) -> Result<()> {
+    let (values, _) = column.as_chunks::<N>();
+    for raw_id in docs {
+        let value = usize::try_from(raw_id)
+            .ok()
+            .and_then(|idx| values.get(idx))
+            .ok_or_else(|| SiltError::InvalidFormat(format!("doc_id {raw_id} out of bounds")))?;
+        visit(*value);
+    }
+    Ok(())
+}
+
+const fn i64_to_f64(value: i64) -> f64 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Fast Field values are compared and aggregated as f64"
+    )]
+    let v = value as f64;
+    v
 }
 
 fn compute_applied_relevancy_strictness(query: &Query, has_text_tokens: bool) -> Option<u32> {
@@ -5469,15 +5478,52 @@ fn empty_rating_facet_map(specs: &[RatingFacetSpec]) -> BTreeMap<String, Vec<Fac
     out
 }
 
-fn sort_facet_buckets(buckets: &mut [FacetBucket], sort_by: FacetSortOrder) {
-    buckets.sort_by(|a, b| {
-        let ord = match (sort_by, &a.label, &b.label) {
-            (FacetSortOrder::Count, _, _) => b.count.cmp(&a.count),
-            (FacetSortOrder::Alpha, Some(la), Some(lb)) => la.cmp(lb),
-            (FacetSortOrder::Alpha, _, _) => a.value.to_string().cmp(&b.value.to_string()),
-        };
-        ord.then_with(|| a.value.cmp(&b.value))
-    });
+/// Facet value with matching documents, not yet known to be among those returned.
+struct CountedFacetValue<'a> {
+    value: i64,
+    label: Option<&'a String>,
+    count: u64,
+}
+
+/// Returns the first `limit` of `counted` in the requested order.
+///
+/// Facets such as brands or tags have far more values than a response holds, so only the values that
+/// are returned are sorted by count or copied.
+fn top_facet_buckets(
+    mut counted: Vec<CountedFacetValue<'_>>,
+    sort_by: FacetSortOrder,
+    limit: usize,
+) -> Vec<FacetBucket> {
+    match sort_by {
+        FacetSortOrder::Count => {
+            let order = |a: &CountedFacetValue<'_>, b: &CountedFacetValue<'_>| {
+                b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value))
+            };
+            if limit < counted.len() {
+                counted.select_nth_unstable_by(limit, order);
+                counted.truncate(limit);
+            }
+            counted.sort_unstable_by(order);
+        }
+        FacetSortOrder::Alpha => {
+            counted.sort_by_cached_key(|item| {
+                let name = item.label.map_or_else(
+                    || Cow::Owned(item.value.to_string()),
+                    |label| Cow::Borrowed(label.as_str()),
+                );
+                (name, item.value)
+            });
+            counted.truncate(limit);
+        }
+    }
+    counted
+        .into_iter()
+        .map(|item| FacetBucket {
+            value: item.value,
+            label: item.label.cloned(),
+            count: item.count,
+        })
+        .collect()
 }
 
 /// Counts one more document of a group, or returns `false` if the group already has `max` of them.
