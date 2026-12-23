@@ -26,6 +26,8 @@ cargo run --release -p silt-cli -- bench --index catalog.silt --key-file catalog
 just example-scale 100k
 ```
 
+To find out why something is slow, see the [Profiling Guide](../docs/profiling.md).
+
 ## Measured Encryption Overhead (Apple Silicon, `--release`)
 
 Comparing plaintext `mmap` (`--no-encrypt`) against default **XChaCha20-Poly1305** 64 KiB STREAM encryption with both **HKDF-SHA256** (32-byte key / Keychain & Android Keystore) and **Argon2id** (`m=19 MiB, t=2, p=1` passphrase). Measured with `v0.9.0`; times are medians of 5 runs with 100 measured queries per class:

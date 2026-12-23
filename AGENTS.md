@@ -43,6 +43,7 @@ Silt is designed to run embedded inside lightweight application containers witho
 ## Verification Protocol
 - Read `docs/architecture.md`, `docs/format-spec.md`, `docs/query-spec.md`, and `docs/milestones.md` before modifying core structures.
 - Any optimization (block compression, WAND pruning, DFA, Roaring) MUST pass differential tests against the brute-force reference engine with 100% agreement on hits, scores (within `1e-5`), and facet counts.
+- Before optimizing, profile with the tools in `docs/profiling.md` and keep only changes with a measured gain and no regression in other queries, memory, or file size.
 - Run `just check` after every change. A task is NOT complete until `just check` passes with zero warnings.
 
 ## Release Protocol

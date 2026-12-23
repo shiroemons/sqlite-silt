@@ -103,6 +103,12 @@ opt-level = 3
 inherits = "release"
 panic = "unwind"
 
+# The release build with function names and line numbers, for the tools in `docs/profiling.md`
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
+
 [profile.release-wasm]
 inherits = "release"
 lto = true
