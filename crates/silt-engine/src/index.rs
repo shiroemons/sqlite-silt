@@ -58,8 +58,8 @@ use crate::query::{
 use crate::stored::{StoredDocsReader, any_stored_text, parse_stored_fields};
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
-    QueryTokenSpec, max_typo_distance_with_thresholds, normalize_text, parse_advanced_query,
-    text_contains_exact_phrase, tokenize_query,
+    QueryTokenSpec, max_typo_distance_with_thresholds, normalize_into, normalize_text,
+    parse_advanced_query, text_contains_exact_phrase, tokenize_query,
 };
 use crate::types::{ByteOffset, DocId, FieldId, TermId, i64_to_f64, to_index, u64_to_f64};
 use crate::wand::{
@@ -3152,6 +3152,7 @@ impl Index {
         let norm_fq = facet_query
             .map(|q| normalize_text(q.trim()))
             .filter(|q| !q.is_empty());
+        let mut norm_label = String::new();
 
         for field_name in requested {
             let mut counted = Vec::new();
@@ -3172,11 +3173,11 @@ impl Index {
                             .and_then(|idx| labels.get(idx))
                     });
                     if let Some(ref needle) = norm_fq {
-                        let matched_label = label.map_or_else(
-                            || normalize_text(&entry.value_key.to_string()).contains(needle),
-                            |lbl| normalize_text(lbl).contains(needle),
-                        );
-                        if !matched_label {
+                        match label {
+                            Some(label) => normalize_into(label, &mut norm_label),
+                            None => normalize_into(&entry.value_key.to_string(), &mut norm_label),
+                        }
+                        if !norm_label.contains(needle) {
                             continue;
                         }
                     }

@@ -21,19 +21,26 @@ enum CharClass {
 #[must_use]
 pub fn normalize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    normalize_into(input, &mut out);
+    out
+}
+
+/// Replaces the content of `out` with what [`normalize_text`] returns for `input`, so that callers
+/// with many short texts can share one buffer.
+pub(crate) fn normalize_into(input: &str, out: &mut String) {
+    out.clear();
     let mut previous = (0, 0);
     for (start, ch) in input.char_indices() {
         let Some(normalized) = normalize_simple_char(ch) else {
             // A combining mark changes the character before it, so that one is taken back.
             let (input_start, out_len) = previous;
             out.truncate(out_len);
-            normalize_any(input.get(input_start..).unwrap_or(""), &mut out);
-            return out;
+            normalize_any(input.get(input_start..).unwrap_or(""), out);
+            return;
         };
         previous = (start, out.len());
         out.push(normalized);
     }
-    out
 }
 
 fn normalize_any(input: &str, out: &mut String) {
