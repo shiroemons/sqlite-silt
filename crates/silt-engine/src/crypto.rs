@@ -23,7 +23,7 @@ use std::fmt;
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
@@ -439,6 +439,20 @@ impl EncryptedHeader {
             .ok_or_else(|| SiltError::InvalidFormat("encrypted file size overflow".to_owned()))
     }
 
+    /// Checks that a file with this header is `actual` bytes long.
+    ///
+    /// # Errors
+    /// Returns [`SiltError::InvalidFormat`] if it is truncated or has trailing bytes.
+    pub fn check_file_len(&self, actual: u64) -> Result<()> {
+        let expected = self.expected_ciphertext_len()?;
+        if actual != expected {
+            return Err(SiltError::InvalidFormat(format!(
+                "encrypted .silt size mismatch: got {actual} bytes, expected {expected}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Returns the number of STREAM chunks (`>= 1`, even for 0-byte plaintext).
     ///
     /// # Errors
@@ -470,13 +484,7 @@ pub fn is_encrypted_silt(bytes: &[u8]) -> bool {
 /// Returns [`SiltError::InvalidFormat`] or [`SiltError::UnsupportedVersion`] on invalid envelopes.
 pub fn inspect_encrypted_header(bytes: &[u8]) -> Result<EncryptedHeader> {
     let header = EncryptedHeader::decode(bytes)?;
-    let expected = header.expected_ciphertext_len()?;
-    let actual = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if actual != expected {
-        return Err(SiltError::InvalidFormat(format!(
-            "encrypted .silt size mismatch: got {actual} bytes, expected {expected}"
-        )));
-    }
+    header.check_file_len(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
     Ok(header)
 }
 
@@ -529,37 +537,24 @@ pub fn encrypt_silt_bytes(plaintext: &[u8], key: &SiltKey) -> Result<Vec<u8>> {
     let chunk_size = usize::try_from(header.chunk_size)
         .map_err(|_| SiltError::InvalidFormat("chunk_size exceeds usize".to_owned()))?;
 
-    if plaintext.is_empty() {
-        let nonce_bytes = build_chunk_nonce(&header.nonce_prefix, 0, true)?;
-        let ct = cipher
-            .encrypt(
-                XNonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &[],
-                    aad: &header_bytes,
-                },
-            )
-            .map_err(|_| SiltError::DecryptionFailed("AEAD encryption failed".to_owned()))?;
-        out.extend_from_slice(&ct);
-        return Ok(out);
-    }
-
-    let total_chunks = plaintext.len().div_ceil(chunk_size);
-    for (idx, chunk) in plaintext.chunks(chunk_size).enumerate() {
+    // Even an empty file has one chunk, whose tag authenticates the header.
+    let empty_file = plaintext.is_empty().then_some(plaintext);
+    let total_chunks = plaintext.len().div_ceil(chunk_size).max(1);
+    for (idx, chunk) in plaintext.chunks(chunk_size).chain(empty_file).enumerate() {
         let is_final = idx.saturating_add(1) == total_chunks;
         let idx_u64 = u64::try_from(idx)
             .map_err(|_| SiltError::InvalidFormat("chunk index exceeds u64".to_owned()))?;
         let nonce_bytes = build_chunk_nonce(&header.nonce_prefix, idx_u64, is_final)?;
-        let ct = cipher
-            .encrypt(
+        let start = out.len();
+        out.extend_from_slice(chunk);
+        let tag = cipher
+            .encrypt_in_place_detached(
                 XNonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: chunk,
-                    aad: &header_bytes,
-                },
+                &header_bytes,
+                out.get_mut(start..).unwrap_or_default(),
             )
             .map_err(|_| SiltError::DecryptionFailed("AEAD encryption failed".to_owned()))?;
-        out.extend_from_slice(&ct);
+        out.extend_from_slice(&tag);
     }
 
     Ok(out)
@@ -598,29 +593,12 @@ pub fn decrypt_silt_bytes(ciphertext: &[u8], key: &SiltKey) -> Result<Zeroizing<
         .checked_add(AEAD_TAG_SIZE)
         .ok_or_else(|| SiltError::InvalidFormat("chunk stride overflow".to_owned()))?;
 
+    // Every chunk is decrypted where it stays. The capacity covers all of them, so that no
+    // reallocation leaves plaintext behind.
     let mut plain = Zeroizing::new(Vec::with_capacity(plain_len_usize));
     let body = ciphertext
         .get(ENCRYPTED_HEADER_SIZE..)
         .ok_or_else(|| SiltError::InvalidFormat("missing encrypted body".to_owned()))?;
-
-    if plain_len_usize == 0 {
-        let nonce_bytes = build_chunk_nonce(&header.nonce_prefix, 0, true)?;
-        let decrypted = cipher
-            .decrypt(
-                XNonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: body,
-                    aad: header_bytes,
-                },
-            )
-            .map_err(|_| {
-                SiltError::DecryptionFailed(
-                    "authentication failed (wrong key or tampered .silt file)".to_owned(),
-                )
-            })?;
-        plain.extend_from_slice(&decrypted);
-        return Ok(plain);
-    }
 
     let total_chunks = body.len().div_ceil(ct_chunk_stride);
     for (idx, ct_chunk) in body.chunks(ct_chunk_stride).enumerate() {
@@ -628,22 +606,23 @@ pub fn decrypt_silt_bytes(ciphertext: &[u8], key: &SiltKey) -> Result<Zeroizing<
         let idx_u64 = u64::try_from(idx)
             .map_err(|_| SiltError::InvalidFormat("chunk index exceeds u64".to_owned()))?;
         let nonce_bytes = build_chunk_nonce(&header.nonce_prefix, idx_u64, is_final)?;
-        let decrypted = Zeroizing::new(
-            cipher
-                .decrypt(
-                    XNonce::from_slice(&nonce_bytes),
-                    Payload {
-                        msg: ct_chunk,
-                        aad: header_bytes,
-                    },
+        let (payload, tag) = ct_chunk
+            .split_last_chunk::<AEAD_TAG_SIZE>()
+            .ok_or_else(|| SiltError::InvalidFormat("truncated encrypted chunk".to_owned()))?;
+        let start = plain.len();
+        plain.extend_from_slice(payload);
+        cipher
+            .decrypt_in_place_detached(
+                XNonce::from_slice(&nonce_bytes),
+                header_bytes,
+                plain.get_mut(start..).unwrap_or_default(),
+                tag.into(),
+            )
+            .map_err(|_| {
+                SiltError::DecryptionFailed(
+                    "authentication failed (wrong key or tampered .silt file)".to_owned(),
                 )
-                .map_err(|_| {
-                    SiltError::DecryptionFailed(
-                        "authentication failed (wrong key or tampered .silt file)".to_owned(),
-                    )
-                })?,
-        );
-        plain.extend_from_slice(&decrypted);
+            })?;
     }
 
     if plain.len() != plain_len_usize {
