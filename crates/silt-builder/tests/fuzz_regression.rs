@@ -19,6 +19,7 @@ fn build_fixture_bytes() -> &'static [u8] {
                 .map(|item| BuildDocument::from_synthetic(&item));
             let schema = BuildSchema {
                 kana_infix: true,
+                store_positions: true,
                 ..BuildSchema::default_ec_catalog()
             };
             build_iter_to_bytes(&schema, docs).map_or_else(|_| Vec::new(), |(bytes, _)| bytes)
@@ -41,12 +42,20 @@ fn exercise_binary_fuzz_target(bytes: Vec<u8>) {
     let _verified = index.verify_payload();
     let mut scratch = SearchScratch::new();
     // `かっぷ` and `book` read the infix dictionary, `へっどぽん` also runs its typo fallback.
-    for q in ["まぐかっぷ", "かっぷ", "book", "へっどぽん"] {
+    // The quoted phrase reads the positions.
+    for q in [
+        "まぐかっぷ",
+        "かっぷ",
+        "book",
+        "へっどぽん",
+        "\"まぐかっぷ\"",
+    ] {
         let probe = Query {
             q: q.to_owned(),
             facets: vec!["category_id".to_owned()],
             limit: 10,
             explain: true,
+            advanced_syntax: true,
             ..Query::default()
         };
         let _ = index.search_with_scratch(&probe, &mut scratch);

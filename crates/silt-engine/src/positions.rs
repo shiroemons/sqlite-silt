@@ -22,7 +22,7 @@ use roaring::RoaringBitmap;
 
 use crate::error::{Result, SiltError};
 use crate::format::{read_u32_le, read_u64_le};
-use crate::postings::{pack_u32_stream, unpack_u32_stream};
+use crate::postings::{PackedU32s, pack_u32_stream};
 use crate::types::{DocId, FieldId, TermId};
 
 /// Single `(doc_id, field_id)` positional entry used when encoding `SectionKind::Positions`.
@@ -209,62 +209,200 @@ pub fn decode_term_positions_for_candidates(
     let Some(slice) = term_positions_slice(sec, term_count, term_id)? else {
         return Ok(out);
     };
-    let (doc_deltas, field_ids, pos_counts_m1, pos_deltas) = unpack_term_position_streams(slice)?;
+    let mut entries = TermEntries::parse(slice)?;
+    while let Some(entry) = &mut entries.current {
+        let EntryKey { doc_id, field_id } = entry.key;
+        if candidate_docs.contains(doc_id.as_u32()) && is_allowed(field_id, allowed_field_mask) {
+            let mut positions = Vec::new();
+            while let Some(position) = entry.positions.next()? {
+                positions.push(position);
+            }
+            out.insert((doc_id.as_u32(), field_id.as_u16()), positions);
+        }
+        entries.advance()?;
+    }
+    Ok(out)
+}
 
-    let mut prev_doc: Option<u32> = None;
-    let mut pos_cursor = 0_usize;
-    for ((&doc_delta, &raw_field), &c_m1) in doc_deltas
-        .iter()
-        .zip(field_ids.iter())
-        .zip(pos_counts_m1.iter())
-    {
-        let doc_id = match prev_doc {
-            None => doc_delta,
-            Some(p) => p
-                .checked_add(doc_delta)
-                .ok_or_else(|| SiltError::InvalidFormat("positions doc_id overflow".to_owned()))?,
+const fn is_allowed(field_id: FieldId, allowed_field_mask: u16) -> bool {
+    allowed_field_mask & (1_u16 << field_id.as_u16()) != 0
+}
+
+/// Order of the entries of a term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct EntryKey {
+    doc_id: DocId,
+    field_id: FieldId,
+}
+
+/// Occurrences of a term in one field of one document.
+#[derive(Debug, Clone, Copy)]
+struct TermEntry<'a> {
+    key: EntryKey,
+    positions: PositionList<'a>,
+}
+
+/// Entries of one term in ascending order.
+///
+/// Only the current one is decoded. A phrase looks at few documents of a common term, and the lengths
+/// in a corrupted file say nothing about how much memory unpacking them all would take.
+#[derive(Debug)]
+struct TermEntries<'a> {
+    doc_deltas: PackedU32s<'a>,
+    field_ids: PackedU32s<'a>,
+    pos_counts_minus_one: PackedU32s<'a>,
+    pos_deltas: PackedU32s<'a>,
+    entry_count: usize,
+    next_entry: usize,
+    next_position: usize,
+    current: Option<TermEntry<'a>>,
+}
+
+impl<'a> TermEntries<'a> {
+    /// Checks that the streams of `slice` fill it exactly and moves to the first entry.
+    fn parse(slice: &'a [u8]) -> Result<Self> {
+        let entry_count = usize::try_from(read_u32_le(slice, 0)?)
+            .map_err(|_| SiltError::InvalidFormat("positions entry_count overflow".to_owned()))?;
+        let rest = slice.get(4..).unwrap_or(&[]);
+        let (doc_deltas, rest) = PackedU32s::split_from(rest, entry_count)?;
+        let (field_ids, rest) = PackedU32s::split_from(rest, entry_count)?;
+        let (pos_counts_minus_one, rest) = PackedU32s::split_from(rest, entry_count)?;
+        let repeated = if pos_counts_minus_one.is_all_zero() {
+            0
+        } else {
+            (0..entry_count).fold(0_u64, |sum, idx| {
+                sum.saturating_add(u64::from(pos_counts_minus_one.get(idx)))
+            })
         };
-        prev_doc = Some(doc_id);
-
-        let field_u16 = u16::try_from(raw_field)
-            .map_err(|_| SiltError::InvalidFormat("positions field_id exceeds u16".to_owned()))?;
-        if field_u16 >= 16 {
+        let position_count = usize::try_from(repeated)
+            .ok()
+            .and_then(|repeated| repeated.checked_add(entry_count))
+            .ok_or_else(|| SiltError::InvalidFormat("total position count overflow".to_owned()))?;
+        let (pos_deltas, rest) = PackedU32s::split_from(rest, position_count)?;
+        if !rest.is_empty() {
             return Err(SiltError::InvalidFormat(format!(
-                "positions field_id {field_u16} exceeds 15"
+                "{} trailing bytes in positions term slice of {}",
+                rest.len(),
+                slice.len()
             )));
         }
-
-        let count = usize::try_from(c_m1).unwrap_or(0).saturating_add(1);
-        let pos_slice = pos_deltas
-            .get(pos_cursor..pos_cursor.saturating_add(count))
-            .ok_or_else(|| {
-                SiltError::InvalidFormat("positions delta slice out of bounds".to_owned())
-            })?;
-        pos_cursor = pos_cursor.saturating_add(count);
-
-        if !candidate_docs.contains(doc_id) || (allowed_field_mask & (1_u16 << field_u16)) == 0 {
-            continue;
-        }
-
-        let mut positions = Vec::with_capacity(count);
-        let mut prev_pos: Option<u32> = None;
-        for &delta in pos_slice {
-            let pos = match prev_pos {
-                None => delta,
-                Some(p) => p
-                    .checked_add(1)
-                    .and_then(|v| v.checked_add(delta))
-                    .ok_or_else(|| {
-                        SiltError::InvalidFormat("position delta overflow".to_owned())
-                    })?,
-            };
-            prev_pos = Some(pos);
-            positions.push(pos);
-        }
-        out.insert((doc_id, field_u16), positions);
+        let mut entries = Self {
+            doc_deltas,
+            field_ids,
+            pos_counts_minus_one,
+            pos_deltas,
+            entry_count,
+            next_entry: 0,
+            next_position: 0,
+            current: None,
+        };
+        entries.advance()?;
+        Ok(entries)
     }
 
-    Ok(out)
+    /// Moves to the next entry, or to `None` after the last one.
+    fn advance(&mut self) -> Result<()> {
+        let idx = self.next_entry;
+        if idx >= self.entry_count {
+            self.current = None;
+            return Ok(());
+        }
+        let previous = self.current.map(|entry| entry.key);
+        let doc_delta = self.doc_deltas.get(idx);
+        let doc_id = previous
+            .map_or(Some(doc_delta), |key| {
+                key.doc_id.as_u32().checked_add(doc_delta)
+            })
+            .map(DocId)
+            .ok_or_else(|| SiltError::InvalidFormat("positions doc_id overflow".to_owned()))?;
+        let field_id = u16::try_from(self.field_ids.get(idx))
+            .ok()
+            .filter(|&field_id| field_id < 16)
+            .map(FieldId)
+            .ok_or_else(|| SiltError::InvalidFormat("positions field_id exceeds 15".to_owned()))?;
+        let key = EntryKey { doc_id, field_id };
+        // Also ends the walk early when streams without any bytes claim billions of entries.
+        if previous.is_some_and(|previous| key <= previous) {
+            return Err(SiltError::InvalidFormat(
+                "positions entries are not strictly ascending".to_owned(),
+            ));
+        }
+        let start = self.next_position;
+        let count = usize::try_from(self.pos_counts_minus_one.get(idx))
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        self.next_entry = idx.saturating_add(1);
+        self.next_position = start.saturating_add(count);
+        self.current = Some(TermEntry {
+            key,
+            positions: PositionList {
+                deltas: self.pos_deltas,
+                start,
+                next: start,
+                end: self.next_position,
+                last: None,
+            },
+        });
+        Ok(())
+    }
+
+    /// Moves to the first entry that is not before `key` and returns its key.
+    fn advance_to(&mut self, key: EntryKey) -> Result<Option<EntryKey>> {
+        while let Some(entry) = &self.current {
+            if entry.key >= key {
+                return Ok(Some(entry.key));
+            }
+            self.advance()?;
+        }
+        Ok(None)
+    }
+}
+
+/// Ascending token positions of a [`TermEntry`], decoded as they are read.
+#[derive(Debug, Clone, Copy)]
+struct PositionList<'a> {
+    deltas: PackedU32s<'a>,
+    start: usize,
+    next: usize,
+    end: usize,
+    last: Option<u32>,
+}
+
+impl PositionList<'_> {
+    fn next(&mut self) -> Result<Option<u32>> {
+        if self.next >= self.end {
+            return Ok(None);
+        }
+        let delta = self.deltas.get(self.next);
+        let position = self
+            .last
+            .map_or(Some(delta), |last| {
+                last.checked_add(1).and_then(|next| next.checked_add(delta))
+            })
+            .ok_or_else(|| SiltError::InvalidFormat("position delta overflow".to_owned()))?;
+        self.next = self.next.saturating_add(1);
+        self.last = Some(position);
+        Ok(self.last)
+    }
+
+    /// Returns the first position that is not before `target`, which must not decrease between calls.
+    fn seek(&mut self, target: u32) -> Result<Option<u32>> {
+        if self.last.is_some_and(|last| last >= target) {
+            return Ok(self.last);
+        }
+        if self.deltas.is_all_zero() {
+            // The positions are `0, 1, 2, ...`, and nothing in the file limits how many there are.
+            let count = self.end.saturating_sub(self.start);
+            let found = usize::try_from(target).is_ok_and(|target| target < count);
+            return Ok(found.then_some(target));
+        }
+        while let Some(position) = self.next()? {
+            if position >= target {
+                return Ok(Some(position));
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn term_positions_slice(sec: &[u8], term_count: u32, term_id: TermId) -> Result<Option<&[u8]>> {
@@ -308,77 +446,6 @@ fn term_positions_slice(sec: &[u8], term_count: u32, term_id: TermId) -> Result<
         .get(abs_start..abs_end)
         .ok_or_else(|| SiltError::InvalidFormat("positions term slice out of bounds".to_owned()))?;
     Ok(Some(slice))
-}
-
-type UnpackedPositionStreams = (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>);
-
-fn unpack_term_position_streams(slice: &[u8]) -> Result<UnpackedPositionStreams> {
-    let entry_count_u32 = read_u32_le(slice, 0)?;
-    let entry_count = usize::try_from(entry_count_u32)
-        .map_err(|_| SiltError::InvalidFormat("positions entry_count overflow".to_owned()))?;
-    if entry_count == 0 {
-        return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
-    }
-
-    let mut cursor = 4_usize;
-    let mut doc_deltas = Vec::with_capacity(entry_count);
-    let consumed = unpack_u32_stream(
-        slice
-            .get(cursor..)
-            .ok_or_else(|| SiltError::InvalidFormat("truncated positions doc stream".to_owned()))?,
-        entry_count,
-        &mut doc_deltas,
-    )?;
-    cursor = cursor.saturating_add(consumed);
-
-    let mut field_ids = Vec::with_capacity(entry_count);
-    let consumed = unpack_u32_stream(
-        slice.get(cursor..).ok_or_else(|| {
-            SiltError::InvalidFormat("truncated positions field stream".to_owned())
-        })?,
-        entry_count,
-        &mut field_ids,
-    )?;
-    cursor = cursor.saturating_add(consumed);
-
-    let mut pos_counts_m1 = Vec::with_capacity(entry_count);
-    let consumed = unpack_u32_stream(
-        slice.get(cursor..).ok_or_else(|| {
-            SiltError::InvalidFormat("truncated positions count stream".to_owned())
-        })?,
-        entry_count,
-        &mut pos_counts_m1,
-    )?;
-    cursor = cursor.saturating_add(consumed);
-
-    let mut total_positions = 0_usize;
-    for &c_m1 in &pos_counts_m1 {
-        let count = usize::try_from(c_m1)
-            .ok()
-            .and_then(|v| v.checked_add(1))
-            .ok_or_else(|| SiltError::InvalidFormat("position count overflow".to_owned()))?;
-        total_positions = total_positions
-            .checked_add(count)
-            .ok_or_else(|| SiltError::InvalidFormat("total position count overflow".to_owned()))?;
-    }
-
-    let mut pos_deltas = Vec::with_capacity(total_positions);
-    let consumed = unpack_u32_stream(
-        slice.get(cursor..).ok_or_else(|| {
-            SiltError::InvalidFormat("truncated positions delta stream".to_owned())
-        })?,
-        total_positions,
-        &mut pos_deltas,
-    )?;
-    cursor = cursor.saturating_add(consumed);
-    if cursor != slice.len() {
-        return Err(SiltError::InvalidFormat(format!(
-            "trailing bytes in positions term slice: consumed {cursor} of {}",
-            slice.len()
-        )));
-    }
-
-    Ok((doc_deltas, field_ids, pos_counts_m1, pos_deltas))
 }
 
 /// Checks whether a sequence of per-term sorted position slices contains consecutive positions
@@ -429,53 +496,76 @@ pub fn filter_bitmap_by_phrase(
     if candidate_docs.is_empty() || phrase_term_ids.is_empty() || allowed_field_mask == 0 {
         return Ok(RoaringBitmap::new());
     }
-    let mut per_term_maps = Vec::with_capacity(phrase_term_ids.len());
+    let mut terms = Vec::with_capacity(phrase_term_ids.len());
     for &term_id in phrase_term_ids {
-        let map = decode_term_positions_for_candidates(
-            sec,
-            term_count,
-            term_id,
-            candidate_docs,
-            allowed_field_mask,
-        )?;
-        if map.is_empty() {
+        let Some(slice) = term_positions_slice(sec, term_count, term_id)? else {
             return Ok(RoaringBitmap::new());
-        }
-        per_term_maps.push(map);
+        };
+        terms.push(TermEntries::parse(slice)?);
     }
 
     let mut kept = Vec::new();
-    let mut slices: Vec<&[u32]> = Vec::with_capacity(per_term_maps.len());
-
     for raw_doc_id in candidate_docs {
-        let mut matched_doc = false;
-        let mut remaining_fields = allowed_field_mask;
-        while remaining_fields != 0 {
-            let field_u16 = u16::try_from(remaining_fields.trailing_zeros()).unwrap_or(0);
-            remaining_fields &= remaining_fields.saturating_sub(1);
-
-            slices.clear();
-            let mut all_present = true;
-            for map in &per_term_maps {
-                if let Some(pos_list) = map.get(&(raw_doc_id, field_u16)) {
-                    slices.push(pos_list.as_slice());
-                } else {
-                    all_present = false;
-                    break;
-                }
-            }
-            if all_present && has_consecutive_phrase(&slices) {
-                matched_doc = true;
-                break;
-            }
-        }
-        if matched_doc {
+        if contains_phrase(&mut terms, DocId(raw_doc_id), allowed_field_mask)? {
             kept.push(raw_doc_id);
         }
     }
-
     RoaringBitmap::from_sorted_iter(kept)
         .map_err(|_| SiltError::InvalidFormat("failed to build phrase-filtered bitmap".to_owned()))
+}
+
+/// Returns `true` when `terms` follow each other in an allowed field of `doc_id`. Has to be called with
+/// ascending documents.
+fn contains_phrase(
+    terms: &mut [TermEntries<'_>],
+    doc_id: DocId,
+    allowed_field_mask: u16,
+) -> Result<bool> {
+    let mut key = EntryKey {
+        doc_id,
+        field_id: FieldId(0),
+    };
+    loop {
+        // Find the next field with all terms. One of them lacking `key` moves the search on.
+        let sought = key;
+        for term in &mut *terms {
+            match term.advance_to(key)? {
+                Some(found) if found.doc_id == doc_id => key = found,
+                _ => return Ok(false),
+            }
+        }
+        if key != sought && terms.len() > 1 {
+            continue;
+        }
+        if is_allowed(key.field_id, allowed_field_mask) && are_consecutive(terms)? {
+            return Ok(true);
+        }
+        key.field_id = FieldId(key.field_id.as_u16().saturating_add(1));
+    }
+}
+
+/// Returns `true` when the current entries hold positions `p, p + 1, p + 2, ...` in the order of
+/// `terms`.
+fn are_consecutive(terms: &mut [TermEntries<'_>]) -> Result<bool> {
+    let mut start = 0_u32;
+    loop {
+        let sought = start;
+        for (offset, term) in (0_u32..).zip(&mut *terms) {
+            let Some(wanted) = start.checked_add(offset) else {
+                return Ok(false);
+            };
+            let Some(entry) = &mut term.current else {
+                return Ok(false);
+            };
+            match entry.positions.seek(wanted)? {
+                Some(position) => start = position.saturating_sub(offset),
+                None => return Ok(false),
+            }
+        }
+        if start == sought {
+            return Ok(true);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -563,5 +653,112 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m3.iter().collect::<Vec<_>>(), vec![0]);
+    }
+
+    /// Unpacks every candidate and compares whole position lists.
+    fn filter_by_unpacking(
+        sec: &[u8],
+        term_count: u32,
+        phrase: &[TermId],
+        candidates: &RoaringBitmap,
+        mask: u16,
+    ) -> Vec<u32> {
+        let decode = |&term_id: &TermId| {
+            decode_term_positions_for_candidates(sec, term_count, term_id, candidates, mask)
+        };
+        let terms: Vec<_> = phrase.iter().map(|id| decode(id).unwrap()).collect();
+        let in_field = |doc_id: u32, field_id: u16| {
+            let lists: Option<Vec<&[u32]>> = terms
+                .iter()
+                .map(|term| term.get(&(doc_id, field_id)).map(Vec::as_slice))
+                .collect();
+            lists.is_some_and(|lists| has_consecutive_phrase(&lists))
+        };
+        let docs = candidates.iter();
+        docs.filter(|&doc_id| (0..16).any(|field_id| in_field(doc_id, field_id)))
+            .collect()
+    }
+
+    #[test]
+    fn phrase_filter_agrees_with_unpacked_positions() {
+        let mut state = 7_u64;
+        let mut random = |below: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005) ^ (state >> 29) ^ 0x9E37;
+            (state >> 33) % below
+        };
+        for (doc_count, tokens_per_field) in [(40, 3), (300, 12), (60, 200)] {
+            // A small vocabulary makes terms repeat, also right after themselves.
+            let mut entries = vec![Vec::<PositionEntryInput>::new(); 4];
+            for doc in 0..doc_count {
+                for field in [0_u16, 1, 5] {
+                    let mut positions = vec![Vec::new(); entries.len()];
+                    for position in 0..u32::try_from(random(tokens_per_field)).unwrap() {
+                        let term = usize::try_from(random(6)).unwrap();
+                        if let Some(list) = positions.get_mut(term) {
+                            list.push(position);
+                        }
+                    }
+                    for (term, positions) in entries.iter_mut().zip(positions) {
+                        if !positions.is_empty() {
+                            term.push(PositionEntryInput {
+                                doc_id: DocId(doc),
+                                field_id: FieldId(field),
+                                positions,
+                            });
+                        }
+                    }
+                }
+            }
+            let encoded: Vec<_> = entries
+                .iter()
+                .map(|term| encode_term_positions(term).unwrap())
+                .collect();
+            let sec = encode_positions_section(&encoded).unwrap();
+            let all: RoaringBitmap = (0..doc_count).collect();
+            let some: RoaringBitmap = (0..doc_count).filter(|_| random(4) == 0).collect();
+
+            let mut matched = 0;
+            for phrase in [
+                &[0, 1][..],
+                &[1, 0],
+                &[2, 2],
+                &[3],
+                &[0, 1, 2],
+                &[1, 1, 3, 1],
+            ] {
+                let phrase: Vec<TermId> = phrase.iter().map(|&id| TermId(id)).collect();
+                for candidates in [&all, &some] {
+                    for mask in [u16::MAX, 0b1, 0b10_0010] {
+                        let found = filter_bitmap_by_phrase(&sec, 4, &phrase, candidates, mask);
+                        let found: Vec<u32> = found.unwrap().iter().collect();
+                        let expected = filter_by_unpacking(&sec, 4, &phrase, candidates, mask);
+                        assert_eq!(found, expected, "{phrase:?} mask {mask:#b}");
+                        matched += found.len();
+                    }
+                }
+            }
+            assert!(matched > 0);
+        }
+    }
+
+    #[test]
+    fn claimed_lengths_do_not_decide_how_much_is_read() {
+        let docs = RoaringBitmap::from_iter([0, 1]);
+        let phrase = [TermId(0), TermId(0)];
+
+        // Streams of width zero claim four billion entries without taking any space.
+        let mut term = u32::MAX.to_le_bytes().to_vec();
+        term.extend_from_slice(&[0, 0, 0, 0]);
+        let sec = encode_positions_section(&[term]).unwrap();
+        assert!(filter_bitmap_by_phrase(&sec, 1, &phrase, &docs, u16::MAX).is_err());
+
+        // A single entry claims four billion occurrences next to each other.
+        let mut term = 1_u32.to_le_bytes().to_vec();
+        term.extend_from_slice(&[0, 0, 32]);
+        term.extend_from_slice(&(u32::MAX - 1).to_le_bytes());
+        term.push(0);
+        let sec = encode_positions_section(&[term]).unwrap();
+        let found = filter_bitmap_by_phrase(&sec, 1, &phrase, &docs, u16::MAX).unwrap();
+        assert_eq!(found, RoaringBitmap::from_iter([0]));
     }
 }

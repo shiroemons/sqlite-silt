@@ -466,6 +466,50 @@ pub(crate) fn pack_u32_stream(values: &[u32], out: &mut Vec<u8>) {
     }
 }
 
+/// Bitpacked `u32` values that are read one at a time, without unpacking the ones in between.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PackedU32s<'a> {
+    packed: &'a [u8],
+    bit_width: u8,
+}
+
+impl<'a> PackedU32s<'a> {
+    /// Splits a stream of `count` values written by [`pack_u32_stream`] off the front of `input`.
+    pub(crate) fn split_from(input: &'a [u8], count: usize) -> Result<(Self, &'a [u8])> {
+        let Some((&bit_width, body)) = input.split_first() else {
+            return Err(SiltError::InvalidFormat(
+                "unexpected EOF reading bitpacked stream width".to_owned(),
+            ));
+        };
+        if bit_width > 32 {
+            return Err(SiltError::InvalidFormat(format!(
+                "invalid bitpack width: {bit_width} (max 32)"
+            )));
+        }
+        let total_bits = count.checked_mul(usize::from(bit_width)).ok_or_else(|| {
+            SiltError::InvalidFormat("bitpacked stream bit-length overflow".to_owned())
+        })?;
+        let (packed, rest) = body
+            .split_at_checked(total_bits.div_ceil(8))
+            .ok_or_else(|| SiltError::InvalidFormat("truncated bitpacked stream".to_owned()))?;
+        Ok((Self { packed, bit_width }, rest))
+    }
+
+    /// Returns `true` when every value is zero. Such a stream takes no space, so its length is the only
+    /// one that the size of the file does not limit.
+    pub(crate) const fn is_all_zero(self) -> bool {
+        self.bit_width == 0
+    }
+
+    /// Returns the value at `idx`, or an arbitrary one past the end.
+    #[inline]
+    pub(crate) fn get(self, idx: usize) -> u32 {
+        let mask = (1_u64 << self.bit_width).saturating_sub(1);
+        let bit = idx.saturating_mul(usize::from(self.bit_width));
+        masked_u32(load_u64_padded(self.packed, bit >> 3) >> (bit & 7), mask)
+    }
+}
+
 /// Unpacks `count` bitpacked `u32` values from `input` into `out`, returning bytes consumed.
 pub(crate) fn unpack_u32_stream(input: &[u8], count: usize, out: &mut Vec<u32>) -> Result<usize> {
     out.clear();

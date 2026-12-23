@@ -14,12 +14,14 @@ fuzz_target!(|data: &[u8]| {
 
     let mut scratch = SearchScratch::new();
     // Kana and ASCII tokens read the infix dictionary in different ways.
-    for q in ["まぐかっぷ", "book"] {
+    // The quoted phrase reads the positions.
+    for q in ["まぐかっぷ", "book", "\"まぐかっぷ\""] {
         let probe = Query {
             q: q.to_owned(),
             facets: vec!["category_id".to_owned()],
             limit: 10,
             explain: true,
+            advanced_syntax: true,
             ..Query::default()
         };
         let _ = index.search_with_scratch(&probe, &mut scratch);
