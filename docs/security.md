@@ -64,12 +64,14 @@ silt serve /data/catalog.silt \
 
 Key protections in `silt serve`:
 - **Reload disabled by default**: `POST /indexes/:alias/reload` returns `403 Forbidden` unless `--allow-reload` is passed.
+- **No reload from other websites**: Without an admin or API key, a reload request whose `Origin` is neither the server itself nor the `--cors-origin` is rejected with `403 Forbidden`, so a page open in a browser on the same machine cannot swap the index.
 - **Directory confinement**: `--reload-dir <DIR>` canonicalizes paths and rejects any `../` traversal or out-of-root target with `403 Forbidden`.
 - **Constant-time API key verification**: `--api-key` / `SILT_API_KEY` (and separate `--admin-key` / `SILT_ADMIN_KEY` for reloads) accept `Authorization: Bearer`, `X-API-Key`, and `x-algolia-api-key` using constant-time comparison.
 - **No wildcard CORS by default**: `Access-Control-Allow-Origin` is omitted unless explicitly configured via `--cors-origin`.
 - **Security headers**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on JSON responses.
 - **Bounded resources**: 8 KB max header line length, max 64 header lines, 1 MB max body size, max 32 requests per Algolia batch, and bounded concurrent connections (`503 Service Unavailable` under saturation).
 - **Bounded keep-alive**: A connection is closed after 5 seconds without data and after 1,000 requests. Once half of the connection slots are in use, every response closes its connection, so idle clients cannot keep others out.
+- **Bounded request time**: A request has to arrive completely within 30 seconds, so a client that sends a few bytes at a time cannot keep a connection slot.
 - **Unambiguous request framing**: Requests that a proxy could read differently are rejected and end the connection: `Transfer-Encoding` (`501`), conflicting or non-numeric `Content-Length` (`400`), whitespace around header names (`400`), and too many header lines (`431`).
 
 ### SQLite Extension Path Confinement (`silt-sqlite`)

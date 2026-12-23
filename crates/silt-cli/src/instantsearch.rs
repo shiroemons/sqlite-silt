@@ -251,15 +251,11 @@ fn execute_algolia_facet_request(
     let max_facet_hits = get_usize_param(params, "maxFacetHits")
         .unwrap_or(10)
         .min(policy.max_facet_limit);
-    let pre_tag = if policy.allow_custom_highlight_tags {
-        get_str_param(params, "highlightPreTag").unwrap_or_else(|| "<em>".to_owned())
-    } else {
-        "<em>".to_owned()
-    };
-    let post_tag = if policy.allow_custom_highlight_tags {
-        get_str_param(params, "highlightPostTag").unwrap_or_else(|| "</em>".to_owned())
-    } else {
-        "</em>".to_owned()
+    let custom_tag = |key| {
+        policy
+            .allow_custom_highlight_tags
+            .then(|| get_str_param(params, key))
+            .flatten()
     };
 
     let mut silt_query =
@@ -275,8 +271,9 @@ fn execute_algolia_facet_request(
     silt_query.attributes_to_snippet = None;
     silt_query.snippet_ellipsis_text = None;
     silt_query.highlight = false;
-    silt_query.highlight_pre_tag = None;
-    silt_query.highlight_post_tag = None;
+    // Every match in every value repeats the tags, so the policy has to limit their length here too.
+    silt_query.highlight_pre_tag = custom_tag("highlightPreTag");
+    silt_query.highlight_post_tag = custom_tag("highlightPostTag");
     silt_query.get_ranking_info = false;
     silt_query.click_analytics = false;
 
@@ -288,6 +285,8 @@ fn execute_algolia_facet_request(
         .search_with_policy_and_scratch(&silt_query, &facet_policy, scratch)
         .map_err(|err| (400, "Bad Request", err.to_string()))?;
 
+    let pre_tag = silt_query.highlight_pre_tag.as_deref().unwrap_or("<em>");
+    let post_tag = silt_query.highlight_post_tag.as_deref().unwrap_or("</em>");
     let mut facet_hits = Vec::new();
     if let Some(buckets) = resp.facets.get(facet_name) {
         for bucket in buckets {
@@ -295,7 +294,7 @@ fn execute_algolia_facet_request(
                 .label
                 .clone()
                 .unwrap_or_else(|| bucket.value.to_string());
-            let highlighted = highlight_facet_label(&value_str, &facet_query, &pre_tag, &post_tag);
+            let highlighted = highlight_facet_label(&value_str, &facet_query, pre_tag, post_tag);
             facet_hits.push(json!({
                 "value": value_str,
                 "highlighted": highlighted,

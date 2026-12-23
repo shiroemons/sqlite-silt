@@ -5,7 +5,7 @@
 //! lock-free `Arc<Index>` reads and zero-downtime hot reloads (`POST /indexes/:alias/reload`).
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,6 +29,11 @@ const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
 /// Longest pause within a request, and between two requests on one connection.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest time a request may take to arrive once it has started. Without it, a client could keep a
+/// connection forever by sending one byte before every [`READ_TIMEOUT`].
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause after a failed `accept`, which fails again at once while no file descriptor is free.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 /// Ends long-lived connections now and then, so that clients spread over new ones.
 const MAX_REQUESTS_PER_CONNECTION: usize = 1_000;
 
@@ -98,6 +103,14 @@ impl ServeConfig {
         {
             anyhow::bail!("--cors-origin must not contain CR or LF characters");
         }
+        // Requests are compared without surrounding whitespace, so a key read from a file with a line
+        // break at its end would never match.
+        for key in [&mut self.api_key, &mut self.admin_key]
+            .into_iter()
+            .flatten()
+        {
+            *key = key.trim().to_owned();
+        }
         self.max_concurrent_connections = self.max_concurrent_connections.max(1);
         Ok(self)
     }
@@ -121,6 +134,10 @@ impl ServeConfig {
             }
         }
         false
+    }
+
+    const fn requires_reload_auth(&self) -> bool {
+        self.admin_key.is_some() || self.api_key.is_some()
     }
 
     fn is_admin_authorized(&self, req: &HttpRequest) -> bool {
@@ -213,7 +230,9 @@ impl ServeRegistry {
         })?);
         let doc_count = next.doc_count();
         let term_count = next.term_count();
-        let replaced = {
+        // Unmapping or wiping the previous index takes a while, so it has to wait until readers can
+        // continue.
+        let previous = {
             let mut guard = self.indices.write().map_err(|_| {
                 (
                     500,
@@ -221,12 +240,12 @@ impl ServeRegistry {
                     "registry write lock poisoned".to_owned(),
                 )
             })?;
-            guard.insert(alias.to_owned(), next).is_some()
+            guard.insert(alias.to_owned(), next)
         };
         Ok(json!({
             "status": "reloaded",
             "alias": alias,
-            "replaced": replaced,
+            "replaced": previous.is_some(),
             "doc_count": doc_count,
             "term_count": term_count,
         }))
@@ -298,6 +317,10 @@ struct HttpRequest {
     authorization: Option<String>,
     /// Optional `X-API-Key` or `x-algolia-api-key` header value.
     api_key_header: Option<String>,
+    /// Optional `Host` header value.
+    host: Option<String>,
+    /// Optional `Origin` header value, which browsers add to every `POST`.
+    origin: Option<String>,
     /// Whether the client leaves the connection open for another request.
     keep_alive: bool,
     /// Raw request body bytes.
@@ -305,6 +328,23 @@ struct HttpRequest {
 }
 
 impl HttpRequest {
+    /// Returns whether a browser sent this request for a page of another site.
+    ///
+    /// Browsers send a simple `POST` before they check whether the answer may be read, so any page the
+    /// operator visits could otherwise change what a server on their machine does.
+    fn is_cross_site(&self, allowed_origin: Option<&str>) -> bool {
+        let Some(origin) = self.origin.as_deref() else {
+            return false;
+        };
+        if allowed_origin.is_some_and(|allowed| allowed == "*" || allowed == origin) {
+            return false;
+        }
+        let authority = origin.split_once("://").map(|(_, authority)| authority);
+        !authority
+            .zip(self.host.as_deref())
+            .is_some_and(|(authority, host)| authority.eq_ignore_ascii_case(host))
+    }
+
     fn extract_token(&self) -> Option<&str> {
         if let Some(auth) = self.authorization.as_deref() {
             let trimmed = auth.trim();
@@ -504,8 +544,14 @@ pub(crate) fn run_server(
     out.flush()?;
 
     for stream_res in listener.incoming() {
-        let Ok(stream) = stream_res else {
-            continue;
+        let stream = match stream_res {
+            Ok(stream) => stream,
+            Err(err) => {
+                if err.kind() != io::ErrorKind::ConnectionAborted {
+                    thread::sleep(ACCEPT_RETRY_DELAY);
+                }
+                continue;
+            }
         };
         let Some(guard) =
             ConnectionGuard::try_acquire(&active_connections, config.max_concurrent_connections)
@@ -525,11 +571,30 @@ pub(crate) fn run_server(
         };
         let reg = Arc::clone(&registry);
         let cfg = Arc::clone(&config);
-        let _ = thread::spawn(move || {
+        // `thread::spawn` would panic and end the server when the system is out of threads.
+        let _ = thread::Builder::new().spawn(move || {
             let _ = handle_connection(&stream, &reg, &cfg, &guard);
         });
     }
     Ok(())
+}
+
+/// Stream of one connection that stops reading a request once its time is up.
+struct RequestStream<'a> {
+    stream: &'a TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for RequestStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the request took too long to arrive",
+            ));
+        }
+        self.stream.read(buf)
+    }
 }
 
 /// Answers the requests of one connection until the client or the server ends it.
@@ -545,13 +610,19 @@ fn handle_connection(
     let cors_origin = config.cors_origin.as_deref();
 
     // The reader lives as long as the connection, because it may already hold the next request.
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(RequestStream {
+        stream,
+        deadline: None,
+    });
     for served in 1..=MAX_REQUESTS_PER_CONNECTION {
         // A client that sends nothing more has not made a mistake, so there is nothing to answer.
         if !matches!(reader.fill_buf(), Ok(buffered) if !buffered.is_empty()) {
             return Ok(());
         }
-        let request = match read_http_request(&mut reader) {
+        reader.get_mut().deadline = Instant::now().checked_add(REQUEST_TIMEOUT);
+        let received = read_http_request(&mut reader);
+        reader.get_mut().deadline = None;
+        let request = match received {
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()),
             // After an error the end of the request is unknown, so the connection cannot be reused.
@@ -588,7 +659,7 @@ fn bad_request(message: impl Into<String>) -> RequestError {
 }
 
 fn read_bounded_line(
-    reader: &mut BufReader<&TcpStream>,
+    reader: &mut BufReader<RequestStream<'_>>,
     buf: &mut String,
 ) -> std::result::Result<usize, RequestError> {
     buf.clear();
@@ -621,12 +692,14 @@ struct RequestHeaders {
     content_length: Option<usize>,
     authorization: Option<String>,
     api_key: Option<String>,
+    host: Option<String>,
+    origin: Option<String>,
     wants_close: bool,
     wants_keep_alive: bool,
 }
 
 impl RequestHeaders {
-    fn read(reader: &mut BufReader<&TcpStream>) -> std::result::Result<Self, RequestError> {
+    fn read(reader: &mut BufReader<RequestStream<'_>>) -> std::result::Result<Self, RequestError> {
         let mut headers = Self::default();
         let mut line = String::new();
         for _ in 0..=MAX_HEADER_LINES {
@@ -679,6 +752,10 @@ impl RequestHeaders {
             || name.eq_ignore_ascii_case("x-algolia-api-key")
         {
             self.api_key = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("host") {
+            self.host = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("origin") {
+            self.origin = Some(value.to_owned());
         }
         Ok(())
     }
@@ -695,7 +772,7 @@ impl RequestHeaders {
 }
 
 fn read_http_request(
-    reader: &mut BufReader<&TcpStream>,
+    reader: &mut BufReader<RequestStream<'_>>,
 ) -> std::result::Result<Option<HttpRequest>, RequestError> {
     let mut request_line = String::new();
     let first = read_bounded_line(reader, &mut request_line)?;
@@ -740,6 +817,8 @@ fn read_http_request(
         keep_alive: headers.allow_keep_alive(parts.next()),
         authorization: headers.authorization,
         api_key_header: headers.api_key,
+        host: headers.host,
+        origin: headers.origin,
         body,
     }))
 }
@@ -839,6 +918,13 @@ fn dispatch_request(
         }
         if !config.is_admin_authorized(req) {
             return HttpResponse::error(401, "Unauthorized", "invalid or missing admin API key");
+        }
+        if !config.requires_reload_auth() && req.is_cross_site(config.cors_origin.as_deref()) {
+            return HttpResponse::error(
+                403,
+                "Forbidden",
+                "reload without an API key is refused for pages of other sites",
+            );
         }
         return handle_reload(alias, &req.body, registry, config.reload_dir.as_deref());
     }
@@ -1129,6 +1215,8 @@ mod tests {
             query_string: query_string.to_owned(),
             authorization: None,
             api_key_header: None,
+            host: None,
+            origin: None,
             keep_alive: false,
             body,
         }
@@ -1836,6 +1924,127 @@ separator = " > "
 
         drop(reg);
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    fn small_registry(name: &str) -> Result<(PathBuf, ServeRegistry)> {
+        let path = std::env::temp_dir().join(format!("silt_{name}_{}.silt", std::process::id()));
+        let preset = CatalogPreset::Custom(30);
+        let _ = export_synthetic_dataset_with_options(preset, None, &path, true)?;
+        let registry = ServeRegistry::open_initial("default", &path, None)?;
+        Ok((path, registry))
+    }
+
+    #[test]
+    fn request_that_arrives_too_slowly_is_given_up() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        client.write_all(b"GET /health HTTP/1.1\r\n\r\nGET /health HTTP/1.1\r\n\r\n")?;
+
+        let mut late = BufReader::new(RequestStream {
+            stream: &server,
+            deadline: Some(Instant::now()),
+        });
+        assert_eq!(
+            read_http_request(&mut late)
+                .err()
+                .map(|(status, ..)| status),
+            Some(400)
+        );
+        late.get_mut().deadline = Instant::now().checked_add(REQUEST_TIMEOUT);
+        assert!(matches!(read_http_request(&mut late), Ok(Some(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn facet_search_limits_the_length_of_highlight_tags() -> Result<()> {
+        let (path, reg) = small_registry("serve_facet_tags")?;
+        let status = |tag: String, cfg: &ServeConfig| -> Result<(u16, String)> {
+            let body =
+                json!({ "facetQuery": "キ", "highlightPreTag": tag, "highlightPostTag": "]" });
+            let url = "/1/indexes/default/facets/category/query";
+            let req = test_req("POST", url, "", serde_json::to_vec(&body)?);
+            let resp = dispatch_request(&req, &reg, cfg);
+            Ok((resp.status, String::from_utf8(resp.body)?))
+        };
+        let open = ServeConfig::default();
+        let (code, body) = status("[".to_owned(), &open)?;
+        assert_eq!(code, 200);
+        assert!(body.contains("[キ]"), "{body}");
+        assert_eq!(status("x".repeat(64), &open)?.0, 200);
+        assert_eq!(status("x".repeat(65), &open)?.0, 400);
+
+        // Tags that the policy ignores cannot be too long either.
+        let strict = ServeConfig {
+            search_policy: SearchPolicy::strict_public(),
+            ..ServeConfig::default()
+        };
+        let (code, body) = status("x".repeat(65), &strict)?;
+        assert_eq!(code, 200);
+        assert!(body.contains("<em>キ</em>"), "{body}");
+
+        drop(reg);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn keys_are_compared_without_surrounding_whitespace() -> Result<()> {
+        let cfg = ServeConfig {
+            api_key: Some("search-key\n".to_owned()),
+            admin_key: Some(" \n".to_owned()),
+            ..ServeConfig::default()
+        }
+        .validate()?;
+        let mut req = test_req("GET", "/indexes", "", Vec::new());
+        assert!(!cfg.is_search_authorized(&req));
+        assert!(!cfg.is_admin_authorized(&req));
+        req.api_key_header = Some("search-key".to_owned());
+        assert!(cfg.is_search_authorized(&req));
+        // A blank admin key locks the endpoint instead of opening it.
+        assert!(!cfg.is_admin_authorized(&req));
+        Ok(())
+    }
+
+    #[test]
+    fn reload_without_a_key_is_refused_for_other_sites() -> Result<()> {
+        let (path, reg) = small_registry("serve_cross_site")?;
+        let body = serde_json::to_vec(&json!({ "path": path.display().to_string() }))?;
+        let status = |origin: Option<&str>, cfg: &ServeConfig, key: Option<&str>| {
+            let mut req = test_req("POST", "/indexes/default/reload", "", body.clone());
+            req.host = Some("127.0.0.1:7700".to_owned());
+            req.origin = origin.map(str::to_owned);
+            req.api_key_header = key.map(str::to_owned);
+            dispatch_request(&req, &reg, cfg).status
+        };
+        let open = ServeConfig {
+            allow_reload: true,
+            ..ServeConfig::default()
+        };
+        assert_eq!(status(None, &open, None), 200);
+        assert_eq!(status(Some("http://127.0.0.1:7700"), &open, None), 200);
+        assert_eq!(status(Some("https://example.com"), &open, None), 403);
+        assert_eq!(status(Some("null"), &open, None), 403);
+
+        let shared = ServeConfig {
+            cors_origin: Some("https://example.com".to_owned()),
+            ..open.clone()
+        };
+        assert_eq!(status(Some("https://example.com"), &shared, None), 200);
+        assert_eq!(status(Some("https://example.org"), &shared, None), 403);
+
+        // Other sites do not know the key, so a request that has it is wanted.
+        let keyed = ServeConfig {
+            admin_key: Some("admin".to_owned()),
+            ..open
+        };
+        let site = Some("https://example.com");
+        assert_eq!(status(site, &keyed, Some("admin")), 200);
+        assert_eq!(status(site, &keyed, None), 401);
+
+        drop(reg);
+        std::fs::remove_file(&path)?;
         Ok(())
     }
 }
