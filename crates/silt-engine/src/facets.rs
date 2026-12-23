@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use roaring::RoaringBitmap;
 
 use crate::error::{Result, SiltError};
+use crate::filter::visit_docs;
 use crate::format::{read_i64_le, read_u16_le, read_u32_le, read_u64_le};
 use crate::types::{DocId, FieldId};
 
@@ -86,7 +87,7 @@ impl Ordinals {
     }
 
     /// Counts the documents of `matched` per entry index below `values`.
-    pub(crate) fn count(&self, matched: &RoaringBitmap, values: usize) -> Vec<u64> {
+    pub(crate) fn count(&self, matched: &RoaringBitmap, values: usize) -> Result<Vec<u64>> {
         match self {
             Self::Narrow(column) => count_entries(column, matched, values),
             Self::Wide(column) => count_entries(column, matched, values),
@@ -103,14 +104,15 @@ fn count_entries<T: Copy + Into<usize>>(
     column: &[T],
     matched: &RoaringBitmap,
     values: usize,
-) -> Vec<u64> {
+) -> Result<Vec<u64>> {
     let mut counts = vec![0_u64; values];
-    for raw_id in matched {
+    visit_docs(matched, |raw_id| {
         if let Some(count) = counts.get_mut(entry_at(column, raw_id)) {
             *count = count.saturating_add(1);
         }
-    }
-    counts
+        Ok(())
+    })?;
+    Ok(counts)
 }
 
 /// Heap limit for all ordinal columns of one index, which keeps large indexes on a small memory budget.
@@ -460,7 +462,7 @@ mod tests {
             let mut expected = vec![0; value_count];
             expected[1] = 1;
             expected[value_count - 1] = 1;
-            assert_eq!(ordinals.count(&matched, value_count), expected);
+            assert_eq!(ordinals.count(&matched, value_count).unwrap(), expected);
         }
     }
 

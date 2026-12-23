@@ -21,7 +21,10 @@ use crate::automaton::{TokenExpandOptions, VocabMatch, expand_vocabulary};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
 use crate::facets::FacetStore;
-use crate::filter::{FilterExpr, FilterValue, OptionalFilterGroup, parse_algolia_filters};
+use crate::filter::{
+    ColumnTest, FilterExpr, FilterValue, OptionalFilterGroup, doc_id_bitmap, filter_docs,
+    parse_algolia_filters, visit_docs, visit_elements,
+};
 use crate::format::{
     EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
     HierarchicalFacetMeta, IndexMetadata, RenderingContent, SectionKind, TERM_ENTRY_SIZE,
@@ -30,7 +33,7 @@ use crate::format::{
 };
 use crate::geo::{
     AroundPrecision, AroundRadius, BoundedPolygon, GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoBoundingBox,
-    GeoOrigin, GeoPoint, RadiusFilter, compute_minimum_around_radius_cutoff,
+    GeoBounds, GeoOrigin, GeoPoint, RadiusFilter, compute_minimum_around_radius_cutoff,
 };
 use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
@@ -47,10 +50,10 @@ use crate::mmap::MappedFile;
 use crate::positions::{filter_bitmap_by_phrase, validate_positions_section};
 use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, decode_block_doc_ids_masked};
 use crate::query::{
-    FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, NumericRange, Query,
-    QueryType, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy,
-    SearchResponse, SortOrder, TypoToleranceMode, attach_geo_ranking_info, build_ranking_info,
-    generate_query_id, relevancy_score_threshold,
+    FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, Query, QueryType,
+    RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchPolicy, SearchResponse,
+    SortOrder, TypoToleranceMode, attach_geo_ranking_info, build_ranking_info, generate_query_id,
+    relevancy_score_threshold,
 };
 use crate::stored::{StoredDocsReader, parse_stored_fields};
 use crate::text::{
@@ -245,6 +248,58 @@ impl SortKey {
     }
 }
 
+/// Locations of all documents.
+#[derive(Clone, Copy)]
+struct GeoPoints<'a> {
+    lat: &'a [[u8; 8]],
+    lng: &'a [[u8; 8]],
+}
+
+impl GeoPoints<'_> {
+    /// Returns the location of `doc_id`, or `None` if it has none.
+    fn get(self, doc_id: DocId) -> Result<Option<GeoPoint>> {
+        let point = self.unchecked(doc_id)?;
+        Ok(point.is_valid().then_some(point))
+    }
+
+    /// Returns the stored coordinates of `doc_id`, which are invalid if it has no location.
+    #[inline]
+    fn unchecked(self, doc_id: DocId) -> Result<GeoPoint> {
+        let idx = doc_id.as_usize();
+        let (Some(&lat), Some(&lng)) = (self.lat.get(idx), self.lng.get(idx)) else {
+            return Err(SiltError::InvalidFormat(format!(
+                "doc_id {} out of bounds",
+                doc_id.as_u32()
+            )));
+        };
+        Ok(GeoPoint::new(
+            f64::from_le_bytes(lat),
+            f64::from_le_bytes(lng),
+        ))
+    }
+}
+
+/// Distances of documents from the center of a query.
+struct Distances<'a> {
+    points: Option<GeoPoints<'a>>,
+    origin: Option<GeoOrigin>,
+    precision: Option<&'a AroundPrecision>,
+    default_precision: AroundPrecision,
+}
+
+impl Distances<'_> {
+    /// Returns the distance of `doc_id` rounded to the precision of the query, or `None` when the query
+    /// has no center or the document has no location.
+    fn rounded(&self, doc_id: DocId) -> Result<Option<u64>> {
+        let (Some(points), Some(origin)) = (self.points, self.origin) else {
+            return Ok(None);
+        };
+        let precision = self.precision.unwrap_or(&self.default_precision);
+        let distance = |point| precision.quantize(origin.distance_u64(point)).0;
+        Ok(points.get(doc_id)?.map(distance))
+    }
+}
+
 /// Prepared geographic filter evaluated against `__geo_lat` / `__geo_lng` columns.
 enum PreparedGeoFilter {
     Shapes {
@@ -252,11 +307,49 @@ enum PreparedGeoFilter {
         polygons: Vec<BoundedPolygon>,
     },
     Radius(RadiusFilter),
+    /// The radius grows beyond the minimum until it holds `target_k` documents.
     MinimumRadius {
-        center: GeoPoint,
+        origin: GeoOrigin,
         min_radius_meters: u64,
         target_k: usize,
     },
+}
+
+impl PreparedGeoFilter {
+    #[inline]
+    fn contains(&self, point: GeoPoint) -> bool {
+        match self {
+            Self::Shapes { boxes, polygons } => {
+                (boxes.is_empty() || boxes.iter().any(|area| area.contains(point)))
+                    && (polygons.is_empty() || polygons.iter().any(|area| area.contains(point)))
+            }
+            Self::Radius(circle) => circle.contains(point),
+            Self::MinimumRadius {
+                origin,
+                min_radius_meters,
+                ..
+            } => origin.distance_u64(point) <= *min_radius_meters,
+        }
+    }
+
+    /// Returns coordinates that cover every point inside, unless that depends on the documents.
+    fn bounds(&self) -> Option<GeoBounds> {
+        match self {
+            Self::Shapes { boxes, polygons } => {
+                let boxes = boxes.iter().map(|area| area.bounds());
+                let polygons = polygons.iter().map(BoundedPolygon::bounds);
+                match (
+                    boxes.reduce(GeoBounds::cover),
+                    polygons.reduce(GeoBounds::cover),
+                ) {
+                    (Some(boxes), Some(polygons)) => Some(boxes.intersect(polygons)),
+                    (boxes, polygons) => boxes.or(polygons),
+                }
+            }
+            Self::Radius(circle) => Some(circle.bounds()),
+            Self::MinimumRadius { .. } => None,
+        }
+    }
 }
 
 enum GeoFilterPlan {
@@ -269,7 +362,7 @@ enum GeoFilterPlan {
 /// optional composite boolean [`FilterExpr`], and optional geographic spatial filter.
 struct PreparedFilters {
     facet_allowed: Option<RoaringBitmap>,
-    range_filters: Vec<(RuntimeFastColumn, NumericRange)>,
+    column_tests: Vec<(RuntimeFastColumn, ColumnTest)>,
     filter_expr: Option<FilterExpr>,
     geo_filter: Option<PreparedGeoFilter>,
 }
@@ -566,8 +659,8 @@ pub struct Index {
     external_id_fallback: OnceLock<HashMap<i64, DocId>>,
     fast_field_bounds: OnceLock<BTreeMap<String, (f64, f64)>>,
     fast_columns: HashMap<String, RuntimeFastColumn>,
-    geo_lat_col: Option<RuntimeFastColumn>,
-    geo_lng_col: Option<RuntimeFastColumn>,
+    /// Latitudes and longitudes, both `F64`.
+    geo_columns: Option<(RuntimeFastColumn, RuntimeFastColumn)>,
     text_fields: Vec<RuntimeTextField>,
 }
 
@@ -725,7 +818,7 @@ impl Index {
 
         let (external_id_range, fast_columns, text_fields) =
             validate_fast_fields(&header, &metadata, fast_fields_range)?;
-        let (geo_lat_col, geo_lng_col) = detect_geo_columns(&fast_columns);
+        let geo_columns = detect_geo_columns(&fast_columns);
 
         Ok(Self {
             backing,
@@ -747,8 +840,7 @@ impl Index {
             external_id_fallback: OnceLock::new(),
             fast_field_bounds: OnceLock::new(),
             fast_columns,
-            geo_lat_col,
-            geo_lng_col,
+            geo_columns,
             text_fields,
         })
     }
@@ -824,7 +916,7 @@ impl Index {
     /// Returns `true` when this index stores geographic `_geoloc` columns (`__geo_lat`/`__geo_lng`).
     #[must_use]
     pub const fn has_geo(&self) -> bool {
-        self.geo_lat_col.is_some() && self.geo_lng_col.is_some()
+        self.geo_columns.is_some()
     }
 
     /// Returns `true` when this index contains the optional positional postings section
@@ -1243,7 +1335,7 @@ impl Index {
         stats: &mut WandStats,
     ) -> Result<(MatchSummary, Vec<RankedCandidate>)> {
         let (mut candidates, order) = if plan.text.active_tokens.is_empty() {
-            let eligible = self.compute_browse_eligible_bitmap(plan.filters, plan.excluded)?;
+            let eligible = self.apply_filters(None, plan.filters, plan.excluded)?;
             self.rank_candidates(plan, eligible.iter().map(|raw_id| (DocId(raw_id), 0.0)))?
         } else {
             let matched = self.matched_docs(plan, scratch)?;
@@ -1329,74 +1421,39 @@ impl Index {
             return Ok(Cow::Borrowed(eligible));
         }
         let matched = self.collect_matched_doc_ids(&plan.text.expanded_groups, scratch)?;
-        self.apply_filters_to_bitmap(matched, plan.filters, plan.excluded)
+        self.apply_filters(Some(matched), plan.filters, plan.excluded)
             .map(Cow::Owned)
     }
 
-    fn apply_filters_to_bitmap(
+    /// Returns the documents of `scope`, or of the whole index without one, that pass all filters.
+    fn apply_filters(
         &self,
-        mut matched: RoaringBitmap,
+        scope: Option<RoaringBitmap>,
         filters: &PreparedFilters,
-        excluded_bm: &RoaringBitmap,
+        excluded: &RoaringBitmap,
     ) -> Result<RoaringBitmap> {
-        if let Some(ref allowed) = filters.facet_allowed {
-            matched &= allowed;
-        }
-        subtract_docs(&mut matched, excluded_bm);
-        if !filters.range_filters.is_empty() {
-            matched = self.filter_bitmap_by_ranges(&matched, &filters.range_filters)?;
-        }
-        if let Some(ref expr) = filters.filter_expr {
-            matched = self.eval_filter_expr_scoped(expr, Some(&matched))?;
-        }
-        if let Some(ref gf) = filters.geo_filter {
-            matched = self.filter_bitmap_by_geo(&matched, gf)?;
-        }
-        Ok(matched)
-    }
-
-    fn compute_browse_eligible_bitmap(
-        &self,
-        filters: &PreparedFilters,
-        excluded_bm: &RoaringBitmap,
-    ) -> Result<RoaringBitmap> {
-        let mut eligible = match (
-            &filters.facet_allowed,
-            filters.range_filters.is_empty(),
-            &filters.filter_expr,
-        ) {
-            (None, true, Some(expr)) => self.eval_filter_expr_scoped(expr, None)?,
-            (Some(bm), true, expr_opt) => {
-                if let Some(expr) = expr_opt {
-                    self.eval_filter_expr_scoped(expr, Some(bm))?
-                } else {
-                    bm.clone()
-                }
+        let mut docs = match (scope, &filters.facet_allowed) {
+            (Some(mut docs), Some(allowed)) => {
+                docs &= allowed;
+                Some(docs)
             }
-            (Some(bm), false, expr_opt) => {
-                let ranged = self.filter_bitmap_by_ranges(bm, &filters.range_filters)?;
-                if let Some(expr) = expr_opt {
-                    self.eval_filter_expr_scoped(expr, Some(&ranged))?
-                } else {
-                    ranged
-                }
-            }
-            (None, true, None) => all_docs_bitmap(self.header.doc_count),
-            (None, false, expr_opt) => {
-                let ranged = self.scan_ranges(&filters.range_filters)?;
-                if let Some(expr) = expr_opt {
-                    self.eval_filter_expr_scoped(expr, Some(&ranged))?
-                } else {
-                    ranged
-                }
-            }
+            (docs, allowed) => docs.or_else(|| allowed.clone()),
         };
-
-        subtract_docs(&mut eligible, excluded_bm);
-        if let Some(ref gf) = filters.geo_filter {
-            eligible = self.filter_bitmap_by_geo(&eligible, gf)?;
+        let all_docs = || all_docs_bitmap(self.header.doc_count);
+        if !excluded.is_empty() {
+            subtract_docs(docs.get_or_insert_with(all_docs), excluded);
         }
-        Ok(eligible)
+        if !filters.column_tests.is_empty() {
+            docs = Some(self.filter_by_columns(docs.as_ref(), &filters.column_tests)?);
+        }
+        if let Some(expr) = &filters.filter_expr {
+            docs = Some(self.eval_filter_expr_scoped(expr, docs.as_ref())?);
+        }
+        let docs = docs.unwrap_or_else(all_docs);
+        match &filters.geo_filter {
+            Some(filter) => self.filter_bitmap_by_geo(&docs, filter),
+            None => Ok(docs),
+        }
     }
 
     fn resolve_text_field_masks(&self, query: &Query) -> (u16, u16) {
@@ -1592,7 +1649,7 @@ impl Index {
             else {
                 continue;
             };
-            let mut eligible = self.apply_filters_to_bitmap(matched, filters, excluded_bm)?;
+            let mut eligible = self.apply_filters(Some(matched), filters, excluded_bm)?;
             if eligible.is_empty() {
                 continue;
             }
@@ -1943,7 +2000,7 @@ impl Index {
         let restricts_candidates = text.precomputed_eligible.is_some()
             || text.uses_field_mask
             || filters.facet_allowed.is_some()
-            || !filters.range_filters.is_empty()
+            || !filters.column_tests.is_empty()
             || filters.filter_expr.is_some()
             || filters.geo_filter.is_some()
             || !plan.excluded.is_empty()
@@ -2032,7 +2089,7 @@ impl Index {
         &self,
         plan: &SearchPlan<'_>,
     ) -> Result<(MatchSummary, Vec<WandHit>)> {
-        let eligible = self.compute_browse_eligible_bitmap(plan.filters, plan.excluded)?;
+        let eligible = self.apply_filters(None, plan.filters, plan.excluded)?;
         let summary = self.summarize(&eligible, plan.query)?;
         let top_k = retrieval_top_k(plan, summary.total_hits);
         let candidates = self
@@ -2325,76 +2382,46 @@ impl Index {
 
     fn prepare_filters(&self, query: &Query) -> Result<Option<PreparedFilters>> {
         let mut facet_allowed: Option<RoaringBitmap> = None;
-        let mut range_filters = Vec::new();
+        let mut column_tests = Vec::new();
         let facets_sec = self.facets_section_slice()?;
 
         for (field, predicate) in &query.filter {
-            match predicate {
-                FilterPredicate::In(values) => {
-                    if values.is_empty() {
-                        return Ok(None);
-                    }
-                    let Some(&field_id) = self.facet_name_to_id.get(field) else {
-                        return Ok(None);
-                    };
-                    let mut field_union = RoaringBitmap::new();
-                    for &val in values {
-                        if let Some(bm) = self.facet_store.get_bitmap(facets_sec, field_id, val)? {
-                            field_union |= bm;
-                        }
-                    }
-                    if field_union.is_empty() {
-                        return Ok(None);
-                    }
-                    match facet_allowed.as_mut() {
-                        Some(existing) => {
-                            *existing &= &field_union;
-                            if existing.is_empty() {
-                                return Ok(None);
-                            }
-                        }
-                        None => facet_allowed = Some(field_union),
-                    }
-                }
+            let values: Cow<'_, [i64]> = match predicate {
+                FilterPredicate::In(values) => Cow::Borrowed(values),
                 FilterPredicate::InStrings(labels) => {
-                    if labels.is_empty() {
-                        return Ok(None);
-                    }
-                    let Some(&field_id) = self.facet_name_to_id.get(field) else {
+                    let Some(ids) = self.facet_label_to_id.get(field) else {
                         return Ok(None);
                     };
-                    let Some(label_map) = self.facet_label_to_id.get(field) else {
-                        return Ok(None);
-                    };
-                    let mut field_union = RoaringBitmap::new();
-                    for label in labels {
-                        if let Some(&val_id) = label_map.get(label)
-                            && let Some(bm) =
-                                self.facet_store.get_bitmap(facets_sec, field_id, val_id)?
-                        {
-                            field_union |= bm;
-                        }
-                    }
-                    if field_union.is_empty() {
-                        return Ok(None);
-                    }
-                    match facet_allowed.as_mut() {
-                        Some(existing) => {
-                            *existing &= &field_union;
-                            if existing.is_empty() {
-                                return Ok(None);
-                            }
-                        }
-                        None => facet_allowed = Some(field_union),
-                    }
+                    labels
+                        .iter()
+                        .filter_map(|label| ids.get(label))
+                        .copied()
+                        .collect()
                 }
                 FilterPredicate::Range(range) => {
                     let Some(&col) = self.fast_columns.get(field) else {
                         return Ok(None);
                     };
-                    range_filters.push((col, *range));
+                    column_tests.extend(ColumnTest::of_range(range).map(|test| (col, test)));
+                    continue;
+                }
+            };
+            let Some(&field_id) = self.facet_name_to_id.get(field) else {
+                return Ok(None);
+            };
+            let mut with_value = RoaringBitmap::new();
+            for &value in values.iter() {
+                if let Some(docs) = self.facet_store.get_bitmap(facets_sec, field_id, value)? {
+                    with_value |= docs;
                 }
             }
+            if let Some(allowed) = &facet_allowed {
+                with_value &= allowed;
+            }
+            if with_value.is_empty() {
+                return Ok(None);
+            }
+            facet_allowed = Some(with_value);
         }
 
         let mut expr_parts = Vec::new();
@@ -2415,7 +2442,7 @@ impl Index {
 
         Ok(Some(PreparedFilters {
             facet_allowed,
-            range_filters,
+            column_tests,
             filter_expr,
             geo_filter,
         }))
@@ -2456,7 +2483,7 @@ impl Index {
                         return GeoFilterPlan::Unsatisfiable;
                     }
                     GeoFilterPlan::Filter(PreparedGeoFilter::MinimumRadius {
-                        center,
+                        origin: GeoOrigin::new(center),
                         min_radius_meters,
                         target_k: query.limit.max(1),
                     })
@@ -2473,7 +2500,7 @@ impl Index {
         {
             return Ok(false);
         }
-        if !self.matches_ranges(doc_id, &filters.range_filters)? {
+        if !self.passes_tests(doc_id, &filters.column_tests)? {
             return Ok(false);
         }
         if let Some(ref expr) = filters.filter_expr
@@ -2482,7 +2509,9 @@ impl Index {
             return Ok(false);
         }
         if let Some(ref gf) = filters.geo_filter
-            && !self.doc_matches_geo_filter(doc_id, gf)?
+            && !self
+                .read_geo_point(doc_id)?
+                .is_some_and(|point| gf.contains(point))
         {
             return Ok(false);
         }
@@ -2490,122 +2519,76 @@ impl Index {
     }
 
     fn read_geo_point(&self, doc_id: DocId) -> Result<Option<GeoPoint>> {
-        let (Some(lat_col), Some(lng_col)) = (self.geo_lat_col, self.geo_lng_col) else {
-            return Ok(None);
-        };
-        let lat = self.read_fast_value_f64(lat_col, doc_id)?;
-        let lng = self.read_fast_value_f64(lng_col, doc_id)?;
-        let pt = GeoPoint::new(lat, lng);
-        Ok(pt.is_valid().then_some(pt))
+        self.geo_points()?
+            .map_or(Ok(None), |points| points.get(doc_id))
     }
 
-    fn doc_matches_geo_filter(&self, doc_id: DocId, gf: &PreparedGeoFilter) -> Result<bool> {
-        let Some(pt) = self.read_geo_point(doc_id)? else {
-            return Ok(false);
+    fn geo_points(&self) -> Result<Option<GeoPoints<'_>>> {
+        let Some((lat, lng)) = self.geo_columns else {
+            return Ok(None);
         };
-        match gf {
-            PreparedGeoFilter::Shapes { boxes, polygons } => {
-                if !boxes.is_empty() && !boxes.iter().any(|b| b.contains(pt)) {
-                    return Ok(false);
-                }
-                if !polygons.is_empty() && !polygons.iter().any(|p| p.contains(pt)) {
-                    return Ok(false);
-                }
-                Ok(true)
-            }
-            PreparedGeoFilter::Radius(circle) => Ok(circle.contains(pt)),
-            PreparedGeoFilter::MinimumRadius {
-                center,
-                min_radius_meters,
-                ..
-            } => Ok(GeoOrigin::new(*center).distance_u64(pt) <= *min_radius_meters),
-        }
+        let bytes = self.backing.as_bytes();
+        Ok(Some(GeoPoints {
+            lat: lat.range.slice(bytes)?.as_chunks().0,
+            lng: lng.range.slice(bytes)?.as_chunks().0,
+        }))
     }
 
     fn filter_bitmap_by_geo(
         &self,
         source: &RoaringBitmap,
-        gf: &PreparedGeoFilter,
+        filter: &PreparedGeoFilter,
     ) -> Result<RoaringBitmap> {
-        let (Some(lat_col), Some(lng_col)) = (self.geo_lat_col, self.geo_lng_col) else {
+        let (Some((lat_col, lng_col)), Some(points)) = (self.geo_columns, self.geo_points()?)
+        else {
             return Ok(RoaringBitmap::new());
         };
-        let bytes = self.backing.as_bytes();
-        let lat_slice = lat_col.range.slice(bytes)?;
-        let lng_slice = lng_col.range.slice(bytes)?;
-
-        let cap = usize::try_from(source.len()).unwrap_or(0).min(65_536);
-        let read_pt = |raw_id: u32| -> Result<Option<GeoPoint>> {
-            if raw_id >= self.header.doc_count {
-                return Err(SiltError::InvalidFormat(format!(
-                    "doc_id {raw_id} out of bounds"
-                )));
-            }
-            let doc_usize = usize::try_from(raw_id)
-                .map_err(|_| SiltError::InvalidFormat("doc_id usize overflow".to_owned()))?;
-            let offset = doc_usize
-                .checked_mul(8)
-                .ok_or_else(|| SiltError::InvalidFormat("geo column offset overflow".to_owned()))?;
-            let lat = f64::from_bits(read_u64_le(lat_slice, offset)?);
-            let lng = f64::from_bits(read_u64_le(lng_slice, offset)?);
-            let pt = GeoPoint::new(lat, lng);
-            Ok(pt.is_valid().then_some(pt))
+        // Most areas are small compared to the index, so the columns alone rule out most documents.
+        let bounds = filter
+            .bounds()
+            .filter(|_| self.prefers_column_scan(source.len()));
+        let source = if let Some(bounds) = bounds {
+            let tests = [
+                (lat_col, ColumnTest::Within(bounds.lat)),
+                (lng_col, ColumnTest::Within(bounds.lng)),
+            ];
+            Cow::Owned(self.filter_by_columns(Some(source), &tests)?)
+        } else {
+            Cow::Borrowed(source)
         };
-
-        let mut kept = Vec::with_capacity(cap);
-        match gf {
-            PreparedGeoFilter::Shapes { boxes, polygons } => {
-                for raw_id in source {
-                    let Some(pt) = read_pt(raw_id)? else {
-                        continue;
-                    };
-                    if !boxes.is_empty() && !boxes.iter().any(|b| b.contains(pt)) {
-                        continue;
-                    }
-                    if !polygons.is_empty() && !polygons.iter().any(|p| p.contains(pt)) {
-                        continue;
-                    }
-                    kept.push(raw_id);
-                }
-            }
-            PreparedGeoFilter::Radius(circle) => {
-                for raw_id in source {
-                    let Some(pt) = read_pt(raw_id)? else {
-                        continue;
-                    };
-                    if circle.contains(pt) {
-                        kept.push(raw_id);
-                    }
-                }
-            }
+        match filter {
+            PreparedGeoFilter::Radius(circle) => filter_docs(&source, |raw_id| {
+                Ok(points
+                    .get(DocId(raw_id))?
+                    .is_some_and(|point| circle.contains(point)))
+            }),
+            PreparedGeoFilter::Shapes { .. } => filter_docs(&source, |raw_id| {
+                Ok(points
+                    .get(DocId(raw_id))?
+                    .is_some_and(|point| filter.contains(point)))
+            }),
             PreparedGeoFilter::MinimumRadius {
-                center,
+                origin,
                 min_radius_meters,
                 target_k,
             } => {
-                let mut doc_dists: Vec<(u32, u64)> = Vec::with_capacity(cap);
-                let mut dists: Vec<u64> = Vec::with_capacity(cap);
-                let origin = GeoOrigin::new(*center);
-                for raw_id in source {
-                    let Some(pt) = read_pt(raw_id)? else {
-                        continue;
-                    };
-                    let d = origin.distance_u64(pt);
-                    doc_dists.push((raw_id, d));
-                    dists.push(d);
-                }
-                let cutoff =
-                    compute_minimum_around_radius_cutoff(&mut dists, *min_radius_meters, *target_k);
-                for (raw_id, d) in doc_dists {
-                    if d <= cutoff {
-                        kept.push(raw_id);
+                let mut docs = Vec::new();
+                visit_docs(&source, |raw_id| {
+                    if let Some(point) = points.get(DocId(raw_id))? {
+                        docs.push((DocId(raw_id), origin.distance_u64(point)));
                     }
-                }
+                    Ok(())
+                })?;
+                let mut distances: Vec<u64> = docs.iter().map(|&(_, distance)| distance).collect();
+                let cutoff = compute_minimum_around_radius_cutoff(
+                    &mut distances,
+                    *min_radius_meters,
+                    *target_k,
+                );
+                docs.retain(|&(_, distance)| distance <= cutoff);
+                doc_id_bitmap(docs.into_iter().map(|(doc_id, _)| doc_id))
             }
         }
-
-        RoaringBitmap::from_sorted_iter(kept)
-            .map_err(|_| SiltError::InvalidFormat("failed to build geo-filtered bitmap".to_owned()))
     }
 
     fn resolve_facet_bitmap<'a>(
@@ -2666,18 +2649,17 @@ impl Index {
                 }
 
                 let mut current: Option<RoaringBitmap> = None;
-                for child in positive_non_numeric
-                    .into_iter()
-                    .chain(negated_children)
-                    .chain(numeric_children)
-                {
+                for child in positive_non_numeric.into_iter().chain(negated_children) {
                     let next = self.eval_filter_expr_scoped(child, current.as_ref().or(scope))?;
                     if next.is_empty() {
-                        return Ok(RoaringBitmap::new());
+                        return Ok(next);
                     }
                     current = Some(next);
                 }
-
+                if !numeric_children.is_empty() {
+                    let scope = current.as_ref().or(scope);
+                    return self.filter_by_clauses(&numeric_children, scope);
+                }
                 Ok(current.unwrap_or_else(|| all_docs_bitmap(self.header.doc_count)))
             }
             FilterExpr::Or { filters } => {
@@ -2704,43 +2686,37 @@ impl Index {
                 };
                 Ok(scope.map_or_else(|| bm.clone(), |s| s & bm))
             }
-            FilterExpr::Numeric { field, cmp, value } => {
-                self.eval_numeric_predicate_scoped(field, scope, |v| cmp.matches(v, *value))
-            }
-            FilterExpr::NumericRange { field, gte, lte } => {
-                self.eval_numeric_predicate_scoped(field, scope, |v| v >= *gte && v <= *lte)
+            FilterExpr::Numeric { .. } | FilterExpr::NumericRange { .. } => {
+                self.filter_by_clauses(&[expr], scope)
             }
         }
     }
 
-    fn eval_numeric_predicate_scoped(
+    /// Returns the documents of `scope` that pass all `clauses`, each of which is on a number.
+    fn filter_by_clauses(
         &self,
-        field: &str,
+        clauses: &[&FilterExpr],
         scope: Option<&RoaringBitmap>,
-        pred: impl Fn(f64) -> bool,
     ) -> Result<RoaringBitmap> {
-        let Some(&col) = self.fast_columns.get(field) else {
-            return Ok(RoaringBitmap::new());
-        };
-        let Some(scope) = scope else {
-            let mut bits = self.all_docs_bits();
-            self.retain_column_matches(col, &mut bits, pred)?;
-            return Ok(RoaringBitmap::from_lsb0_bytes(0, &bits));
-        };
-        if self.prefers_column_scan(scope.len()) {
-            let mut bits = self.all_docs_bits();
-            self.retain_column_matches(col, &mut bits, pred)?;
-            return Ok(RoaringBitmap::from_lsb0_bytes(0, &bits) & scope);
-        }
-
-        let mut kept = Vec::with_capacity(usize::try_from(scope.len()).unwrap_or(0));
-        for raw_id in scope {
-            if pred(self.read_fast_value_f64(col, DocId(raw_id))?) {
-                kept.push(raw_id);
+        let mut tests: Vec<(RuntimeFastColumn, ColumnTest)> = Vec::with_capacity(clauses.len());
+        for (field, test) in clauses
+            .iter()
+            .filter_map(|expr| ColumnTest::of_clause(expr))
+        {
+            let Some(&col) = self.fast_columns.get(field) else {
+                return Ok(RoaringBitmap::new());
+            };
+            // `price > 10 AND price < 20` is one condition, which saves reading the column twice.
+            let merged = tests.iter_mut().find_map(|(other, earlier)| {
+                let merged = earlier.merge(test).filter(|_| other.range == col.range)?;
+                *earlier = merged;
+                Some(())
+            });
+            if merged.is_none() {
+                tests.push((col, test));
             }
         }
-        RoaringBitmap::from_sorted_iter(kept)
-            .map_err(|_| SiltError::InvalidFormat("failed to build filtered bitmap".to_owned()))
+        self.filter_by_columns(scope, &tests)
     }
 
     fn doc_matches_filter_expr(&self, doc_id: DocId, expr: &FilterExpr) -> Result<bool> {
@@ -2767,19 +2743,10 @@ impl Index {
                 let bm = self.resolve_facet_bitmap(facets_sec, field, value)?;
                 Ok(bm.is_some_and(|b| b.contains(doc_id.as_u32())))
             }
-            FilterExpr::Numeric { field, cmp, value } => {
-                let Some(&col) = self.fast_columns.get(field) else {
-                    return Ok(false);
-                };
-                let v = self.read_fast_value_f64(col, doc_id)?;
-                Ok(cmp.matches(v, *value))
-            }
-            FilterExpr::NumericRange { field, gte, lte } => {
-                let Some(&col) = self.fast_columns.get(field) else {
-                    return Ok(false);
-                };
-                let v = self.read_fast_value_f64(col, doc_id)?;
-                Ok(v >= *gte && v <= *lte)
+            FilterExpr::Numeric { .. } | FilterExpr::NumericRange { .. } => {
+                let test = ColumnTest::of_clause(expr)
+                    .and_then(|(field, test)| Some((*self.fast_columns.get(field)?, test)));
+                test.map_or(Ok(false), |test| self.passes_tests(doc_id, &[test]))
             }
         }
     }
@@ -3068,145 +3035,98 @@ impl Index {
         vec![u8::MAX; bytes]
     }
 
-    /// Clears the bit of every document whose value in `col` is not accepted.
-    ///
-    /// The value type is resolved once per column instead of once per document, which leaves a loop
-    /// the compiler can vectorize.
+    /// Clears the bit of every document whose value in `col` fails `test`.
     fn retain_column_matches(
         &self,
         col: RuntimeFastColumn,
         bits: &mut [u8],
-        accepts: impl Fn(f64) -> bool,
+        test: ColumnTest,
     ) -> Result<()> {
         let column = col.range.slice(self.backing.as_bytes())?;
         match col.kind {
-            FastFieldKind::I64 => retain_bits(column, bits, |raw| {
-                accepts(i64_to_f64(i64::from_le_bytes(raw)))
-            }),
-            FastFieldKind::U32 => retain_bits(column, bits, |raw| {
-                accepts(f64::from(u32::from_le_bytes(raw)))
-            }),
-            FastFieldKind::F32 => retain_bits(column, bits, |raw| {
-                accepts(f64::from(f32::from_le_bytes(raw)))
-            }),
-            FastFieldKind::F64 => {
-                retain_bits(column, bits, |raw| accepts(f64::from_le_bytes(raw)));
+            FastFieldKind::I64 => {
+                test.retain(column, bits, |raw| i64_to_f64(i64::from_le_bytes(raw)));
             }
+            FastFieldKind::U32 => {
+                test.retain(column, bits, |raw| f64::from(u32::from_le_bytes(raw)));
+            }
+            FastFieldKind::F32 => {
+                test.retain(column, bits, |raw| f64::from(f32::from_le_bytes(raw)));
+            }
+            FastFieldKind::F64 => test.retain(column, bits, f64::from_le_bytes),
         }
         Ok(())
     }
 
-    /// Calls `visit` with the value of `col` for every document of `docs`, in document order.
+    /// Returns the documents of `scope`, or of the whole index without one, that pass all `tests`.
+    fn filter_by_columns(
+        &self,
+        scope: Option<&RoaringBitmap>,
+        tests: &[(RuntimeFastColumn, ColumnTest)],
+    ) -> Result<RoaringBitmap> {
+        if let Some(scope) = scope
+            && !self.prefers_column_scan(scope.len())
+        {
+            let mut docs = Cow::Borrowed(scope);
+            for &(col, test) in tests {
+                let mut kept = Vec::new();
+                self.for_each_value(col, &docs, |doc_id, value| {
+                    if test.accepts(value) {
+                        kept.push(doc_id);
+                    }
+                })?;
+                docs = Cow::Owned(doc_id_bitmap(kept.into_iter())?);
+            }
+            return Ok(docs.into_owned());
+        }
+        let mut bits = self.all_docs_bits();
+        for &(col, test) in tests {
+            self.retain_column_matches(col, &mut bits, test)?;
+        }
+        let mut docs = RoaringBitmap::from_lsb0_bytes(0, &bits);
+        if let Some(scope) = scope {
+            docs &= scope;
+        }
+        Ok(docs)
+    }
+
+    fn passes_tests(
+        &self,
+        doc_id: DocId,
+        tests: &[(RuntimeFastColumn, ColumnTest)],
+    ) -> Result<bool> {
+        for &(col, test) in tests {
+            if !test.accepts(self.read_fast_value_f64(col, doc_id)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Calls `visit` with every document of `docs` and its value in `col`, in document order.
     ///
     /// Like [`Self::retain_column_matches`], resolves the value type once per column.
     fn for_each_value(
         &self,
         col: RuntimeFastColumn,
         docs: &RoaringBitmap,
-        mut visit: impl FnMut(f64),
+        mut visit: impl FnMut(DocId, f64),
     ) -> Result<()> {
         let column = col.range.slice(self.backing.as_bytes())?;
         match col.kind {
-            FastFieldKind::I64 => visit_elements(column, docs, |raw| {
-                visit(i64_to_f64(i64::from_le_bytes(raw)));
+            FastFieldKind::I64 => visit_elements(column, docs, |doc_id, raw| {
+                visit(doc_id, i64_to_f64(i64::from_le_bytes(raw)));
             }),
-            FastFieldKind::U32 => visit_elements(column, docs, |raw| {
-                visit(f64::from(u32::from_le_bytes(raw)));
+            FastFieldKind::U32 => visit_elements(column, docs, |doc_id, raw| {
+                visit(doc_id, f64::from(u32::from_le_bytes(raw)));
             }),
-            FastFieldKind::F32 => visit_elements(column, docs, |raw| {
-                visit(f64::from(f32::from_le_bytes(raw)));
+            FastFieldKind::F32 => visit_elements(column, docs, |doc_id, raw| {
+                visit(doc_id, f64::from(f32::from_le_bytes(raw)));
             }),
-            FastFieldKind::F64 => {
-                visit_elements(column, docs, |raw| visit(f64::from_le_bytes(raw)))
-            }
+            FastFieldKind::F64 => visit_elements(column, docs, |doc_id, raw| {
+                visit(doc_id, f64::from_le_bytes(raw));
+            }),
         }
-    }
-
-    /// Returns every document inside all `range_filters`.
-    fn scan_ranges(
-        &self,
-        range_filters: &[(RuntimeFastColumn, NumericRange)],
-    ) -> Result<RoaringBitmap> {
-        let mut bits = self.all_docs_bits();
-        for &(col, range) in range_filters {
-            // Comparisons with NaN are false, so an absent bound rejects nothing. Same result as
-            // `NumericRange::matches`, without a branch per bound.
-            let [gte, gt, lte, lt, ne] = [range.gte, range.gt, range.lte, range.lt, range.ne]
-                .map(|bound| bound.unwrap_or(f64::NAN));
-            self.retain_column_matches(col, &mut bits, |value| {
-                let rejected = u8::from(value < gte)
-                    | u8::from(value <= gt)
-                    | u8::from(value > lte)
-                    | u8::from(value >= lt)
-                    | (u8::from(value >= ne) & u8::from(value <= ne));
-                rejected == 0
-            })?;
-        }
-        Ok(RoaringBitmap::from_lsb0_bytes(0, &bits))
-    }
-
-    fn filter_bitmap_by_ranges(
-        &self,
-        source: &RoaringBitmap,
-        range_filters: &[(RuntimeFastColumn, NumericRange)],
-    ) -> Result<RoaringBitmap> {
-        if self.prefers_column_scan(source.len()) {
-            return Ok(self.scan_ranges(range_filters)? & source);
-        }
-
-        let bytes = self.backing.as_bytes();
-        let mut prepared_cols = Vec::with_capacity(range_filters.len());
-        for &(col, range) in range_filters {
-            let slice = col.range.slice(bytes)?;
-            prepared_cols.push((col.kind, slice, range));
-        }
-
-        let mut kept = Vec::with_capacity(usize::try_from(source.len()).unwrap_or(0).min(65_536));
-        for raw_id in source {
-            if raw_id >= self.header.doc_count {
-                return Err(SiltError::InvalidFormat(format!(
-                    "doc_id {raw_id} out of bounds"
-                )));
-            }
-            let doc_usize = usize::try_from(raw_id)
-                .map_err(|_| SiltError::InvalidFormat("doc_id usize overflow".to_owned()))?;
-            let mut ok = true;
-            for &(kind, slice, range) in &prepared_cols {
-                let elem = usize::try_from(kind.element_size()).unwrap_or(8);
-                let offset = doc_usize.checked_mul(elem).ok_or_else(|| {
-                    SiltError::InvalidFormat("fast field offset overflow".to_owned())
-                })?;
-                let val = match kind {
-                    FastFieldKind::I64 => i64_to_f64(read_i64_le(slice, offset)?),
-                    FastFieldKind::U32 => f64::from(read_u32_le(slice, offset)?),
-                    FastFieldKind::F32 => f64::from(read_f32_le(slice, offset)?),
-                    FastFieldKind::F64 => f64::from_bits(read_u64_le(slice, offset)?),
-                };
-                if !range.matches(val) {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                kept.push(raw_id);
-            }
-        }
-        RoaringBitmap::from_sorted_iter(kept)
-            .map_err(|_| SiltError::InvalidFormat("failed to build filtered bitmap".to_owned()))
-    }
-
-    fn matches_ranges(
-        &self,
-        doc_id: DocId,
-        range_filters: &[(RuntimeFastColumn, NumericRange)],
-    ) -> Result<bool> {
-        for &(col, range) in range_filters {
-            let val = self.read_fast_value_f64(col, doc_id)?;
-            if !range.matches(val) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     fn summarize(&self, matched: &RoaringBitmap, query: &Query) -> Result<MatchSummary> {
@@ -3262,7 +3182,7 @@ impl Index {
         else {
             return Ok(None);
         };
-        Ok(Some(ordinals.count(matched, values)))
+        ordinals.count(matched, values).map(Some)
     }
 
     fn compute_facets(
@@ -3353,7 +3273,7 @@ impl Index {
 
             if let Some(&col) = self.fast_columns.get(&spec.field) {
                 let highest = f64::from(spec.max);
-                self.for_each_value(col, matched, |value| {
+                self.for_each_value(col, matched, |_, value| {
                     if value.is_finite() && value >= 1.0 {
                         #[expect(
                             clippy::cast_possible_truncation,
@@ -3446,7 +3366,7 @@ impl Index {
             let mut sum = 0.0_f64;
             let mut count = 0_u64;
 
-            self.for_each_value(col, matched, |value| {
+            self.for_each_value(col, matched, |_, value| {
                 if value.is_finite() {
                     min_v = min_v.min(value);
                     max_v = max_v.max(value);
@@ -3747,7 +3667,7 @@ impl Index {
         if resolved_sorts.is_empty() {
             return Ok(Vec::new());
         }
-        let origin = query.around_lat_lng.map(GeoOrigin::new);
+        let distances = self.distances(query)?;
         let docs = scores.size_hint().0;
         let mut keys = Vec::with_capacity(docs.saturating_mul(resolved_sorts.len()));
         for (doc_id, score) in scores {
@@ -3757,36 +3677,21 @@ impl Index {
                     ResolvedSort::FastField(col, _) => {
                         self.read_fast_value(col, doc_id, SortKey::I64, SortKey::F64)?
                     }
-                    ResolvedSort::GeoDistance(_) => {
-                        SortKey::GeoDist(self.bucketed_geo_distance(query, origin, doc_id)?)
-                    }
+                    ResolvedSort::GeoDistance(_) => SortKey::GeoDist(distances.rounded(doc_id)?),
                 });
             }
         }
         Ok(keys)
     }
 
-    /// Returns the distance from `origin`, the query center, rounded to the query precision, or `None`
-    /// when the query has no center or the document has no location.
-    fn bucketed_geo_distance(
-        &self,
-        query: &Query,
-        origin: Option<GeoOrigin>,
-        doc_id: DocId,
-    ) -> Result<Option<u64>> {
-        let Some(origin) = origin else {
-            return Ok(None);
-        };
-        let Some(point) = self.read_geo_point(doc_id)? else {
-            return Ok(None);
-        };
-        let default_precision = AroundPrecision::default();
-        let precision = query
-            .around_precision
-            .as_ref()
-            .unwrap_or(&default_precision);
-        let (bucketed, _) = precision.quantize(origin.distance_u64(point));
-        Ok(Some(bucketed))
+    /// Prepares measuring how far documents are from the center of `query`.
+    fn distances<'a>(&'a self, query: &'a Query) -> Result<Distances<'a>> {
+        Ok(Distances {
+            points: self.geo_points()?,
+            origin: query.around_lat_lng.map(GeoOrigin::new),
+            precision: query.around_precision.as_ref(),
+            default_precision: AroundPrecision::default(),
+        })
     }
 
     /// Selects the Top-K documents by the leading sort clauses that do not depend on scores.
@@ -3931,11 +3836,11 @@ impl Index {
             }
             ResolvedSort::GeoDistance(order) => {
                 let farthest = u64::MAX.saturating_sub(1);
-                let origin = query.around_lat_lng.map(GeoOrigin::new);
+                let distances = self.distances(query)?;
                 select_top_k(matched, top_k, collect_ties, |raw_id| {
                     let doc_id = DocId(raw_id);
                     // Documents without a location come last in both directions.
-                    let Some(distance) = self.bucketed_geo_distance(query, origin, doc_id)? else {
+                    let Some(distance) = distances.rounded(doc_id)? else {
                         return Ok(u64::MAX);
                     };
                     let near = distance.min(farthest);
@@ -4646,11 +4551,11 @@ fn select_top_k(
     let mut kept: Vec<(u64, u32)> = Vec::with_capacity(trim_len.min(total));
     let mut worst: Option<(u64, u32)> = None;
     let mut best_rejected = u64::MAX;
-    for raw_id in matched {
+    visit_docs(matched, |raw_id| {
         let entry = (key(raw_id)?, raw_id);
         if worst.is_some_and(|bound| entry >= bound) {
             best_rejected = best_rejected.min(entry.0);
-            continue;
+            return Ok(());
         }
         kept.push(entry);
         if kept.len() >= trim_len {
@@ -4659,7 +4564,8 @@ fn select_top_k(
             worst = Some(*bound);
             kept.truncate(top_k);
         }
-    }
+        Ok(())
+    })?;
     kept.sort_unstable();
     if let Some(&(rejected, _)) = kept.get(top_k) {
         best_rejected = best_rejected.min(rejected);
@@ -5032,18 +4938,12 @@ fn validate_fast_fields(
 
 fn detect_geo_columns(
     columns: &HashMap<String, RuntimeFastColumn>,
-) -> (Option<RuntimeFastColumn>, Option<RuntimeFastColumn>) {
-    match (
-        columns.get(GEO_LAT_COLUMN).copied(),
-        columns.get(GEO_LNG_COLUMN).copied(),
-    ) {
-        (Some(lat), Some(lng))
-            if lat.kind == FastFieldKind::F64 && lng.kind == FastFieldKind::F64 =>
-        {
-            (Some(lat), Some(lng))
-        }
-        _ => (None, None),
-    }
+) -> Option<(RuntimeFastColumn, RuntimeFastColumn)> {
+    let column = |name| {
+        let found: Option<&RuntimeFastColumn> = columns.get(name);
+        found.copied().filter(|col| col.kind == FastFieldKind::F64)
+    };
+    column(GEO_LAT_COLUMN).zip(column(GEO_LNG_COLUMN))
 }
 
 /// Removes every document of `excluded` from `docs`.
@@ -5055,36 +4955,6 @@ fn subtract_docs(docs: &mut RoaringBitmap, excluded: &RoaringBitmap) {
     {
         *docs -= excluded;
     }
-}
-
-/// Clears bit `i` of `bits` unless `accepts` holds for element `i` of `column`.
-fn retain_bits<const N: usize>(column: &[u8], bits: &mut [u8], accepts: impl Fn([u8; N]) -> bool) {
-    let (values, _) = column.as_chunks::<N>();
-    let mut groups = values.chunks(8);
-    for byte in bits {
-        let mut mask = 0_u8;
-        for (idx, &raw) in groups.next().unwrap_or(&[]).iter().enumerate() {
-            mask |= u8::from(accepts(raw)) << idx;
-        }
-        *byte &= mask;
-    }
-}
-
-/// Calls `visit` with element `i` of `column` for every `i` in `docs`.
-fn visit_elements<const N: usize>(
-    column: &[u8],
-    docs: &RoaringBitmap,
-    mut visit: impl FnMut([u8; N]),
-) -> Result<()> {
-    let (values, _) = column.as_chunks::<N>();
-    for raw_id in docs {
-        let value = usize::try_from(raw_id)
-            .ok()
-            .and_then(|idx| values.get(idx))
-            .ok_or_else(|| SiltError::InvalidFormat(format!("doc_id {raw_id} out of bounds")))?;
-        visit(*value);
-    }
-    Ok(())
 }
 
 const fn i64_to_f64(value: i64) -> f64 {
@@ -5275,12 +5145,6 @@ fn keep_first_per_group(
     }
     let mut kept = kept.into_iter();
     candidates.retain(|_| kept.next().unwrap_or(false));
-}
-
-/// Builds a bitmap from documents in ascending order.
-fn doc_id_bitmap(doc_ids: impl Iterator<Item = DocId>) -> Result<RoaringBitmap> {
-    RoaringBitmap::from_sorted_iter(doc_ids.map(DocId::as_u32))
-        .map_err(|_| SiltError::InvalidFormat("scored documents are not ascending".to_owned()))
 }
 
 fn canonical_f64_bits(v: f64) -> u64 {

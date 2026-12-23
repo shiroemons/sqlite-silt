@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
+use crate::filter::ValueRange;
 
 /// Reserved Fast Field column storing document latitude (`FastFieldKind::F64`, `NaN` when absent).
 pub const GEO_LAT_COLUMN: &str = "__geo_lat";
@@ -135,6 +136,39 @@ pub fn haversine_distance_u64(a: GeoPoint, b: GeoPoint) -> u64 {
     GeoOrigin::new(a).distance_u64(b)
 }
 
+/// Coordinates between two parallels and two meridians.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GeoBounds {
+    pub(crate) lat: ValueRange,
+    pub(crate) lng: ValueRange,
+}
+
+impl GeoBounds {
+    const NOWHERE: Self = Self {
+        lat: ValueRange::NONE,
+        lng: ValueRange::NONE,
+    };
+
+    const fn contains(self, point: GeoPoint) -> bool {
+        self.lat.contains(point.lat) && self.lng.contains(point.lng)
+    }
+
+    /// The smallest bounds around both.
+    pub(crate) const fn cover(self, other: Self) -> Self {
+        Self {
+            lat: self.lat.cover(other.lat),
+            lng: self.lng.cover(other.lng),
+        }
+    }
+
+    pub(crate) const fn intersect(self, other: Self) -> Self {
+        Self {
+            lat: self.lat.intersect(other.lat),
+            lng: self.lng.intersect(other.lng),
+        }
+    }
+}
+
 /// A point from which many distances are measured, with the terms that only depend on it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GeoOrigin {
@@ -223,6 +257,28 @@ impl RadiusFilter {
         }
     }
 
+    /// Returns coordinates that cover the circle.
+    pub(crate) fn bounds(&self) -> GeoBounds {
+        // More than the error of adding degrees here instead of subtracting them in `contains`.
+        const MARGIN_DEGREES: f64 = 1e-9;
+
+        let around = |center: f64, distance: f64| {
+            let distance = distance + MARGIN_DEGREES;
+            ValueRange::new(center - distance, center + distance)
+        };
+        let center = self.origin.point;
+        let mut lng = around(center.lng, self.max_dlng);
+        if lng.low <= -180.0 || lng.high >= 180.0 {
+            // The circle may continue on the other side of the antimeridian.
+            lng = ValueRange::new(-180.0, 180.0);
+        }
+        GeoBounds {
+            lat: around(center.lat, self.max_dlat),
+            lng,
+        }
+    }
+
+    #[inline]
     pub(crate) fn contains(&self, point: GeoPoint) -> bool {
         if (point.lat - self.origin.point.lat).abs() > self.max_dlat {
             return false;
@@ -485,14 +541,17 @@ impl GeoBoundingBox {
         Ok(())
     }
 
+    pub(crate) const fn bounds(self) -> GeoBounds {
+        GeoBounds {
+            lat: ValueRange::new(self.p1_lat.min(self.p2_lat), self.p1_lat.max(self.p2_lat)),
+            lng: ValueRange::new(self.p1_lng.min(self.p2_lng), self.p1_lng.max(self.p2_lng)),
+        }
+    }
+
     /// Returns `true` if `point` lies inside (or on the boundary of) this bounding box.
     #[must_use]
-    pub fn contains(self, point: GeoPoint) -> bool {
-        let min_lat = self.p1_lat.min(self.p2_lat);
-        let max_lat = self.p1_lat.max(self.p2_lat);
-        let min_lng = self.p1_lng.min(self.p2_lng);
-        let max_lng = self.p1_lng.max(self.p2_lng);
-        point.lat >= min_lat && point.lat <= max_lat && point.lng >= min_lng && point.lng <= max_lng
+    pub const fn contains(self, point: GeoPoint) -> bool {
+        self.bounds().contains(point)
     }
 }
 
@@ -613,27 +672,19 @@ impl GeoPolygon {
 /// A polygon that rejects most points outside of it without looking at every edge.
 pub(crate) struct BoundedPolygon {
     polygon: GeoPolygon,
-    min_lat: f64,
-    max_lat: f64,
-    min_lng: f64,
-    max_lng: f64,
+    bounds: GeoBounds,
 }
 
 impl BoundedPolygon {
     pub(crate) fn new(polygon: GeoPolygon) -> Self {
-        let mut bounded = Self {
-            polygon,
-            min_lat: f64::INFINITY,
-            max_lat: f64::NEG_INFINITY,
-            min_lng: f64::INFINITY,
-            max_lng: f64::NEG_INFINITY,
-        };
-        let points = &bounded.polygon.points;
+        let around = |value: f64| ValueRange::new(value - SEGMENT_EPSILON, value + SEGMENT_EPSILON);
+        let points = &polygon.points;
+        let mut bounds = GeoBounds::NOWHERE;
         for point in points {
-            bounded.min_lat = bounded.min_lat.min(point.lat - SEGMENT_EPSILON);
-            bounded.max_lat = bounded.max_lat.max(point.lat + SEGMENT_EPSILON);
-            bounded.min_lng = bounded.min_lng.min(point.lng - SEGMENT_EPSILON);
-            bounded.max_lng = bounded.max_lng.max(point.lng + SEGMENT_EPSILON);
+            bounds = bounds.cover(GeoBounds {
+                lat: around(point.lat),
+                lng: around(point.lng),
+            });
         }
         // Ray casting skips edges this flat, so points to the left of such a polygon can cross an odd
         // number of the others and count as inside. Leave them to it.
@@ -643,17 +694,17 @@ impl BoundedPolygon {
             .map(|(a, b)| (a.lat - b.lat).abs())
             .any(|height| height > 0.0 && height <= f64::EPSILON);
         if flat_edge {
-            bounded.min_lng = f64::NEG_INFINITY;
+            bounds.lng.low = f64::NEG_INFINITY;
         }
-        bounded
+        Self { polygon, bounds }
+    }
+
+    pub(crate) const fn bounds(&self) -> GeoBounds {
+        self.bounds
     }
 
     pub(crate) fn contains(&self, point: GeoPoint) -> bool {
-        point.lat >= self.min_lat
-            && point.lat <= self.max_lat
-            && point.lng >= self.min_lng
-            && point.lng <= self.max_lng
-            && self.polygon.contains(point)
+        self.bounds.contains(point) && self.polygon.contains(point)
     }
 }
 

@@ -5,9 +5,12 @@
 //! columnar numeric Fast Fields in [`crate::Index`], and matched identically by
 //! [`crate::ReferenceEngine`] for differential testing.
 
+use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
+use crate::query::NumericRange;
+use crate::types::{DocId, to_index};
 
 /// Maximum nesting depth allowed in a [`FilterExpr`] AST or parsed Algolia `filters` string.
 pub const MAX_FILTER_DEPTH: usize = 32;
@@ -868,6 +871,239 @@ pub fn parse_algolia_filters(input: &str) -> Result<Option<FilterExpr>> {
     Ok(Some(expr))
 }
 
+/// Values from `low` to `high`, both included.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ValueRange {
+    pub(crate) low: f64,
+    pub(crate) high: f64,
+}
+
+impl ValueRange {
+    pub(crate) const NONE: Self = Self::new(f64::INFINITY, f64::NEG_INFINITY);
+
+    pub(crate) const fn new(low: f64, high: f64) -> Self {
+        Self { low, high }
+    }
+
+    const fn at_least(low: f64) -> Self {
+        Self::new(low, f64::INFINITY)
+    }
+
+    const fn at_most(high: f64) -> Self {
+        Self::new(f64::NEG_INFINITY, high)
+    }
+
+    /// Values above the finite `bound`.
+    const fn above(bound: f64) -> Self {
+        Self::at_least(bound.next_up())
+    }
+
+    /// Values below the finite `bound`.
+    const fn below(bound: f64) -> Self {
+        Self::at_most(bound.next_down())
+    }
+
+    pub(crate) const fn contains(self, value: f64) -> bool {
+        self.low <= value && value <= self.high
+    }
+
+    pub(crate) const fn intersect(self, other: Self) -> Self {
+        Self::new(self.low.max(other.low), self.high.min(other.high))
+    }
+
+    /// The smallest range with all values of both.
+    pub(crate) const fn cover(self, other: Self) -> Self {
+        Self::new(self.low.min(other.low), self.high.max(other.high))
+    }
+}
+
+/// Condition on the values of a numeric column.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ColumnTest {
+    Within(ValueRange),
+    /// Neither below nor above the range, which also holds for NaN.
+    NotOutside(ValueRange),
+    NotEqual(f64),
+}
+
+impl ColumnTest {
+    /// Splits `range` into tests that hold together exactly when [`NumericRange::matches`] does.
+    pub(crate) fn of_range(range: &NumericRange) -> impl Iterator<Item = Self> {
+        let bounds = [
+            range.gte.map(ValueRange::at_least),
+            range.gt.map(ValueRange::above),
+            range.lte.map(ValueRange::at_most),
+            range.lt.map(ValueRange::below),
+        ];
+        let allowed = bounds.into_iter().flatten().reduce(ValueRange::intersect);
+        let not_equal = range.ne.map(Self::NotEqual);
+        allowed.map(Self::NotOutside).into_iter().chain(not_equal)
+    }
+
+    /// Returns the field and test of a filter clause on a number, or `None` for any other clause.
+    pub(crate) fn of_clause(clause: &FilterExpr) -> Option<(&str, Self)> {
+        let (field, range) = match clause {
+            FilterExpr::Numeric { field, cmp, value } => {
+                let range = match cmp {
+                    NumericOp::Ne => return Some((field, Self::NotEqual(*value))),
+                    NumericOp::Eq => ValueRange::new(*value, *value),
+                    NumericOp::Gt => ValueRange::above(*value),
+                    NumericOp::Gte => ValueRange::at_least(*value),
+                    NumericOp::Lt => ValueRange::below(*value),
+                    NumericOp::Lte => ValueRange::at_most(*value),
+                };
+                (field, range)
+            }
+            FilterExpr::NumericRange { field, gte, lte } => (field, ValueRange::new(*gte, *lte)),
+            _ => return None,
+        };
+        Some((field, Self::Within(range)))
+    }
+
+    /// Returns the one test that holds when both do, if there is such a test.
+    pub(crate) const fn merge(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Within(a), Self::Within(b)) => Some(Self::Within(a.intersect(b))),
+            (Self::NotOutside(a), Self::NotOutside(b)) => Some(Self::NotOutside(a.intersect(b))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn accepts(self, value: f64) -> bool {
+        match self {
+            Self::Within(range) => range.contains(value),
+            Self::NotOutside(range) => !(value < range.low || value > range.high),
+            Self::NotEqual(other) => value.partial_cmp(&other) != Some(std::cmp::Ordering::Equal),
+        }
+    }
+
+    /// Clears bit `i` of `bits` unless the test accepts the value `decode` gives for element `i` of
+    /// `column`. Tests are told apart once per column, so that each has a loop without branches.
+    pub(crate) fn retain<const N: usize>(
+        self,
+        column: &[u8],
+        bits: &mut [u8],
+        decode: impl Fn([u8; N]) -> f64,
+    ) {
+        match self {
+            Self::Within(ValueRange { low, high }) => retain_bits(column, bits, |raw| {
+                let value = decode(raw);
+                u8::from(low <= value) & u8::from(value <= high)
+            }),
+            Self::NotOutside(ValueRange { low, high }) => retain_bits(column, bits, |raw| {
+                let value = decode(raw);
+                1 ^ (u8::from(value < low) | u8::from(value > high))
+            }),
+            Self::NotEqual(other) => retain_bits(column, bits, |raw| {
+                let value = decode(raw);
+                1 ^ (u8::from(value <= other) & u8::from(value >= other))
+            }),
+        }
+    }
+}
+
+/// Clears bit `i` of `bits` where `accepts` returns zero instead of one for element `i` of `column`.
+fn retain_bits<const N: usize>(column: &[u8], bits: &mut [u8], accepts: impl Fn([u8; N]) -> u8) {
+    let (values, _) = column.as_chunks::<N>();
+    let mut blocks = values.chunks(64);
+    for bytes in bits.chunks_mut(8) {
+        let block = blocks.next().unwrap_or(&[]);
+        // Spares reading the values where conditions on other columns have left nothing.
+        if bytes.iter().all(|&byte| byte == 0) {
+            continue;
+        }
+        let mut groups = block.chunks(8);
+        for byte in bytes {
+            let mut flags = [0_u8; 8];
+            let group = groups.next().unwrap_or(&[]);
+            // A group of known length leaves a loop that the compiler can unroll and vectorize.
+            if let Ok(full) = <&[[u8; N]; 8]>::try_from(group) {
+                flags = full.map(&accepts);
+            } else {
+                for (flag, &raw) in flags.iter_mut().zip(group) {
+                    *flag = accepts(raw);
+                }
+            }
+            *byte &= pack_bits(flags);
+        }
+    }
+}
+
+/// Returns a byte whose bit `i` is `flags[i]`, each of which has to be zero or one.
+///
+/// The multiplication moves all flags to the top byte at once, which leaves a loop over them that the
+/// compiler can vectorize.
+const fn pack_bits(flags: [u8; 8]) -> u8 {
+    let [packed, ..] = u64::from_le_bytes(flags)
+        .wrapping_mul(0x0102_0408_1020_4080)
+        .to_be_bytes();
+    packed
+}
+
+/// Calls `visit` with every document of `docs` and its element of `column`.
+pub(crate) fn visit_elements<const N: usize>(
+    column: &[u8],
+    docs: &RoaringBitmap,
+    mut visit: impl FnMut(DocId, [u8; N]),
+) -> Result<()> {
+    let (values, _) = column.as_chunks::<N>();
+    visit_docs(docs, |raw_id| {
+        let value = values
+            .get(to_index(raw_id))
+            .ok_or_else(|| SiltError::InvalidFormat(format!("doc_id {raw_id} out of bounds")))?;
+        visit(DocId(raw_id), *value);
+        Ok(())
+    })
+}
+
+/// Calls `visit` for every document of `docs` in ascending order until it fails.
+///
+/// A `for` loop over a bitmap looks for the next container after every document. This takes whole
+/// containers at a time instead, and does not read the bitmap at all if it has no gaps, which is the
+/// case when a query matches every document.
+#[inline]
+pub(crate) fn visit_docs(
+    docs: &RoaringBitmap,
+    mut visit: impl FnMut(u32) -> Result<()>,
+) -> Result<()> {
+    if let (Some(first), Some(last)) = (docs.min(), docs.max())
+        && u64::from(last.saturating_sub(first)).saturating_add(1) == docs.len()
+    {
+        return (first..=last).try_for_each(visit);
+    }
+    let mut failure = None;
+    docs.iter().for_each(|raw_id| {
+        if failure.is_none()
+            && let Err(error) = visit(raw_id)
+        {
+            failure = Some(error);
+        }
+    });
+    failure.map_or(Ok(()), Err)
+}
+
+/// Returns the documents of `docs` that `accepts` holds for.
+#[inline]
+pub(crate) fn filter_docs(
+    docs: &RoaringBitmap,
+    mut accepts: impl FnMut(u32) -> Result<bool>,
+) -> Result<RoaringBitmap> {
+    let mut kept = Vec::new();
+    visit_docs(docs, |raw_id| {
+        if accepts(raw_id)? {
+            kept.push(DocId(raw_id));
+        }
+        Ok(())
+    })?;
+    doc_id_bitmap(kept.into_iter())
+}
+
+/// Builds a bitmap from documents in ascending order.
+pub(crate) fn doc_id_bitmap(doc_ids: impl Iterator<Item = DocId>) -> Result<RoaringBitmap> {
+    RoaringBitmap::from_sorted_iter(doc_ids.map(DocId::as_u32))
+        .map_err(|_| SiltError::InvalidFormat("documents are not in ascending order".to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1032,5 +1268,184 @@ mod tests {
             })
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::*;
+
+    const VALUES: [f64; 12] = [
+        f64::NEG_INFINITY,
+        f64::MIN,
+        -1.5,
+        -0.0,
+        0.0,
+        f64::MIN_POSITIVE,
+        1.0,
+        1.0 + f64::EPSILON,
+        7.0,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+
+    fn finite() -> impl Iterator<Item = f64> {
+        VALUES.into_iter().filter(|value| value.is_finite())
+    }
+
+    #[test]
+    fn tests_of_a_range_agree_with_it() {
+        let bounds: Vec<Option<f64>> = std::iter::once(None).chain(finite().map(Some)).collect();
+        let pick = |seed: usize| bounds[seed % bounds.len()];
+        for seed in 0..4_000 {
+            let range = NumericRange {
+                gte: pick(seed),
+                gt: pick(seed / 3),
+                lte: pick(seed / 5),
+                lt: pick(seed / 7),
+                ne: pick(seed / 11),
+            };
+            for value in VALUES {
+                let accepted = ColumnTest::of_range(&range).all(|test| test.accepts(value));
+                assert_eq!(accepted, range.matches(value), "{range:?} on {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn tests_of_a_clause_agree_with_it() {
+        use NumericOp::{Eq, Gt, Gte, Lt, Lte, Ne};
+        for bound in finite() {
+            for cmp in [Eq, Ne, Gt, Gte, Lt, Lte] {
+                let clause = FilterExpr::Numeric {
+                    field: "price".to_owned(),
+                    cmp,
+                    value: bound,
+                };
+                let (field, test) = ColumnTest::of_clause(&clause).unwrap();
+                assert_eq!(field, "price");
+                for value in VALUES {
+                    let expected = cmp.matches(value, bound);
+                    assert_eq!(test.accepts(value), expected, "{value} {cmp:?} {bound}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merged_tests_hold_when_both_do() {
+        let ranges = [
+            ValueRange::at_least(f64::NEG_INFINITY),
+            ValueRange::above(0.0),
+            ValueRange::below(1.0),
+            ValueRange::new(-1.5, 7.0),
+            ValueRange::new(7.0, 1.0),
+        ];
+        let tests = [ColumnTest::Within, ColumnTest::NotOutside];
+        for (a, b) in ranges.iter().flat_map(|&a| ranges.map(|b| (a, b))) {
+            for of in tests {
+                let merged = of(a).merge(of(b)).unwrap();
+                for value in VALUES {
+                    let both = of(a).accepts(value) && of(b).accepts(value);
+                    assert_eq!(merged.accepts(value), both, "{a:?} {b:?} on {value}");
+                }
+            }
+        }
+        assert_eq!(tests[0](ranges[0]).merge(tests[1](ranges[0])), None);
+        assert_eq!(tests[0](ranges[0]).merge(ColumnTest::NotEqual(1.0)), None);
+    }
+
+    #[test]
+    fn retain_clears_exactly_the_rejected_elements() {
+        let tests = [
+            ColumnTest::Within(ValueRange::new(-1.5, 1.0)),
+            ColumnTest::NotOutside(ValueRange::new(-1.5, 1.0)),
+            ColumnTest::NotEqual(0.0),
+        ];
+        for len in [0_usize, 1, 7, 8, 9, 63, 64, 65, 200, 1_000] {
+            let values: Vec<f64> = (0..len).map(|i| VALUES[i * i % VALUES.len()]).collect();
+            let column: Vec<u8> = values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            let docs = |bits: &[u8]| RoaringBitmap::from_lsb0_bytes(0, bits);
+            // The second mask leaves whole blocks empty.
+            for mask in [u8::MAX, 0b0101_1010] {
+                let mut bits = vec![mask; len.div_ceil(8)];
+                for byte in bits.iter_mut().skip(16).take(40) {
+                    *byte &= mask.wrapping_add(1);
+                }
+                for test in tests {
+                    let mut kept = bits.clone();
+                    test.retain(&column, &mut kept, f64::from_le_bytes);
+                    let mut expected = docs(&bits);
+                    for (raw_id, &value) in (0_u32..).zip(&values) {
+                        if !test.accepts(value) {
+                            expected.remove(raw_id);
+                        }
+                    }
+                    expected.remove_range(u32::try_from(len).unwrap()..);
+                    assert_eq!(docs(&kept), expected, "{test:?}, {len} values");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod doc_set_tests {
+    use super::*;
+
+    fn sets() -> Vec<RoaringBitmap> {
+        let mut with_gap: RoaringBitmap = (0..200_000).collect();
+        with_gap.remove(70_000);
+        vec![
+            RoaringBitmap::new(),
+            RoaringBitmap::from_iter([7]),
+            (0..200_000).collect(),
+            (65_530..65_550).collect(),
+            with_gap,
+            (0..300_000).filter(|id| id % 7 == 3).collect(),
+            RoaringBitmap::from_iter([0, u32::MAX]),
+        ]
+    }
+
+    #[test]
+    fn visit_docs_sees_the_same_documents_as_a_loop() {
+        for docs in sets() {
+            let mut visited = Vec::new();
+            visit_docs(&docs, |raw_id| {
+                visited.push(raw_id);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(visited, docs.iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn visit_docs_stops_at_the_first_failure() {
+        for docs in sets().iter().filter(|docs| docs.len() > 5) {
+            let mut calls = 0;
+            let outcome = visit_docs(docs, |_| {
+                calls += 1;
+                if calls == 3 {
+                    return Err(SiltError::InvalidQuery("stop".to_owned()));
+                }
+                Ok(())
+            });
+            assert!(outcome.is_err());
+            assert_eq!(calls, 3);
+        }
+    }
+
+    #[test]
+    fn filter_docs_keeps_what_is_accepted() {
+        for docs in sets() {
+            let kept = filter_docs(&docs, |raw_id| Ok(raw_id % 3 == 0)).unwrap();
+            let expected: RoaringBitmap = docs.iter().filter(|raw_id| raw_id % 3 == 0).collect();
+            assert_eq!(kept, expected);
+        }
     }
 }
