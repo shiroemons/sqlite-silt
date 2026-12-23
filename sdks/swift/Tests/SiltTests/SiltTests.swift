@@ -87,6 +87,14 @@ final class SiltTests: XCTestCase {
         // SearchPolicy blocks bulk extraction and explain
         let dumpQuery = SiltQuery(q: "まぐかっぷ", limit: 500)
         XCTAssertThrowsError(try index.search(dumpQuery, policy: .strictPublic))
+
+        // Attributes that are not public cannot be used for sorting either
+        let byPrice = SiltQuery(q: "まぐかっぷ", sort: ["price_yen:asc"], limit: 5)
+        var policy = SiltSearchPolicy.strictPublic
+        policy.allowedAttributes = ["title"]
+        XCTAssertThrowsError(try index.search(byPrice, policy: policy))
+        policy.allowedQueryAttributes = ["price_yen"]
+        XCTAssertGreaterThan(try index.search(byPrice, policy: policy).totalHits, 0)
     }
 
     func testInMemoryBytesOpenAndCorruptRejection() throws {

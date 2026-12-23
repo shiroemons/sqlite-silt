@@ -378,10 +378,21 @@ public struct SiltSearchPolicy: Codable, Sendable, Equatable {
     public var maxFacetLimit: Int?
     public var maxFacets: Int?
     public var maxFilters: Int?
+    public var maxFilterValues: Int?
+    public var maxPinIds: Int?
+    public var maxExcludeIds: Int?
+    public var maxSorts: Int?
+    public var maxBoosts: Int?
+    public var maxPolygonVertices: Int?
     public var allowEmptyQuery: Bool?
     public var allowExplain: Bool?
     public var allowCustomHighlightTags: Bool?
+    /// Attributes that callers may see. Queries that use any other attribute are refused.
+    /// `nil` makes every attribute of the index public.
     public var allowedAttributes: [String]?
+    /// Attributes besides `allowedAttributes` that queries may use, although hits leave them out.
+    /// Facets, statistics, and scores still tell their values.
+    public var allowedQueryAttributes: [String]?
 
     enum CodingKeys: String, CodingKey {
         case maxQueryBytes = "max_query_bytes"
@@ -393,10 +404,17 @@ public struct SiltSearchPolicy: Codable, Sendable, Equatable {
         case maxFacetLimit = "max_facet_limit"
         case maxFacets = "max_facets"
         case maxFilters = "max_filters"
+        case maxFilterValues = "max_filter_values"
+        case maxPinIds = "max_pin_ids"
+        case maxExcludeIds = "max_exclude_ids"
+        case maxSorts = "max_sorts"
+        case maxBoosts = "max_boosts"
+        case maxPolygonVertices = "max_polygon_vertices"
         case allowEmptyQuery = "allow_empty_query"
         case allowExplain = "allow_explain"
         case allowCustomHighlightTags = "allow_custom_highlight_tags"
         case allowedAttributes = "allowed_attributes"
+        case allowedQueryAttributes = "allowed_query_attributes"
     }
 
     public init(
@@ -409,10 +427,17 @@ public struct SiltSearchPolicy: Codable, Sendable, Equatable {
         maxFacetLimit: Int? = nil,
         maxFacets: Int? = nil,
         maxFilters: Int? = nil,
+        maxFilterValues: Int? = nil,
+        maxPinIds: Int? = nil,
+        maxExcludeIds: Int? = nil,
+        maxSorts: Int? = nil,
+        maxBoosts: Int? = nil,
+        maxPolygonVertices: Int? = nil,
         allowEmptyQuery: Bool? = nil,
         allowExplain: Bool? = nil,
         allowCustomHighlightTags: Bool? = nil,
-        allowedAttributes: [String]? = nil
+        allowedAttributes: [String]? = nil,
+        allowedQueryAttributes: [String]? = nil
     ) {
         self.maxQueryBytes = maxQueryBytes
         self.maxQueryTokens = maxQueryTokens
@@ -423,13 +448,21 @@ public struct SiltSearchPolicy: Codable, Sendable, Equatable {
         self.maxFacetLimit = maxFacetLimit
         self.maxFacets = maxFacets
         self.maxFilters = maxFilters
+        self.maxFilterValues = maxFilterValues
+        self.maxPinIds = maxPinIds
+        self.maxExcludeIds = maxExcludeIds
+        self.maxSorts = maxSorts
+        self.maxBoosts = maxBoosts
+        self.maxPolygonVertices = maxPolygonVertices
         self.allowEmptyQuery = allowEmptyQuery
         self.allowExplain = allowExplain
         self.allowCustomHighlightTags = allowCustomHighlightTags
         self.allowedAttributes = allowedAttributes
+        self.allowedQueryAttributes = allowedQueryAttributes
     }
 
     /// Hardened preset blocking bulk dumps, deep pagination, `explain`, and custom highlight tags.
+    /// It hides no attribute: set `allowedAttributes` for that.
     public static let strictPublic = SiltSearchPolicy(
         maxQueryBytes: 256,
         maxQueryTokens: 16,
@@ -440,10 +473,17 @@ public struct SiltSearchPolicy: Codable, Sendable, Equatable {
         maxFacetLimit: 50,
         maxFacets: 10,
         maxFilters: 16,
+        maxFilterValues: 64,
+        maxPinIds: 20,
+        maxExcludeIds: 50,
+        maxSorts: 4,
+        maxBoosts: 32,
+        maxPolygonVertices: 256,
         allowEmptyQuery: false,
         allowExplain: false,
         allowCustomHighlightTags: false,
-        allowedAttributes: nil
+        allowedAttributes: nil,
+        allowedQueryAttributes: nil
     )
 }
 

@@ -72,6 +72,21 @@ struct SiltSmokeTest {
             blocked = true
         }
         assertTrue(blocked, "strictPublic must block limit=500")
+
+        // Attributes that are not public cannot be used for sorting either
+        let byPrice = SiltQuery(q: "まぐかっぷ", sort: ["price_yen:asc"], limit: 5)
+        var policy = SiltSearchPolicy.strictPublic
+        policy.allowedAttributes = ["title"]
+        blocked = false
+        do {
+            _ = try index.search(byPrice, policy: policy)
+        } catch SiltError.invalidQuery {
+            blocked = true
+        }
+        assertTrue(blocked, "sorting by an attribute that is not public must be refused")
+        policy.allowedQueryAttributes = ["price_yen"]
+        let sorted = try index.search(byPrice, policy: policy)
+        assertTrue(sorted.totalHits > 0, "expected hits sorted by a query-only attribute")
         index.close()
 
         // 5. In-memory Data open (CryptoKit decryption pattern) + corrupt rejection
