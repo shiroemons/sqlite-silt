@@ -28,9 +28,10 @@ node examples/sqlite-silt-demo/prepare.mjs --download --force
 
 ## Deploy to Cloudflare Workers Static Assets
 
-`data/` and `sdk/` are gitignored generated artifacts populated by `prepare.mjs` (emitting `.gz`-only binary assets decompressed in-browser via `DecompressionStream("gzip")` so every static file stays under Cloudflare's 25 MiB per-file limit). After running `prepare.mjs`, stage the static files (`index.html`, `_headers`, `ogp.png`, `data/`, `sdk/`) and deploy with `cf deploy`:
+`data/` and `sdk/` are gitignored generated artifacts populated by `prepare.mjs` (emitting `.gz`-only binary assets decompressed in-browser via `DecompressionStream("gzip")` so every static file stays under Cloudflare's 25 MiB per-file limit). `.assetsignore` keeps the sources and docs in this folder (`README.md`, `catalog.schema.toml`, `prepare.mjs`, `server.mjs`) off the site, so list any new file that visitors should not get there. Rebuild the assets with `prepare.mjs`, check the upload with a dry run, and deploy from the repository root:
 
 ```bash
 node examples/sqlite-silt-demo/prepare.mjs
+cf deploy examples/sqlite-silt-demo --dry-run
 cf deploy examples/sqlite-silt-demo
 ```

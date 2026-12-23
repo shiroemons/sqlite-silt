@@ -1,0 +1,5 @@
+# Sources and docs that live next to the static site but are not part of it.
+README.md
+catalog.schema.toml
+prepare.mjs
+server.mjs
