@@ -208,7 +208,7 @@ const crumbs = getHierarchicalBreadcrumb("関東 > 東京都 > 施設・駅・�
 | `sortBy` / `relevantSort` | Virtual replica `indexName` (`"<alias>:<field>:asc\|desc"`), `relevancyStrictness` / `appliedRelevancyStrictness` | Explicit `sort` + relevance-threshold pruning (no duplicate index files needed) |
 | `hits` + `Highlight` + `Snippet` | `attributesToRetrieve` (`-field` exclusions), `attributesToHighlight`, `attributesToSnippet` (`field:N`), `snippetEllipsisText`, `distinct` / `attributeForDistinct` | `StoredDocs` (`hit.fields`, `_highlightResult`, `_snippetResult`, attribute deduplication) |
 | `queryRuleCustomData` / `queryRuleContext` / diagnostics | `ruleContexts`, `enableRules`, `userData`, `appliedRules`, `getRankingInfo` (`_rankingInfo`), `clickAnalytics` (`queryID`) | Persisted `[[rules]]` evaluation, per-hit ranking diagnostics, CSPRNG `queryID` |
-| `pagination` / `infiniteHits` / `hitsPerPage` / `stats` | `page`, `hitsPerPage`, policy-capped `nbPages`, `offset` + `length`, `nbHits`, `processingTimeMS` | `offset`, `limit`, `total_hits`, `SearchPolicy::max_total_window` |
+| `pagination` / `infiniteHits` / `hitsPerPage` / `stats` | `page`, `hitsPerPage`, policy-capped `nbPages`, `offset` + `length`, `nbHits`, `processingTimeMS` | `offset`, `limit`, `candidate_limit`, `total_hits`, `SearchPolicy::max_total_window` |
 
 ---
 

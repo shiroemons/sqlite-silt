@@ -11,6 +11,21 @@
 const DEFAULT_HITS_PER_PAGE = 20;
 const DEFAULT_MAX_VALUES_PER_FACET = 20;
 const DEFAULT_MAX_TOTAL_WINDOW = 1000;
+/** `candidate_limit` that the engine uses when a query leaves it out. */
+const DEFAULT_CANDIDATE_LIMIT = 500;
+
+/**
+ * Returns the `candidate_limit` that fills every page inside the pagination window.
+ *
+ * It must not depend on the requested page: boosts and rules re-rank the candidate pool, so pages
+ * cut from pools of different sizes would repeat some records and skip others.
+ * @param {number} maxTotalWindow
+ * @returns {number}
+ */
+function candidateLimitForWindow(maxTotalWindow) {
+  if (!Number.isFinite(maxTotalWindow)) return 0;
+  return Math.max(Math.ceil(maxTotalWindow), DEFAULT_CANDIDATE_LIMIT);
+}
 
 /**
  * Escapes HTML special characters to prevent XSS in highlighted strings.
@@ -793,6 +808,7 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     q: queryText,
     limit: queryLimit,
     offset: queryOffset,
+    candidate_limit: candidateLimitForWindow(maxTotalWindow),
     facets: siltFacets,
     facet_limit: maxValuesPerFacet,
   };

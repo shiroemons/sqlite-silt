@@ -479,6 +479,156 @@ test("translateAlgoliaRequestToSiltQuery handles facet-only subqueries and escap
   assert.deepEqual(translated.siltQuery.filter, { "area.lvl0": ["-Special"] });
 });
 
+test("the candidate pool covers the pagination window on every page", () => {
+  const poolFor = (params, context) =>
+    translateAlgoliaRequestToSiltQuery({ indexName: "places", params }, context).siltQuery
+      .candidate_limit;
+
+  assert.equal(poolFor({ page: 0 }), 1000);
+  assert.equal(poolFor({ page: 49 }), 1000);
+  assert.equal(poolFor({ page: 0 }, { maxTotalWindow: 2400 }), 2400);
+  // A small window must not leave boosts with fewer candidates to re-rank than the engine default.
+  assert.equal(poolFor({ page: 0 }, { maxTotalWindow: 45 }), 500);
+  // `candidate_limit: 0` lifts the limit, and JSON has no way to write `Infinity`.
+  assert.equal(poolFor({ page: 0 }, { maxTotalWindow: Number.POSITIVE_INFINITY }), 0);
+});
+
+test("every page counted by nbPages is full and no record repeats", async () => {
+  const siltBin = findSiltCli();
+  assert.ok(siltBin, "expected compiled silt CLI in target/{release,debug}/silt");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "silt-is-pages-"));
+  const jsonlPath = path.join(tmpDir, "catalog.jsonl");
+  const schemaPath = path.join(tmpDir, "schema.toml");
+  const indexPath = path.join(tmpDir, "catalog.silt");
+
+  const lines = Array.from({ length: 2600 }, (_, i) =>
+    JSON.stringify({
+      id: i + 1,
+      title: `Gadget ${i + 1}`,
+      brand: i % 7 === 0 ? "Rare" : "Common",
+      price_yen: (i * 37) % 2600,
+    }),
+  );
+  fs.writeFileSync(jsonlPath, `${lines.join("\n")}\n`, "utf8");
+  fs.writeFileSync(
+    schemaPath,
+    `
+[source]
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 1.0
+store = true
+
+[[fields.facet]]
+name = "brand"
+type = "string"
+
+[[fields.fast]]
+name = "price_yen"
+type = "i64"
+`,
+    "utf8",
+  );
+  execFileSync(siltBin, [
+    "build",
+    "--no-encrypt",
+    "--config",
+    schemaPath,
+    "--source",
+    jsonlPath,
+    "--out",
+    indexPath,
+  ]);
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  // 2400 is above the default `SearchPolicy::max_candidate_limit` of 2000.
+  const child = spawn(
+    siltBin,
+    ["serve", indexPath, "--alias", "catalog", "--port", String(port), "--max-offset", "2400"],
+    { stdio: "ignore" },
+  );
+  const db = new DatabaseSync(":memory:", { allowExtension: true });
+  /** @type {any} */
+  let wasmRegistry = null;
+
+  try {
+    await waitForHealth(baseUrl);
+    const siltClient = loadSilt(db, { libraryPath: findNewestSiltLib() });
+    siltClient.open("catalog", indexPath);
+    const cases = [
+      { name: "http", window: 2400, client: createSiltHttpSearchClient({ url: baseUrl }) },
+      {
+        name: "local",
+        window: 2400,
+        client: createSiltLocalSearchClient(siltClient, {
+          defaultAlias: "catalog",
+          aliases: ["catalog"],
+          maxTotalWindow: 2400,
+        }),
+      },
+      {
+        name: "local with the default window",
+        window: 1000,
+        client: createSiltLocalSearchClient(siltClient, {
+          defaultAlias: "catalog",
+          aliases: ["catalog"],
+        }),
+      },
+    ];
+    const wasmFilePath = path.resolve(repoRoot, "sdks", "wasm", "pkg", "silt_wasm_bg.wasm");
+    if (fs.existsSync(wasmFilePath)) {
+      const wasmMod = await import("../../wasm/src/index.mjs");
+      await wasmMod.initSiltWasm(fs.readFileSync(wasmFilePath));
+      wasmRegistry = new wasmMod.SiltWasm();
+      wasmRegistry.openBytes("catalog", fs.readFileSync(indexPath));
+      cases.push({
+        name: "wasm with the default window",
+        window: 1000,
+        client: createSiltWasmSearchClient(wasmRegistry, { defaultAlias: "catalog" }),
+      });
+    }
+
+    const hitsPerPage = 100;
+    for (const { name, window, client } of cases) {
+      for (const [indexName, params] of [
+        ["catalog", { query: "" }],
+        ["catalog", { query: "gadget" }],
+        ["catalog:price_yen:desc", { query: "" }],
+        // Boosts re-rank the pool, so a pool that grew with the page would repeat records.
+        ["catalog", { query: "gadget", optionalFilters: ["brand:Rare<score=5>"] }],
+      ]) {
+        const { results } = await client.search(
+          Array.from({ length: window / hitsPerPage }, (_, page) => ({
+            indexName,
+            params: { ...params, page, hitsPerPage },
+          })),
+        );
+        const label = `${name}: ${indexName} ${JSON.stringify(params)}`;
+        assert.equal(results[0].nbHits, 2600, label);
+        assert.equal(results[0].nbPages, window / hitsPerPage, label);
+        assert.deepEqual(
+          results.map((r) => r.hits.length),
+          results.map(() => hitsPerPage),
+          label,
+        );
+        assert.equal(new Set(results.flatMap((r) => r.hits.map((h) => h.objectID))).size, window, label);
+      }
+    }
+  } finally {
+    if (wasmRegistry) wasmRegistry.free();
+    db.close();
+    child.kill("SIGTERM");
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("HierarchicalMenu E2E against `silt serve` with [[fields.hierarchical]]", async () => {
   const siltBin = findSiltCli();
   assert.ok(siltBin, "expected compiled silt CLI in target/{release,debug}/silt");

@@ -140,7 +140,10 @@ export interface SiltInProcessSearchClientOptions {
   defaultAlias?: string;
   /** Known alias list (optional hint for `createSiltLocalSearchClient`). */
   aliases?: string[];
-  /** Maximum pagination depth (`paginationLimitedTo` parity; defaults to `1000`). */
+  /**
+   * Maximum pagination depth (`paginationLimitedTo` parity; defaults to `1000`).
+   * Boosts and rules re-rank this many candidates, but never fewer than 500.
+   */
   maxTotalWindow?: number;
   /** Optional post-processor to enrich or reshape each Algolia hit object. */
   transformHit?: (hit: AlgoliaHit, rawSiltHit: Record<string, unknown>) => AlgoliaHit;
