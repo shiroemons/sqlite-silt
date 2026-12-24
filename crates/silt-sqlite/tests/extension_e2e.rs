@@ -35,6 +35,15 @@ fn temp_path(stem: &str, ext: &str) -> PathBuf {
 /// Builds a minimal, fully valid `.silt` v1 snapshot from `(external_id, title)` pairs
 /// using only `silt-engine` primitives (avoiding `silt-builder`/`rusqlite` feature conflict).
 fn write_minimal_silt(path: &Path, docs: &[(i64, &str)]) -> silt_engine::Result<()> {
+    write_silt_with_defaults(path, docs, BTreeMap::new())
+}
+
+/// Does the same with any `search_defaults`, also those that `silt build` would refuse.
+fn write_silt_with_defaults(
+    path: &Path,
+    docs: &[(i64, &str)],
+    search_defaults: BTreeMap<String, Value>,
+) -> silt_engine::Result<()> {
     let doc_count = u32::try_from(docs.len()).unwrap_or(0);
     let (lengths, avg_len, inverted) = build_minimal_inverted(docs, doc_count);
     let (vocab_bytes, term_table_bytes, postings_bytes) =
@@ -89,7 +98,7 @@ fn write_minimal_silt(path: &Path, docs: &[(i64, &str)]) -> silt_engine::Result<
         stored_fields: Vec::new(),
         attribute_for_distinct: None,
         rendering_content: None,
-        search_defaults: BTreeMap::new(),
+        search_defaults,
         infix_scripts: None,
     };
     let meta_bytes = serde_json::to_vec(&metadata)
@@ -521,4 +530,28 @@ SELECT silt_info('other');
     assert!(stderr.contains("unsafe use of silt_close()"), "{stderr}");
     assert!(stderr.contains("`other` is not open"), "{stderr}");
     let _ = fs::remove_file(&silt_path);
+}
+
+#[test]
+fn search_defaults_of_a_later_version_do_not_stop_an_index_from_opening() {
+    let path = temp_path("later_defaults", "silt");
+    let defaults = [
+        ("limit", Value::from(1)),
+        ("query_type", Value::from("prefixFirst")),
+        ("semantic_ratio", Value::from(0.5)),
+    ];
+    let defaults = defaults.map(|(key, value)| (key.to_owned(), value));
+    write_silt_with_defaults(&path, &[(1, "mug"), (2, "mug")], defaults.into()).unwrap();
+
+    let registry = IndexRegistry::new();
+    registry.open("catalog", path.to_str().unwrap()).unwrap();
+    let status: Value = serde_json::from_str(&registry.info("catalog").unwrap()).unwrap();
+    let info = &status["info"];
+    assert_eq!(info["search_defaults"], serde_json::json!({ "limit": 1 }));
+    let ignored = serde_json::json!(["query_type", "semantic_ratio"]);
+    assert_eq!(info["ignored_search_defaults"], ignored);
+    let response = registry.search_json("catalog", r#"{"q":"mug"}"#).unwrap();
+    let response: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(response["hits"].as_array().map(Vec::len), Some(1));
+    fs::remove_file(&path).unwrap();
 }

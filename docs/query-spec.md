@@ -239,8 +239,9 @@ Every policy also has these limits:
 What a query leaves out is never too large for a policy: the defaults of the index, and the built-in ones, are lowered to `max_limit` (or `max_total_window`), `max_facet_limit`, and `max_candidate_limit`. With `silt serve --max-limit 10`, a query without `limit` gets 10 hits.
 - Then a query with an `offset` also needs a `limit`. Otherwise its pages would be shorter than the caller expects, and the hits in between would be missing from all of them.
 - A limit of `0` lowers nothing, so queries that ask for no hits have to say so.
-- Defaults have to use attributes that the policy allows. If they do not, every query that relies on them fails. `SearchDefaults::check_with_policy` tells you before the first search.
+- Defaults have to use attributes that the policy allows. If they do not, every query that relies on them fails. `SearchDefaults::check_with_policy` tells you before the first search. `silt serve` checks this when it starts and before every reload, and does not serve such an index.
 - The index information has the defaults that apply under the policy.
+- `silt serve` prints a warning for every default that it lowers. It and `silt inspect` also print one for defaults that only a later version knows.
 
 The [security guide](security.md#engine-level-anti-scraping--anti-dos-searchpolicy) explains what the attribute lists protect and what they do not.
 

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 
+mod defaults;
 mod instantsearch;
 mod serve;
 use serde_json::json;
@@ -727,6 +728,7 @@ fn cmd_inspect(
     if verify {
         index.verify_payload()?;
     }
+    defaults::warn_about_defaults(&index, None, &mut io::stderr().lock())?;
     let info = index.info();
     let report = json!({
         "verified": verify,

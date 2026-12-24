@@ -119,3 +119,31 @@ fn a_smaller_max_limit_lowers_the_default_but_refuses_other_limits() -> TestResu
     assert_eq!(status, 200);
     Ok(())
 }
+
+#[test]
+fn indexes_whose_defaults_a_policy_refuses_are_not_served() -> TestResult {
+    let good = TempIndex::with_defaults("attributes_to_retrieve = [\"title\"]")?;
+    let hidden = TempIndex::with_defaults("attributes_to_retrieve = [\"title\", \"price\"]")?;
+    let config = ServeConfig {
+        search_policy: SearchPolicy::default().with_allowed_attributes(["title".to_owned()].into()),
+        ..ServeConfig::default()
+    };
+    let policy = &config.search_policy;
+    let refused = ServeRegistry::open_initial("shop", hidden.path(), &config);
+    let error = refused.err().ok_or("the server started")?;
+    assert!(format!("{error:#}").contains("`price`"), "{error:#}");
+
+    let registry = ServeRegistry::open_initial("shop", good.path(), &config)?;
+    let served = registry.get("shop")?;
+    let reload = |index: &TempIndex| {
+        registry.reload("shop", &index.path().display().to_string(), None, policy)
+    };
+    let (status, _, message) = reload(&hidden).err().ok_or("the index was replaced")?;
+    assert_eq!(status, 400);
+    assert!(!message.contains("price"), "{message}");
+    assert!(Arc::ptr_eq(&served, &registry.get("shop")?));
+
+    reload(&good).map_err(|(_, _, message)| message)?;
+    assert!(!Arc::ptr_eq(&served, &registry.get("shop")?));
+    Ok(())
+}

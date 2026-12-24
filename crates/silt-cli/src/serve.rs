@@ -21,6 +21,7 @@ use silt_engine::{
     SiltError, SiltKey, SortSpec,
 };
 
+use crate::defaults::warn_about_defaults;
 use crate::instantsearch::{
     handle_algolia_facet_values_query, handle_algolia_multi_queries, handle_algolia_single_query,
 };
@@ -209,7 +210,8 @@ impl ServeRegistry {
     /// Opens an initial `.silt` file under `alias` (decrypting automatically if `config` has a key).
     ///
     /// # Errors
-    /// Returns an error if the index file fails validation or cannot be opened.
+    /// Returns an error if the index file fails validation or cannot be opened, or if its search defaults
+    /// use what the policy of `config` does not allow.
     fn open_initial(alias: &str, path: &Path, config: &ServeConfig) -> Result<Self> {
         let key = config.decryption_key.clone();
         let opened = key
@@ -217,6 +219,12 @@ impl ServeRegistry {
             .map_or_else(|| Index::open(path), |k| Index::open_with_key(path, k));
         let index =
             Arc::new(opened.with_context(|| format!("failed to open index `{}`", path.display()))?);
+        index
+            .search_defaults()
+            .check_with_policy(&config.search_policy)
+            .context("the policy refuses the search defaults of the index")?;
+        let policy = Some(&config.search_policy);
+        warn_about_defaults(&index, policy, &mut io::stderr().lock())?;
         let mut map = HashMap::new();
         map.insert(alias.to_owned(), index);
         let message_bytes = config.memory_budget / 3;
@@ -241,7 +249,7 @@ impl ServeRegistry {
     ///
     /// # Errors
     /// Returns `(status, reason, message)` if `alias` is empty, `path` escapes `reload_dir`,
-    /// or the snapshot fails validation.
+    /// the snapshot fails validation, or its search defaults use what `policy` does not allow.
     fn reload(
         &self,
         alias: &str,
@@ -286,6 +294,18 @@ impl ServeRegistry {
                 format!("reload failed for `{alias}`: {err}"),
             )
         })?);
+        if let Err(err) = next.search_defaults().check_with_policy(policy) {
+            // The reason may name an attribute that the policy hides, so only the operator gets it.
+            let _ = writeln!(io::stderr(), "warning: reload refused for `{alias}`: {err}");
+            return Err((
+                400,
+                "Bad Request",
+                format!(
+                    "reload failed for `{alias}`: the policy refuses the search defaults of the index"
+                ),
+            ));
+        }
+        let _ = warn_about_defaults(&next, Some(policy), &mut io::stderr().lock());
         let info = next.info_with_policy(policy);
         // Unmapping or wiping the previous index takes a while, so it has to wait until readers can
         // continue.
