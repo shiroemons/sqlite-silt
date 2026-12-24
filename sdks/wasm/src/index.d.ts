@@ -10,6 +10,7 @@ export {
   registerWithSqliteSync,
   registerWithSqliteWasm,
   searchAndJoinAsync,
+  searchAndJoinWithPolicyAsync,
 } from "./sqlite.d.ts";
 
 export type {
@@ -144,6 +145,54 @@ export interface SiltQuery {
   query_languages?: string[];
 }
 
+/** Limits and permissions of a search policy. */
+export interface SearchPolicyLimits {
+  max_query_bytes: number;
+  max_query_tokens: number;
+  max_limit: number;
+  max_offset: number;
+  max_total_window: number;
+  max_candidate_limit: number;
+  max_facet_limit: number;
+  max_facets: number;
+  max_filters: number;
+  max_filter_values: number;
+  max_pin_ids: number;
+  max_exclude_ids: number;
+  max_sorts: number;
+  max_boosts: number;
+  max_polygon_vertices: number;
+  allow_empty_query: boolean;
+  allow_explain: boolean;
+  allow_custom_highlight_tags: boolean;
+}
+
+/** Attributes that callers under a search policy may see and use. */
+export interface SearchPolicyAttributes {
+  /** The only attributes that hits contain and that queries may name. */
+  allowed_attributes?: string[];
+  /** Attributes that queries may name as well, although hits leave them out. None may be secret. */
+  allowed_query_attributes?: string[];
+}
+
+/**
+ * What callers may search for (`docs/configuration.md`). What it leaves out comes from its `preset`.
+ *
+ * A value that is `null` or `undefined` is an error, because it would lift a limit by mistake.
+ */
+export interface SearchPolicy extends Partial<SearchPolicyLimits>, SearchPolicyAttributes {
+  /**
+   * `"default"` limits the work of a query. `"strict-public"` is for public endpoints, and needs
+   * `allowed_attributes` or `allow_all_attributes`.
+   */
+  preset?: "default" | "strict-public";
+  /** Confirms that every attribute of the index is public. */
+  allow_all_attributes?: true;
+}
+
+/** A search policy with a value for every limit, as `infoWithPolicy` returns it. */
+export interface ResolvedSearchPolicy extends SearchPolicyLimits, SearchPolicyAttributes {}
+
 export type MatchKind = "exact" | "prefix" | "infix" | "typo1" | "typo2" | "synonym";
 
 export interface TermExplain {
@@ -256,6 +305,11 @@ export interface InfoResponse {
   };
 }
 
+/** What callers under a policy may know about an index. */
+export interface InfoWithPolicyResponse extends InfoResponse {
+  policy: ResolvedSearchPolicy;
+}
+
 export interface HitRow {
   rank: number;
   doc_id: number;
@@ -320,6 +374,9 @@ export class SiltWasm {
   reloadUrl(alias: string, url: string | URL, fetchInit?: RequestInit): Promise<ReloadResponse>;
   infoRaw(alias: string): string;
   info(alias: string): InfoResponse;
+  infoWithPolicyRaw(alias: string, policyJson: string): string;
+  /** Returns what callers under `policy` may know about `alias`. */
+  infoWithPolicy(alias: string, policy: SearchPolicy): InfoWithPolicyResponse;
   fastFieldBounds(alias: string): Record<string, { min: number; max: number }>;
   verifyPayload(alias: string): void;
   close(alias: string): boolean;
@@ -327,8 +384,14 @@ export class SiltWasm {
   aliases(): string[];
   searchRaw(alias: string, queryJson: string): string;
   search(alias: string, query?: SiltQuery): SearchResponse;
+  searchWithPolicyRaw(alias: string, queryJson: string, policyJson: string): string;
+  /** Like `search`, but throws if `policy` does not allow the query. */
+  searchWithPolicy(alias: string, query: SiltQuery, policy: SearchPolicy): SearchResponse;
   hitsRaw(alias: string, queryJson: string): string;
   hits(alias: string, query?: SiltQuery): HitRow[];
+  hitsWithPolicyRaw(alias: string, queryJson: string, policyJson: string): string;
+  /** Like `hits`, but throws if `policy` does not allow the query. */
+  hitsWithPolicy(alias: string, query: SiltQuery, policy: SearchPolicy): HitRow[];
   free(): void;
 }
 
@@ -345,8 +408,14 @@ export class SiltSingleIndex {
 
   verifyPayload(): void;
   info(): Record<string, unknown>;
+  /** Returns what callers under `policy` may know about the index. */
+  infoWithPolicy(policy: SearchPolicy): Record<string, unknown> & { policy: ResolvedSearchPolicy };
   fastFieldBounds(): Record<string, { min: number; max: number }>;
   search(query?: SiltQuery): SearchResponse;
+  /** Like `search`, but throws if `policy` does not allow the query. */
+  searchWithPolicy(query: SiltQuery, policy: SearchPolicy): SearchResponse;
   hits(query?: SiltQuery): HitRow[];
+  /** Like `hits`, but throws if `policy` does not allow the query. */
+  hitsWithPolicy(query: SiltQuery, policy: SearchPolicy): HitRow[];
   free(): void;
 }

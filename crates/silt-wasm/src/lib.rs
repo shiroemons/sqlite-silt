@@ -116,6 +116,17 @@ impl SiltIndex {
         self.inner.info_json().map_err(|msg| JsError::new(&msg))
     }
 
+    /// Returns `info`, what callers under `policy_json` may know about the index, and that `policy`.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if the policy is not valid.
+    #[wasm_bindgen(js_name = infoWithPolicyJson)]
+    pub fn info_with_policy_json(&self, policy_json: &str) -> Result<String, JsError> {
+        self.inner
+            .info_with_policy_json(policy_json)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
     /// Returns `{ field: { min, max } }` numeric Fast Field bounds serialized as JSON.
     ///
     /// # Errors
@@ -147,6 +158,36 @@ impl SiltIndex {
     pub fn hits_json(&mut self, query_json: &str) -> Result<String, JsError> {
         self.inner
             .hits_json(query_json)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Like `searchJson`, but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` in the same cases, and if the policy is not valid or refuses the query.
+    #[wasm_bindgen(js_name = searchWithPolicyJson)]
+    pub fn search_with_policy_json(
+        &mut self,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<String, JsError> {
+        self.inner
+            .search_with_policy_json(query_json, policy_json)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Like `hitsJson`, but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` in the same cases, and if the policy is not valid or refuses the query.
+    #[wasm_bindgen(js_name = hitsWithPolicyJson)]
+    pub fn hits_with_policy_json(
+        &mut self,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<String, JsError> {
+        self.inner
+            .hits_with_policy_json(query_json, policy_json)
             .map_err(|msg| JsError::new(&msg))
     }
 }
@@ -270,6 +311,17 @@ impl SiltRegistry {
             .map_err(|msg| JsError::new(&msg))
     }
 
+    /// Returns what callers under `policy_json` may know about `alias`, and the policy as `policy`.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` if `alias` is not open or the policy is not valid.
+    #[wasm_bindgen(js_name = infoWithPolicyJson)]
+    pub fn info_with_policy_json(&self, alias: &str, policy_json: &str) -> Result<String, JsError> {
+        self.inner
+            .info_with_policy_json(alias, policy_json)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
     /// Returns `{ field: { min, max } }` numeric Fast Field bounds for `alias` as JSON.
     ///
     /// # Errors
@@ -333,6 +385,38 @@ impl SiltRegistry {
     pub fn hits_json(&mut self, alias: &str, query_json: &str) -> Result<String, JsError> {
         self.inner
             .hits_json(alias, query_json)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Like `searchJson`, but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` in the same cases, and if the policy is not valid or refuses the query.
+    #[wasm_bindgen(js_name = searchWithPolicyJson)]
+    pub fn search_with_policy_json(
+        &mut self,
+        alias: &str,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<String, JsError> {
+        self.inner
+            .search_with_policy_json(alias, query_json, policy_json)
+            .map_err(|msg| JsError::new(&msg))
+    }
+
+    /// Like `hitsJson`, but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Throws a JS `Error` in the same cases, and if the policy is not valid or refuses the query.
+    #[wasm_bindgen(js_name = hitsWithPolicyJson)]
+    pub fn hits_with_policy_json(
+        &mut self,
+        alias: &str,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<String, JsError> {
+        self.inner
+            .hits_with_policy_json(alias, query_json, policy_json)
             .map_err(|msg| JsError::new(&msg))
     }
 }

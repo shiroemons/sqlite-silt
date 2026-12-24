@@ -17,7 +17,9 @@ import {
   registerWithSqliteSync,
   registerWithSqliteWasm,
   searchAndJoinAsync,
+  searchAndJoinWithPolicyAsync,
 } from "../src/index.mjs";
+import { checkPolicyIsEnforced, policy, refusedPolicyTexts } from "../../testdata/policy.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..", "..");
@@ -135,6 +137,54 @@ function createTestFixtures() {
   };
 }
 
+/** Has the interface of a `@sqlite.org/sqlite-wasm` database. */
+function asOfficialWasm(db) {
+  return {
+    createFunction({ name, arity, xFunc }) {
+      const fn = (...args) => xFunc(null, ...args);
+      db.function(name, Object.defineProperty(fn, "length", { value: arity }));
+    },
+    selectObjects(sql, bind = []) {
+      return db.prepare(sql).all(...bind);
+    },
+  };
+}
+
+/** Has the interface of a `sql.js` database, which keeps only one function per name. */
+function asSqlJs(db) {
+  const names = new Set();
+  return {
+    create_function(name, fn) {
+      assert.ok(!names.has(name), `${name} would replace the first function`);
+      names.add(name);
+      db.function(name, fn);
+    },
+    prepare(sql) {
+      const stmt = db.prepare(sql);
+      let rows = [];
+      let idx = -1;
+      return {
+        bind(params = []) {
+          rows = stmt.all(...params);
+          idx = -1;
+          return true;
+        },
+        step() {
+          idx += 1;
+          return idx < rows.length;
+        },
+        getAsObject() {
+          return rows[idx];
+        },
+        free() {
+          rows = [];
+          return true;
+        },
+      };
+    },
+  };
+}
+
 test("silt-wasm E2E: SiltSingleIndex, SiltWasm registry, and SQLite hybrid JOIN adapters", async () => {
   assert.ok(
     fs.existsSync(wasmFilePath),
@@ -237,15 +287,7 @@ test("silt-wasm E2E: SiltSingleIndex, SiltWasm registry, and SQLite hybrid JOIN 
       assert.equal(inStockV2[1].id, 102);
 
       // 3) Verify @sqlite.org/sqlite-wasm (`oo1.DB`) adapter interface against live SQLite.
-      const officialWasmShim = {
-        createFunction({ name, xFunc }) {
-          fixtures.db.function(name, (...args) => xFunc(null, ...args));
-        },
-        selectObjects(sql, bind = []) {
-          return fixtures.db.prepare(sql).all(...bind);
-        },
-      };
-      const officialAdapter = registerWithSqliteWasm(officialWasmShim, silt);
+      const officialAdapter = registerWithSqliteWasm(asOfficialWasm(fixtures.db), silt);
       const officialRows = officialAdapter.queryJoin(
         "wasm_catalog",
         { q: "まぐかっぷ", limit: 20 },
@@ -255,35 +297,7 @@ test("silt-wasm E2E: SiltSingleIndex, SiltWasm registry, and SQLite hybrid JOIN 
       assert.equal(officialRows.length, 2);
 
       // 4) Verify sql.js (`Database`) adapter interface against live SQLite.
-      const sqlJsShim = {
-        create_function(name, fn) {
-          fixtures.db.function(name, fn);
-        },
-        prepare(sql) {
-          const stmt = fixtures.db.prepare(sql);
-          let rows = [];
-          let idx = -1;
-          return {
-            bind(params = []) {
-              rows = stmt.all(...params);
-              idx = -1;
-              return true;
-            },
-            step() {
-              idx += 1;
-              return idx < rows.length;
-            },
-            getAsObject() {
-              return rows[idx];
-            },
-            free() {
-              rows = [];
-              return true;
-            },
-          };
-        },
-      };
-      const sqlJsAdapter = registerWithSqlJs(sqlJsShim, silt);
+      const sqlJsAdapter = registerWithSqlJs(asSqlJs(fixtures.db), silt);
       const sqlJsRows = sqlJsAdapter.queryJoin(
         "wasm_catalog",
         { q: "まぐかっぷ", limit: 20 },
@@ -334,6 +348,106 @@ test("silt-wasm E2E: SiltSingleIndex, SiltWasm registry, and SQLite hybrid JOIN 
       silt.free();
     }
   } finally {
+    fixtures.cleanup();
+  }
+});
+
+test("policies limit every way to search", async () => {
+  await initSiltWasm(fs.readFileSync(wasmFilePath));
+  const fixtures = createTestFixtures();
+  const single = SiltSingleIndex.fromBytes(fixtures.bytesV2);
+  const silt = new SiltWasm();
+  const databases = [];
+  try {
+    silt.openBytes("catalog", fixtures.bytesV2);
+    checkPolicyIsEnforced(
+      {
+        "SiltSingleIndex.searchWithPolicy": (query, policy) => single.searchWithPolicy(query, policy),
+        "SiltSingleIndex.hitsWithPolicy": (query, policy) => single.hitsWithPolicy(query, policy),
+        "SiltWasm.searchWithPolicy": (query, policy) =>
+          silt.searchWithPolicy("catalog", query, policy),
+        "SiltWasm.hitsWithPolicy": (query, policy) => silt.hitsWithPolicy("catalog", query, policy),
+      },
+      {
+        "SiltSingleIndex.infoWithPolicy": (policy) => single.infoWithPolicy(policy),
+        "SiltWasm.infoWithPolicy": (policy) => silt.infoWithPolicy("catalog", policy),
+      },
+    );
+
+    const query = { q: "まぐかっぷ", limit: 10 };
+    const expected = silt.search("catalog", query);
+    assert.equal(expected.total_hits, 3);
+    assert.deepEqual(silt.searchWithPolicy("catalog", query, policy), expected);
+    assert.deepEqual(single.searchWithPolicy(query, policy), expected);
+    const hits = silt.hits("catalog", query);
+    assert.deepEqual(silt.hitsWithPolicy("catalog", query, policy), hits);
+    assert.deepEqual(single.hitsWithPolicy(query, policy), hits);
+
+    const { policy: resolved, ...publicInfo } = single.infoWithPolicy(policy);
+    assert.equal(resolved.max_limit, 50);
+    assert.deepEqual(resolved.allowed_attributes, ["title"]);
+    assert.deepEqual(publicInfo.text_fields.map((field) => field.name), ["title"]);
+    const described = silt.infoWithPolicy("catalog", policy);
+    assert.deepEqual(described, {
+      alias: "catalog",
+      extension_version: extensionVersion(),
+      info: publicInfo,
+      policy: resolved,
+    });
+
+    const select = "SELECT doc_id FROM silt_hits WHERE doc_id > ? ORDER BY rank";
+    const ids = hits.map((hit) => ({ doc_id: hit.doc_id }));
+    for (const [name, register] of [
+      ["registerWithSqliteSync", registerWithSqliteSync],
+      ["registerWithSqliteWasm", (db) => registerWithSqliteWasm(asOfficialWasm(db), silt)],
+      ["registerWithSqlJs", (db) => registerWithSqlJs(asSqlJs(db), silt)],
+    ]) {
+      const db = new DatabaseSync(":memory:");
+      databases.push(db);
+      const adapter = register(db, silt);
+      const sql = (text, ...params) => Object.values(db.prepare(`SELECT ${text}`).get(...params))[0];
+      checkPolicyIsEnforced({
+        [`${name} searchWithPolicy`]: (query, policy) =>
+          adapter.searchWithPolicy("catalog", query, policy),
+        [`${name} hitsWithPolicy`]: (query, policy) =>
+          adapter.hitsWithPolicy("catalog", query, policy),
+        [`${name} queryJoinWithPolicy`]: (query, policy) =>
+          adapter.queryJoinWithPolicy("catalog", query, policy, select, [0]),
+      });
+      const joined = adapter.queryJoinWithPolicy("catalog", query, policy, select, [0]);
+      assert.deepEqual(joined.map((row) => ({ ...row })), ids);
+
+      const queryJson = JSON.stringify(query);
+      const policyJson = JSON.stringify(policy);
+      assert.deepEqual(JSON.parse(sql("silt_search('catalog', ?)", queryJson)), expected);
+      const found = sql("silt_search('catalog', ?, ?)", queryJson, policyJson);
+      assert.deepEqual(JSON.parse(found), expected);
+      assert.deepEqual(JSON.parse(sql("silt_info('catalog', ?)", policyJson)), described);
+      for (const text of [null, ...refusedPolicyTexts]) {
+        for (const [call, params] of [
+          ["silt_search('catalog', ?, ?)", [queryJson, text]],
+          ["silt_hits_json('catalog', ?, ?)", [queryJson, text]],
+          ["silt_info('catalog', ?)", [text]],
+        ]) {
+          assert.throws(() => sql(call, ...params), /expected a JSON object/, `${name} ${call} ${text}`);
+        }
+      }
+      for (const call of ["silt_search('catalog')", "silt_info()", "silt_close('catalog', 1)"]) {
+        assert.throws(() => sql(call), /wrong number of arguments/, `${name} ${call}`);
+      }
+    }
+
+    const runQuery = async (_sql, _params, hits) => hits;
+    const join = (query, policy) =>
+      searchAndJoinWithPolicyAsync(silt, "catalog", query, policy, select, runQuery);
+    assert.deepEqual(await join(query, policy), hits);
+    await assert.rejects(join({ q: "" }, policy), /empty browse-all queries are disabled/);
+    await assert.rejects(join(query, undefined), TypeError);
+    assert.throws(() => buildHitsJoinSql(select, { mode: "polcy" }), /Invalid mode/);
+  } finally {
+    for (const db of databases) db.close();
+    single.free();
+    silt.free();
     fixtures.cleanup();
   }
 });

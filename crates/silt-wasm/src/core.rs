@@ -9,7 +9,9 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 use serde_json::json;
-use silt_engine::{Index, SearchResponse, SearchScratch, SiltKey};
+use silt_engine::{
+    Index, IndexInfo, PolicyInfo, SearchPolicy, SearchResponse, SearchScratch, SiltKey,
+};
 
 /// Ranked hit row matching `silt-sqlite`'s `silt_hits(alias, query_json)` schema.
 ///
@@ -124,6 +126,18 @@ impl WasmIndex {
         serde_json::to_string(&self.index.info()).map_err(|err| format!("JSON encode error: {err}"))
     }
 
+    /// Returns a [`PolicyInfo`] for the policy in `policy_json`.
+    ///
+    /// # Errors
+    /// Returns an error string if the policy is not valid or JSON serialization fails.
+    pub fn info_with_policy_json(&self, policy_json: &str) -> Result<String, String> {
+        let described = self
+            .index
+            .info_for_policy_json(policy_json)
+            .map_err(|err| format!("silt_info failed: {err}"))?;
+        encode_json(&described)
+    }
+
     /// Returns `{ field: { min, max } }` numeric Fast Field bounds serialized as JSON.
     ///
     /// # Errors
@@ -163,6 +177,44 @@ impl WasmIndex {
     pub fn hits_json(&mut self, query_json: &str) -> Result<String, String> {
         let response = self.search(query_json)?;
         encode_hits_json(&response)
+    }
+
+    /// Like [`Self::search`], but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Returns an error string in the same cases, and if the policy is not valid or refuses the query.
+    pub fn search_with_policy(
+        &mut self,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<SearchResponse, String> {
+        self.index
+            .search_json_with_policy(query_json, policy_json, &mut self.scratch)
+            .map_err(|err| format!("silt search failed: {err}"))
+    }
+
+    /// Like [`Self::search_json`], but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Returns an error string in the same cases, and if the policy is not valid or refuses the query.
+    pub fn search_with_policy_json(
+        &mut self,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<String, String> {
+        encode_json(&self.search_with_policy(query_json, policy_json)?)
+    }
+
+    /// Like [`Self::hits_json`], but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Returns an error string in the same cases, and if the policy is not valid or refuses the query.
+    pub fn hits_with_policy_json(
+        &mut self,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<String, String> {
+        encode_hits_json(&self.search_with_policy(query_json, policy_json)?)
     }
 }
 
@@ -325,6 +377,34 @@ impl WasmRegistry {
         serde_json::to_string(&payload).map_err(|err| format!("JSON encode error: {err}"))
     }
 
+    /// Like [`Self::info_json`], but only with what callers under `policy_json` may know, and with the
+    /// policy as `policy`, in which every limit has a value.
+    ///
+    /// # Errors
+    /// Returns an error string if `alias` is not open, the policy is not valid, or JSON serialization
+    /// fails.
+    pub fn info_with_policy_json(&self, alias: &str, policy_json: &str) -> Result<String, String> {
+        /// The keys of [`Self::info_json`] and the policy.
+        #[derive(Serialize)]
+        struct Described<'a> {
+            alias: &'a str,
+            extension_version: &'static str,
+            info: IndexInfo,
+            policy: SearchPolicy,
+        }
+
+        let PolicyInfo { info, policy } = self
+            .get_index(alias)?
+            .info_for_policy_json(policy_json)
+            .map_err(|err| format!("silt_info failed for `{alias}`: {err}"))?;
+        encode_json(&Described {
+            alias,
+            extension_version: wasm_version(),
+            info,
+            policy,
+        })
+    }
+
     /// Returns `{ field: { min, max } }` numeric Fast Field bounds for `alias` serialized as JSON.
     ///
     /// # Errors
@@ -399,11 +479,60 @@ impl WasmRegistry {
         encode_hits_json(&response)
     }
 
+    /// Like [`Self::search`], but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Returns an error string in the same cases, and if the policy is not valid or refuses the query.
+    pub fn search_with_policy(
+        &mut self,
+        alias: &str,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<SearchResponse, String> {
+        let index = self
+            .indices
+            .get(alias)
+            .ok_or_else(|| format!("silt index alias `{alias}` is not open"))?;
+        index
+            .search_json_with_policy(query_json, policy_json, &mut self.scratch)
+            .map_err(|err| format!("silt search failed for `{alias}`: {err}"))
+    }
+
+    /// Like [`Self::search_json`], but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Returns an error string in the same cases, and if the policy is not valid or refuses the query.
+    pub fn search_with_policy_json(
+        &mut self,
+        alias: &str,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<String, String> {
+        encode_json(&self.search_with_policy(alias, query_json, policy_json)?)
+    }
+
+    /// Like [`Self::hits_json`], but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Returns an error string in the same cases, and if the policy is not valid or refuses the query.
+    pub fn hits_with_policy_json(
+        &mut self,
+        alias: &str,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<String, String> {
+        encode_hits_json(&self.search_with_policy(alias, query_json, policy_json)?)
+    }
+
     fn get_index(&self, alias: &str) -> Result<&Index, String> {
         self.indices
             .get(alias)
             .ok_or_else(|| format!("silt index alias `{alias}` is not open"))
     }
+}
+
+fn encode_json(value: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|err| format!("JSON encode error: {err}"))
 }
 
 fn encode_fast_field_bounds_json(index: &Index) -> Result<String, String> {

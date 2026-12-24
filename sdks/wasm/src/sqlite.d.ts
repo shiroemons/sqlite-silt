@@ -1,11 +1,14 @@
-import type { HitRow, SearchResponse, SiltQuery, SiltWasm } from "./index.d.ts";
+import type { HitRow, SearchPolicy, SearchResponse, SiltQuery, SiltWasm } from "./index.d.ts";
 
 export const SILT_HITS_CTE_SQL: string;
 export const SILT_HITS_PARAM_CTE_SQL: string;
 
 export interface BuildHitsJoinOptions {
-  /** `"function"` binds `(alias, query_json)` via `silt_hits_json(?, ?)`; `"param"` binds hits JSON via `?`. */
-  mode?: "function" | "param";
+  /**
+   * `"function"` binds `(alias, query_json)` via `silt_hits_json(?, ?)`; `"policy"` binds
+   * `(alias, query_json, policy_json)`; `"param"` binds hits JSON via `?`.
+   */
+  mode?: "function" | "policy" | "param";
   /** CTE table name referenced by `selectSql` (defaults to `"silt_hits"`). */
   cteName?: string;
 }
@@ -59,10 +62,20 @@ export interface SqliteSyncFunctionDb {
 export interface SiltSqliteAdapter {
   readonly silt: SiltWasm;
   search(alias: string, query?: SiltQuery): SearchResponse;
+  searchWithPolicy(alias: string, query: SiltQuery, policy: SearchPolicy): SearchResponse;
   hits(alias: string, query?: SiltQuery): HitRow[];
+  hitsWithPolicy(alias: string, query: SiltQuery, policy: SearchPolicy): HitRow[];
   queryJoin<Row = Record<string, unknown>>(
     alias: string,
     query: SiltQuery,
+    selectSql: string,
+    extraParams?: unknown[],
+  ): Row[];
+  /** Like `queryJoin`, but throws if `policy` does not allow the query. */
+  queryJoinWithPolicy<Row = Record<string, unknown>>(
+    alias: string,
+    query: SiltQuery,
+    policy: SearchPolicy,
     selectSql: string,
     extraParams?: unknown[],
   ): Row[];
@@ -92,6 +105,17 @@ export function searchAndJoinAsync<Row = Record<string, unknown>>(
   silt: SiltWasm,
   alias: string,
   query: SiltQuery,
+  selectSql: string,
+  runQuery: (sql: string, params: unknown[], hits: HitRow[]) => Promise<Row[]> | Row[],
+  options?: SearchAndJoinOptions,
+): Promise<Row[]>;
+
+/** Like `searchAndJoinAsync`, but throws if `policy` does not allow the query. */
+export function searchAndJoinWithPolicyAsync<Row = Record<string, unknown>>(
+  silt: SiltWasm,
+  alias: string,
+  query: SiltQuery,
+  policy: SearchPolicy,
   selectSql: string,
   runQuery: (sql: string, params: unknown[], hits: HitRow[]) => Promise<Row[]> | Row[],
   options?: SearchAndJoinOptions,

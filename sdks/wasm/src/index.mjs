@@ -13,7 +13,10 @@ export {
   registerWithSqliteSync,
   registerWithSqliteWasm,
   searchAndJoinAsync,
+  searchAndJoinWithPolicyAsync,
 } from "./sqlite.mjs";
+
+import { encodePolicy } from "./sqlite.mjs";
 
 /** @type {any | null} */
 let cachedBindings = null;
@@ -293,6 +296,27 @@ export class SiltWasm {
   }
 
   /**
+   * Like `infoRaw`, but only with what callers under a policy may know, and with that policy.
+   * @param {string} alias
+   * @param {string} policyJson
+   * @returns {string}
+   */
+  infoWithPolicyRaw(alias, policyJson) {
+    return this._raw.infoWithPolicyJson(alias, policyJson);
+  }
+
+  /**
+   * Returns what callers under `policy` may know about `alias`. `policy` in the result has a value for
+   * every limit.
+   * @param {string} alias
+   * @param {import("./index.d.ts").SearchPolicy} policy
+   * @returns {import("./index.d.ts").InfoWithPolicyResponse}
+   */
+  infoWithPolicy(alias, policy) {
+    return JSON.parse(this.infoWithPolicyRaw(alias, encodePolicy(policy)));
+  }
+
+  /**
    * Returns `{ [field]: { min, max } }` numeric Fast Field bounds for `alias`.
    * @param {string} alias
    * @returns {Record<string, { min: number; max: number }>}
@@ -358,6 +382,29 @@ export class SiltWasm {
   }
 
   /**
+   * Like `searchRaw`, but only as far as a policy allows it.
+   * @param {string} alias
+   * @param {string} queryJson
+   * @param {string} policyJson
+   * @returns {string}
+   */
+  searchWithPolicyRaw(alias, queryJson, policyJson) {
+    return this._raw.searchWithPolicyJson(alias, queryJson, policyJson);
+  }
+
+  /**
+   * Executes a typed search query against `alias` as far as `policy` allows it, and throws otherwise.
+   * @param {string} alias
+   * @param {import("./index.d.ts").SiltQuery} query
+   * @param {import("./index.d.ts").SearchPolicy} policy
+   * @returns {import("./index.d.ts").SearchResponse}
+   */
+  searchWithPolicy(alias, query, policy) {
+    const queryJson = JSON.stringify(query ?? {});
+    return JSON.parse(this.searchWithPolicyRaw(alias, queryJson, encodePolicy(policy)));
+  }
+
+  /**
    * Executes a raw JSON query string against `alias` and returns a JSON array of
    * `{ rank, doc_id, score, pinned }` rows for SQLite `json_each(...)` joins.
    * @param {string} alias
@@ -376,6 +423,29 @@ export class SiltWasm {
    */
   hits(alias, query = {}) {
     return JSON.parse(this.hitsRaw(alias, JSON.stringify(query ?? {})));
+  }
+
+  /**
+   * Like `hitsRaw`, but only as far as a policy allows it.
+   * @param {string} alias
+   * @param {string} queryJson
+   * @param {string} policyJson
+   * @returns {string}
+   */
+  hitsWithPolicyRaw(alias, queryJson, policyJson) {
+    return this._raw.hitsWithPolicyJson(alias, queryJson, policyJson);
+  }
+
+  /**
+   * Like `hits`, but only as far as `policy` allows it.
+   * @param {string} alias
+   * @param {import("./index.d.ts").SiltQuery} query
+   * @param {import("./index.d.ts").SearchPolicy} policy
+   * @returns {import("./index.d.ts").HitRow[]}
+   */
+  hitsWithPolicy(alias, query, policy) {
+    const queryJson = JSON.stringify(query ?? {});
+    return JSON.parse(this.hitsWithPolicyRaw(alias, queryJson, encodePolicy(policy)));
   }
 
   /**
@@ -476,6 +546,17 @@ export class SiltSingleIndex {
     return JSON.parse(this._raw.infoJson());
   }
 
+  /**
+   * Returns what callers under `policy` may know about the index. `policy` in the result has a value
+   * for every limit.
+   * @param {import("./index.d.ts").SearchPolicy} policy
+   * @returns {Record<string, unknown> & { policy: import("./index.d.ts").ResolvedSearchPolicy }}
+   */
+  infoWithPolicy(policy) {
+    const described = JSON.parse(this._raw.infoWithPolicyJson(encodePolicy(policy)));
+    return { ...described.info, policy: described.policy };
+  }
+
   /** @returns {Record<string, { min: number; max: number }>} */
   fastFieldBounds() {
     return JSON.parse(this._raw.fastFieldBoundsJson());
@@ -490,11 +571,33 @@ export class SiltSingleIndex {
   }
 
   /**
+   * Like `search`, but only as far as `policy` allows it.
+   * @param {import("./index.d.ts").SiltQuery} query
+   * @param {import("./index.d.ts").SearchPolicy} policy
+   * @returns {import("./index.d.ts").SearchResponse}
+   */
+  searchWithPolicy(query, policy) {
+    const queryJson = JSON.stringify(query ?? {});
+    return JSON.parse(this._raw.searchWithPolicyJson(queryJson, encodePolicy(policy)));
+  }
+
+  /**
    * @param {import("./index.d.ts").SiltQuery} [query={}]
    * @returns {import("./index.d.ts").HitRow[]}
    */
   hits(query = {}) {
     return JSON.parse(this._raw.hitsJson(JSON.stringify(query ?? {})));
+  }
+
+  /**
+   * Like `hits`, but only as far as `policy` allows it.
+   * @param {import("./index.d.ts").SiltQuery} query
+   * @param {import("./index.d.ts").SearchPolicy} policy
+   * @returns {import("./index.d.ts").HitRow[]}
+   */
+  hitsWithPolicy(query, policy) {
+    const queryJson = JSON.stringify(query ?? {});
+    return JSON.parse(this._raw.hitsWithPolicyJson(queryJson, encodePolicy(policy)));
   }
 
   /** @returns {void} */
