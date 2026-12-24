@@ -2,11 +2,11 @@
 
 ## SDK Distribution & Install Status
 
-> **Current status (`v0.12.0`)**: Published across **GitHub Releases / GHCR** (prebuilt `silt` CLI & SQLite extensions for Linux, macOS, and Windows), **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch` with SLSA provenance), and **RubyGems** (`silt-search`).
+> **Current status (`v0.13.0`)**: Published across **GitHub Releases / GHCR** (prebuilt `silt` CLI & SQLite extensions for Linux, macOS, and Windows), **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch` with SLSA provenance), and **RubyGems** (`silt-search`).
 
 | Target / SDK | Directory | Package Status | How to Install |
 | :--- | :--- | :--- | :--- |
-| **CLI & `libsilt.so`** (Linux amd64/arm64) | [Dockerfile](../Dockerfile) | Published via GitHub Releases & GHCR on `v*.*.*` tags | `scripts/install.sh`, release tarball, `COPY --from=ghcr.io/shiroemons/sqlite-silt:0.12`, or `cargo install silt-cli` |
+| **CLI & `libsilt.so`** (Linux amd64/arm64) | [Dockerfile](../Dockerfile) | Published via GitHub Releases & GHCR on `v*.*.*` tags | `scripts/install.sh`, release tarball, `COPY --from=ghcr.io/shiroemons/sqlite-silt:0.13`, or `cargo install silt-cli` |
 | **CLI & `libsilt.dylib`** (macOS arm64/amd64) | `crates/silt-cli`, `crates/silt-sqlite` | Prebuilt release tarballs (`silt-macos-*.tar.gz`) + crates.io | `scripts/install.sh`, GitHub Releases tarball, or `cargo install silt-cli` |
 | **CLI & `silt.dll`** (Windows amd64/arm64) | `crates/silt-cli`, `crates/silt-sqlite` | Prebuilt static-CRT zip (`silt-windows-*.zip`) + crates.io | `scripts/install.ps1`, GitHub Releases zip, or `cargo install silt-cli` |
 | **Swift (iOS / iPadOS / macOS)** | [`sdks/swift`](../sdks/swift/README.md) | SwiftPM package ready (`SiltFFI.xcframework` via `just build-xcframework`) | Local SwiftPM path / XCFramework (supports `XChaCha20-Poly1305` HKDF & Argon2id) |
@@ -63,11 +63,11 @@ Call `silt_open*`, `silt_reload*`, and `silt_close` directly, as above. Since `v
 
 ## Docker / Distroless Deployment
 
-Copy `silt` and `libsilt.so` from the multi-arch `FROM scratch` artifact image (`ghcr.io/shiroemons/sqlite-silt:0.12`) into a locked-down `gcr.io/distroless/cc-debian12:nonroot` container — see [docker/examples/Dockerfile.distroless](../docker/examples/Dockerfile.distroless):
+Copy `silt` and `libsilt.so` from the multi-arch `FROM scratch` artifact image (`ghcr.io/shiroemons/sqlite-silt:0.13`) into a locked-down `gcr.io/distroless/cc-debian12:nonroot` container — see [docker/examples/Dockerfile.distroless](../docker/examples/Dockerfile.distroless):
 
 ```dockerfile
 # syntax=docker/dockerfile:1.10
-FROM ghcr.io/shiroemons/sqlite-silt:0.12 AS silt
+FROM ghcr.io/shiroemons/sqlite-silt:0.13 AS silt
 
 FROM scratch AS index-builder
 COPY --from=silt /usr/local/bin/silt /silt
