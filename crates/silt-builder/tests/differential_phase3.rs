@@ -832,6 +832,71 @@ fn differential_retries_with_filters_phrases_and_geo() -> silt_builder::Result<(
     Ok(())
 }
 
+/// The radius that a search ends up with decides about pinned documents, too. If only the minimum did,
+/// a pinned document between the two would be neither pinned nor left in its place.
+#[test]
+fn differential_pins_within_the_grown_minimum_radius() -> silt_builder::Result<()> {
+    let (index, reference) = build_fixture()?;
+    let nearest = |q: &str, limit: usize, pin: &[i64]| Query {
+        q: q.to_owned(),
+        advanced_syntax: true,
+        match_all_terms: true,
+        around_lat_lng: Some(pt(35.6812, 139.7671)),
+        minimum_around_radius: Some(5_000),
+        limit,
+        pin: pin.to_vec(),
+        ..Query::default()
+    };
+    // The radius has to reach 104 for a page of four documents. 105 is farther away than that, and 108
+    // has no location.
+    for (pin, expected) in [
+        (&[][..], vec![101, 103, 102, 104]),
+        (&[104], vec![104, 101, 103, 102]),
+        (&[102, 104, 101], vec![102, 104, 101, 103]),
+        (&[105, 108], vec![101, 103, 102, 104]),
+        (&[108, 103, 105], vec![103, 101, 102, 104]),
+    ] {
+        let label = format!("pin {pin:?}");
+        let found = run_diff(&label, &index, &reference, &nearest("", 4, pin))?;
+        assert_eq!(hit_ids(&found), expected, "{label}");
+        assert_eq!(found.total_hits, 4, "{label}");
+    }
+
+    // Only 101 and 107 contain the phrase, so the radius grows past documents that do not.
+    for (pin, expected) in [
+        (&[107][..], vec![107, 101]),
+        (&[105], vec![105, 101]),
+        (&[108], vec![101, 107]),
+    ] {
+        let label = format!("phrase, pin {pin:?}");
+        let found = run_diff(
+            &label,
+            &index,
+            &reference,
+            &nearest("\"coffee mug\"", 2, pin),
+        )?;
+        assert_eq!(hit_ids(&found), expected, "{label}");
+    }
+
+    // The search gives up words until something matches. Only that last attempt sets the radius.
+    let retried = Query {
+        remove_words_if_no_results: Some(RemoveWordsIfNoResults::LastWords),
+        ..nearest("coffee mug violin sapporo", 3, &[107, 104])
+    };
+    let found = run_diff("retried", &index, &reference, &retried)?;
+    assert_eq!(hit_ids(&found).first(), Some(&107));
+
+    // Without a match the radius stays as it is.
+    let nothing = run_diff(
+        "nothing",
+        &index,
+        &reference,
+        &nearest("xyzzy", 3, &[101, 104]),
+    )?;
+    assert_eq!(hit_ids(&nothing), vec![101]);
+    Ok(())
+}
+
 #[test]
 fn differential_relevant_sort_relevancy_strictness() -> silt_builder::Result<()> {
     let (index, reference) = build_fixture()?;

@@ -140,7 +140,7 @@ LIMIT 20;
   - `around_lat_lng`: Center point (`"lat, lng"` string or `{ "lat": ..., "lng": ... }` object). When `sort` is omitted, hits rank by quantized Haversine distance ascending (ties broken by `_score DESC, doc_id ASC`).
   - `around_radius`: Non-negative integer distance in meters, or `"all"` (keeps all documents, sorting missing-coordinate documents last).
   - `around_precision`: Quantization step in meters (integer >= 1) or ordered `[{ "from": <m>, "value": <step> }]` step ranges (defaults to `1` meter).
-  - `minimum_around_radius`: Minimum search radius floor in meters when `around_lat_lng` is set and `around_radius` is omitted (expands dynamically to cover at least `limit` nearby hits when needed).
+  - `minimum_around_radius`: Minimum search radius floor in meters when `around_lat_lng` is set and `around_radius` is omitted (expands dynamically to cover at least `limit` nearby hits when needed). The expanded radius also decides which `pin` IDs pass this filter.
 - **Bounding boxes & polygons**:
   - `inside_bounding_box`: One or more `[lat1, lng1, lat2, lng2]` boxes combined with logical `OR` (overrides `around_radius` / `minimum_around_radius` filtering when present).
   - `inside_polygon`: One or more `[lat1, lng1, lat2, lng2, lat3, lng3, ...]` polygons (>= 3 vertices, ray-casting + boundary-inclusive) combined with logical `OR`.

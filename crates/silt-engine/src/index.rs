@@ -6,6 +6,7 @@
 //! merchandising (business boosts, affinity, rules, diversity, pinning, and explain).
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
@@ -310,9 +311,12 @@ enum PreparedGeoFilter {
     Radius(RadiusFilter),
     /// The radius grows beyond the minimum until it holds `target_k` documents.
     MinimumRadius {
-        origin: GeoOrigin,
+        center: GeoPoint,
         min_radius_meters: u64,
         target_k: usize,
+        /// How far it has grown for the documents that it was last applied to. This starts with the
+        /// minimum.
+        grown: Cell<RadiusFilter>,
     },
 }
 
@@ -325,11 +329,7 @@ impl PreparedGeoFilter {
                     && (polygons.is_empty() || polygons.iter().any(|area| area.contains(point)))
             }
             Self::Radius(circle) => circle.contains(point),
-            Self::MinimumRadius {
-                origin,
-                min_radius_meters,
-                ..
-            } => origin.distance_u64(point) <= *min_radius_meters,
+            Self::MinimumRadius { grown, .. } => grown.get().contains(point),
         }
     }
 
@@ -2864,9 +2864,10 @@ impl Index {
                         return GeoFilterPlan::Unsatisfiable;
                     }
                     GeoFilterPlan::Filter(PreparedGeoFilter::MinimumRadius {
-                        origin: GeoOrigin::new(center),
+                        center,
                         min_radius_meters,
                         target_k: query.limit.max(1),
+                        grown: Cell::new(RadiusFilter::new(center, min_radius_meters)),
                     })
                 } else {
                     GeoFilterPlan::Unfiltered
@@ -2949,25 +2950,27 @@ impl Index {
                     .is_some_and(|point| filter.contains(point)))
             }),
             PreparedGeoFilter::MinimumRadius {
-                origin,
+                center,
                 min_radius_meters,
                 target_k,
+                grown,
             } => {
-                let mut docs = Vec::new();
+                let origin = GeoOrigin::new(*center);
+                let mut distances = Vec::new();
                 visit_docs(&source, |raw_id| {
                     if let Some(point) = points.get(DocId(raw_id))? {
-                        docs.push((DocId(raw_id), origin.distance_u64(point)));
+                        distances.push(origin.distance_u64(point));
                     }
                     Ok(())
                 })?;
-                let mut distances: Vec<u64> = docs.iter().map(|&(_, distance)| distance).collect();
-                let cutoff = compute_minimum_around_radius_cutoff(
+                let radius = compute_minimum_around_radius_cutoff(
                     &mut distances,
                     *min_radius_meters,
                     *target_k,
                 );
-                docs.retain(|&(_, distance)| distance <= cutoff);
-                doc_id_bitmap(docs.into_iter().map(|(doc_id, _)| doc_id))
+                let circle = RadiusFilter::new(*center, radius);
+                grown.set(circle);
+                self.filter_bitmap_by_geo(&source, &PreparedGeoFilter::Radius(circle))
             }
         }
     }

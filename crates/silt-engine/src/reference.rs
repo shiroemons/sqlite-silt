@@ -215,6 +215,26 @@ struct TextCandidate {
     term_explains: Vec<TermExplain>,
 }
 
+/// What a query matches, before anything but the text gives scores.
+struct ReferenceMatches {
+    active_tokens: Vec<String>,
+    groups: Vec<ReferenceTokenGroup>,
+    candidates: Vec<TextCandidate>,
+    /// Meters that `minimum_around_radius` has grown to, if it decided about the candidates.
+    grown_radius: Option<u64>,
+}
+
+impl ReferenceMatches {
+    const fn nothing(active_tokens: Vec<String>) -> Self {
+        Self {
+            active_tokens,
+            groups: Vec::new(),
+            candidates: Vec::new(),
+            grown_radius: None,
+        }
+    }
+}
+
 /// Scored candidate after Stage 5 merchandising re-ranking.
 #[derive(Debug, Clone)]
 struct ScoredCandidate {
@@ -457,14 +477,18 @@ impl ReferenceEngine {
 
         let distinct_target = query.resolve_distinct(self.schema.attribute_for_distinct.as_deref());
 
-        let (active_tokens, expanded_groups, mut text_candidates) = self
-            .collect_reference_candidates(
-                query,
-                &parsed_query,
-                options,
-                &rules,
-                combined_expr.as_ref(),
-            );
+        let ReferenceMatches {
+            active_tokens,
+            groups: expanded_groups,
+            candidates: mut text_candidates,
+            grown_radius,
+        } = self.collect_reference_candidates(
+            query,
+            &parsed_query,
+            options,
+            &rules,
+            combined_expr.as_ref(),
+        );
 
         let applied_relevancy_strictness = apply_reference_relevancy_strictness(
             query,
@@ -533,6 +557,7 @@ impl ReferenceEngine {
             &expanded_groups,
             &affinities,
             combined_expr.as_ref(),
+            grown_radius,
         );
         self.finalize_reference_response(
             query,
@@ -808,7 +833,7 @@ impl ReferenceEngine {
         options: ReferenceSearchOptions,
         rules: &EvaluatedRules,
         combined_expr: Option<&FilterExpr>,
-    ) -> (Vec<String>, Vec<ReferenceTokenGroup>, Vec<TextCandidate>) {
+    ) -> ReferenceMatches {
         let (allowed_field_mask, disable_typo_field_mask) = self.resolve_field_masks(query);
         let query_tokens = &parsed.positive_tokens;
         if query_tokens.is_empty() {
@@ -832,13 +857,18 @@ impl ReferenceEngine {
                     term_explains: Vec::new(),
                 });
             }
-            self.apply_minimum_around_radius_to_candidates(query, &mut candidates);
-            return (Vec::new(), Vec::new(), candidates);
+            let grown_radius =
+                self.apply_minimum_around_radius_to_candidates(query, &mut candidates);
+            return ReferenceMatches {
+                candidates,
+                grown_radius,
+                ..ReferenceMatches::nothing(Vec::new())
+            };
         }
 
         let all_active_strings: Vec<String> = query_tokens.iter().map(|t| t.text.clone()).collect();
         if allowed_field_mask == 0 {
-            return (all_active_strings, Vec::new(), Vec::new());
+            return ReferenceMatches::nothing(all_active_strings);
         }
 
         let mut optional_set = HashSet::new();
@@ -880,7 +910,7 @@ impl ReferenceEngine {
                 );
                 let need_term_details = want_term_details
                     || (query.typo_tolerance == TypoToleranceMode::Strict && cap != Some(0));
-                let mut candidates = self.scan_candidates_for_groups(
+                let (mut candidates, grown_radius) = self.scan_candidates_for_groups(
                     query,
                     &groups,
                     parsed,
@@ -896,13 +926,17 @@ impl ReferenceEngine {
                     retain_strict_min_typos(&mut candidates, want_term_details);
                 }
                 if !candidates.is_empty() {
-                    let active_strings = active.iter().map(|t| t.text.clone()).collect();
-                    return (active_strings, groups, candidates);
+                    return ReferenceMatches {
+                        active_tokens: active.iter().map(|t| t.text.clone()).collect(),
+                        groups,
+                        candidates,
+                        grown_radius,
+                    };
                 }
             }
         }
 
-        (all_active_strings, Vec::new(), Vec::new())
+        ReferenceMatches::nothing(all_active_strings)
     }
 
     #[expect(
@@ -918,7 +952,7 @@ impl ReferenceEngine {
         rules: &EvaluatedRules,
         combined_expr: Option<&FilterExpr>,
         need_term_details: bool,
-    ) -> Vec<TextCandidate> {
+    ) -> (Vec<TextCandidate>, Option<u64>) {
         let mut candidates = Vec::new();
         for (doc_idx, doc) in self.docs.iter().enumerate() {
             if rules.excluded_external_ids.contains(&doc.external_id)
@@ -951,24 +985,26 @@ impl ReferenceEngine {
                 });
             }
         }
-        self.apply_minimum_around_radius_to_candidates(query, &mut candidates);
-        candidates
+        let grown_radius = self.apply_minimum_around_radius_to_candidates(query, &mut candidates);
+        (candidates, grown_radius)
     }
 
+    /// Keeps the candidates within the radius that `minimum_around_radius` grows to, and returns it. Does
+    /// nothing if another geo filter comes first.
     fn apply_minimum_around_radius_to_candidates(
         &self,
         query: &Query,
         candidates: &mut Vec<TextCandidate>,
-    ) {
+    ) -> Option<u64> {
         if !query.inside_bounding_box.is_empty() || !query.inside_polygon.is_empty() {
-            return;
+            return None;
         }
         let (Some(center), None, Some(min_radius)) = (
             query.around_lat_lng,
             query.around_radius,
             query.minimum_around_radius,
         ) else {
-            return;
+            return None;
         };
         let mut distances = Vec::with_capacity(candidates.len());
         for cand in candidates.iter() {
@@ -984,6 +1020,7 @@ impl ReferenceEngine {
                 .and_then(|d| d.geo)
                 .is_some_and(|pt| haversine_distance_u64(center, pt) <= cutoff)
         });
+        Some(cutoff)
     }
 
     #[expect(
@@ -1317,6 +1354,7 @@ impl ReferenceEngine {
         expanded_groups: &[ReferenceTokenGroup],
         affinities: &[(&str, i64, f64)],
         combined_expr: Option<&FilterExpr>,
+        grown_radius: Option<u64>,
     ) -> Vec<SearchHit> {
         let mut organic_by_ext: HashMap<i64, ScoredCandidate> =
             HashMap::with_capacity(organic.len());
@@ -1338,7 +1376,9 @@ impl ReferenceEngine {
             let Some(doc) = self.docs.get(doc_idx) else {
                 continue;
             };
-            if !query.pin_ignore_filters && !matches_filters_for_pin(doc, query, combined_expr) {
+            if !query.pin_ignore_filters
+                && !matches_filters_for_pin(doc, query, combined_expr, grown_radius)
+            {
                 continue;
             }
 
@@ -1744,6 +1784,7 @@ fn matches_filters_for_pin(
     doc: &IndexedDoc,
     query: &Query,
     filter_expr: Option<&FilterExpr>,
+    grown_radius: Option<u64>,
 ) -> bool {
     if !matches_filters(doc, query, filter_expr) {
         return false;
@@ -1753,9 +1794,10 @@ fn matches_filters_for_pin(
         && query.around_radius.is_none()
         && let (Some(center), Some(min_r)) = (query.around_lat_lng, query.minimum_around_radius)
     {
+        let radius = grown_radius.unwrap_or(min_r);
         return doc
             .geo
-            .is_some_and(|pt| haversine_distance_u64(center, pt) <= min_r);
+            .is_some_and(|pt| haversine_distance_u64(center, pt) <= radius);
     }
     true
 }
