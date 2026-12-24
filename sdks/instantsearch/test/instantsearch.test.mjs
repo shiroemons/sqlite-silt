@@ -104,6 +104,25 @@ test("numeric filters accept the same numbers as the server", () => {
   assert.equal(filterOf("price>=abc"), undefined);
 });
 
+test("numeric filters keep integers that JavaScript would round", () => {
+  const queryOf = (numericFilters) =>
+    translateAlgoliaRequestToSiltQuery({ params: { numericFilters } }).siltQuery;
+  const equals = { op: "numeric", field: "id", cmp: "eq", value: "9007199254740993" };
+
+  const simple = queryOf(["id = 9007199254740993", "price<100"]);
+  assert.deepEqual(simple.filter, { price: { lt: 100 } });
+  assert.deepEqual(simple.filter_expr, equals);
+
+  const either = queryOf([["id=9007199254740993", "id:-9007199254740993 to -9007199254740991"]]);
+  assert.deepEqual(either.filter_expr, {
+    op: "or",
+    filters: [
+      equals,
+      { op: "numeric_range", field: "id", gte: "-9007199254740993", lte: -9007199254740991 },
+    ],
+  });
+});
+
 test("a batch reads index metadata once and bounds only without statistics", async () => {
   const calls = { info: 0, bounds: 0 };
   const client = createSiltWasmSearchClient({
@@ -792,24 +811,25 @@ test("Phase 1 tri-mode parity: HTTP (silt serve), Wasm (SiltWasm), and Local (Si
             ? "Apple MacBook Air"
             : `${brand} Gadget ${id}`;
 
-    lines.push(
-      JSON.stringify({
-        id,
-        title,
-        brand,
-        status,
-        sale,
-        tags,
-        _tags: tags,
-        city,
-        price_yen: priceYen,
-        author: {
-          name: i === 0 ? "Apple Team" : "Editor",
-          bio: i === 0 ? "MacBook specialist & <reviewer>" : "Catalog writer",
-        },
-        secret: `internal-cost-${id}`,
-      }),
-    );
+    const record = JSON.stringify({
+      id,
+      title,
+      brand,
+      status,
+      sale,
+      tags,
+      _tags: tags,
+      city,
+      price_yen: priceYen,
+      author: {
+        name: i === 0 ? "Apple Team" : "Editor",
+        bio: i === 0 ? "MacBook specialist & <reviewer>" : "Catalog writer",
+      },
+      secret: `internal-cost-${id}`,
+    });
+    // Only a `BigInt` holds these exactly, and `JSON.stringify` does not take one.
+    const itemNo = 2n ** 53n + BigInt(i);
+    lines.push(`{"item_no":${itemNo},${record.slice(1)}`);
   }
   fs.writeFileSync(jsonlPath, `${lines.join("\n")}\n`, "utf8");
   fs.writeFileSync(
@@ -852,6 +872,10 @@ type = "string"
 
 [[fields.fast]]
 name = "price_yen"
+type = "i64"
+
+[[fields.fast]]
+name = "item_no"
 type = "i64"
 
 [fields]
@@ -1008,6 +1032,15 @@ stored = ["brand", "status", "tags", "author", "secret", "price_yen"]
       assert.equal(rNum.facets_stats.price_yen.max, 14000);
       assert.equal(rNum.facets_stats.price_yen.sum, 28600);
       assert.equal(rNum.facets_stats.price_yen.avg, 28600 / 5);
+
+      // An ID that JavaScript would round must not find its neighbor
+      const byItemNo = await client.search([
+        {
+          indexName: "catalog",
+          params: { query: "", numericFilters: ["item_no=9007199254740995"] },
+        },
+      ]);
+      assert.deepEqual(byItemNo.results[0].hits.map((h) => h.objectID), ["4"], `${name}: long ID`);
 
       // Check Algolia `filters` boolean AST
       const rFilters = batchA.results[2];

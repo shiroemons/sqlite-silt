@@ -24,12 +24,13 @@ export type {
   SqliteSyncStatement,
 } from "./sqlite.d.ts";
 
+/** Integers beyond `Number.MAX_SAFE_INTEGER`, which JavaScript rounds, are exact as strings. */
 export interface NumericRange {
-  gte?: number;
-  gt?: number;
-  lte?: number;
-  lt?: number;
-  ne?: number;
+  gte?: number | string;
+  gt?: number | string;
+  lte?: number | string;
+  lt?: number | string;
+  ne?: number | string;
 }
 
 export type FilterPredicate = number[] | string[] | NumericRange;
@@ -38,8 +39,13 @@ export type FilterExpr =
   | { op: "and" | "or"; filters: FilterExpr[] }
   | { op: "not"; filter: FilterExpr }
   | { op: "facet"; field: string; value: number | string }
-  | { op: "numeric"; field: string; cmp: "eq" | "ne" | "gt" | "gte" | "lt" | "lte"; value: number }
-  | { op: "numeric_range"; field: string; gte: number; lte: number };
+  | {
+      op: "numeric";
+      field: string;
+      cmp: "eq" | "ne" | "gt" | "gte" | "lt" | "lte";
+      value: number | string;
+    }
+  | { op: "numeric_range"; field: string; gte: number | string; lte: number | string };
 
 export interface OptionalFilterClause {
   field: string;

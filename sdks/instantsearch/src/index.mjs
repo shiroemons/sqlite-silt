@@ -309,6 +309,18 @@ const RANGE_FILTER = new RegExp(String.raw`^([^:]+):\s*${NUMBER}\s+to\s+${NUMBER
 const COMPARISON_FILTER = new RegExp(String.raw`^([^<>!=]+)(>=|<=|!=|=|>|<)\s*${NUMBER}$`, "i");
 
 /**
+ * Returns the number in `literal`, or the literal itself if it is an integer that JavaScript would
+ * round, such as a long ID. The engine reads both.
+ * @param {string} literal
+ * @returns {number | string | null}
+ */
+function parseNumericLiteral(literal) {
+  const value = Number(literal);
+  if (!Number.isFinite(value)) return null;
+  return /^[+-]?\d+$/.test(literal) && !Number.isSafeInteger(value) ? literal : value;
+}
+
+/**
  * Parses a single Algolia `numericFilters` atom (`"price >= 100"`, `"price != 500"`, `"price:100 to 500"`).
  * @param {string} raw
  * @returns {Record<string, any> | null}
@@ -319,17 +331,17 @@ function parseNumericFilterAtomExpr(raw) {
   const rangeMatch = RANGE_FILTER.exec(expr);
   if (rangeMatch) {
     const field = unquote(rangeMatch[1].trim());
-    const lo = Number(rangeMatch[2]);
-    const hi = Number(rangeMatch[3]);
-    if (!field || !Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+    const lo = parseNumericLiteral(rangeMatch[2]);
+    const hi = parseNumericLiteral(rangeMatch[3]);
+    if (!field || lo === null || hi === null) return null;
     return { op: "numeric_range", field, gte: lo, lte: hi };
   }
   const opMatch = COMPARISON_FILTER.exec(expr);
   if (opMatch) {
     const field = unquote(opMatch[1].trim());
     const rawOp = opMatch[2];
-    const num = Number(opMatch[3]);
-    if (!field || !Number.isFinite(num)) return null;
+    const num = parseNumericLiteral(opMatch[3]);
+    if (!field || num === null) return null;
     const cmpMap = {
       ">=": "gte",
       "<=": "lte",
@@ -769,8 +781,10 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     if (canUseSimpleNumeric) {
       for (const [expr] of parsedNumGroups) {
         const known = filter.get(expr.field);
-        if (Array.isArray(known)) {
-          // The compact map has one entry per field, and the facet values already use it.
+        // The compact map has one entry per field, which facet values can already use, and
+        // `Math.max` below would round the numbers that are text.
+        const isText = [expr.value, expr.gte, expr.lte].some((bound) => typeof bound === "string");
+        if (Array.isArray(known) || isText) {
           filterExprParts.push(expr);
           continue;
         }
