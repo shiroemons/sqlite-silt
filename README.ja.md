@@ -337,6 +337,7 @@ CLI、Rust、Bun、Go、Ruby、Node.js 上の WebAssembly の例は[サンプル
 | :--- | :--- |
 | [スキーマガイド][schema-guide] | 列を検索フィールド、ファセット、並び替えキーにする方法 |
 | [クエリ仕様][query-spec] | クエリのオプション、スコア計算、ルール、HTTP エンドポイント |
+| [設定][configuration] | 設定をどこに書くかの選び方と、クライアントからのクエリを制限する方法 |
 | [デプロイ][deployment] | SQL API の使い方と、コンテナでの配布方法 |
 | [セキュリティ][security] | 脅威モデル、暗号化、サーバーの堅牢化 |
 | [アーキテクチャ][architecture] | インデックス作成、クエリ、ホットリロードの仕組み |
@@ -378,6 +379,7 @@ flowchart TD
 [agents]: https://github.com/shiroemons/sqlite-silt/blob/main/AGENTS.md
 [architecture]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/architecture.md
 [benchmarks]: https://github.com/shiroemons/sqlite-silt/blob/main/benchmarks/README.md
+[configuration]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/configuration.md
 [deployment]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/deployment.md
 [examples]: https://github.com/shiroemons/sqlite-silt/blob/main/examples/README.md
 [format-spec]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/format-spec.md

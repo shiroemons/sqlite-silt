@@ -216,6 +216,23 @@ const crumbs = getHierarchicalBreadcrumb("関東 > 東京都 > 施設・駅・�
 
 Requests leave out most parameters. Set your own defaults in `[search]` of `schema.toml`, for example `limit = 24` for `hitsPerPage`. They apply in all three modes. The [query specification](../../docs/query-spec.md#defaults-of-the-index-search) lists the keys. Without them, a request gets 20 hits per page, 20 values per facet, only hits that have all words, and all stored attributes with highlights.
 
+### Limits for the Requests of Clients
+
+`silt serve` limits requests with its options, such as `--strict-public`. If your own server answers InstantSearch with one of the other two clients, pass a `policy` instead. It refuses the same requests, and answers all others in the same way:
+
+```js
+const searchClient = createSiltLocalSearchClient(silt, {
+  aliases: ["places"],
+  policy: {
+    preset: "strict-public",
+    allow_empty_query: true,
+    allowed_attributes: ["name", "prefecture", "area", "population"],
+  },
+});
+```
+
+InstantSearch sends an empty query to fill its first page, so `allow_empty_query` is needed. A policy protects an index only on a server: in a browser, users have the whole file. The [configuration guide](../../docs/configuration.md) explains policies.
+
 ---
 
 ## Live Demo & Tests

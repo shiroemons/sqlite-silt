@@ -62,6 +62,18 @@ for hit in response.hits {
 2. **Downloaded User Indexes**: Store downloaded `.silt` snapshots inside `Application Support` with `URLFileProtection.complete` (iOS/iPadOS) and `isExcludedFromBackup = true`.
 3. **Encrypted-at-Rest Pattern**: Encrypt the `.silt` file with `CryptoKit` (`AES.GCM`) using a Keychain-backed key, decrypt into `Data` in memory, and open with `SiltIndex(data: decryptedData, verify: true)` so plaintext never touches flash storage.
 
+## Limits for Queries You Do Not Write
+
+A search policy limits what a query may ask for, such as one from a web view:
+
+```swift
+var policy = SiltSearchPolicy(preset: .strictPublic)
+policy.allowedAttributes = ["title", "price_yen"]
+let response = try index.search(query, policy: policy)
+```
+
+A search without a policy has no limits. The [configuration guide](../../docs/configuration.md) explains policies.
+
 ## Running Local macOS Tests
 
 ```bash

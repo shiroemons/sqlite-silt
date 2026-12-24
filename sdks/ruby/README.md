@@ -76,6 +76,17 @@ rows = silt.query_join(
 )
 ```
 
+## Queries From Clients
+
+If your server passes on queries that come from a client, limit them with a search policy:
+
+```ruby
+policy = { preset: "strict-public", allowed_attributes: %w[title category price_yen] }
+res = silt.search_with_policy("catalog", query_from_client, policy)
+```
+
+`hits_with_policy`, `query_join_with_policy`, and `info_with_policy` take a policy, too. The SQL of `query_join_with_policy` has to use `silt_hits(?, ?, ?)`. The [configuration guide](../../docs/configuration.md) explains policies.
+
 ## Running Tests
 
 ```bash

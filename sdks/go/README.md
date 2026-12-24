@@ -101,6 +101,21 @@ if err != nil {
 defer rows.Close()
 ```
 
+## Queries From Clients
+
+If your server passes on queries that come from a client, limit them with a search policy:
+
+```go
+policy := silt.SearchPolicy{
+	Preset:            silt.PresetStrictPublic,
+	AllowedAttributes: []string{"title", "category", "price_yen"},
+	MaxLimit:          silt.IntPtr(24),
+}
+res, err := client.SearchJSONWithPolicy(ctx, "catalog", queryFromClient, policy)
+```
+
+`SearchWithPolicy`, `HitsWithPolicy`, `HitsJSONWithPolicy`, `QueryJoinWithPolicy`, and `InfoWithPolicy` take a policy, too. The SQL of `QueryJoinWithPolicy` has to use `silt_hits(?, ?, ?)`. An empty `SearchPolicy{}` is the default policy, under which every attribute is public. The [configuration guide](../../docs/configuration.md) explains policies.
+
 ## Running Tests
 
 ```bash

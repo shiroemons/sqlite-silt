@@ -197,9 +197,20 @@ initSiltWasmSync(wasmModule, pkg);
 const silt = new SiltWasm();
 ```
 
+## Queries From Clients
+
+If a Worker or another server passes on queries that come from a client, limit them with a search policy:
+
+```ts
+const policy = { preset: "strict-public", allowed_attributes: ["title", "category", "price_yen"] };
+const res = silt.searchWithPolicy("catalog", queryFromClient, policy);
+```
+
+`hitsWithPolicy`, `infoWithPolicy`, `queryJoinWithPolicy` of the SQLite adapters, and `searchAndJoinWithPolicyAsync` take a policy, too. In a browser a policy protects nothing, because users have the whole file. The [configuration guide](../../docs/configuration.md) explains policies.
+
 ## API Summary
 
 - `initSiltWasm(moduleOrPath?, options?)` / `initSiltWasmSync(wasmModule, pkg)`
-- `SiltWasm`: `openBytes`, `openBytesWithKey`, `openBytesWithPassphrase`, `openUrl`, `openUrlWithKey`, `openUrlWithPassphrase`, `reloadBytes`, `reloadBytesWithKey`, `reloadBytesWithPassphrase`, `reloadUrl`, `reloadUrlWithKey`, `reloadUrlWithPassphrase`, `info`, `verifyPayload`, `close`, `has`, `aliases`, `search`, `hits`, `searchRaw`, `hitsRaw`, `free`
-- `SiltSingleIndex`: `fromBytes`, `fromBytesWithKey`, `fromBytesWithPassphrase`, `fromUrl`, `fromUrlWithKey`, `fromUrlWithPassphrase`, `isEncrypted`, `docCount`, `termCount`, `info`, `verifyPayload`, `search`, `hits`, `free`
-- SQLite Wasm helpers (`@shiroemons/silt-wasm/sqlite`): `registerWithSqliteWasm`, `registerWithSqlJs`, `registerWithSqliteSync`, `searchAndJoinAsync`, `buildHitsJoinSql`, `SILT_HITS_CTE_SQL`, `SILT_HITS_PARAM_CTE_SQL`
+- `SiltWasm`: `openBytes`, `openBytesWithKey`, `openBytesWithPassphrase`, `openUrl`, `openUrlWithKey`, `openUrlWithPassphrase`, `reloadBytes`, `reloadBytesWithKey`, `reloadBytesWithPassphrase`, `reloadUrl`, `reloadUrlWithKey`, `reloadUrlWithPassphrase`, `info`, `verifyPayload`, `close`, `has`, `aliases`, `search`, `hits`, `searchRaw`, `hitsRaw`, `searchWithPolicy`, `hitsWithPolicy`, `infoWithPolicy` (each also with `Raw`), `free`
+- `SiltSingleIndex`: `fromBytes`, `fromBytesWithKey`, `fromBytesWithPassphrase`, `fromUrl`, `fromUrlWithKey`, `fromUrlWithPassphrase`, `isEncrypted`, `docCount`, `termCount`, `info`, `verifyPayload`, `search`, `hits`, `searchWithPolicy`, `hitsWithPolicy`, `infoWithPolicy`, `free`
+- SQLite Wasm helpers (`@shiroemons/silt-wasm/sqlite`): `registerWithSqliteWasm`, `registerWithSqlJs`, `registerWithSqliteSync`, `searchAndJoinAsync`, `searchAndJoinWithPolicyAsync`, `buildHitsJoinSql`, `SILT_HITS_CTE_SQL`, `SILT_HITS_PARAM_CTE_SQL`

@@ -109,6 +109,17 @@ const inStock = silt.queryJoin<{ id: number; title: string; stock: number; rank:
 );
 ```
 
+## Queries From Clients
+
+If your server passes on queries that come from a client, limit them with a search policy:
+
+```ts
+const policy = { preset: "strict-public", allowed_attributes: ["title", "category", "price_yen"] };
+const res = silt.searchWithPolicy("catalog", queryFromClient, policy);
+```
+
+`hitsWithPolicy`, `queryJoinWithPolicy`, and `infoWithPolicy` take a policy, too. The SQL of `queryJoinWithPolicy` has to use `silt_hits(?, ?, ?)`. The [configuration guide](../../docs/configuration.md) explains policies.
+
 ## Running Tests
 
 ```bash

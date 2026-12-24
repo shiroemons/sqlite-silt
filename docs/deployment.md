@@ -38,6 +38,9 @@ SELECT silt_open('catalog', '/data/catalog.silt');
 -- Full JSON search response (hits, total_hits, facet counts, optional explain)
 SELECT silt_search('catalog', '{"q":"まぐかっぷ","facets":["category_id"],"limit":20}');
 
+-- Limit what a query from a client may ask for (see configuration.md)
+SELECT silt_search('catalog', :query, '{"preset":"strict-public","allowed_attributes":["title","category_id"]}');
+
 -- Hybrid live-stock JOIN using the silt_hits table-valued function
 SELECT h.rank, i.id, i.title, i.stock, h.score
 FROM silt_hits('catalog', '{"q":"まぐかっぷ","limit":50}') AS h

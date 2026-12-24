@@ -79,6 +79,27 @@ let rows = stmt.query_map(params!["catalog", q_json], |r| {
 })?;
 ```
 
+## Queries From Clients
+
+If your server passes on queries that come from a client, limit them with a search policy:
+
+```rust
+use silt_engine::SearchPolicy;
+
+let policy = SearchPolicy::strict_public()
+    .with_allowed_attributes(vec!["title".to_owned(), "price_yen".to_owned()]);
+
+// Without SQLite, from the JSON of the client:
+let query = index.query_from_json_with_policy(&query_from_client, &policy)?;
+let res = index.search_with_policy(&query, &policy)?;
+
+// With `silt-rusqlite`:
+let query = Query { q: "まぐかっぷ".to_owned(), ..silt.default_query_with_policy("catalog", &policy)? };
+let res = silt.search_with_policy("catalog", &query, &policy)?;
+```
+
+`hits_with_policy` and `info_with_policy` take a policy, too. In your own SQL, pass it to `silt_hits` as the third argument. The [configuration guide](../../docs/configuration.md) explains policies.
+
 ## Running Tests
 
 ```bash

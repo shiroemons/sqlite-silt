@@ -36,7 +36,7 @@ Silt provides built-in defenses against every one of these server-side vectors. 
 ## 2. Built-in Security Controls
 
 ### Engine-Level Anti-Scraping & Anti-DoS (`SearchPolicy`)
-`silt_engine::SearchPolicy` (invoked via `Index::search_with_policy` / `search_with_policy_and_scratch`, `silt serve`, and `silt-ffi`) enforces strict bounds before query execution:
+`silt_engine::SearchPolicy` enforces strict bounds before query execution. `silt serve` applies one to every request. In SQL and in the SDKs, call the functions that take a policy, which the [configuration guide](configuration.md#limit-what-callers-may-search-for) lists. It has these limits:
 - **`max_limit` / `max_offset` / `max_total_window`**: Caps page size and total reachable pagination depth (e.g. `max_total_window = 500` in `SearchPolicy::strict_public()`), stopping single-request dumps and deep-pagination scraping.
 - **`allow_empty_query = false`**: Blocks browse-all extraction queries: `q: ""` and every other query without a word to search for, such as `"-"` or only `-term` exclusions. InstantSearch sends such a query to fill its first page. `silt serve --strict-public --allow-empty-query` allows it and keeps all other limits.
 - **`allow_explain = false`**: Prevents leaking internal BM25F weights, synonyms, and merchandising rules.
@@ -52,7 +52,7 @@ Silt provides built-in defenses against every one of these server-side vectors. 
 - **Short highlight tags**: `highlight_pre_tag`, `highlight_post_tag`, and `snippet_ellipsis_text` can be at most 64 bytes each, so a small request cannot inflate the response. In `silt serve`, the limit also covers the tags of facet value searches.
 - **`max_query_bytes`, `max_query_tokens`, `max_candidate_limit`, `max_facets`, `max_filters`, `max_filter_values`, `max_pin_ids`, `max_exclude_ids`, `max_sorts`, `max_boosts`, `max_polygon_vertices`**: Prevents CPU and memory amplification DoS. The [query specification](query-spec.md#search-policy-searchpolicy) lists what each of them limits and its default.
 
-The SQLite extension and `silt-wasm` do not take a policy. Whoever writes the query JSON there can read every attribute and ask for any number of hits, so build the query in your own code instead of passing on JSON from a client.
+Functions without a policy, such as `silt_search(alias, query)` or `search` of an SDK, limit nothing. Whoever writes the query JSON there can read every attribute and ask for any number of hits. If a query comes from a client, pass a policy, or build the query in your own code. `fastFieldBounds` of `silt-wasm` takes no policy, and tells the smallest and largest value of every numeric field, so do not pass on its result.
 
 ### What a `SearchPolicy` Cannot Do
 Leave data out of the index if one of these would expose it:

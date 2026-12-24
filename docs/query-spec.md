@@ -7,10 +7,10 @@
 - `silt_reload(alias TEXT, path TEXT) -> TEXT` (JSON status; atomic swap)
 - `silt_reload_encrypted(alias TEXT, path TEXT, key_hex TEXT) -> TEXT` (JSON status; atomic swap for encrypted snapshot with 32-byte hex key)
 - `silt_reload_passphrase(alias TEXT, path TEXT, passphrase TEXT) -> TEXT` (JSON status; atomic swap for encrypted snapshot with Argon2id passphrase)
-- `silt_info(alias TEXT) -> TEXT` (JSON metadata including `encrypted: true|false`)
+- `silt_info(alias TEXT) -> TEXT` (JSON metadata including `encrypted: true|false`), or `silt_info(alias TEXT, policy_json TEXT) -> TEXT` for what callers under a [search policy](#search-policy-searchpolicy) may know, with all limits of the policy in `policy`
 - `silt_close(alias TEXT) -> INTEGER` (`1` if closed, `0` if absent)
-- `silt_search(alias TEXT, query_json TEXT) -> TEXT` (Full JSON response with hits, facets, explain)
-- `silt_hits(alias TEXT, query_json TEXT)` (Table-valued function yielding `rank INTEGER, doc_id INTEGER, score REAL, pinned INTEGER`)
+- `silt_search(alias TEXT, query_json TEXT [, policy_json TEXT]) -> TEXT` (Full JSON response with hits, facets, explain)
+- `silt_hits(alias TEXT, query_json TEXT [, policy_json TEXT])` (Table-valued function yielding `rank INTEGER, doc_id INTEGER, score REAL, pinned INTEGER`)
 
 `silt_open*`, `silt_reload*`, and `silt_close` have side effects, so SQLite 3.30+ rejects them in views and triggers (`unsafe use of silt_open()`). Call them directly instead. `silt_hits` works in views, and `silt_search` and `silt_info` do unless `PRAGMA trusted_schema` is off.
 
@@ -207,9 +207,11 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
 - Searches that go through a `SearchPolicy`, such as those of `silt serve`, accept at most 64 bytes each for `highlight_pre_tag`, `highlight_post_tag`, and `snippet_ellipsis_text`.
 
 ### Search Policy (`SearchPolicy`)
-A policy limits what a query may ask for. `silt serve` applies one to every query, which the flags below set, and answers a query beyond a limit with `400 Bad Request`. In Rust, use `Index::search_with_policy`. In Swift and Android, pass a `policy` to the search: without one, nothing is limited. In a policy written as JSON, omitted keys keep their default and unknown keys are an error.
+A policy limits what a query may ask for. `silt serve` applies one to every query, which the flags below set, and answers a query beyond a limit with `400 Bad Request`. In SQL and in every SDK, pass the policy to the functions that take one. The [configuration guide](configuration.md#limit-what-callers-may-search-for) lists them with examples. Functions without a policy limit nothing.
 
-| Key | Default | `strict_public` | Limits |
+In a policy written as JSON, omitted keys have the value of its `preset`, and unknown keys are an error. `"preset": "default"` has the first column of values, also without a `preset`, and `"preset": "strict-public"` the second. A strict policy also needs `allowed_attributes`, or `"allow_all_attributes": true` if everything in the index is public.
+
+| Key | `default` | `strict-public` | Limits |
 | :--- | ---: | ---: | :--- |
 | `max_query_bytes` | 1,024 | 256 | Bytes in `q` and `facet_query`. `filters` may have four times as many, but at least 1,024 |
 | `max_query_tokens` | 32 | 16 | Tokens in `q`, entries in `optional_words` |
@@ -231,6 +233,8 @@ A policy limits what a query may ask for. `silt serve` applies one to every quer
 | `allow_custom_highlight_tags` | `true` | `false` | `highlight_pre_tag`, `highlight_post_tag` |
 | `allowed_attributes` | all | all | Attributes that callers may see. Queries that use any other attribute fail |
 | `allowed_query_attributes` | none | none | More attributes that queries may use, although hits leave them out |
+
+Limits that a policy leaves out follow those that it has, as in `silt serve`: `max_total_window` is `max_offset` if the policy has that, but never less than `max_limit`, and `max_candidate_limit` is at least `max_total_window`. In Swift, Kotlin, and the C ABI, this needs a `preset`.
 
 Every policy also has these limits:
 - `filters` and `filter_expr` together may have `max_filters * max_filter_values` predicates, and as many `AND`, `OR`, and `NOT` nodes.

@@ -335,6 +335,7 @@ Clone the repository and run any of these with [`just`](https://github.com/casey
 | :--- | :--- |
 | [Schema guide][schema-guide] | Turn your columns into searchable fields, facets, and sort keys |
 | [Query specification][query-spec] | Look up query options, scoring, rules, and HTTP endpoints |
+| [Configuration][configuration] | Choose where each setting belongs, and limit the queries of clients |
 | [Deployment][deployment] | Use the SQL API and ship Silt in containers |
 | [Security][security] | Understand the threat model, encryption, and server hardening |
 | [Architecture][architecture] | Learn how indexing, querying, and hot reload work |
@@ -376,6 +377,7 @@ Licensed under either [MIT][license-mit] or [Apache-2.0][license-apache], at you
 [agents]: https://github.com/shiroemons/sqlite-silt/blob/main/AGENTS.md
 [architecture]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/architecture.md
 [benchmarks]: https://github.com/shiroemons/sqlite-silt/blob/main/benchmarks/README.md
+[configuration]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/configuration.md
 [deployment]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/deployment.md
 [examples]: https://github.com/shiroemons/sqlite-silt/blob/main/examples/README.md
 [format-spec]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/format-spec.md
