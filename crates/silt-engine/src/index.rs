@@ -7,6 +7,7 @@
 
 mod candidates;
 mod memory;
+mod once;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -78,6 +79,7 @@ use candidates::{
     SortValue, ValueNumbers,
 };
 use memory::relevancy_bytes;
+use once::TryOnceLock;
 
 /// Backing byte storage for an immutable `.silt` snapshot.
 #[derive(Debug)]
@@ -819,7 +821,7 @@ pub struct Index {
     facet_name_to_id: HashMap<String, FieldId>,
     facet_label_to_id: HashMap<String, HashMap<String, i64>>,
     external_id_range: ByteRange,
-    external_id_fallback: OnceLock<HashMap<i64, DocId>>,
+    external_id_fallback: TryOnceLock<HashMap<i64, DocId>>,
     fast_field_bounds: OnceLock<BTreeMap<String, (f64, f64)>>,
     fast_columns: HashMap<String, RuntimeFastColumn>,
     /// Latitudes and longitudes, both `F64`.
@@ -1000,7 +1002,7 @@ impl Index {
             facet_name_to_id,
             facet_label_to_id,
             external_id_range,
-            external_id_fallback: OnceLock::new(),
+            external_id_fallback: TryOnceLock::new(),
             fast_field_bounds: OnceLock::new(),
             fast_columns,
             geo_columns,
@@ -3352,21 +3354,17 @@ impl Index {
             return Ok(None);
         }
 
-        if let Some(map) = self.external_id_fallback.get() {
-            return Ok(map.get(&external_id).copied());
-        }
+        let map = (self.external_id_fallback).get_or_try_init(|| self.map_external_ids())?;
+        Ok(map.get(&external_id).copied())
+    }
 
-        let mut map = HashMap::with_capacity(usize::try_from(self.header.doc_count).unwrap_or(0));
-        for raw_id in 0..self.header.doc_count {
-            let doc_id = DocId(raw_id);
-            let ext = self.read_external_id(doc_id)?;
-            map.insert(ext, doc_id);
+    /// Returns the document of every external ID, for an index whose IDs are not in ascending order.
+    fn map_external_ids(&self) -> Result<HashMap<i64, DocId>> {
+        let mut map = HashMap::with_capacity(to_index(self.header.doc_count));
+        for doc_id in (0..self.header.doc_count).map(DocId) {
+            map.insert(self.read_external_id(doc_id)?, doc_id);
         }
-        let _ = self.external_id_fallback.set(map);
-        Ok(self
-            .external_id_fallback
-            .get()
-            .and_then(|m| m.get(&external_id).copied()))
+        Ok(map)
     }
 
     /// Returns every document in the posting lists of `entries`.
