@@ -212,6 +212,10 @@ const crumbs = getHierarchicalBreadcrumb("関東 > 東京都 > 施設・駅・�
 | `queryRuleCustomData` / `queryRuleContext` / diagnostics | `ruleContexts`, `enableRules`, `userData`, `appliedRules`, `getRankingInfo` (`_rankingInfo`), `clickAnalytics` (`queryID`) | Persisted `[[rules]]` evaluation, per-hit ranking diagnostics, CSPRNG `queryID` |
 | `pagination` / `infiniteHits` / `hitsPerPage` / `stats` | `page`, `hitsPerPage`, policy-capped `nbPages`, `offset` + `length`, `nbHits`, `processingTimeMS` | `offset`, `limit`, `candidate_limit`, `total_hits`, `SearchPolicy::max_total_window` |
 
+### Defaults
+
+Requests leave out most parameters. Set your own defaults in `[search]` of `schema.toml`, for example `limit = 24` for `hitsPerPage`. They apply in all three modes. The [query specification](../../docs/query-spec.md#defaults-of-the-index-search) lists the keys. Without them, a request gets 20 hits per page, 20 values per facet, only hits that have all words, and all stored attributes with highlights.
+
 ---
 
 ## Live Demo & Tests

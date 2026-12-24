@@ -20,11 +20,12 @@ const DEFAULT_CANDIDATE_LIMIT = 500;
  * It must not depend on the requested page: boosts and rules re-rank the candidate pool, so pages
  * cut from pools of different sizes would repeat some records and skip others.
  * @param {number} maxTotalWindow
+ * @param {number} [defaultLimit] `0` has no limit
  * @returns {number}
  */
-function candidateLimitForWindow(maxTotalWindow) {
-  if (!Number.isFinite(maxTotalWindow)) return 0;
-  return Math.max(Math.ceil(maxTotalWindow), DEFAULT_CANDIDATE_LIMIT);
+function candidateLimitForWindow(maxTotalWindow, defaultLimit = DEFAULT_CANDIDATE_LIMIT) {
+  if (!Number.isFinite(maxTotalWindow) || defaultLimit === 0) return 0;
+  return Math.max(Math.ceil(maxTotalWindow), defaultLimit);
 }
 
 /**
@@ -598,8 +599,11 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
 
   const queryText = params.query != null ? String(params.query) : "";
   const page = Math.max(0, Number.parseInt(String(params.page ?? 0), 10) || 0);
-  const parsedHpp = Number.parseInt(String(params.hitsPerPage ?? DEFAULT_HITS_PER_PAGE), 10);
-  const hitsPerPage = Number.isNaN(parsedHpp) ? DEFAULT_HITS_PER_PAGE : Math.max(0, parsedHpp);
+  // What the request leaves out comes from the index, and then from this adapter.
+  const defaults = indexInfo.search_defaults ?? {};
+  const defaultHpp = defaults.limit ?? DEFAULT_HITS_PER_PAGE;
+  const parsedHpp = Number.parseInt(String(params.hitsPerPage ?? defaultHpp), 10);
+  const hitsPerPage = Number.isNaN(parsedHpp) ? defaultHpp : Math.max(0, parsedHpp);
   const explicitOffset = parseOptionalUint(params.offset);
   const explicitLength = parseOptionalUint(params.length);
   const useOffsetLength = explicitOffset !== null || explicitLength !== null;
@@ -629,9 +633,9 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     reportedPage = page;
   }
 
+  const defaultMaxValues = defaults.facet_limit ?? DEFAULT_MAX_VALUES_PER_FACET;
   const maxValuesPerFacet =
-    Number.parseInt(String(params.maxValuesPerFacet ?? DEFAULT_MAX_VALUES_PER_FACET), 10) ||
-    DEFAULT_MAX_VALUES_PER_FACET;
+    Number.parseInt(String(params.maxValuesPerFacet ?? defaultMaxValues), 10) || defaultMaxValues;
   const preTag = params.highlightPreTag != null ? String(params.highlightPreTag) : "<em>";
   const postTag = params.highlightPostTag != null ? String(params.highlightPostTag) : "</em>";
 
@@ -822,7 +826,7 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     q: queryText,
     limit: queryLimit,
     offset: queryOffset,
-    candidate_limit: candidateLimitForWindow(maxTotalWindow),
+    candidate_limit: candidateLimitForWindow(maxTotalWindow, defaults.candidate_limit),
     facets: siltFacets,
     facet_limit: maxValuesPerFacet,
   };
@@ -904,8 +908,10 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     siltQuery.attribute_for_distinct = params.attributeForDistinct.trim();
   }
 
-  // Algolia InstantSearch defaults to multi-word AND matching.
-  siltQuery.match_all_terms = true;
+  // InstantSearch expects hits to have all words, unless the index has another default.
+  if (defaults.match_all_terms === undefined) {
+    siltQuery.match_all_terms = true;
+  }
 
   const restrictedAttrs = parseStringListParam(params.restrictSearchableAttributes);
   if (restrictedAttrs !== null) {
@@ -930,7 +936,10 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     siltQuery.min_word_size_for_2_typos = min2Typos;
   }
   const disableTypoAttrs = parseStringListParam(params.disableTypoToleranceOnAttributes);
-  if (disableTypoAttrs && disableTypoAttrs.length > 0) {
+  if (
+    disableTypoAttrs &&
+    (disableTypoAttrs.length > 0 || defaults.disable_typo_tolerance_on_attributes)
+  ) {
     siltQuery.disable_typo_tolerance_on_attributes = disableTypoAttrs;
   }
   if (typeof params.queryType === "string" && params.queryType.trim()) {
@@ -977,7 +986,7 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     siltQuery.ignore_plurals = params.ignorePlurals;
   }
   const queryLanguages = parseStringListParam(params.queryLanguages);
-  if (queryLanguages && queryLanguages.length > 0) {
+  if (queryLanguages && (queryLanguages.length > 0 || defaults.query_languages)) {
     siltQuery.query_languages = queryLanguages;
   }
 
@@ -1030,40 +1039,58 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
 
   const hasStored =
     !Array.isArray(indexInfo.stored_fields) || indexInfo.stored_fields.length > 0;
-  const explicitEmptyAttrs =
-    Array.isArray(params.attributesToRetrieve) && params.attributesToRetrieve.length === 0;
-  const explicitEmptyHl =
-    Array.isArray(params.attributesToHighlight) && params.attributesToHighlight.length === 0;
-  const parsedRetrieveAttrs = parseStringListParam(params.attributesToRetrieve);
-  const parsedHlAttrs = parseStringListParam(params.attributesToHighlight);
-  const parsedSnippetAttrs = parseStringListParam(params.attributesToSnippet);
+  const wantsNone = (/** @type {unknown} */ names) => Array.isArray(names) && names.length === 0;
+  const wanted = (/** @type {unknown} */ names) => {
+    const parsed = parseStringListParam(names);
+    return parsed && parsed.length > 0 ? parsed : undefined;
+  };
+  // The engine adds the defaults of the index for whatever this query leaves out, so a default that the
+  // request does not want has to be replaced.
+  const replaceDefault = (/** @type {string} */ key, /** @type {any} */ value) => {
+    if (defaults[key] !== undefined) siltQuery[key] = value;
+  };
 
+  let highlight = false;
   if (hasStored && queryLimit > 0) {
-    if (!explicitEmptyAttrs) {
-      if (parsedRetrieveAttrs && parsedRetrieveAttrs.length > 0) {
-        siltQuery.attributes_to_retrieve = parsedRetrieveAttrs;
-      } else {
-        siltQuery.attributes_to_retrieve = ["*"];
-      }
+    const retrieved = wantsNone(params.attributesToRetrieve)
+      ? []
+      : (wanted(params.attributesToRetrieve) ?? defaults.attributes_to_retrieve ?? ["*"]);
+    if (retrieved.length > 0) {
+      siltQuery.attributes_to_retrieve = retrieved;
+    } else {
+      replaceDefault("attributes_to_retrieve", []);
     }
-    const shouldHighlight =
-      !explicitEmptyHl && (!explicitEmptyAttrs || (parsedHlAttrs && parsedHlAttrs.length > 0));
-    if (shouldHighlight) {
+
+    const highlighted = wanted(params.attributesToHighlight);
+    highlight =
+      !wantsNone(params.attributesToHighlight) &&
+      (highlighted !== undefined || (defaults.highlight ?? retrieved.length > 0));
+    if (highlight) {
       siltQuery.highlight = true;
-      if (parsedHlAttrs && parsedHlAttrs.length > 0) {
-        siltQuery.attributes_to_highlight = parsedHlAttrs;
-      }
+      if (highlighted) siltQuery.attributes_to_highlight = highlighted;
+    } else {
+      replaceDefault("highlight", false);
     }
-    if (parsedSnippetAttrs && parsedSnippetAttrs.length > 0) {
-      siltQuery.attributes_to_snippet = parsedSnippetAttrs;
+
+    const snippets = wantsNone(params.attributesToSnippet)
+      ? []
+      : (wanted(params.attributesToSnippet) ?? defaults.attributes_to_snippet ?? []);
+    if (snippets.length > 0) {
+      siltQuery.attributes_to_snippet = snippets;
       if (params.snippetEllipsisText != null) {
         siltQuery.snippet_ellipsis_text = String(params.snippetEllipsisText);
       }
+    } else {
+      replaceDefault("attributes_to_snippet", []);
     }
-    if (siltQuery.highlight || siltQuery.attributes_to_snippet) {
+    if (highlight || snippets.length > 0) {
       siltQuery.highlight_pre_tag = preTag;
       siltQuery.highlight_post_tag = postTag;
     }
+  } else {
+    replaceDefault("attributes_to_retrieve", []);
+    replaceDefault("highlight", false);
+    replaceDefault("attributes_to_snippet", []);
   }
 
   return {
@@ -1071,7 +1098,7 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     page: reportedPage,
     hitsPerPage: effectiveHpp,
     offsetLength: useOffsetLength ? { offset: queryOffset, length: queryLimit } : null,
-    disableHighlight: !siltQuery.highlight,
+    disableHighlight: !highlight,
     requestedFacets,
     explicitSortFacets,
     preTag,
@@ -1363,13 +1390,12 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
       }
     }
   }
-  if (meta.explicitSortFacets) {
-    for (const facetName of Object.keys(facets)) {
-      valuesOrdering[facetName] = {
-        ...(valuesOrdering[facetName] ?? {}),
-        sortRemainingBy: meta.explicitSortFacets,
-      };
-    }
+  const defaultSort = meta.indexInfo?.search_defaults?.sort_facet_values_by;
+  for (const facetName of Object.keys(facets)) {
+    const values = valuesOrdering[facetName] ?? {};
+    // The index can have another order for a single facet, which only a request replaces.
+    const sortRemainingBy = meta.explicitSortFacets ?? values.sortRemainingBy ?? defaultSort;
+    if (sortRemainingBy) valuesOrdering[facetName] = { ...values, sortRemainingBy };
   }
   if (facetOrder.length > 0 || Object.keys(valuesOrdering).length > 0) {
     /** @type {Record<string, any>} */

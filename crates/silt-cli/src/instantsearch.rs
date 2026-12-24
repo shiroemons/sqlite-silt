@@ -17,18 +17,16 @@ use silt_engine::{
     AroundPrecision, AroundRadius, DistinctConfig, FacetBucket, FacetOrderingFacets,
     FacetSortOrder, FilterExpr, FilterValue, GeoPoint, Index, LanguageOption, OptionalFilter,
     OptionalFilterGroup, Query, QueryType, RatingFacetSpec, RemoveWordsIfNoResults,
-    RenderingContent, SearchHit, SearchResponse, SearchScratch, SortSpec, TypoToleranceMode,
-    escape_html, highlight_text_escaped, parse_facet_filter_atom, parse_inside_bounding_box_value,
-    parse_inside_polygon_value, parse_numeric_filter_atom, parse_optional_filter_atom,
-    parse_tag_filter_atom,
+    RenderingContent, SearchDefaults, SearchHit, SearchResponse, SearchScratch, SortSpec,
+    TypoToleranceMode, escape_html, highlight_text_escaped, parse_facet_filter_atom,
+    parse_inside_bounding_box_value, parse_inside_polygon_value, parse_numeric_filter_atom,
+    parse_optional_filter_atom, parse_tag_filter_atom,
 };
 
 use crate::serve::{
     HttpResponse, MessageMemory, ServeConfig, ServeRegistry, percent_decode, search_error,
 };
 
-const DEFAULT_HITS_PER_PAGE: usize = 20;
-const DEFAULT_MAX_VALUES_PER_FACET: usize = 20;
 const MAX_ALGOLIA_BATCH_REQUESTS: usize = 32;
 
 /// JSON object wrapper preserving exact key insertion order without requiring `serde_json/preserve_order`.
@@ -367,10 +365,19 @@ fn execute_single_algolia_request(
         .map_err(|msg| (404, "Not Found", msg))?;
 
     let page = get_usize_param(&params, "page").unwrap_or(0);
-    let hits_per_page = get_usize_param(&params, "hitsPerPage").unwrap_or(DEFAULT_HITS_PER_PAGE);
+    let mut silt_query = build_silt_query(&params, &idx, policy, replica_sort)
+        .map_err(|msg| (400, "Bad Request", msg))?;
+    let requested_hpp = get_usize_param(&params, "hitsPerPage");
+    let hits_per_page = requested_hpp.unwrap_or(silt_query.limit);
     let explicit_offset = get_usize_param(&params, "offset");
     let explicit_length = get_usize_param(&params, "length");
     let use_offset_length = explicit_offset.is_some() || explicit_length.is_some();
+    if explicit_offset.is_some_and(|offset| offset > 0)
+        && explicit_length.or(requested_hpp).is_none()
+    {
+        idx.check_offset_without_limit(policy)
+            .map_err(|err| search_error(&err))?;
+    }
 
     let (query_offset, query_limit, effective_hpp, reported_page) = if use_offset_length {
         let off = explicit_offset.unwrap_or(0);
@@ -392,8 +399,6 @@ fn execute_single_algolia_request(
         (off, lim, hits_per_page, page)
     };
 
-    let mut silt_query = build_silt_query(&params, &idx, policy, replica_sort)
-        .map_err(|msg| (400, "Bad Request", msg))?;
     silt_query.offset = query_offset;
     silt_query.limit = query_limit;
     // `nbPages` counts pages up to `max_total_window`, so the pool has to fill them all. Its size must
@@ -405,13 +410,7 @@ fn execute_single_algolia_request(
         .min(policy.max_candidate_limit);
     silt_query.facet_limit = silt_query.facet_limit.min(policy.max_facet_limit);
     if query_limit == 0 {
-        silt_query.attributes_to_retrieve = None;
-        silt_query.attributes_to_highlight = None;
-        silt_query.attributes_to_snippet = None;
-        silt_query.snippet_ellipsis_text = None;
-        silt_query.highlight = false;
-        silt_query.highlight_pre_tag = None;
-        silt_query.highlight_post_tag = None;
+        return_no_attributes(&mut silt_query);
     }
     if !policy.allow_custom_highlight_tags {
         silt_query.highlight_pre_tag = None;
@@ -517,12 +516,13 @@ fn build_silt_query(
     policy: &silt_engine::SearchPolicy,
     replica_sort: Option<SortSpec>,
 ) -> Result<Query, String> {
-    let mut query = Query::default();
+    let mut query = idx.default_query_with_policy(policy);
     if let Some(q) = get_str_param(params, "query") {
         query.q = q;
     }
 
     let schema = idx.metadata();
+    let defaults = idx.search_defaults();
     let fast_fields = idx.fast_field_names();
     let facet_names: BTreeSet<&str> = schema
         .facet_fields
@@ -558,8 +558,9 @@ fn build_silt_query(
             .collect();
     }
 
-    query.facet_limit =
-        get_usize_param(params, "maxValuesPerFacet").unwrap_or(DEFAULT_MAX_VALUES_PER_FACET);
+    if let Some(max_values) = get_usize_param(params, "maxValuesPerFacet") {
+        query.facet_limit = max_values;
+    }
     if let Some(sort_facets_raw) = get_str_param(params, "sortFacetValuesBy") {
         query.sort_facet_values_by = parse_sort_facet_values_by(&sort_facets_raw)?;
     }
@@ -609,10 +610,14 @@ fn build_silt_query(
         query.attribute_for_distinct = Some(attr_distinct);
     }
 
+    // InstantSearch expects hits to have all words, unless the index has another default.
+    query.match_all_terms = defaults.match_all_terms.unwrap_or(true);
     apply_matching_control_params(params, &mut query)?;
     let stored_fields = &schema.stored_fields;
     if stored_fields.iter().any(|name| policy.returns_field(name)) {
-        apply_stored_and_highlight_params(params, &mut query);
+        apply_stored_and_highlight_params(params, defaults, &mut query);
+    } else {
+        return_no_attributes(&mut query);
     }
 
     // The search validates the query, after `policy` has limited how long `filters` may be.
@@ -623,9 +628,6 @@ fn apply_matching_control_params(
     params: &Map<String, Value>,
     query: &mut Query,
 ) -> Result<(), String> {
-    // Algolia InstantSearch defaults to multi-word AND matching.
-    query.match_all_terms = true;
-
     if let Some(restricted) = parse_string_list_param(params.get("restrictSearchableAttributes")) {
         query.restrict_searchable_attributes = Some(restricted);
     }
@@ -672,8 +674,8 @@ fn apply_matching_control_params(
     }
     if let Some(val) = params.get("relevancyStrictness") {
         query.relevancy_strictness = match val {
-            Value::Null => None,
-            Value::String(s) if s.trim().is_empty() => None,
+            Value::Null => query.relevancy_strictness,
+            Value::String(s) if s.trim().is_empty() => query.relevancy_strictness,
             Value::Number(n) => {
                 let v = n
                     .as_u64()
@@ -812,44 +814,59 @@ fn parse_remove_words_param(raw: &str) -> Result<RemoveWordsIfNoResults, String>
     }
 }
 
-/// Sets what hits contain. An index without stored fields that the policy returns ignores these
-/// parameters.
-fn apply_stored_and_highlight_params(params: &Map<String, Value>, query: &mut Query) {
-    let explicit_empty_attrs = matches!(
-        params.get("attributesToRetrieve"),
-        Some(Value::Array(arr)) if arr.is_empty()
-    );
-    let explicit_empty_hl = matches!(
-        params.get("attributesToHighlight"),
-        Some(Value::Array(arr)) if arr.is_empty()
-    );
-    let parsed_hl_attrs = parse_string_list_param(params.get("attributesToHighlight"));
-    let parsed_snippet_attrs = parse_string_list_param(params.get("attributesToSnippet"));
+/// Sets what hits contain: what the request asks for, or else the index, or else all stored attributes
+/// with highlights.
+fn apply_stored_and_highlight_params(
+    params: &Map<String, Value>,
+    defaults: &SearchDefaults,
+    query: &mut Query,
+) {
+    let wants_none = |key| matches!(params.get(key), Some(Value::Array(names)) if names.is_empty());
+    let wanted = |key| parse_string_list_param(params.get(key)).filter(|names| !names.is_empty());
 
-    if !explicit_empty_attrs {
-        query.attributes_to_retrieve =
-            match parse_string_list_param(params.get("attributesToRetrieve")) {
-                Some(list) if !list.is_empty() => Some(list),
-                _ => Some(vec!["*".to_owned()]),
-            };
+    if wants_none("attributesToRetrieve") {
+        query.attributes_to_retrieve = None;
+    } else if let Some(names) = wanted("attributesToRetrieve") {
+        query.attributes_to_retrieve = Some(names);
+    } else if defaults.attributes_to_retrieve.is_none() {
+        query.attributes_to_retrieve = Some(vec!["*".to_owned()]);
     }
+    let returned = query.attributes_to_retrieve.as_ref();
+    let returns_nothing = returned.is_none_or(Vec::is_empty);
 
-    let should_highlight =
-        !explicit_empty_hl && (!explicit_empty_attrs || parsed_hl_attrs.is_some());
-    if should_highlight {
+    if wants_none("attributesToHighlight") {
+        query.highlight = false;
+        query.attributes_to_highlight = None;
+    } else if let Some(names) = wanted("attributesToHighlight") {
         query.highlight = true;
-        query.attributes_to_highlight = parsed_hl_attrs;
+        query.attributes_to_highlight = Some(names);
+    } else if defaults.highlight.is_none() {
+        query.highlight = !returns_nothing;
     }
-    if let Some(snippet_attrs) = parsed_snippet_attrs
-        && !snippet_attrs.is_empty()
-    {
-        query.attributes_to_snippet = Some(snippet_attrs);
+
+    if wants_none("attributesToSnippet") {
+        query.attributes_to_snippet = None;
+    } else if let Some(names) = wanted("attributesToSnippet") {
+        query.attributes_to_snippet = Some(names);
+    }
+    if query.attributes_to_snippet.is_some() {
         query.snippet_ellipsis_text = get_str_param(params, "snippetEllipsisText");
     }
     if query.highlight || query.attributes_to_snippet.is_some() {
         query.highlight_pre_tag = get_str_param(params, "highlightPreTag");
         query.highlight_post_tag = get_str_param(params, "highlightPostTag");
     }
+}
+
+/// Undoes [`apply_stored_and_highlight_params`], and what the index returns by default.
+fn return_no_attributes(query: &mut Query) {
+    query.attributes_to_retrieve = None;
+    query.attributes_to_highlight = None;
+    query.attributes_to_snippet = None;
+    query.snippet_ellipsis_text = None;
+    query.highlight = false;
+    query.highlight_pre_tag = None;
+    query.highlight_post_tag = None;
 }
 
 fn parse_requested_facets(params: &Map<String, Value>) -> Vec<String> {
@@ -1304,11 +1321,15 @@ fn build_algolia_rendering_content(
         ordering.facets = (!order.is_empty()).then_some(FacetOrderingFacets { order });
     }
 
-    if let Some(sort_order) = explicit_sort_facets {
+    let default_sort = idx.search_defaults().sort_facet_values_by;
+    if let Some(sort_order) = explicit_sort_facets.or(default_sort) {
         let sort_str = sort_order.as_str().to_owned();
         for facet_name in facets.keys() {
             let entry = ordering.values.entry(facet_name.clone()).or_default();
-            entry.sort_remaining_by = Some(sort_str.clone());
+            // The index can have another order for a single facet, which only a request replaces.
+            if explicit_sort_facets.is_some() || entry.sort_remaining_by.is_none() {
+                entry.sort_remaining_by = Some(sort_str.clone());
+            }
         }
     }
 

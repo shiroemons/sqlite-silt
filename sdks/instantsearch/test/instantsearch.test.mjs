@@ -2275,3 +2275,153 @@ stored = ["category", "brand", "price", "rating"]
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+/**
+ * Lines for `[search]`, the same parameters of InstantSearch if there are any, those that opt out of the
+ * default again, and a request whose result depends on it.
+ */
+const SEARCH_DEFAULTS = [
+  ["limit = 2", { hitsPerPage: 2 }, { hitsPerPage: 20 }, { query: "mug" }],
+  ["facet_limit = 1", { maxValuesPerFacet: 1 }, { maxValuesPerFacet: 20 }, { query: "mug", facets: ["brand"] }],
+  ['sort_facet_values_by = "alpha"', { sortFacetValuesBy: "alpha" }, { sortFacetValuesBy: "count" }, { query: "mug", facets: ["brand"] }],
+  ['attributes_to_retrieve = ["title", "price"]', { attributesToRetrieve: ["title", "price"] }, { attributesToRetrieve: ["*"] }, { query: "mug" }],
+  ["attributes_to_retrieve = []", { attributesToRetrieve: [] }, { attributesToRetrieve: ["*"] }, { query: "mug" }],
+  ["highlight = false", { attributesToHighlight: [] }, { attributesToHighlight: ["*"] }, { query: "mug" }],
+  ['highlight = true\nattributes_to_highlight = ["title"]', { attributesToHighlight: ["title"] }, { attributesToHighlight: [] }, { query: "mug" }],
+  ['attributes_to_snippet = ["title:1"]', { attributesToSnippet: ["title:1"] }, { attributesToSnippet: [] }, { query: "mug", snippetEllipsisText: "..." }],
+  ["match_all_terms = false", null, null, { query: "blue mug" }],
+  ['match_all_terms = false\nremove_words_if_no_results = "lastWords"', { removeWordsIfNoResults: "lastWords" }, { removeWordsIfNoResults: "none" }, { query: "blue mug sofa" }],
+  ['query_type = "prefixNone"', { queryType: "prefixNone" }, { queryType: "prefixLast" }, { query: "stone" }],
+  ["typo_tolerance = false", { typoTolerance: false }, { typoTolerance: true }, { query: "grean" }],
+  ["min_word_size_for_1_typo = 6", { minWordSizefor1Typo: 6 }, { minWordSizefor1Typo: 4 }, { query: "grean" }],
+  ["min_word_size_for_2_typos = 12", { minWordSizefor2Typos: 12 }, { minWordSizefor2Typos: 8 }, { query: "stanewara" }],
+  ['disable_typo_tolerance_on_attributes = ["title"]', { disableTypoToleranceOnAttributes: ["title"] }, { disableTypoToleranceOnAttributes: [] }, { query: "grean" }],
+  ['remove_stop_words = ["en"]', { removeStopWords: ["en"] }, { removeStopWords: false }, { query: "the mug" }],
+  ["ignore_plurals = true", { ignorePlurals: true }, { ignorePlurals: false }, { query: "cups", typoTolerance: false }],
+  ['query_languages = ["ja"]', { queryLanguages: ["ja"] }, { queryLanguages: [] }, { query: "the mug", removeStopWords: true }],
+  ["boost = { price = 1.5 }", null, null, { query: "mug" }],
+  ["relevancy_strictness = 95", { relevancyStrictness: 95 }, { relevancyStrictness: 0 }, { query: "mug", indexSuffix: ":price:asc" }],
+  ["distinct = 1", { distinct: 1 }, { distinct: false }, { query: "mug", facets: ["brand"] }],
+];
+
+test("defaults of the index apply between the request and the adapter: HTTP, Wasm, and Local", async () => {
+  const siltBin = findSiltCli();
+  assert.ok(siltBin, "expected compiled silt CLI in target/{release,debug}/silt");
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "silt-is-defaults-")));
+  const rows = [
+    { id: 1, title: "blue mug", body: "the green cup", brand: "Kinto", price: 10 },
+    { id: 2, title: "red mug", body: "a present", brand: "Kinto", price: 900 },
+    { id: 3, title: "green mug mug", body: "glass", brand: "Hario", price: 40 },
+    { id: 4, title: "mug", body: "stoneware", brand: "Hario", price: 3000 },
+    { id: 5, title: "yellow mug tree", body: "holds six mugs", brand: "Kinto", price: 70 },
+    { id: 6, title: "blue stoneware plate", body: "goes with the mug", brand: "Arita", price: 5 },
+  ];
+  const jsonlPath = path.join(tmpDir, "rows.jsonl");
+  fs.writeFileSync(jsonlPath, rows.map((row) => JSON.stringify(row)).join("\n"), "utf8");
+  const indexPath = (alias) => path.join(tmpDir, `${alias}.silt`);
+  const build = (alias, search) => {
+    const schemaPath = path.join(tmpDir, `${alias}.toml`);
+    const schema = `
+attribute_for_distinct = "brand"
+
+[source]
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[fields]
+stored = ["price"]
+
+[[fields.text]]
+name = "title"
+weight = 2.0
+store = true
+
+[[fields.text]]
+name = "body"
+weight = 1.0
+store = true
+
+[[fields.facet]]
+name = "brand"
+type = "string"
+
+[[fields.fast]]
+name = "price"
+type = "i64"
+
+[search]
+${search}
+`;
+    fs.writeFileSync(schemaPath, schema, "utf8");
+    const args = ["--config", schemaPath, "--source", jsonlPath, "--out", indexPath(alias)];
+    execFileSync(siltBin, ["build", "--no-encrypt", ...args], { stdio: "pipe" });
+  };
+  const aliases = SEARCH_DEFAULTS.map((_, i) => `defaults${i}`);
+  build("plain", "");
+  SEARCH_DEFAULTS.forEach(([search], i) => build(aliases[i], search));
+  aliases.push("plain");
+
+  const port = await getFreePort();
+  const url = `http://127.0.0.1:${port}`;
+  const reload = ["--allow-reload", "--reload-dir", tmpDir];
+  const args = ["serve", indexPath("plain"), "--alias", "plain", "--port", String(port), ...reload];
+  const child = spawn(siltBin, args, { stdio: "ignore" });
+  const db = new DatabaseSync(":memory:", { allowExtension: true });
+  let wasmRegistry = null;
+  try {
+    await waitForHealth(url);
+    const silt = loadSilt(db, { libraryPath: findNewestSiltLib() });
+    for (const alias of aliases) {
+      silt.open(alias, indexPath(alias));
+      const body = JSON.stringify({ path: indexPath(alias) });
+      const res = await fetch(`${url}/indexes/${alias}/reload`, { method: "POST", body });
+      assert.equal(res.status, 200, await res.text());
+    }
+    const clients = {
+      http: createSiltHttpSearchClient({ url }),
+      local: createSiltLocalSearchClient(silt, { aliases }),
+    };
+    const wasmFilePath = path.resolve(repoRoot, "sdks", "wasm", "pkg", "silt_wasm_bg.wasm");
+    if (process.env.SILT_REQUIRE_WASM === "1" || fs.existsSync(wasmFilePath)) {
+      const wasmMod = await import("../../wasm/src/index.mjs");
+      await wasmMod.initSiltWasm(fs.readFileSync(wasmFilePath));
+      wasmRegistry = new wasmMod.SiltWasm();
+      for (const alias of aliases) wasmRegistry.openBytes(alias, fs.readFileSync(indexPath(alias)));
+      clients.wasm = createSiltWasmSearchClient(wasmRegistry);
+    }
+
+    const search = async (client, alias, { indexSuffix = "", ...params }) => {
+      const { results } = await client.search([{ indexName: `${alias}${indexSuffix}`, params }]);
+      const { index, params: _, processingTimeMS, ...result } = results[0];
+      return result;
+    };
+    for (const [i, [name, same, other, request]] of SEARCH_DEFAULTS.entries()) {
+      const answers = {};
+      for (const [mode, client] of Object.entries(clients)) {
+        const message = `${mode}: ${name}`;
+        const byDefault = await search(client, aliases[i], request);
+        const without = await search(client, "plain", request);
+        assert.notDeepEqual(byDefault, without, `${message} changes nothing`);
+        answers[mode] = { byDefault };
+        if (!same) continue;
+        const requested = await search(client, "plain", { ...request, ...same });
+        assert.deepEqual(byDefault, requested, message);
+        const replaced = await search(client, aliases[i], { ...request, ...other });
+        const expected = await search(client, "plain", { ...request, ...other });
+        // The neighbor of this key in the index has no parameter that replaces it.
+        if (!name.startsWith("match_all_terms")) assert.deepEqual(replaced, expected, message);
+        answers[mode].replaced = replaced;
+      }
+      for (const mode of Object.keys(clients)) {
+        assert.deepEqual(answers[mode], answers.http, `${mode} and http: ${name}`);
+      }
+    }
+  } finally {
+    wasmRegistry?.free();
+    db.close();
+    child.kill("SIGTERM");
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

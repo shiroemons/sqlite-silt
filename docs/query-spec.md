@@ -135,6 +135,7 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
 - `distinct` is a number or a boolean here. The attribute belongs into `attribute_for_distinct` at the top of `schema.toml`.
 - `boost` only reorders the `candidate_limit` best matches, and an empty `q` has the first documents of the index as candidates. Use `sort` to rank all matches by a number.
 - Indexes with `[search]` open in older versions, which ignore it. If a later version wrote a value that this one does not know, only that default has no effect. `ignored_search_defaults` in the index information names it.
+- InstantSearch takes what a request leaves out from `[search]`, and only then from its own defaults: 20 hits per page, 20 values per facet, hits with all words, and all stored attributes with highlights. The candidates always fill every page, even if `candidate_limit` is smaller.
 - In Rust, `Index::query_from_json` and `Index::default_query` return queries with the defaults. `Index::search` takes a `Query` as it is.
 
 ### Filter Predicates, Boolean AST, Optional Filters & Dynamic Facet Stats

@@ -8,11 +8,30 @@ mod common;
 
 use common::{TempIndex, TestResult, check_every_key};
 
-/// Serves the index at `path` for a single request, and returns the status and the body.
+/// Searches the index at `path`, and returns the status and the body.
 fn request(
     path: &Path,
     policy: &SearchPolicy,
     method: &str,
+    query_string: &str,
+    body: &str,
+) -> TestResult<(u16, serde_json::Value)> {
+    send(
+        path,
+        policy,
+        method,
+        "/indexes/default/search",
+        query_string,
+        body,
+    )
+}
+
+/// Serves the index at `path` for a single request, and returns the status and the body.
+fn send(
+    path: &Path,
+    policy: &SearchPolicy,
+    method: &str,
+    url_path: &str,
     query_string: &str,
     body: &str,
 ) -> TestResult<(u16, serde_json::Value)> {
@@ -23,7 +42,7 @@ fn request(
     let registry = ServeRegistry::open_initial("default", path, &config)?;
     let request = HttpRequest {
         method: method.to_owned(),
-        path: "/indexes/default/search".to_owned(),
+        path: url_path.to_owned(),
         query_string: query_string.to_owned(),
         authorization: None,
         api_key_header: None,
@@ -38,6 +57,16 @@ fn request(
         body.remove("processing_time_ms");
     }
     Ok((response.status, body))
+}
+
+/// Sends an `InstantSearch` request with `params`.
+fn instant_search(
+    path: &Path,
+    policy: &SearchPolicy,
+    params: &str,
+) -> TestResult<(u16, serde_json::Value)> {
+    let body = json!({ "params": params }).to_string();
+    send(path, policy, "POST", "/1/indexes/default/query", "", &body)
 }
 
 fn get(path: &Path, policy: &SearchPolicy, query: &str) -> TestResult<(u16, serde_json::Value)> {
@@ -145,5 +174,45 @@ fn indexes_whose_defaults_a_policy_refuses_are_not_served() -> TestResult {
 
     reload(&good).map_err(|(_, _, message)| message)?;
     assert!(!Arc::ptr_eq(&served, &registry.get("shop")?));
+    Ok(())
+}
+
+#[test]
+fn instant_search_counts_pages_of_the_lowered_size() -> TestResult {
+    let policy = SearchPolicy {
+        max_limit: 2,
+        ..SearchPolicy::default()
+    };
+    for search in ["", "limit = 200"] {
+        let index = TempIndex::with_defaults(search)?;
+        let mut found = Vec::new();
+        for page in 0..3 {
+            let params = format!("query=mug&page={page}");
+            let (status, result) = instant_search(index.path(), &policy, &params)?;
+            assert_eq!(status, 200, "{result}");
+            let number = |key| result.get(key).and_then(serde_json::Value::as_u64);
+            let pages = ["hitsPerPage", "nbPages", "nbHits"].map(number);
+            assert_eq!(pages, [Some(2), Some(3), Some(6)], "{result}");
+            let hits = result.get("hits").and_then(serde_json::Value::as_array);
+            let ids = hits
+                .into_iter()
+                .flatten()
+                .map(|hit| hit["objectID"].clone());
+            found.extend(ids.map(|id| id.to_string()));
+        }
+        found.sort();
+        found.dedup();
+        assert_eq!(found.len(), 6);
+
+        for (params, expected) in [
+            ("query=mug&offset=2", 400),
+            ("query=mug&offset=0", 200),
+            ("query=mug&offset=2&length=2", 200),
+            ("query=mug&hitsPerPage=3", 400),
+        ] {
+            let (status, result) = instant_search(index.path(), &policy, params)?;
+            assert_eq!(status, expected, "{params}: {result}");
+        }
+    }
     Ok(())
 }
