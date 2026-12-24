@@ -6,9 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, LoadExtensionGuard, params};
+use rusqlite::{Connection, LoadExtensionGuard, Params, params};
 use serde::{Deserialize, Serialize};
-use silt_engine::{IndexInfo, Query, SearchResponse};
+use silt_engine::{IndexInfo, Query, SearchPolicy, SearchResponse};
 use thiserror::Error;
 
 /// C-ABI entry point exported by `libsilt.so` / `libsilt.dylib`.
@@ -317,6 +317,19 @@ impl<'conn> SiltConn<'conn> {
         Ok(serde_json::from_str(&raw)?)
     }
 
+    /// Like [`Self::info`], but without the attributes that `policy` hides from its callers.
+    ///
+    /// # Errors
+    /// Returns [`SiltAdapterError`] if `alias` is unknown, `policy` is not valid, or JSON decoding fails.
+    pub fn info_with_policy(&self, alias: &str, policy: &SearchPolicy) -> Result<InfoResponse> {
+        let raw: String = self.conn.query_row(
+            "SELECT silt_info(?1, ?2)",
+            params![alias, serde_json::to_string(policy)?],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
     /// Returns an empty query that has the defaults of the index `alias` (`[search]` in its schema).
     ///
     /// [`Self::search`] and [`Self::hits`] send every field of a [`Query`], so [`Query::default`] would
@@ -327,6 +340,18 @@ impl<'conn> SiltConn<'conn> {
     /// Returns [`SiltAdapterError`] if `alias` is unknown or JSON decoding fails.
     pub fn default_query(&self, alias: &str) -> Result<Query> {
         Ok(self.info(alias)?.info.search_defaults.query())
+    }
+
+    /// Like [`Self::default_query`], but no default is larger than `policy` allows.
+    ///
+    /// Start from this for [`Self::search_with_policy`] and [`Self::hits_with_policy`]: `policy` can
+    /// refuse the values of [`Query::default`], because it cannot tell them from those of a caller.
+    ///
+    /// # Errors
+    /// Returns [`SiltAdapterError`] if `alias` is unknown, `policy` is not valid, or JSON decoding fails.
+    pub fn default_query_with_policy(&self, alias: &str, policy: &SearchPolicy) -> Result<Query> {
+        let info = self.info_with_policy(alias, policy)?.info;
+        Ok(info.search_defaults.query())
     }
 
     /// Closes an open `alias`, returning `true` if an index was loaded.
@@ -354,16 +379,63 @@ impl<'conn> SiltConn<'conn> {
         Ok(serde_json::from_str(&raw)?)
     }
 
+    /// Executes a typed [`Query`] as far as `policy` allows it.
+    ///
+    /// # Errors
+    /// Returns [`SiltAdapterError`] in the same cases as [`Self::search`], and if `policy` is not valid
+    /// or refuses `query`.
+    pub fn search_with_policy(
+        &self,
+        alias: &str,
+        query: &Query,
+        policy: &SearchPolicy,
+    ) -> Result<SearchResponse> {
+        let raw: String = self.conn.query_row(
+            "SELECT silt_search(?1, ?2, ?3)",
+            params![
+                alias,
+                serde_json::to_string(query)?,
+                serde_json::to_string(policy)?
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
     /// Streams ranked rows from the `silt_hits(alias, query_json)` virtual table.
     ///
     /// # Errors
     /// Returns [`SiltAdapterError`] on JSON serialization or SQLite cursor errors.
     pub fn hits(&self, alias: &str, query: &Query) -> Result<Vec<HitRow>> {
-        let query_json = serde_json::to_string(query)?;
-        let mut stmt = self.conn.prepare(
+        self.read_hits(
             "SELECT rank, doc_id, score, pinned FROM silt_hits(?1, ?2) ORDER BY rank ASC",
-        )?;
-        let rows = stmt.query_map(params![alias, query_json], |row| {
+            params![alias, serde_json::to_string(query)?],
+        )
+    }
+
+    /// Like [`Self::hits`], but only as far as `policy` allows it.
+    ///
+    /// # Errors
+    /// Returns [`SiltAdapterError`] in the same cases, and if `policy` is not valid or refuses `query`.
+    pub fn hits_with_policy(
+        &self,
+        alias: &str,
+        query: &Query,
+        policy: &SearchPolicy,
+    ) -> Result<Vec<HitRow>> {
+        self.read_hits(
+            "SELECT rank, doc_id, score, pinned FROM silt_hits(?1, ?2, ?3) ORDER BY rank ASC",
+            params![
+                alias,
+                serde_json::to_string(query)?,
+                serde_json::to_string(policy)?
+            ],
+        )
+    }
+
+    fn read_hits(&self, sql: &str, params: impl Params) -> Result<Vec<HitRow>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params, |row| {
             let pinned_int: i64 = row.get(3)?;
             Ok(HitRow {
                 rank: row.get(0)?,
@@ -372,11 +444,7 @@ impl<'conn> SiltConn<'conn> {
                 pinned: pinned_int != 0,
             })
         })?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
-        }
-        Ok(out)
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Eponymous SQLite table-valued function `silt_hits(alias, query_json)`.
+//! Eponymous SQLite table-valued function `silt_hits(alias, query_json[, policy_json])`.
 //!
 //! Yields rows `(rank INTEGER, doc_id INTEGER, score REAL, pinned INTEGER)` where `rank` is
 //! 1-based and `doc_id` is the source catalog's `external_id` for direct SQLite `JOIN`s.
@@ -25,7 +25,7 @@ use crate::ffi_panic_boundary;
 use crate::registry::global_registry;
 
 const MODULE_NAME: &CStr = c"silt_hits";
-const VTAB_SCHEMA: &CStr = c"CREATE TABLE x(rank INTEGER, doc_id INTEGER, score REAL, pinned INTEGER, alias HIDDEN, query_json HIDDEN)";
+const VTAB_SCHEMA: &CStr = c"CREATE TABLE x(rank INTEGER, doc_id INTEGER, score REAL, pinned INTEGER, alias HIDDEN, query_json HIDDEN, policy_json HIDDEN)";
 
 const COL_RANK: c_int = 0;
 const COL_DOC_ID: c_int = 1;
@@ -33,8 +33,10 @@ const COL_SCORE: c_int = 2;
 const COL_PINNED: c_int = 3;
 const COL_ALIAS: c_int = 4;
 const COL_QUERY_JSON: c_int = 5;
+const COL_POLICY_JSON: c_int = 6;
 
 const IDX_BOTH_ARGS: c_int = 1;
+const IDX_WITH_POLICY: c_int = 2;
 
 static SILT_HITS_MODULE: Sqlite3Module = Sqlite3Module {
     i_version: 1,
@@ -72,7 +74,7 @@ pub(crate) unsafe fn register_silt_hits(
     unsafe { sqlite.create_module(db, MODULE_NAME, &SILT_HITS_MODULE) }
 }
 
-/// Virtual table instance for `silt_hits(alias, query_json)`.
+/// Virtual table instance for `silt_hits`.
 #[repr(C)]
 struct SiltHitsTab {
     /// SQLite C base struct (MUST be first field per SQLite `VTab` ABI).
@@ -89,6 +91,7 @@ struct SiltHitsCursor {
     pos: usize,
     alias: String,
     query_json: String,
+    policy_json: Option<String>,
 }
 
 unsafe fn set_vtab_error(vtab: *mut Sqlite3Vtab, sqlite: &SqliteApi, msg: &str) {
@@ -184,14 +187,21 @@ unsafe extern "C" fn x_best_index(
 
         let mut alias_idx: Option<usize> = None;
         let mut query_idx: Option<usize> = None;
+        let mut policy_idx: Option<usize> = None;
+        let mut has_policy = false;
 
         for (idx, c) in constraints.iter().enumerate() {
-            if c.usable == 0 || c.op != SQLITE_INDEX_CONSTRAINT_EQ {
+            if c.op != SQLITE_INDEX_CONSTRAINT_EQ {
+                continue;
+            }
+            has_policy |= c.i_column == COL_POLICY_JSON;
+            if c.usable == 0 {
                 continue;
             }
             match c.i_column {
                 COL_ALIAS => alias_idx = Some(idx),
                 COL_QUERY_JSON => query_idx = Some(idx),
+                COL_POLICY_JSON => policy_idx = Some(idx),
                 _ => {}
             }
         }
@@ -199,6 +209,11 @@ unsafe extern "C" fn x_best_index(
         let (Some(a_idx), Some(q_idx)) = (alias_idx, query_idx) else {
             return Ok(SQLITE_CONSTRAINT);
         };
+        if has_policy && policy_idx.is_none() {
+            // The policy comes from a table that this plan reads later, so the search would run
+            // without it. SQLite has to try another order.
+            return Ok(SQLITE_CONSTRAINT);
+        }
 
         if info.a_constraint_usage.is_null() {
             return Err("silt_hits xBestIndex received null aConstraintUsage".to_owned());
@@ -206,13 +221,12 @@ unsafe extern "C" fn x_best_index(
         // SAFETY: SQLite guarantees `a_constraint_usage` holds `n_constraint` writable entries.
         let usage =
             unsafe { std::slice::from_raw_parts_mut(info.a_constraint_usage, n_constraint) };
-        if let Some(u) = usage.get_mut(a_idx) {
-            u.argv_index = 1;
-            u.omit = 1;
-        }
-        if let Some(u) = usage.get_mut(q_idx) {
-            u.argv_index = 2;
-            u.omit = 1;
+        let arguments = [Some(a_idx), Some(q_idx), policy_idx];
+        for (argv_index, idx) in (1..).zip(arguments.into_iter().flatten()) {
+            if let Some(u) = usage.get_mut(idx) {
+                u.argv_index = argv_index;
+                u.omit = 1;
+            }
         }
 
         let n_order_by = usize::try_from(info.n_order_by).unwrap_or(0);
@@ -227,7 +241,10 @@ unsafe extern "C" fn x_best_index(
             }
         }
 
-        info.idx_num = IDX_BOTH_ARGS;
+        info.idx_num = match policy_idx {
+            Some(_) => IDX_WITH_POLICY,
+            None => IDX_BOTH_ARGS,
+        };
         info.estimated_cost = 10.0;
         if sqlite.supports_estimated_rows() {
             info.estimated_rows = 200;
@@ -302,17 +319,30 @@ unsafe extern "C" fn x_filter(
         cursor.pos = 0;
         cursor.alias.clear();
         cursor.query_json.clear();
+        cursor.policy_json = None;
 
-        if idx_num != IDX_BOTH_ARGS || arg_count < 2 {
-            return Err("silt_hits requires both (alias, query_json) arguments".to_owned());
-        }
+        let has_policy = match idx_num {
+            IDX_BOTH_ARGS => false,
+            IDX_WITH_POLICY => true,
+            _ => return Err("silt_hits requires both (alias, query_json) arguments".to_owned()),
+        };
 
         // SAFETY: SQLite guarantees `args` has `arg_count` valid value pointers.
         let alias = unsafe { sqlite.arg_string(args, arg_count, 0, "silt_hits alias")? };
         // SAFETY: SQLite guarantees `args` has `arg_count` valid value pointers.
         let query_json = unsafe { sqlite.arg_string(args, arg_count, 1, "silt_hits query_json")? };
 
-        let resp = global_registry().search_response(&alias, &query_json)?;
+        let resp = if has_policy {
+            // SAFETY: SQLite guarantees `args` has `arg_count` valid value pointers.
+            let policy_json =
+                unsafe { sqlite.arg_string(args, arg_count, 2, "silt_hits policy_json")? };
+            let resp =
+                global_registry().search_response_with_policy(&alias, &query_json, &policy_json)?;
+            cursor.policy_json = Some(policy_json);
+            resp
+        } else {
+            global_registry().search_response(&alias, &query_json)?
+        };
         cursor.hits = resp.hits;
         cursor.alias = alias;
         cursor.query_json = query_json;
@@ -392,6 +422,10 @@ unsafe extern "C" fn x_column(
                 COL_PINNED => sqlite.result_int64(ctx, i64::from(hit.pinned)),
                 COL_ALIAS => sqlite.result_text(ctx, &cursor.alias),
                 COL_QUERY_JSON => sqlite.result_text(ctx, &cursor.query_json),
+                COL_POLICY_JSON => match &cursor.policy_json {
+                    Some(policy_json) => sqlite.result_text(ctx, policy_json),
+                    None => sqlite.result_null(ctx),
+                },
                 _ => sqlite.result_null(ctx),
             }
         }

@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
+use serde_json::{Value, json};
 use silt_builder::{BuildDocument, BuildSchema, FacetInput, FastFieldValue, build_to_file};
-use silt_engine::Query;
+use silt_engine::{Query, SearchPolicy, SearchResponse};
 use silt_rusqlite::{SiltConnectionExt, resolve_library_path};
 
 #[path = "../../../crates/silt-builder/tests/common/search_defaults.rs"]
@@ -220,10 +221,7 @@ fn sql_functions_use_the_defaults_of_the_index() -> TestResult {
         let hits = "SELECT group_concat(doc_id) FROM (SELECT doc_id FROM silt_hits('defaults', ?1) ORDER BY rank)";
         let ids: Option<String> = conn.query_row(hits, params![query], |row| row.get(0))?;
         silt.close("defaults")?;
-        Ok(serde_json::json!([
-            serde_json::from_str::<serde_json::Value>(&found)?,
-            ids
-        ]))
+        Ok(json!([serde_json::from_str::<Value>(&found)?, ids]))
     })
 }
 
@@ -255,5 +253,191 @@ fn typed_queries_can_start_from_the_defaults_of_the_index() -> TestResult {
     assert_eq!(without.hits.len(), 6);
     assert!(silt.default_query("unknown").is_err());
     silt.close("typed_defaults")?;
+    Ok(())
+}
+
+/// SQL for each way to search or to describe an index with a policy.
+const WITH_POLICY: [&str; 2] = [
+    "SELECT silt_search('policies', ?1, ?2)",
+    "SELECT group_concat(doc_id) FROM silt_hits('policies', ?1, ?2)",
+];
+
+#[derive(serde::Deserialize)]
+struct PolicyCases {
+    policy: Value,
+    refused_queries: Vec<RefusedQuery>,
+    refused_policies: Vec<RefusedPolicy>,
+    refused_policy_texts: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RefusedQuery {
+    query: Value,
+    reason: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RefusedPolicy {
+    policy: Value,
+    reason: String,
+}
+
+fn error_of(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> String {
+    let found = conn.query_row(sql, params, |row| row.get::<_, Option<String>>(0));
+    found.map_or_else(
+        |err| err.to_string(),
+        |found| format!("no error, but {found:?}"),
+    )
+}
+
+#[test]
+fn sql_functions_enforce_a_policy() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    let silt = conn.load_silt(Some(&built_extension_path()))?;
+    let index = TempIndex::with_defaults("limit = 60")?;
+    silt.open("policies", index.path())?;
+    let cases: PolicyCases = serde_json::from_str(include_str!("../../testdata/policy.json"))?;
+    let policy = cases.policy.to_string();
+
+    for RefusedQuery { query, reason } in &cases.refused_queries {
+        for sql in WITH_POLICY {
+            let error = error_of(&conn, sql, params![query.to_string(), policy]);
+            assert!(error.contains(reason), "{sql} {query}: {error}");
+        }
+    }
+
+    let query = r#"{"q":"mug"}"#;
+    let mut refused: Vec<(Option<String>, &str)> = vec![(None, "must not be NULL")];
+    for text in &cases.refused_policy_texts {
+        refused.push((Some(text.clone()), "expected a JSON object"));
+    }
+    for RefusedPolicy { policy, reason } in &cases.refused_policies {
+        refused.push((Some(policy.to_string()), reason));
+    }
+    for (policy, reason) in refused {
+        for sql in WITH_POLICY {
+            let error = error_of(&conn, sql, params![query, policy]);
+            assert!(error.contains(reason), "{sql} {policy:?}: {error}");
+        }
+        let info = "SELECT silt_info('policies', ?1)";
+        let error = error_of(&conn, info, params![policy]);
+        assert!(error.contains(reason), "{info} {policy:?}: {error}");
+    }
+
+    // What the policy allows gives the same as without it, apart from the attributes that it hides.
+    let wanted = r#"{"q":"mug","attributes_to_retrieve":["*"]}"#;
+    let search = "SELECT silt_search('policies', ?1, ?2)";
+    let found: String = conn.query_row(search, params![wanted, policy], |row| row.get(0))?;
+    let found: SearchResponse = serde_json::from_str(&found)?;
+    let all = silt.search(
+        "policies",
+        &silt_engine::Index::open(index.path())?.query_from_json(wanted)?,
+    )?;
+    let ids = |found: &SearchResponse| -> Vec<i64> {
+        found.hits.iter().map(|hit| hit.external_id).collect()
+    };
+    assert_eq!(ids(&found), ids(&all));
+    assert_eq!(found.total_hits, 6);
+    for hit in &found.hits {
+        let fields = hit.fields.as_ref().ok_or("a hit without fields")?;
+        assert_eq!(fields.keys().collect::<Vec<_>>(), ["title"]);
+    }
+
+    let info = "SELECT silt_info('policies', ?1)";
+    let info: String = conn.query_row(info, params![policy], |row| row.get(0))?;
+    let info: Value = serde_json::from_str(&info)?;
+    assert_eq!(info["info"]["stored_fields"], json!(["title"]));
+    assert_eq!(info["info"]["search_defaults"]["limit"], 50);
+    assert_eq!(info["policy"]["max_total_window"], 500);
+    silt.close("policies")?;
+    Ok(())
+}
+
+/// The policy can come from another table, and then SQLite must not search before it knows the policy.
+#[test]
+fn silt_hits_never_searches_without_its_policy() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    let silt = conn.load_silt(Some(&built_extension_path()))?;
+    let index = TempIndex::with_defaults("")?;
+    silt.open("joins", index.path())?;
+    conn.execute_batch(
+        r#"CREATE TABLE shops (shop TEXT PRIMARY KEY, policy TEXT);
+        INSERT INTO shops VALUES
+            ('one', '{"max_limit":1}'),
+            ('two', '{"max_limit":2}'),
+            ('none', NULL);
+        CREATE TABLE items (id INTEGER PRIMARY KEY, shop TEXT);
+        INSERT INTO items VALUES (1, 'one'), (2, 'two'), (3, 'one'), (4, 'two'), (5, 'one'), (6, 'two');"#,
+    )?;
+
+    let query = r#"{"q":"mug"}"#;
+    for sql in [
+        "SELECT count(*) FROM shops AS s JOIN silt_hits('joins', ?1, s.policy) AS h WHERE s.shop = ?2",
+        "SELECT count(*) FROM shops AS s, silt_hits AS h
+         WHERE s.shop = ?2 AND h.policy_json = s.policy AND h.query_json = ?1 AND h.alias = 'joins'",
+        "SELECT count(*) FROM silt_hits AS h, shops AS s
+         WHERE s.shop = ?2 AND h.policy_json = s.policy AND h.query_json = ?1 AND h.alias = 'joins'",
+        "SELECT count(*) FROM items AS i, silt_hits AS h, shops AS s
+         WHERE s.shop = ?2 AND h.policy_json = s.policy AND h.query_json = ?1 AND h.alias = 'joins'
+           AND i.id = h.doc_id",
+        "SELECT (SELECT count(*) FROM silt_hits('joins', ?1, s.policy)) FROM shops AS s WHERE s.shop = ?2",
+    ] {
+        let count = |shop: &str| conn.query_row(sql, params![query, shop], |row| row.get::<_, i64>(0));
+        assert_eq!((count("one")?, count("two")?), (1, 2), "{sql}");
+        let error = count("none").err().map(|err| err.to_string());
+        assert!(
+            error.as_ref().is_some_and(|it| it.contains("must not be NULL")),
+            "{sql}: {error:?}"
+        );
+    }
+
+    // `CROSS JOIN` fixes the order. SQLite then hides the condition from the extension, but checks it
+    // itself, so that no hit of a search without a policy gets through.
+    let fixed = "SELECT count(*) FROM silt_hits AS h CROSS JOIN shops AS s
+         WHERE h.policy_json = s.policy AND h.query_json = ?1 AND h.alias = 'joins'";
+    let count: i64 = conn.query_row(fixed, params![query], |row| row.get(0))?;
+    assert_eq!(count, 0);
+    silt.close("joins")?;
+    Ok(())
+}
+
+#[test]
+fn typed_searches_enforce_a_policy() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    let silt = conn.load_silt(Some(&built_extension_path()))?;
+    let index = TempIndex::with_defaults("limit = 60")?;
+    silt.open("typed_policy", index.path())?;
+    let policy = SearchPolicy {
+        max_limit: 2,
+        ..SearchPolicy::strict_public().with_allowed_attributes(vec!["title".to_owned()])
+    };
+
+    let query = Query {
+        q: "mug".to_owned(),
+        ..silt.default_query_with_policy("typed_policy", &policy)?
+    };
+    let found = silt.search_with_policy("typed_policy", &query, &policy)?;
+    let hits = silt.hits_with_policy("typed_policy", &query, &policy)?;
+    let ids: Vec<i64> = found.hits.iter().map(|hit| hit.external_id).collect();
+    assert_eq!(ids, hits.iter().map(|hit| hit.doc_id).collect::<Vec<_>>());
+    assert_eq!(ids.len(), 2);
+
+    let hidden = Query {
+        facets: vec!["brand".to_owned()],
+        ..query
+    };
+    assert!(silt.search("typed_policy", &hidden).is_ok());
+    for error in [
+        silt.search_with_policy("typed_policy", &hidden, &policy)
+            .err(),
+        silt.hits_with_policy("typed_policy", &hidden, &policy)
+            .err(),
+    ] {
+        let error = error.map_or_default(|err| err.to_string());
+        assert!(error.contains("`brand` is not permitted"), "{error}");
+    }
+    let info = silt.info_with_policy("typed_policy", &policy)?.info;
+    assert_eq!(info.stored_fields, ["title"]);
+    silt.close("typed_policy")?;
     Ok(())
 }

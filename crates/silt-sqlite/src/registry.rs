@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use serde_json::json;
-use silt_engine::{Index, SearchResponse, SiltKey};
+use silt_engine::{Index, SearchResponse, SearchScratch, SiltKey};
 
 use crate::extension_version;
 
@@ -225,6 +225,26 @@ impl IndexRegistry {
         serde_json::to_string(&payload).map_err(|err| format!("JSON encode error: {err}"))
     }
 
+    /// Like [`Self::info`], but only with what callers under `policy_json` may know, and with the
+    /// policy as `policy`, in which every limit has a value.
+    ///
+    /// # Errors
+    /// Returns an error string if `alias` is not loaded, the policy is not valid, or serialization
+    /// fails.
+    pub fn info_with_policy(&self, alias: &str, policy_json: &str) -> Result<String, String> {
+        let described = self
+            .get_index(alias)?
+            .info_for_policy_json(policy_json)
+            .map_err(|err| format!("silt_info failed for `{alias}`: {err}"))?;
+        let payload = json!({
+            "alias": alias,
+            "extension_version": extension_version(),
+            "info": described.info,
+            "policy": described.policy,
+        });
+        serde_json::to_string(&payload).map_err(|err| format!("JSON encode error: {err}"))
+    }
+
     /// Unregisters `alias` from the registry, returning `1` if it existed or `0` if absent.
     ///
     /// # Errors
@@ -253,13 +273,40 @@ impl IndexRegistry {
             .map_err(|err| format!("silt search failed for `{alias}`: {err}"))
     }
 
+    /// Like [`Self::search_response`], but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Returns an error string in the same cases, and if the policy is not valid or refuses the query.
+    pub fn search_response_with_policy(
+        &self,
+        alias: &str,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<SearchResponse, String> {
+        self.get_index(alias)?
+            .search_json_with_policy(query_json, policy_json, &mut SearchScratch::new())
+            .map_err(|err| format!("silt search failed for `{alias}`: {err}"))
+    }
+
     /// Executes `query_json` against `alias` and serializes the full [`SearchResponse`] to JSON.
     ///
     /// # Errors
     /// Returns an error string if search or JSON serialization fails.
     pub fn search_json(&self, alias: &str, query_json: &str) -> Result<String, String> {
-        let response = self.search_response(alias, query_json)?;
-        serde_json::to_string(&response).map_err(|err| format!("JSON encode error: {err}"))
+        encode_response(&self.search_response(alias, query_json)?)
+    }
+
+    /// Like [`Self::search_json`], but only as far as the policy in `policy_json` allows it.
+    ///
+    /// # Errors
+    /// Returns an error string in the same cases, and if the policy is not valid or refuses the query.
+    pub fn search_json_with_policy(
+        &self,
+        alias: &str,
+        query_json: &str,
+        policy_json: &str,
+    ) -> Result<String, String> {
+        encode_response(&self.search_response_with_policy(alias, query_json, policy_json)?)
     }
 
     fn get_index(&self, alias: &str) -> Result<Arc<Index>, String> {
@@ -272,6 +319,10 @@ impl IndexRegistry {
             .cloned()
             .ok_or_else(|| format!("silt index alias `{alias}` is not open"))
     }
+}
+
+fn encode_response(response: &SearchResponse) -> Result<String, String> {
+    serde_json::to_string(response).map_err(|err| format!("JSON encode error: {err}"))
 }
 
 fn validate_alias(alias: &str) -> Result<(), String> {
