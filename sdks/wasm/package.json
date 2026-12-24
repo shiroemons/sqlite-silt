@@ -1,6 +1,6 @@
 {
   "name": "@shiroemons/silt-wasm",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "WebAssembly search engine and SQLite Wasm adapters for Silt (browsers, Node.js, Deno, Bun, Cloudflare Workers)",
   "license": "MIT OR Apache-2.0",
   "publishConfig": {
