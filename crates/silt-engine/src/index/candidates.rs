@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use crate::facets::Ordinals;
+use crate::facets::{FacetEntry, Ordinals};
 use crate::format::FastFieldKind;
 use crate::query::SortOrder;
 use crate::types::{DocId, i64_to_f64, to_index};
@@ -23,6 +23,12 @@ const MIN_PLACES: usize = 1_024;
 
 /// Group of a candidate that [`FirstPerGroup`] is about to drop.
 const DROPPED: u32 = u32::MAX;
+
+/// Returns the size of a `Vec` that took `len` items one at a time.
+fn grown_bytes<T>(len: usize) -> usize {
+    let capacity = len.checked_next_power_of_two().unwrap_or(usize::MAX);
+    capacity.saturating_mul(size_of::<T>())
+}
 
 /// Document that a search may return.
 #[derive(Debug, Clone, Copy)]
@@ -199,8 +205,8 @@ impl<'o> FirstCandidates<'o> {
 pub(super) enum DistinctGroups<'a> {
     /// Facet entry of every document, for a facet with this many values.
     Ordinals(&'a Ordinals, usize),
-    /// Group of every document plus one, and zero for those without.
-    Listed(Vec<u32>),
+    /// Values of a facet, and for every document the place of its value plus one, or zero if it has none.
+    Listed(&'a [FacetEntry], Vec<u32>),
     /// Column of which every value is a group.
     Numbered(ColumnValues<'a>, ValueNumbers),
 }
@@ -212,11 +218,23 @@ impl DistinctGroups<'_> {
                 let entry = ordinals.entry_of(doc_id);
                 (entry < *values).then(|| u32::try_from(entry).ok())?
             }
-            Self::Listed(groups) => groups.get(doc_id.as_usize())?.checked_sub(1),
+            Self::Listed(_, groups) => groups.get(doc_id.as_usize())?.checked_sub(1),
             Self::Numbered(column, numbers) => {
                 Some(numbers.number_of(canonical_f64_bits(column.as_f64(doc_id))))
             }
         }
+    }
+
+    /// Returns at most how many bytes it takes to group `candidates` of `docs` documents and to keep the
+    /// first `max` per group.
+    pub(super) fn max_bytes(&self, docs: usize, candidates: usize, max: usize) -> usize {
+        let (groups, own) = match self {
+            Self::Ordinals(_, values) => (*values, 0),
+            Self::Listed([], _) => (0, 0),
+            Self::Listed(values, _) => (values.len(), docs.saturating_mul(size_of::<u32>())),
+            Self::Numbered(..) => (candidates, ValueNumbers::max_bytes(candidates)),
+        };
+        own.saturating_add(FirstPerGroup::max_bytes(candidates, groups, max))
     }
 }
 
@@ -242,6 +260,12 @@ pub(super) struct ValueNumbers {
 }
 
 impl ValueNumbers {
+    /// Returns at most how many bytes the numbers of `count` values take.
+    fn max_bytes(count: usize) -> usize {
+        let places = grown_bytes::<u32>(count.saturating_mul(2).max(MIN_PLACES));
+        grown_bytes::<u64>(count).saturating_add(places)
+    }
+
     fn number_of(&mut self, value: u64) -> u32 {
         if self.values.len().saturating_mul(2) >= self.places.len() {
             self.places = vec![0; (self.places.len().saturating_mul(2)).max(MIN_PLACES)];
@@ -315,6 +339,26 @@ impl<'o> FirstPerGroup<'o> {
             // With fewer candidates than that, no group can have too many.
             drop_len: max.saturating_mul(2).max(MIN_GROUP_BUFFER),
         }
+    }
+
+    /// Returns whether this has so many candidates that their memory matters.
+    pub(super) const fn is_large(&self) -> bool {
+        self.kept.len() >= MIN_GROUP_BUFFER
+    }
+
+    /// Returns at most how many bytes it takes to keep the first `max` of `candidates` candidates per
+    /// group, where groups have numbers up to `groups`.
+    fn max_bytes(candidates: usize, groups: usize, max: usize) -> usize {
+        let last = grown_bytes::<u32>(groups);
+        if max == 1 {
+            return grown_bytes::<Candidate>(groups.min(candidates)).saturating_add(last);
+        }
+        let kept = groups.saturating_mul(max).saturating_mul(2);
+        let kept = kept.max(MIN_GROUP_BUFFER).min(candidates);
+        // Dropping the late ones takes a place for every candidate, and an end for every group.
+        grown_bytes::<Candidate>(kept)
+            .saturating_add(grown_bytes::<u32>(kept).saturating_mul(2))
+            .saturating_add(last.saturating_mul(2))
     }
 
     pub(super) fn push(&mut self, candidate: Candidate, group: u32) {
@@ -636,7 +680,7 @@ mod tests {
 
     #[test]
     fn listed_documents_can_lack_a_group() {
-        let mut groups = DistinctGroups::Listed(vec![2, 0, 1]);
+        let mut groups = DistinctGroups::Listed(&[], vec![2, 0, 1]);
         let found = [0, 1, 2, 3].map(|doc_id| groups.group_of(DocId(doc_id)));
         assert_eq!(found, [Some(1), None, Some(0), None]);
     }

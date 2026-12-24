@@ -4,6 +4,7 @@
 //! modules enforce `#![forbid(unsafe_code)]`.
 
 pub mod automaton;
+pub mod budget;
 pub mod crypto;
 pub mod error;
 pub mod facets;
@@ -27,6 +28,7 @@ pub mod text;
 pub mod types;
 pub mod wand;
 
+pub use budget::{MemoryBudget, MemoryReservation};
 pub use crypto::{
     CipherKind, ENCRYPTED_HEADER_SIZE, ENCRYPTED_MAGIC, ENCRYPTED_VERSION, EncryptedHeader,
     KdfKind, RAW_KEY_LEN, SiltKey, decrypt_silt_bytes, encrypt_silt_bytes,

@@ -6,6 +6,7 @@
 //! merchandising (business boosts, affinity, rules, diversity, pinning, and explain).
 
 mod candidates;
+mod memory;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -15,16 +16,17 @@ use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use fst::Map;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::automaton::{TokenExpandOptions, VocabMatch, expand_vocabulary};
+use crate::budget::{MemoryBudget, MemoryReservation};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
-use crate::facets::FacetStore;
+use crate::facets::{FacetEntry, FacetStore};
 use crate::filter::{
     ColumnTest, FilterExpr, FilterValue, OptionalFilterGroup, doc_id_bitmap, filter_docs,
     visit_docs, visit_elements,
@@ -75,6 +77,7 @@ use candidates::{
     Candidate, CandidateOrder, ColumnValues, DistinctGroups, FirstCandidates, FirstPerGroup,
     SortValue, ValueNumbers,
 };
+use memory::relevancy_bytes;
 
 /// Backing byte storage for an immutable `.silt` snapshot.
 #[derive(Debug)]
@@ -379,6 +382,8 @@ struct SearchPlan<'a> {
     /// Whether anything besides the text adds to scores.
     modifies_scores: bool,
     relevancy_strictness: u32,
+    /// What the search has reserved already, before it knows how many documents match.
+    reserved_bytes: usize,
 }
 
 /// How many documents matched, and what was counted over all of them.
@@ -623,6 +628,12 @@ impl<'q> EarlierAttempts<'q> {
         self.token_docs_bytes = sizes.map(|token| token.docs.serialized_size()).sum();
         self.slice = self.slice.saturating_add(1);
     }
+
+    /// Frees the memory of `token_docs`. Further attempts have to look up their tokens again.
+    fn forget_token_docs(&mut self) {
+        self.token_docs = HashMap::new();
+        self.token_docs_bytes = 0;
+    }
 }
 
 /// Returns the documents that match `token`, from the `earlier` attempts if there are any.
@@ -754,6 +765,8 @@ pub struct SearchScratch {
     mask_scratch: Vec<u32>,
     doc_ids: Vec<u32>,
     dense_bits: Vec<u8>,
+    /// What the running search has of the budget that it shares with others.
+    memory: Option<MemoryReservation>,
 }
 
 impl SearchScratch {
@@ -761,6 +774,23 @@ impl SearchScratch {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates buffers for searches that share `budget` with others at the same time.
+    ///
+    /// Most searches do not need enough memory to count. One that does waits until the others leave it
+    /// enough, and fails with [`SiltError::Busy`] if that takes too long.
+    #[must_use]
+    pub fn with_memory_budget(budget: &Arc<MemoryBudget>) -> Self {
+        Self {
+            memory: Some(budget.reservation()),
+            ..Self::default()
+        }
+    }
+
+    /// Waits until the running search may use `bytes` in total, if it shares a budget with others.
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        (self.memory.as_mut()).map_or(Ok(()), |memory| memory.grow_to(bytes))
     }
 
     fn clear(&mut self) {
@@ -1460,7 +1490,21 @@ impl Index {
         scratch: &mut SearchScratch,
     ) -> Result<(SearchResponse, WandStats)> {
         scratch.clear();
+        let result = self.search_with_reservation(query, parsed, scratch);
+        // The buffers are kept for another search, but other threads may wait for the memory.
+        if let Some(memory) = &mut scratch.memory {
+            memory.shrink_to(0);
+        }
+        result
+    }
 
+    /// Runs a search that keeps its part of a shared [`MemoryBudget`].
+    fn search_with_reservation(
+        &self,
+        query: &Query,
+        parsed: ParsedQuery,
+        scratch: &mut SearchScratch,
+    ) -> Result<(SearchResponse, WandStats)> {
         let mut stats = WandStats::default();
         let normalized_q = normalize_text(&query.q);
         let rules = evaluate_rules_with_options(
@@ -1489,6 +1533,7 @@ impl Index {
             scratch,
             &mut stats,
         )?;
+        let reserved_bytes = self.reserve_ranking(query, &text_plan, scratch)?;
 
         let applied_relevancy_strictness =
             compute_applied_relevancy_strictness(query, !text_plan.active_tokens.is_empty());
@@ -1516,6 +1561,7 @@ impl Index {
                     modifiers: &modifiers,
                     modifies_scores: modifies_scores(query, &rules),
                     relevancy_strictness: applied_relevancy_strictness.unwrap_or(0),
+                    reserved_bytes,
                 };
                 if let Some(target) = self.resolve_distinct_target(query) {
                     self.retrieve_distinct(&plan, target, scratch, &mut stats)?
@@ -1634,13 +1680,31 @@ impl Index {
         } else {
             Cow::Owned(self.apply_filters(None, plan.filters, plan.excluded)?)
         };
-        let mut groups = self.distinct_groups(field, &matched)?;
+        let match_count = usize::try_from(matched.len()).unwrap_or(usize::MAX);
+        let mut groups = self.distinct_groups(field, matched.len())?;
+        let bytes_for = |groups: &DistinctGroups<'_>, candidates| {
+            let doc_count = to_index(self.header.doc_count);
+            (groups.max_bytes(doc_count, candidates, max_per_value))
+                .saturating_add(relevancy_bytes(plan, match_count))
+                .saturating_add(plan.reserved_bytes)
+        };
+        scratch.reserve(bytes_for(&groups, 0))?;
+        if let DistinctGroups::Listed(values, list) = &mut groups {
+            *list = self.list_by_value(values, &matched)?;
+        }
+        // How many groups there are is only known in the end. Often they are few.
+        let mut bytes_for_all = Some(bytes_for(&groups, match_count));
         let mut first_per_group = FirstPerGroup::new(plan.order, max_per_value);
         let mut first = FirstCandidates::new(plan.order, organic_window(plan.query));
         let mut docs = RoaringBitmap::new();
         let mut visit = |doc_id, text_score| {
             let candidate = self.rank_candidate(plan, doc_id, text_score)?;
             if let Some(group) = groups.group_of(doc_id) {
+                if first_per_group.is_large()
+                    && let Some(bytes) = bytes_for_all.take()
+                {
+                    scratch.reserve(bytes)?;
+                }
                 first_per_group.push(candidate, group);
             } else {
                 // Documents without a value do not stand for each other.
@@ -1672,18 +1736,18 @@ impl Index {
         Ok((self.summarize(&docs, plan.query)?, first.into_sorted()))
     }
 
-    /// Prepares looking up by which value of `field` each of the `matched` documents is grouped.
-    fn distinct_groups(&self, field: &str, matched: &RoaringBitmap) -> Result<DistinctGroups<'_>> {
+    /// Finds out how to look up by which value of `field` documents are grouped, for a search with `docs`
+    /// matches. A list still has to be filled by [`Self::list_by_value`].
+    fn distinct_groups(&self, field: &str, docs: u64) -> Result<DistinctGroups<'_>> {
         let Some(&field_id) = self.facet_name_to_id.get(field) else {
             let Some(&col) = self.fast_columns.get(field) else {
-                return Ok(DistinctGroups::Listed(Vec::new()));
+                return Ok(DistinctGroups::Listed(&[], Vec::new()));
             };
             let values = self.column_values(col)?;
             return Ok(DistinctGroups::Numbered(values, ValueNumbers::default()));
         };
         let facets_sec = self.facets_section_slice()?;
         let entries = self.facet_store.entries_for_field(field_id);
-        let docs = matched.len();
         let saving = self
             .bitmap_intersection_cost(docs, entries.len())
             .saturating_add(docs.saturating_mul(DISTINCT_LIST_READS));
@@ -1693,8 +1757,18 @@ impl Index {
         {
             return Ok(DistinctGroups::Ordinals(ordinals, entries.len()));
         }
+        Ok(DistinctGroups::Listed(entries, Vec::new()))
+    }
+
+    /// Returns for every document the place of its value in `values` plus one, and zero for those without.
+    /// This can leave out documents that are not among the `matched` ones.
+    fn list_by_value(&self, values: &[FacetEntry], matched: &RoaringBitmap) -> Result<Vec<u32>> {
+        if values.is_empty() {
+            return Ok(Vec::new());
+        }
+        let facets_sec = self.facets_section_slice()?;
         let mut groups = vec![0_u32; to_index(self.header.doc_count)];
-        for (group, entry) in (1_u32..).zip(entries) {
+        for (group, entry) in (1_u32..).zip(values) {
             let mut list = |raw_id| {
                 // Documents with several values belong to the first of them.
                 if let Some(slot @ 0) = groups.get_mut(to_index(raw_id)) {
@@ -1704,13 +1778,13 @@ impl Index {
             let bitmap = entry.bitmap(facets_sec)?;
             // Nobody asks for the group of other documents, so they only have to be left out if that
             // is less work.
-            if bitmap.len() <= docs {
+            if bitmap.len() <= matched.len() {
                 bitmap.iter().for_each(&mut list);
             } else {
                 (matched & bitmap).iter().for_each(&mut list);
             }
         }
-        Ok(DistinctGroups::Listed(groups))
+        Ok(groups)
     }
 
     /// Returns the documents that match the text and pass all filters.
@@ -1863,6 +1937,7 @@ impl Index {
                 TypoToleranceMode::Min | TypoToleranceMode::Strict
             );
         if !needs_precompute {
+            self.reserve_lookup(request, false, scratch)?;
             let attempt = Attempt {
                 tokens: query_tokens,
                 typo_cap: None,
@@ -1889,6 +1964,7 @@ impl Index {
             query.remove_words_if_no_results,
         );
         let has_retries = slices.len() > 1 || typo_caps(query.typo_tolerance).len() > 1;
+        self.reserve_lookup(request, has_retries, scratch)?;
         let mut earlier = has_retries.then(EarlierAttempts::default);
         for (start, end, any_token) in slices {
             let tokens = query_tokens.get(start..end).unwrap_or(&[]);
@@ -1964,6 +2040,11 @@ impl Index {
             }
             let expanded = self.expand_query_groups(request, attempt, terms)?;
             if typo_tolerance == TypoToleranceMode::Strict && typo_cap != Some(0) {
+                // This most likely is the last attempt, and it needs the memory for something else.
+                if let Some(earlier) = earlier.as_deref_mut() {
+                    earlier.forget_token_docs();
+                }
+                scratch.reserve(self.group_bytes(&expanded.groups))?;
                 eligible = self.filter_strict_min_typos(&expanded.groups, &eligible, stats)?;
                 if eligible.is_empty() {
                     continue;
@@ -2438,6 +2519,9 @@ impl Index {
         if matched.is_empty() {
             return Ok(MatchSummary::empty(plan.query));
         }
+        let match_count = usize::try_from(matched.len()).unwrap_or(usize::MAX);
+        scratch
+            .reserve((plan.reserved_bytes).saturating_add(relevancy_bytes(plan, match_count)))?;
         let hits = self.score_relevant_docs(plan, &matched, stats)?;
         let relevant = doc_id_bitmap(hits.iter().map(|&(doc_id, _)| doc_id))?;
         let summary = self.summarize(&relevant, plan.query)?;

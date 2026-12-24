@@ -888,7 +888,11 @@ fn lookup_term(fst_map: &Map<&[u8]>, term: &str, term_count: u32) -> Result<Opti
 ///
 /// Ids are assigned in ascending term order, so these terms own one contiguous range, and finding its
 /// two ends costs `O(term length)` no matter how many terms are in between.
-fn prefix_term_ids(fst: &Fst<&[u8]>, prefix: &str, term_count: u32) -> Result<Range<u32>> {
+pub(crate) fn prefix_term_ids(
+    fst: &Fst<&[u8]>,
+    prefix: &str,
+    term_count: u32,
+) -> Result<Range<u32>> {
     let Some((first, last)) = guard_fst(|| prefix_value_bounds(fst, prefix.as_bytes()))? else {
         return Ok(0..0);
     };

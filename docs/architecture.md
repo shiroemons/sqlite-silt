@@ -17,6 +17,9 @@ Silt separates **offline index compilation** from **online read-only querying** 
 - `silt_open(alias, path)` validates the file header/checksums, maps it, and stores `Arc<Index>`.
 - `silt_reload(alias, path)` opens and validates the new `.silt` file first; only upon full validation does it swap the `Arc<Index>` pointer under a brief write lock.
 - In-flight queries continue reading the previous `Arc<Index>` safely until completion, after which the old mapping is automatically dropped (`munmap`).
+- Searches that run at the same time can share a `MemoryBudget` (`SearchScratch::with_memory_budget`), as they do in `silt serve`. Most need far less than the 1 MiB that everybody may use. Others need a few bytes for every term that starts with a single letter, for every `distinct` group, or for every value of a facet. They find out from the index how many that can be, and reserve this memory before they use it.
+  - Whoever needs more than is left waits, and those who need less go first. A search fails with `SiltError::Busy` if this takes too long.
+  - The search that came first never waits, and its memory does not count. So they cannot block each other, even though they learn step by step how much they need. All of them together need at most the budget and what the largest one needs.
 
 ## Query Pipeline (6 Stages)
 1. **Normalize & Tokenize**: NFKC, lowercase, full/half-width folding, Katakana-to-Hiragana folding, ASCII/alphanumeric protection, character-class + 2-gram fallback for CJK (optional morphological analyzer behind a Cargo feature flag).

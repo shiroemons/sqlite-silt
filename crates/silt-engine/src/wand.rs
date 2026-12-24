@@ -14,7 +14,9 @@ use roaring::RoaringBitmap;
 
 use crate::error::{Result, SiltError};
 use crate::format::TermTableEntry;
-use crate::postings::{BLOCK_HEADER_SIZE, BlockHeader, DecodedBlock, decode_block, first_doc_id};
+use crate::postings::{
+    BLOCK_DOCS, BLOCK_HEADER_SIZE, BlockHeader, DecodedBlock, decode_block, first_doc_id,
+};
 use crate::query::{MatchKind, SortOrder, TermExplain};
 use crate::types::{DocId, to_index};
 
@@ -674,6 +676,36 @@ const MIN_WINDOW_DOCS: u32 = 4_096;
 
 /// Largest window span in documents, bounding the memory held by one wide group.
 const MAX_WINDOW_DOCS: u32 = 65_536;
+
+/// Returns about how many bytes it takes at most to score `doc_count` documents by groups of terms, each
+/// term given by the number of its postings.
+pub(crate) fn max_scoring_bytes(
+    doc_count: u32,
+    groups: impl Iterator<Item = impl Iterator<Item = u32>>,
+) -> usize {
+    /// Document id, field mask, and the frequency in one or two fields, each also in packed form.
+    const DECODED_POSTING_BYTES: usize = 24;
+
+    let (mut group_count, mut any_wide) = (0_usize, false);
+    let (mut cursors, mut own_windows) = (0_usize, 0_usize);
+    for group in groups {
+        group_count = group_count.saturating_add(1);
+        let (mut terms, mut postings) = (0_usize, 0_usize);
+        for df in group.map(to_index) {
+            terms = terms.saturating_add(1);
+            postings = postings.saturating_add(df);
+            let decoded = df.min(BLOCK_DOCS).saturating_mul(DECODED_POSTING_BYTES);
+            cursors = cursors.saturating_add(size_of::<TermCursor<'_>>().saturating_add(decoded));
+        }
+        if terms >= WIDE_GROUP_TERMS {
+            any_wide = true;
+            let docs = postings.min(to_index(doc_count.min(MAX_WINDOW_DOCS)));
+            own_windows = own_windows.saturating_add(docs.saturating_mul(size_of::<WindowDoc>()));
+        }
+    }
+    let shared_window = windows::max_score_bytes(group_count, any_wide, doc_count);
+    cursors.saturating_add(shared_window.max(own_windows))
+}
 
 /// Scorer and document filter shared by every cursor movement of one retrieval.
 struct RetrievalContext<'a, S, F> {

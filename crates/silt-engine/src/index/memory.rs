@@ -1,0 +1,140 @@
+#![forbid(unsafe_code)]
+//! How much memory a search needs, so that many at the same time can share a
+//! [`MemoryBudget`](crate::MemoryBudget).
+//!
+//! Only what grows with the number of terms, matches, or facet values is estimated. All else takes less
+//! than what no search has to wait for.
+
+use std::iter;
+
+use fst::Map;
+
+use super::{
+    CountedFacetValue, EarlierAttempts, ExpandedGroup, ExpandedTermItem, Index, ResolvedTextPlan,
+    SearchPlan, SearchScratch, TextRequest, typo_caps,
+};
+use crate::automaton::prefix_term_ids;
+use crate::error::{Result, SiltError};
+use crate::query::{FacetSortOrder, Query, QueryType};
+use crate::types::{DocId, TermId, to_index};
+use crate::wand::max_scoring_bytes;
+
+/// Returns the bytes of the scores that `plan` compares to the best one of `matches` documents.
+pub(super) const fn relevancy_bytes(plan: &SearchPlan<'_>, matches: usize) -> usize {
+    if plan.relevancy_strictness == 0 {
+        return 0;
+    }
+    matches.saturating_mul(size_of::<(DocId, f64)>())
+}
+
+impl Index {
+    /// Waits until the search of `scratch` may use the memory to look up the tokens of `request`.
+    pub(super) fn reserve_lookup(
+        &self,
+        request: &TextRequest<'_>,
+        has_retries: bool,
+        scratch: &mut SearchScratch,
+    ) -> Result<()> {
+        if scratch.memory.is_none() {
+            return Ok(());
+        }
+        scratch.reserve(self.lookup_bytes(request, has_retries)?)
+    }
+
+    /// Returns the bytes that it takes to look up the tokens of `request`, as far as that is known
+    /// before.
+    ///
+    /// A few letters can be the start of tens of thousands of terms. Scoring documents by those takes
+    /// even more memory. It is part of this, so that a search does not hold what it has got while it
+    /// waits for the rest.
+    fn lookup_bytes(&self, request: &TextRequest<'_>, has_retries: bool) -> Result<usize> {
+        let query = request.query;
+        let tokens = &request.parsed.positive_tokens;
+        let first_prefix = match query.query_type {
+            QueryType::PrefixNone => tokens.len(),
+            // Every token can become the last one once words are left out.
+            QueryType::PrefixLast if !has_retries => tokens.len().saturating_sub(1),
+            QueryType::PrefixLast | QueryType::PrefixAll => 0,
+        };
+        let (mut all, mut largest) = (0_usize, 0_usize);
+        for token in tokens.iter().skip(first_prefix) {
+            if !token.exact_only {
+                let bytes = self.prefix_bytes(&token.text)?;
+                all = all.saturating_add(bytes);
+                largest = largest.max(bytes);
+            }
+        }
+        let terms = if query.query_type == QueryType::PrefixAll {
+            all
+        } else {
+            largest
+        };
+        if !has_retries {
+            return Ok(terms);
+        }
+        let words = request.parsed.phrases.iter().map(Vec::len).sum::<usize>();
+        let lookups = (tokens.len().saturating_add(words))
+            .saturating_mul(typo_caps(query.typo_tolerance).len());
+        let docs = lookups.saturating_mul(to_index(self.header.doc_count).div_ceil(8));
+        Ok(terms.saturating_add(docs.min(EarlierAttempts::MAX_TOKEN_DOCS_BYTES)))
+    }
+
+    /// Returns the bytes of the terms of `groups`, and of scoring documents by them.
+    pub(super) fn group_bytes(&self, groups: &[ExpandedGroup]) -> usize {
+        let terms = groups.iter().map(|group| group.terms.len()).sum::<usize>();
+        let frequencies = groups
+            .iter()
+            .map(|group| group.terms.iter().map(|term| term.entry.df));
+        terms
+            .saturating_mul(size_of::<ExpandedTermItem>())
+            .saturating_add(max_scoring_bytes(self.header.doc_count, frequencies))
+    }
+
+    /// Same as [`Self::group_bytes`] for the terms that start with `prefix`.
+    fn prefix_bytes(&self, prefix: &str) -> Result<usize> {
+        let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
+        let fst_map = Map::new(vocab_bytes)
+            .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
+        let ids = prefix_term_ids(fst_map.as_fst(), prefix, self.header.term_count)?;
+        let terms = ids.len().saturating_mul(size_of::<ExpandedTermItem>());
+        let frequencies =
+            ids.map(|id| self.read_term_entry(TermId(id)).map_or(0, |entry| entry.df));
+        let scoring = max_scoring_bytes(self.header.doc_count, iter::once(frequencies));
+        Ok(terms.saturating_add(scoring))
+    }
+
+    /// Waits until the search of `scratch` may use the memory to find the documents of `query`. Returns
+    /// how much that is, without what depends on the number of matches.
+    pub(super) fn reserve_ranking(
+        &self,
+        query: &Query,
+        text: &ResolvedTextPlan,
+        scratch: &mut SearchScratch,
+    ) -> Result<usize> {
+        if scratch.memory.is_none() {
+            return Ok(0);
+        }
+        let bytes =
+            (self.group_bytes(&text.expanded_groups)).saturating_add(self.facet_bytes(query));
+        scratch.reserve(bytes)?;
+        Ok(bytes)
+    }
+
+    /// Returns the bytes it takes to count the facet of `query` with the most values. Facets are counted
+    /// one after another.
+    fn facet_bytes(&self, query: &Query) -> usize {
+        // The list of the values that occur grows, so it can get twice as long.
+        const COUNT: usize = size_of::<u64>() + 2 * size_of::<CountedFacetValue<'_>>();
+        const COUNT_AND_NAME: usize = COUNT + size_of::<(String, i64, usize)>();
+
+        let bytes_per_value = match query.sort_facet_values_by {
+            FacetSortOrder::Count => COUNT,
+            FacetSortOrder::Alpha => COUNT_AND_NAME,
+        };
+        let ids = (query.facets.iter()).filter_map(|name| self.facet_name_to_id.get(name));
+        ids.map(|&id| self.facet_store.entries_for_field(id).len())
+            .max()
+            .unwrap_or(0)
+            .saturating_mul(bytes_per_value)
+    }
+}

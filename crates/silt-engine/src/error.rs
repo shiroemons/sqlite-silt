@@ -46,4 +46,8 @@ pub enum SiltError {
     /// AEAD decryption, key derivation, or key parsing failed.
     #[error("decryption failed: {0}")]
     DecryptionFailed(String),
+
+    /// Others kept the memory of a [`MemoryBudget`](crate::MemoryBudget) for too long.
+    #[error("busy: too much of the shared memory is in use")]
+    Busy,
 }

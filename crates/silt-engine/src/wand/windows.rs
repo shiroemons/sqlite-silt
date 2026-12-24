@@ -412,7 +412,7 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
     fn new(mut groups: Vec<GroupCursor<'a>>, ctx: &'r RetrievalContext<'r, S, F>) -> Self {
         groups.sort_by_key(GroupCursor::query_pos);
         let any_wide = (groups.iter()).any(|group| group.terms.len() >= WIDE_GROUP_TERMS);
-        let max_span = max_span(groups.len(), any_wide);
+        let max_span = max_span(groups.len(), any_wide, ctx.scorer.doc_count());
         let groups: Vec<WindowGroup<'a>> = groups
             .into_iter()
             .map(|group| WindowGroup::new(group.terms))
@@ -798,16 +798,25 @@ impl TermCursor<'_> {
     }
 }
 
-/// Returns how many documents a window may grow to for `group_count` groups.
-fn max_span(group_count: usize, any_wide: bool) -> u32 {
+/// Returns how many of `doc_count` documents a window may grow to for `group_count` groups.
+fn max_span(group_count: usize, any_wide: bool, doc_count: u32) -> u32 {
     if !any_wide {
         return FIRST_SPAN;
     }
     let groups = u32::try_from(group_count).unwrap_or(u32::MAX);
+    let all_docs = (doc_count.checked_next_multiple_of(FIRST_SPAN)).unwrap_or(WIDE_SPAN);
     MAX_BUFFERED_SCORES
         .checked_div(groups)
         .unwrap_or(WIDE_SPAN)
+        .min(all_docs)
         .clamp(FIRST_SPAN, WIDE_SPAN)
+}
+
+/// Returns at most how many bytes the scores of a window take for `group_count` groups.
+pub(super) fn max_score_bytes(group_count: usize, any_wide: bool, doc_count: u32) -> usize {
+    to_index(max_span(group_count, any_wide, doc_count))
+        .saturating_mul(group_count.min(MAX_GROUPS))
+        .saturating_mul(size_of::<f64>())
 }
 
 /// Returns `true` if `words` has a bit set at a position in `first..=last`.
@@ -887,11 +896,13 @@ mod tests {
     fn window_buffers_stay_bounded_for_long_queries() {
         for group_count in 1..=MAX_GROUPS {
             for any_wide in [false, true] {
-                let scores = to_index(max_span(group_count, any_wide)) * group_count;
+                let scores = to_index(max_span(group_count, any_wide, u32::MAX)) * group_count;
                 assert!(scores <= to_index(MAX_BUFFERED_SCORES));
             }
         }
-        assert_eq!(max_span(1, true), WIDE_SPAN);
+        assert_eq!(max_span(1, true, u32::MAX), WIDE_SPAN);
+        assert_eq!(max_span(1, true, 10_000), 3 * FIRST_SPAN);
+        assert_eq!(max_span(1, true, 1), FIRST_SPAN);
     }
 
     /// Scores every posting by its term frequency in an index of the given size, as if the terms
