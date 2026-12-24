@@ -29,6 +29,30 @@ function candidateLimitForWindow(maxTotalWindow, defaultLimit = DEFAULT_CANDIDAT
 }
 
 /**
+ * Returns how many results a client can page through.
+ * @param {unknown} requested `maxTotalWindow` of the client
+ * @param {import("./index.d.ts").ResolvedSearchPolicy} [policy]
+ * @returns {number}
+ */
+function paginationWindow(requested, policy) {
+  const isSet = typeof requested === "number" && requested >= 0;
+  if (!policy) return isSet ? requested : DEFAULT_MAX_TOTAL_WINDOW;
+  return isSet ? Math.min(requested, policy.max_total_window) : policy.max_total_window;
+}
+
+/**
+ * Returns whether queries may name `attribute`. An entry of a list also covers what is nested in it.
+ * @param {import("./index.d.ts").ResolvedSearchPolicy | undefined} policy
+ * @param {string} attribute
+ * @returns {boolean}
+ */
+function allowsAttribute(policy, attribute) {
+  if (!policy?.allowed_attributes) return true;
+  const entries = [...policy.allowed_attributes, ...(policy.allowed_query_attributes ?? [])];
+  return entries.some((entry) => attribute === entry || attribute.startsWith(`${entry}.`));
+}
+
+/**
  * Escapes HTML special characters to prevent XSS in highlighted strings.
  * @param {string} input
  * @returns {string}
@@ -581,6 +605,8 @@ function parseRequestedFacets(rawFacets) {
  * @param {{
  *   indexInfo?: Record<string, any>;
  *   sort?: string[];
+ *   maxTotalWindow?: number;
+ *   policy?: import("./index.d.ts").ResolvedSearchPolicy;
  * }} [context={}]
  * @returns {{
  *   siltQuery: Record<string, any>;
@@ -607,10 +633,8 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
   const explicitOffset = parseOptionalUint(params.offset);
   const explicitLength = parseOptionalUint(params.length);
   const useOffsetLength = explicitOffset !== null || explicitLength !== null;
-  const maxTotalWindow =
-    typeof context.maxTotalWindow === "number" && context.maxTotalWindow >= 0
-      ? context.maxTotalWindow
-      : DEFAULT_MAX_TOTAL_WINDOW;
+  const { policy } = context;
+  const maxTotalWindow = paginationWindow(context.maxTotalWindow, policy);
 
   let queryOffset;
   let queryLimit;
@@ -658,7 +682,9 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
   if (requestedFacets.includes("*")) {
     siltFacets = facetFieldsList ?? [];
   } else if (facetFieldSet) {
-    siltFacets = requestedFacets.filter((f) => facetFieldSet.has(f));
+    // Unknown names are skipped, but not if the policy refuses them: the difference between the two
+    // would tell which hidden attributes the index has.
+    siltFacets = requestedFacets.filter((f) => facetFieldSet.has(f) || !allowsAttribute(policy, f));
   } else {
     siltFacets = requestedFacets;
   }
@@ -1093,6 +1119,21 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
     replaceDefault("attributes_to_snippet", []);
   }
 
+  if (policy) {
+    siltQuery.candidate_limit = Math.min(siltQuery.candidate_limit, policy.max_candidate_limit);
+    siltQuery.facet_limit = Math.min(siltQuery.facet_limit, policy.max_facet_limit);
+    const leavesOutLimit =
+      explicitLength === null && parseOptionalUint(params.hitsPerPage) === null;
+    if (queryOffset > 0 && useOffsetLength && leavesOutLimit) {
+      // The engine knows whether the policy makes pages shorter than the default that callers expect.
+      delete siltQuery.limit;
+    }
+    if (!policy.allow_custom_highlight_tags) {
+      delete siltQuery.highlight_pre_tag;
+      delete siltQuery.highlight_post_tag;
+    }
+  }
+
   return {
     siltQuery,
     page: reportedPage,
@@ -1285,10 +1326,7 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
   }
 
   const nbHits = Number(siltResponse?.total_hits ?? 0);
-  const maxTotalWindow =
-    typeof meta.maxTotalWindow === "number" && meta.maxTotalWindow >= 0
-      ? meta.maxTotalWindow
-      : DEFAULT_MAX_TOTAL_WINDOW;
+  const maxTotalWindow = paginationWindow(meta.maxTotalWindow);
   const cappedHits = Math.min(nbHits, maxTotalWindow);
   const nbPages =
     meta.hitsPerPage > 0 && maxTotalWindow > 0 ? Math.ceil(cappedHits / meta.hitsPerPage) : 0;
@@ -1707,6 +1745,12 @@ export function createSiltHttpSearchClient(options) {
   if (!options || typeof options.url !== "string" || !options.url.trim()) {
     throw new TypeError("createSiltHttpSearchClient requires `{ url }` pointing to `silt serve`");
   }
+  if ("policy" in options) {
+    // A caller could leave it out, so only the server can enforce a policy.
+    throw new TypeError(
+      "createSiltHttpSearchClient takes no `policy`: limit searches with the options of `silt serve`",
+    );
+  }
   const baseUrl = options.url.replace(/\/+$/, "");
   const fetchImpl = options.fetch ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
@@ -1775,26 +1819,39 @@ export function createSiltHttpSearchClient(options) {
  *   info: (alias: string) => Record<string, any>;
  *   fastFieldBounds?: (alias: string) => Record<string, { min: number; max: number }>;
  *   search: (alias: string, query: Record<string, any>) => Record<string, any>;
+ *   infoWithPolicy?: (alias: string, policy: any) => Record<string, any>;
+ *   searchWithPolicy?: (alias: string, query: Record<string, any>, policy: any) => Record<string, any>;
  * }} driver
- * @param {{
- *   defaultAlias?: string;
- *   transformHit?: (hit: Record<string, any>, rawSiltHit: Record<string, any>) => Record<string, any>;
- * }} [options={}]
+ * @param {import("./index.d.ts").SiltInProcessSearchClientOptions} [options={}]
  * @returns {import("./index.d.ts").InstantSearchClient}
  */
 function createInProcessSearchClient(driver, options = {}) {
   const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+  // `assertPolicyOption` has checked it. Without a policy, this is `undefined`.
+  const clientPolicy = options.policy;
+
+  /**
+   * Searches as far as the policy of this client allows it.
+   * @param {string} alias
+   * @param {Record<string, any>} query
+   * @param {Record<string, any>} [exceptions] Parts of the policy that do not apply to this search
+   */
+  function runSearch(alias, query, exceptions) {
+    if (!clientPolicy) return driver.search(alias, query);
+    return driver.searchWithPolicy(alias, query, { ...clientPolicy, ...exceptions });
+  }
 
   /**
    * Reads the metadata of each index once per call, however many requests a batch has for it.
-   * @returns {(alias: string) => any}
+   * @returns {(alias: string) => { indexInfo: any, policy: any }}
    */
   function indexInfoReader() {
     const known = new Map();
     return (alias) => {
       if (!known.has(alias)) {
-        const raw = driver.info(alias);
-        known.set(alias, raw?.info && typeof raw.info === "object" ? raw.info : raw);
+        const raw = clientPolicy ? driver.infoWithPolicy(alias, clientPolicy) : driver.info(alias);
+        const indexInfo = raw?.info && typeof raw.info === "object" ? raw.info : raw;
+        known.set(alias, { indexInfo, policy: clientPolicy && raw.policy });
       }
       return known.get(alias);
     };
@@ -1804,7 +1861,7 @@ function createInProcessSearchClient(driver, options = {}) {
    * Executes a single `searchForFacetValues` or Algolia v5 `type: "facet"` batch request.
    * @param {Record<string, any>} req
    * @param {Set<string>} knownAliases
-   * @param {(alias: string) => any} readInfo
+   * @param {(alias: string) => { indexInfo: any, policy: any }} readInfo
    */
   function executeFacetValuesRequest(req, knownAliases, readInfo) {
     const rawIndexName = String(req.indexName ?? options.defaultAlias ?? "default");
@@ -1816,13 +1873,18 @@ function createInProcessSearchClient(driver, options = {}) {
     const params = parseAlgoliaParams(req);
     const facetName = String(params.facet ?? params.facetName ?? req.facet ?? req.facetName ?? "");
     const facetQuery = String(params.facetQuery ?? "");
+    const { indexInfo, policy } = readInfo(alias);
     const parsedMax = Number.parseInt(String(params.maxFacetHits ?? 10), 10);
-    const maxFacetHits = Number.isNaN(parsedMax) ? 10 : Math.max(0, parsedMax);
-    const preTag = params.highlightPreTag != null ? String(params.highlightPreTag) : "<em>";
-    const postTag = params.highlightPostTag != null ? String(params.highlightPostTag) : "</em>";
+    const maxFacetHits = Math.min(
+      Number.isNaN(parsedMax) ? 10 : Math.max(0, parsedMax),
+      policy?.max_facet_limit ?? Infinity,
+    );
+    const customTag = (/** @type {unknown} */ tag) =>
+      tag != null && policy?.allow_custom_highlight_tags !== false ? String(tag) : undefined;
+    const customPreTag = customTag(params.highlightPreTag);
+    const customPostTag = customTag(params.highlightPostTag);
 
-    const indexInfo = readInfo(alias);
-    const translated = translateAlgoliaRequestToSiltQuery(req, { indexInfo });
+    const translated = translateAlgoliaRequestToSiltQuery(req, { indexInfo, policy });
     /** @type {Record<string, any>} */
     const siltQuery = {
       ...translated.siltQuery,
@@ -1842,9 +1904,15 @@ function createInProcessSearchClient(driver, options = {}) {
     if (facetQuery.trim().length > 0) {
       siltQuery.facet_query = facetQuery;
     }
+    if (policy) {
+      // Every match in every value repeats the tags, so the engine has to check their length.
+      siltQuery.highlight_pre_tag = customPreTag;
+      siltQuery.highlight_post_tag = customPostTag;
+    }
 
     const t0 = now();
-    const siltResp = driver.search(alias, siltQuery);
+    // This search has no hits, and its request comes from a search box that starts out empty.
+    const siltResp = runSearch(alias, siltQuery, { allow_empty_query: true });
     const elapsedMs = now() - t0;
 
     const normQ = normalizeJapaneseFacetText(facetQuery.trim());
@@ -1860,7 +1928,12 @@ function createInProcessSearchClient(driver, options = {}) {
       }
       facetHits.push({
         value: label,
-        highlighted: highlightFacetValue(label, facetQuery, preTag, postTag),
+        highlighted: highlightFacetValue(
+          label,
+          facetQuery,
+          customPreTag ?? "<em>",
+          customPostTag ?? "</em>",
+        ),
         count: Number(bucket.count),
       });
     }
@@ -1889,21 +1962,23 @@ function createInProcessSearchClient(driver, options = {}) {
           ? parsedAlias
           : (options.defaultAlias ?? parsedAlias);
 
-        const indexInfo = readInfo(alias);
+        const { indexInfo, policy } = readInfo(alias);
+        const maxTotalWindow = paginationWindow(options.maxTotalWindow, policy);
         const translated = translateAlgoliaRequestToSiltQuery(req, {
           indexInfo,
           sort,
-          maxTotalWindow: options.maxTotalWindow,
+          maxTotalWindow,
+          policy,
         });
 
         const t0 = now();
-        const siltResp = driver.search(alias, translated.siltQuery);
+        const siltResp = runSearch(alias, translated.siltQuery);
         const elapsedMs = now() - t0;
 
         let fastFieldBounds;
         // Reading the bounds can scan whole columns, and only an answer without its own statistics needs
-        // them.
-        const lacksStats = Object.keys(siltResp?.facets_stats ?? {}).length === 0;
+        // them. They are those of every document, which a policy can keep from callers.
+        const lacksStats = !clientPolicy && Object.keys(siltResp?.facets_stats ?? {}).length === 0;
         if (lacksStats && siltResp?.total_hits > 0 && typeof driver.fastFieldBounds === "function") {
           try {
             fastFieldBounds = driver.fastFieldBounds(alias);
@@ -1920,7 +1995,7 @@ function createInProcessSearchClient(driver, options = {}) {
           hitsPerPage: translated.hitsPerPage,
           offsetLength: translated.offsetLength,
           disableHighlight: translated.disableHighlight,
-          maxTotalWindow: options.maxTotalWindow,
+          maxTotalWindow,
           processingTimeMS: elapsedMs,
           preTag: translated.preTag,
           requestedFacets: translated.requestedFacets,
@@ -1944,14 +2019,31 @@ function createInProcessSearchClient(driver, options = {}) {
 }
 
 /**
+ * Checks the `policy` of a client when it is created. One that got lost on the way would let every
+ * search through.
+ * @param {string} creator
+ * @param {any} engine
+ * @param {import("./index.d.ts").SiltInProcessSearchClientOptions} options
+ */
+function assertPolicyOption(creator, engine, options) {
+  if (!("policy" in options)) return;
+  if (Object.prototype.toString.call(options.policy) !== "[object Object]") {
+    throw new TypeError(`${creator}: \`policy\` must be a search policy`);
+  }
+  const canEnforce = ["searchWithPolicy", "infoWithPolicy"].every(
+    (name) => typeof engine[name] === "function",
+  );
+  if (!canEnforce) {
+    throw new TypeError(`${creator}: this version of Silt cannot enforce a \`policy\``);
+  }
+}
+
+/**
  * Creates an Algolia InstantSearch `searchClient` backed directly by `@shiroemons/silt-wasm`
  * (`SiltWasm` multi-index registry or `SiltSingleIndex`), running 100% client-side with zero server.
  *
  * @param {any} siltWasmOrSingleIndex
- * @param {{
- *   defaultAlias?: string;
- *   transformHit?: (hit: Record<string, any>, rawSiltHit: Record<string, any>) => Record<string, any>;
- * }} [options={}]
+ * @param {import("./index.d.ts").SiltInProcessSearchClientOptions} [options={}]
  * @returns {import("./index.d.ts").InstantSearchClient}
  */
 export function createSiltWasmSearchClient(siltWasmOrSingleIndex, options = {}) {
@@ -1961,17 +2053,21 @@ export function createSiltWasmSearchClient(siltWasmOrSingleIndex, options = {}) 
     );
   }
 
+  assertPolicyOption("createSiltWasmSearchClient", siltWasmOrSingleIndex, options);
   const isRegistry = typeof siltWasmOrSingleIndex.aliases === "function";
   if (isRegistry) {
     return createInProcessSearchClient(
       {
         aliases: () => siltWasmOrSingleIndex.aliases(),
         info: (alias) => siltWasmOrSingleIndex.info(alias),
+        infoWithPolicy: (alias, policy) => siltWasmOrSingleIndex.infoWithPolicy(alias, policy),
         fastFieldBounds:
           typeof siltWasmOrSingleIndex.fastFieldBounds === "function"
             ? (alias) => siltWasmOrSingleIndex.fastFieldBounds(alias)
             : undefined,
         search: (alias, query) => siltWasmOrSingleIndex.search(alias, query),
+        searchWithPolicy: (alias, query, policy) =>
+          siltWasmOrSingleIndex.searchWithPolicy(alias, query, policy),
       },
       options,
     );
@@ -1982,11 +2078,14 @@ export function createSiltWasmSearchClient(siltWasmOrSingleIndex, options = {}) 
     {
       aliases: () => [defaultAlias],
       info: () => siltWasmOrSingleIndex.info(),
+      infoWithPolicy: (_alias, policy) => siltWasmOrSingleIndex.infoWithPolicy(policy),
       fastFieldBounds:
         typeof siltWasmOrSingleIndex.fastFieldBounds === "function"
           ? () => siltWasmOrSingleIndex.fastFieldBounds()
           : undefined,
       search: (_alias, query) => siltWasmOrSingleIndex.search(query),
+      searchWithPolicy: (_alias, query, policy) =>
+        siltWasmOrSingleIndex.searchWithPolicy(query, policy),
     },
     { ...options, defaultAlias },
   );
@@ -1997,23 +2096,22 @@ export function createSiltWasmSearchClient(siltWasmOrSingleIndex, options = {}) 
  * `SiltClient` (Node.js / Bun SQLite extension) for SSR or local server-side rendering.
  *
  * @param {any} siltClient
- * @param {{
- *   defaultAlias?: string;
- *   aliases?: string[];
- *   transformHit?: (hit: Record<string, any>, rawSiltHit: Record<string, any>) => Record<string, any>;
- * }} [options={}]
+ * @param {import("./index.d.ts").SiltInProcessSearchClientOptions} [options={}]
  * @returns {import("./index.d.ts").InstantSearchClient}
  */
 export function createSiltLocalSearchClient(siltClient, options = {}) {
   if (!siltClient || typeof siltClient.search !== "function") {
     throw new TypeError("createSiltLocalSearchClient requires a `SiltClient` instance");
   }
+  assertPolicyOption("createSiltLocalSearchClient", siltClient, options);
   const aliasList = options.aliases ?? (options.defaultAlias ? [options.defaultAlias] : []);
   return createInProcessSearchClient(
     {
       aliases: () => aliasList,
       info: (alias) => siltClient.info(alias),
+      infoWithPolicy: (alias, policy) => siltClient.infoWithPolicy(alias, policy),
       search: (alias, query) => siltClient.search(alias, query),
+      searchWithPolicy: (alias, query, policy) => siltClient.searchWithPolicy(alias, query, policy),
     },
     options,
   );

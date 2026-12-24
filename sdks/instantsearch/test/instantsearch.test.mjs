@@ -2425,3 +2425,182 @@ ${search}
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+// Options of `silt serve`, and the policy that means the same.
+const POLICIES = [
+  [
+    ["--strict-public", "--allowed-attributes", "title,brand", "--allowed-query-attributes", "price"],
+    { preset: "strict-public", allowed_attributes: ["title", "brand"], allowed_query_attributes: ["price"] },
+  ],
+  [
+    ["--strict-public", "--allow-empty-query", "--max-offset", "5"],
+    { preset: "strict-public", allow_all_attributes: true, allow_empty_query: true, max_offset: 5 },
+  ],
+  [["--max-limit", "3"], { max_limit: 3 }],
+  [["--allowed-attributes", "price"], { allowed_attributes: ["price"] }],
+];
+
+// Requests that a policy limits, changes, or refuses.
+const POLICY_REQUESTS = [
+  { query: "mug" },
+  { query: "" },
+  { query: "mug", hitsPerPage: 2, page: 1 },
+  { query: "mug", hitsPerPage: 2, page: 2 },
+  { query: "mug", hitsPerPage: 2, page: 3 },
+  { query: "mug", hitsPerPage: 4, page: 1 },
+  { query: "mug", hitsPerPage: 51 },
+  { query: "mug", hitsPerPage: 0 },
+  { query: "mug", offset: 1 },
+  { query: "mug", offset: 1, length: 2 },
+  { query: "mug", offset: 200 },
+  { query: "mug", facets: ["*"] },
+  { query: "mug", facets: ["brand", "price"] },
+  { query: "mug", facets: ["brand", "unknown"] },
+  { query: "mug", facets: ["supplier"] },
+  { query: "mug", facets: ["cost"] },
+  { query: "mug", facets: ["brand"], maxValuesPerFacet: 1 },
+  { query: "mug", facets: ["brand"], maxValuesPerFacet: 5000 },
+  { query: "mug", highlightPreTag: "<b>", highlightPostTag: "</b>" },
+  { query: "mug", attributesToRetrieve: ["title", "note"] },
+  { query: "mug", attributesToRetrieve: ["price"], attributesToHighlight: [] },
+  { query: "mug", attributesToSnippet: ["title:2"] },
+  { query: "mug", facetFilters: ["supplier:acme"] },
+  { query: "mug", facetFilters: ["brand:Kinto"] },
+  { query: "mug", numericFilters: ["price>50"] },
+  { query: "mug", filters: "cost > 1" },
+  { query: "mug", getRankingInfo: true },
+  { query: "mug", indexSuffix: ":price:asc" },
+  { query: "mug", indexSuffix: ":cost:asc" },
+];
+
+const POLICY_FACET_REQUESTS = [
+  { facetName: "brand", facetQuery: "" },
+  { facetName: "brand", facetQuery: "ki" },
+  { facetName: "brand", facetQuery: "ki", highlightPreTag: "<b>", highlightPostTag: "</b>" },
+  { facetName: "brand", facetQuery: "ki", highlightPreTag: "<".repeat(5000) },
+  { facetName: "brand", facetQuery: "", maxFacetHits: 5000 },
+  { facetName: "brand", facetQuery: "", maxFacetHits: 1 },
+  { facetName: "supplier", facetQuery: "a" },
+  { facetName: "unknown", facetQuery: "a" },
+];
+
+test("a policy means the same as the options of `silt serve`: HTTP, Wasm, and Local", async () => {
+  const siltBin = findSiltCli();
+  assert.ok(siltBin, "expected compiled silt CLI in target/{release,debug}/silt");
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "silt-is-policy-")));
+  const rows = Array.from({ length: 12 }, (_, i) => ({
+    id: i + 1,
+    title: `mug number ${i + 1}`,
+    note: `internal note ${i + 1}`,
+    brand: ["Kinto", "Hario", "Arita"][i % 3],
+    supplier: ["acme", "apex"][i % 2],
+    price: (i + 1) * 10,
+    cost: i + 1,
+  }));
+  const jsonlPath = path.join(tmpDir, "rows.jsonl");
+  fs.writeFileSync(jsonlPath, rows.map((row) => JSON.stringify(row)).join("\n"), "utf8");
+  const schemaPath = path.join(tmpDir, "schema.toml");
+  const text = ["title", "note"].map((name) => `[[fields.text]]\nname = "${name}"\nweight = 1.0\nstore = true\n`);
+  const facet = ["brand", "supplier"].map((name) => `[[fields.facet]]\nname = "${name}"\ntype = "string"\n`);
+  const fast = ["price", "cost"].map((name) => `[[fields.fast]]\nname = "${name}"\ntype = "i64"\n`);
+  const schema = [
+    '[source]\nid_column = "id"\n',
+    '[tokenizer]\npreset = "ja_en_default"\n',
+    '[fields]\nstored = ["price", "cost"]\n',
+    ...text,
+    ...facet,
+    ...fast,
+  ];
+  fs.writeFileSync(schemaPath, schema.join("\n"), "utf8");
+  const indexPath = path.join(tmpDir, "shop.silt");
+  const buildArgs = ["--config", schemaPath, "--source", jsonlPath, "--out", indexPath];
+  execFileSync(siltBin, ["build", "--no-encrypt", ...buildArgs], { stdio: "pipe" });
+
+  const db = new DatabaseSync(":memory:", { allowExtension: true });
+  const children = [];
+  const owned = [];
+  try {
+    const silt = loadSilt(db, { libraryPath: findNewestSiltLib() });
+    silt.open("shop", indexPath);
+    let clients = {};
+    let wasmMod = null;
+    const wasmFilePath = path.resolve(repoRoot, "sdks", "wasm", "pkg", "silt_wasm_bg.wasm");
+    if (process.env.SILT_REQUIRE_WASM === "1" || fs.existsSync(wasmFilePath)) {
+      wasmMod = await import("../../wasm/src/index.mjs");
+      await wasmMod.initSiltWasm(fs.readFileSync(wasmFilePath));
+      owned.push(new wasmMod.SiltWasm(), wasmMod.SiltSingleIndex.fromBytes(fs.readFileSync(indexPath)));
+      owned[0].openBytes("shop", fs.readFileSync(indexPath));
+    }
+
+    // The answer without what differs between any two searches, or else why it was refused.
+    const answer = async (search) => {
+      try {
+        const { processingTimeMS, params: _, ...result } = await search();
+        return { result };
+      } catch (err) {
+        return { refusal: err.message };
+      }
+    };
+    const assertSame = async (request, search) => {
+      const http = await answer(() => search(clients.http));
+      const reason = http.refusal && JSON.parse(http.refusal.slice(http.refusal.indexOf("{"))).error;
+      for (const [mode, client] of Object.entries(clients)) {
+        const message = `${mode}: ${JSON.stringify(request).slice(0, 200)}`;
+        const { result, refusal } = await answer(() => search(client));
+        assert.deepEqual(result, http.result, message);
+        if (reason) assert.ok(refusal.includes(reason) || mode === "http", `${message}: ${refusal}, not ${reason}`);
+      }
+      return reason;
+    };
+
+    for (const [args, policy] of POLICIES) {
+      const port = await getFreePort();
+      const url = `http://127.0.0.1:${port}`;
+      const serveArgs = ["serve", indexPath, "--alias", "shop", "--port", String(port), ...args];
+      children.push(spawn(siltBin, serveArgs, { stdio: "ignore" }));
+      await waitForHealth(url);
+      clients = {
+        http: createSiltHttpSearchClient({ url }),
+        local: createSiltLocalSearchClient(silt, { aliases: ["shop"], policy }),
+      };
+      if (wasmMod) {
+        clients.wasm = createSiltWasmSearchClient(owned[0], { policy });
+        clients.single = createSiltWasmSearchClient(owned[1], { defaultAlias: "shop", policy });
+      }
+
+      const reasons = [];
+      for (const { indexSuffix = "", ...params } of POLICY_REQUESTS) {
+        const request = { indexName: `shop${indexSuffix}`, params };
+        reasons.push(await assertSame(request, async (client) => (await client.search([request])).results[0]));
+      }
+      for (const { facetName, ...params } of POLICY_FACET_REQUESTS) {
+        const request = { indexName: "shop", params: { facetName, ...params } };
+        reasons.push(await assertSame(request, async (client) => (await client.searchForFacetValues([request]))[0]));
+      }
+      const refusals = reasons.filter(Boolean).length;
+      assert.ok(refusals > 0 && refusals < reasons.length, `${refusals} refusals`);
+    }
+  } finally {
+    for (const it of owned) it.free();
+    db.close();
+    for (const child of children) child.kill("SIGTERM");
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("a client never ignores its policy", () => {
+  const engine = { search: () => ({}), info: () => ({}), aliases: () => ["shop"] };
+  const enforcing = { ...engine, searchWithPolicy: () => ({}), infoWithPolicy: () => ({}) };
+  const policy = { preset: "strict-public", allowed_attributes: ["title"] };
+  for (const create of [createSiltWasmSearchClient, createSiltLocalSearchClient]) {
+    assert.ok(create(enforcing, { policy }));
+    assert.throws(() => create(engine, { policy }), /cannot enforce a `policy`/);
+    for (const lost of [undefined, null, "", "{}", [], new Map(), Promise.resolve(policy)]) {
+      assert.throws(() => create(enforcing, { policy: lost }), /must be a search policy/);
+    }
+  }
+  for (const given of [policy, undefined]) {
+    const options = { url: "http://127.0.0.1:7700", policy: given };
+    assert.throws(() => createSiltHttpSearchClient(options), /takes no `policy`/);
+  }
+});

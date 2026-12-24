@@ -124,6 +124,54 @@ export interface InstantSearchClient {
   ): Promise<AlgoliaSearchForFacetValuesResult[]>;
 }
 
+/** Limits and permissions of a search policy. */
+export interface SearchPolicyLimits {
+  max_query_bytes: number;
+  max_query_tokens: number;
+  max_limit: number;
+  max_offset: number;
+  max_total_window: number;
+  max_candidate_limit: number;
+  max_facet_limit: number;
+  max_facets: number;
+  max_filters: number;
+  max_filter_values: number;
+  max_pin_ids: number;
+  max_exclude_ids: number;
+  max_sorts: number;
+  max_boosts: number;
+  max_polygon_vertices: number;
+  allow_empty_query: boolean;
+  allow_explain: boolean;
+  allow_custom_highlight_tags: boolean;
+}
+
+/** Attributes that callers under a search policy may see and use. */
+export interface SearchPolicyAttributes {
+  /** The only attributes that hits contain and that queries may name. */
+  allowed_attributes?: string[];
+  /** Attributes that queries may name as well, although hits leave them out. None may be secret. */
+  allowed_query_attributes?: string[];
+}
+
+/**
+ * What callers may search for (`docs/configuration.md`). What it leaves out comes from its `preset`.
+ *
+ * A value that is `null` or `undefined` is an error, because it would lift a limit by mistake.
+ */
+export interface SearchPolicy extends Partial<SearchPolicyLimits>, SearchPolicyAttributes {
+  /**
+   * `"default"` limits the work of a query. `"strict-public"` is for public endpoints, and needs
+   * `allowed_attributes` or `allow_all_attributes`.
+   */
+  preset?: "default" | "strict-public";
+  /** Confirms that every attribute of the index is public. */
+  allow_all_attributes?: true;
+}
+
+/** A search policy with a value for every limit, as `infoWithPolicy` returns it. */
+export interface ResolvedSearchPolicy extends SearchPolicyLimits, SearchPolicyAttributes {}
+
 export interface SiltHttpSearchClientOptions {
   /** Base URL of the `silt serve` HTTP server (e.g., `"http://127.0.0.1:7700"`). */
   url: string;
@@ -145,6 +193,13 @@ export interface SiltInProcessSearchClientOptions {
    * Boosts and rules re-rank this many candidates, but never fewer than 500.
    */
   maxTotalWindow?: number;
+  /**
+   * Limits what the requests of this client may search for, as `silt serve` does with its options.
+   *
+   * This protects an index only if the client runs where users cannot change it, such as on a server.
+   * Leave the key out if there is no policy: `undefined` is an error.
+   */
+  policy?: SearchPolicy;
   /** Optional post-processor to enrich or reshape each Algolia hit object. */
   transformHit?: (hit: AlgoliaHit, rawSiltHit: Record<string, unknown>) => AlgoliaHit;
 }
@@ -162,6 +217,8 @@ export function translateAlgoliaRequestToSiltQuery(
     indexInfo?: Record<string, unknown>;
     sort?: string[];
     maxTotalWindow?: number;
+    /** The policy that enforces the limits of the search, as `infoWithPolicy` returns it. */
+    policy?: ResolvedSearchPolicy;
   },
 ): {
   siltQuery: Record<string, unknown>;
