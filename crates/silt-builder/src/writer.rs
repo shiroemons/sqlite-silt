@@ -35,6 +35,7 @@ use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SyntheticItem};
 mod stored;
 
 use self::stored::StoredJson;
+use crate::checks::check_names;
 use crate::{BuildError, Result, SchemaConfig};
 
 /// Batch size for chunked parallel tokenization (bounds peak string memory on 1M+ builds).
@@ -499,7 +500,7 @@ impl BuildSchema {
 
         let stored_fields = collect_stored_field_names(config);
 
-        Ok(Self {
+        let schema = Self {
             tokenizer_preset: config.tokenizer.preset.clone(),
             bm25_k1: DEFAULT_BM25_K1,
             bm25_b: DEFAULT_BM25_B,
@@ -520,7 +521,9 @@ impl BuildSchema {
             kana_infix: config.kana_infix,
             ascii_infix: config.ascii_infix,
             compress_stored: config.compress_stored,
-        })
+        };
+        check_names(config, &schema)?;
+        Ok(schema)
     }
 
     /// Returns the default EC catalog build schema matching [`SyntheticItem`] and

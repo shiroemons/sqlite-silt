@@ -14,14 +14,18 @@ use silt_engine::{
 };
 use thiserror::Error;
 
+mod checks;
+mod compiled;
 pub mod init;
 mod strict;
 pub mod tabular;
 pub mod writer;
 
+use checks::SourceCheck;
 use strict::explain_parse_error;
-use writer::{compile_documents, write_file_atomically};
 
+pub use checks::BuildWarning;
+pub use compiled::CompiledIndex;
 pub use init::{InferredSchema, SchemaTemplate, infer_schema_from_jsonl, infer_schema_from_sqlite};
 pub use tabular::{
     AUTO_ROW_ID_COLUMN, ImportOptions, SourceFormat, build_from_csv, build_from_delimited,
@@ -426,7 +430,13 @@ impl SqliteColumnPlan {
         })
     }
 
-    fn extract_row(&self, row: &rusqlite::Row<'_>, total_facets: usize) -> Result<BuildDocument> {
+    fn extract_row(
+        &self,
+        row: &rusqlite::Row<'_>,
+        row_num: usize,
+        total_facets: usize,
+        check: &mut SourceCheck<'_>,
+    ) -> Result<BuildDocument> {
         let external_id: i64 = row.get(self.id_col_idx)?;
         let mut text_fields = Vec::with_capacity(self.text_col_indices.len());
         for &col_idx in &self.text_col_indices {
@@ -470,14 +480,17 @@ impl SqliteColumnPlan {
             facet_values.extend(levels);
         }
         let mut fast_values = Vec::with_capacity(self.fast_col_indices.len());
-        for &(col_idx, kind) in &self.fast_col_indices {
+        for (idx, &(col_idx, kind)) in self.fast_col_indices.iter().enumerate() {
             let val = match kind {
                 FastFieldKind::I64 => {
                     FastFieldValue::I64(row.get::<_, Option<i64>>(col_idx)?.unwrap_or(0))
                 }
                 FastFieldKind::U32 => {
                     let raw = row.get::<_, Option<i64>>(col_idx)?.unwrap_or(0);
-                    FastFieldValue::U32(u32::try_from(raw).unwrap_or(0))
+                    FastFieldValue::U32(u32::try_from(raw).unwrap_or_else(|_| {
+                        check.see_misfit(idx, row_num);
+                        0
+                    }))
                 }
                 FastFieldKind::F32 | FastFieldKind::F64 => {
                     FastFieldValue::F64(row.get::<_, Option<f64>>(col_idx)?.unwrap_or(0.0))
@@ -533,15 +546,11 @@ pub fn build_from_sqlite(
     sqlite_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
-    let (bytes, stats) = compile_sqlite(config, sqlite_path.as_ref())?;
-    write_file_atomically(out_path.as_ref(), &bytes)?;
-    Ok(stats)
+    let index = compile_sqlite(config, sqlite_path.as_ref())?;
+    index.write(out_path)
 }
 
-pub(crate) fn compile_sqlite(
-    config: &SchemaConfig,
-    sqlite_path: &Path,
-) -> Result<(Vec<u8>, BuildStats)> {
+pub(crate) fn compile_sqlite(config: &SchemaConfig, sqlite_path: &Path) -> Result<CompiledIndex> {
     if config.source.query.trim().is_empty() {
         return Err(BuildError::InvalidSchema(
             "source.query must not be empty for SQLite sources".to_owned(),
@@ -554,11 +563,15 @@ pub(crate) fn compile_sqlite(
     let plan = SqliteColumnPlan::resolve(&stmt, config, &schema)?;
 
     let mut rows = stmt.query([])?;
-    let docs = std::iter::from_fn(|| match rows.next() {
-        Ok(row) => row.map(|row| plan.extract_row(row, schema.facet_fields.len())),
-        Err(err) => Some(Err(err.into())),
-    });
-    compile_documents(&schema, docs)
+    let mut row_num = 0_usize;
+    CompiledIndex::from_documents(&schema, SourceCheck::of_table(&schema), |check| {
+        let row = match rows.next() {
+            Ok(row) => row?,
+            Err(err) => return Some(Err(err.into())),
+        };
+        row_num = row_num.saturating_add(1);
+        Some(plan.extract_row(row, row_num, schema.facet_fields.len(), check))
+    })
 }
 
 /// Extracts documents from a JSONL file and writes a `.silt` file atomically.
@@ -570,39 +583,37 @@ pub fn build_from_jsonl(
     jsonl_path: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
-    let (bytes, stats) = compile_jsonl(config, jsonl_path.as_ref())?;
-    write_file_atomically(out_path.as_ref(), &bytes)?;
-    Ok(stats)
+    let index = compile_jsonl(config, jsonl_path.as_ref())?;
+    index.write(out_path)
 }
 
-pub(crate) fn compile_jsonl(
-    config: &SchemaConfig,
-    jsonl_path: &Path,
-) -> Result<(Vec<u8>, BuildStats)> {
+pub(crate) fn compile_jsonl(config: &SchemaConfig, jsonl_path: &Path) -> Result<CompiledIndex> {
     let schema = BuildSchema::from_config(config)?;
-    let reader = BufReader::new(File::open(jsonl_path)?);
+    let id_column = &config.source.id_column;
+    let mut lines = BufReader::new(File::open(jsonl_path)?).lines().enumerate();
 
     let mut row_num = 0_usize;
-    let docs = reader.lines().enumerate().filter_map(|(line_idx, line)| {
-        let raw_line = match line {
-            Ok(raw_line) => raw_line,
-            Err(err) => return Some(Err(err.into())),
-        };
-        let line = if line_idx == 0 {
-            raw_line.strip_prefix('\u{feff}').unwrap_or(&raw_line)
-        } else {
-            &raw_line
-        };
-        if line.trim().is_empty() {
-            return None;
+    CompiledIndex::from_documents(&schema, SourceCheck::of_objects(&schema), |check| {
+        loop {
+            let (line_idx, line) = lines.next()?;
+            let raw_line = match line {
+                Ok(raw_line) => raw_line,
+                Err(err) => return Some(Err(err.into())),
+            };
+            let line = if line_idx == 0 {
+                raw_line.strip_prefix('\u{feff}').unwrap_or(&raw_line)
+            } else {
+                &raw_line
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            row_num = row_num.saturating_add(1);
+            return Some(parse_jsonl_document(
+                line, &schema, id_column, line_idx, row_num, check,
+            ));
         }
-        row_num = row_num.saturating_add(1);
-        let id_column = &config.source.id_column;
-        Some(parse_jsonl_document(
-            line, &schema, id_column, line_idx, row_num,
-        ))
-    });
-    compile_documents(&schema, docs)
+    })
 }
 
 fn parse_jsonl_document(
@@ -611,6 +622,7 @@ fn parse_jsonl_document(
     id_column: &str,
     line_idx: usize,
     row_num: usize,
+    check: &mut SourceCheck<'_>,
 ) -> Result<BuildDocument> {
     let value: serde_json::Value = serde_json::from_str(line)?;
     let obj = value.as_object().ok_or_else(|| {
@@ -619,7 +631,8 @@ fn parse_jsonl_document(
             line_idx.saturating_add(1)
         ))
     })?;
-    extract_jsonl_document(obj, schema, id_column, line_idx, row_num)
+    check.see_object(obj);
+    extract_jsonl_document(obj, schema, id_column, line_idx, row_num, check)
 }
 
 fn extract_jsonl_document(
@@ -628,6 +641,7 @@ fn extract_jsonl_document(
     id_column: &str,
     line_idx: usize,
     row_num: usize,
+    check: &mut SourceCheck<'_>,
 ) -> Result<BuildDocument> {
     let external_id = if id_column == AUTO_ROW_ID_COLUMN {
         i64::try_from(row_num)
@@ -661,20 +675,12 @@ fn extract_jsonl_document(
     }
 
     let mut fast_values = Vec::with_capacity(schema.fast_fields.len());
-    for col in &schema.fast_fields {
-        let raw = lookup_json_path(obj, &col.name);
-        let val = match col.kind {
-            FastFieldKind::I64 => {
-                FastFieldValue::I64(raw.and_then(serde_json::Value::as_i64).unwrap_or(0))
-            }
-            FastFieldKind::U32 => {
-                let n = raw.and_then(serde_json::Value::as_u64).unwrap_or(0);
-                FastFieldValue::U32(u32::try_from(n).unwrap_or(u32::MAX))
-            }
-            FastFieldKind::F32 | FastFieldKind::F64 => {
-                FastFieldValue::F64(raw.and_then(serde_json::Value::as_f64).unwrap_or(0.0))
-            }
-        };
+    for (idx, col) in schema.fast_fields.iter().enumerate() {
+        let raw = lookup_json_path(obj, &col.name).filter(|raw| !raw.is_null());
+        let (val, fits) = extract_json_fast_value(raw, col.kind);
+        if raw.is_some() && !fits {
+            check.see_misfit(idx, row_num);
+        }
         fast_values.push(val);
     }
 
@@ -730,6 +736,29 @@ fn extract_jsonl_document(
         stored_fields,
         geo,
     })
+}
+
+/// Returns what a fast field has for `raw`, and whether that is the number in `raw`.
+fn extract_json_fast_value(
+    raw: Option<&serde_json::Value>,
+    kind: FastFieldKind,
+) -> (FastFieldValue, bool) {
+    match kind {
+        FastFieldKind::I64 => {
+            let number = raw.and_then(serde_json::Value::as_i64);
+            (FastFieldValue::I64(number.unwrap_or(0)), number.is_some())
+        }
+        FastFieldKind::U32 => {
+            let number = raw.and_then(serde_json::Value::as_u64);
+            let small = u32::try_from(number.unwrap_or(0));
+            let fits = number.is_some() && small.is_ok();
+            (FastFieldValue::U32(small.unwrap_or(u32::MAX)), fits)
+        }
+        FastFieldKind::F32 | FastFieldKind::F64 => {
+            let number = raw.and_then(serde_json::Value::as_f64);
+            (FastFieldValue::F64(number.unwrap_or(0.0)), number.is_some())
+        }
+    }
 }
 
 fn resolve_sqlite_geo_plan(

@@ -147,7 +147,7 @@ silt serve catalog.silt --key-file catalog.silt.key --alias catalog
 
 PowerShell and `cmd.exe` handle quotes in inline JSON differently. On Windows, put the query in a file and pass `--query-file query.json` instead.
 
-For your own data, run `silt init --source app.sqlite --out schema.toml` to get a commented schema, then tune weights, facets, and synonyms with the [schema guide][schema-guide].
+For your own data, run `silt init --source app.sqlite --out schema.toml` to get a commented schema, then tune weights, facets, and synonyms with the [schema guide][schema-guide]. `silt build --check` tells you if the schema does not fit your data.
 
 ## Installation
 

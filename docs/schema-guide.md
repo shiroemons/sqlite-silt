@@ -112,6 +112,16 @@ Map every column in your source table to one of five roles:
 
 A key that does not exist stops the build. The error shows its line and the keys that exist there.
 
+`silt build` also compares the schema with the data. It stops if a column or a preset can never work, and prints a warning for what may be a mistake, such as a column that no row has or a price that is not a number:
+
+```bash
+# Read all data and report mistakes, but write no files
+silt build --config schema.toml --source catalog.jsonl --check
+
+# Fail on any warning and keep the previous index, for example in CI
+silt build --config schema.toml --source catalog.jsonl --out catalog.silt --deny-warnings
+```
+
 ```toml
 # [Optional] Default grouping attribute for `distinct: true | N` deduplication
 # attribute_for_distinct = "product_group"
@@ -239,6 +249,7 @@ action = { boost = 0.5 }
 - **How do I pass `string[]` tag arrays from SQLite?**
   - Store them as a JSON array string (`'["gift","sale"]'`) or comma-separated text (`'gift, sale'`); `silt build` parses both formats automatically.
 - **Why did my query return 0 hits?**
+  - Run `silt build` with `--check` first. It warns about columns that no row has.
   - Run `silt inspect --verify catalog.silt --key-file catalog.silt.key` (omit `--key-file` for `--no-encrypt` indexes) to confirm `doc_count` and indexed fields, and add `"explain": true` to your query JSON to inspect exact token matches and score components.
 - **How do I update the index when catalog data changes?**
   - Build to a new versioned filename (`catalog_v2.silt`) and call `SELECT silt_reload_encrypted('catalog', '/data/catalog_v2.silt', '<64-char-hex-key>')` (or `silt_reload` with `SILT_KEY` / plaintext `--no-encrypt`) for a lock-free, zero-downtime swap.

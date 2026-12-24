@@ -8,20 +8,20 @@ use std::io::BufReader;
 use std::path::Path;
 
 use calamine::{Data, Reader, open_workbook_auto};
-use silt_engine::crypto::{SiltKey, encrypt_silt_bytes};
+use silt_engine::crypto::SiltKey;
 use silt_engine::types::i64_to_f64;
 use silt_engine::{FastFieldKind, GeoPoint};
 
+use crate::checks::SourceCheck;
 use crate::init::{
     InferredSchema, infer_schema_from_jsonl, infer_schema_from_sqlite,
     infer_schema_from_tabular_sample,
 };
-use crate::writer::{StagedFile, compile_documents, write_file_atomically};
 use crate::{
-    BuildDocument, BuildError, BuildHierarchicalField, BuildSchema, BuildStats, FacetFieldKind,
-    FacetInput, FastFieldValue, GeoSource, HierarchicalSource, Result, SchemaConfig, compile_jsonl,
-    compile_sqlite, parse_geo_point_from_str, parse_hierarchical_path_list, parse_int_list_str,
-    parse_string_list_str, write_key_file_restricted,
+    BuildDocument, BuildError, BuildHierarchicalField, BuildSchema, BuildStats, CompiledIndex,
+    FacetFieldKind, FacetInput, FastFieldValue, GeoSource, HierarchicalSource, Result,
+    SchemaConfig, compile_jsonl, compile_sqlite, parse_geo_point_from_str,
+    parse_hierarchical_path_list, parse_int_list_str, parse_string_list_str,
 };
 
 /// Reserved `source.id_column` value that assigns 1-based sequential row numbers (`1, 2, 3, ...`)
@@ -226,15 +226,20 @@ impl CellValue {
         }
     }
 
-    fn to_fast_value(&self, kind: FastFieldKind) -> FastFieldValue {
+    /// Returns what a fast field has for this cell, and whether that is the number in the cell.
+    fn to_fast_value(&self, kind: FastFieldKind) -> (FastFieldValue, bool) {
         match kind {
-            FastFieldKind::I64 => FastFieldValue::I64(self.as_i64().unwrap_or(0)),
+            FastFieldKind::I64 => {
+                let number = self.as_i64();
+                (FastFieldValue::I64(number.unwrap_or(0)), number.is_some())
+            }
             FastFieldKind::U32 => {
-                let raw = self.as_i64().unwrap_or(0);
-                FastFieldValue::U32(u32::try_from(raw).unwrap_or(0))
+                let number = self.as_i64().and_then(|number| u32::try_from(number).ok());
+                (FastFieldValue::U32(number.unwrap_or(0)), number.is_some())
             }
             FastFieldKind::F32 | FastFieldKind::F64 => {
-                FastFieldValue::F64(self.as_f64().unwrap_or(0.0))
+                let number = self.as_f64();
+                (FastFieldValue::F64(number.unwrap_or(0.0)), number.is_some())
             }
         }
     }
@@ -348,16 +353,10 @@ pub fn build_from_delimited(
     delimiter: u8,
     out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
-    let (bytes, stats) = compile_delimited(config, path.as_ref(), delimiter)?;
-    write_file_atomically(out_path.as_ref(), &bytes)?;
-    Ok(stats)
+    compile_delimited(config, path.as_ref(), delimiter)?.write(out_path)
 }
 
-fn compile_delimited(
-    config: &SchemaConfig,
-    path: &Path,
-    delimiter: u8,
-) -> Result<(Vec<u8>, BuildStats)> {
+fn compile_delimited(config: &SchemaConfig, path: &Path, delimiter: u8) -> Result<CompiledIndex> {
     let schema = BuildSchema::from_config(config)?;
     let file = File::open(path)?;
     let mut reader = csv::ReaderBuilder::new()
@@ -372,7 +371,7 @@ fn compile_delimited(
 
     let mut record = csv::StringRecord::new();
     let mut row_num = 0_usize;
-    let docs = std::iter::from_fn(|| {
+    CompiledIndex::from_documents(&schema, SourceCheck::of_table(&schema), |check| {
         loop {
             match reader.read_record(&mut record) {
                 Ok(true) if record.iter().all(|f| f.trim().is_empty()) => {}
@@ -380,14 +379,13 @@ fn compile_delimited(
                     row_num = row_num.saturating_add(1);
                     let cells: Vec<CellValue> =
                         record.iter().map(CellValue::from_csv_field).collect();
-                    return Some(plan.extract_document(row_num, &cells));
+                    return Some(plan.extract_document(row_num, &cells, check));
                 }
                 Ok(false) => return None,
                 Err(err) => return Some(Err(err.into())),
             }
         }
-    });
-    compile_documents(&schema, docs)
+    })
 }
 
 /// Extracts documents from an Excel / `OpenDocument` spreadsheet (`.xlsx`, `.xls`, `.xlsb`, `.ods`)
@@ -405,26 +403,24 @@ pub fn build_from_xlsx(
     sheet: Option<&str>,
     out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
-    let (bytes, stats) = compile_xlsx(config, xlsx_path.as_ref(), sheet)?;
-    write_file_atomically(out_path.as_ref(), &bytes)?;
-    Ok(stats)
+    compile_xlsx(config, xlsx_path.as_ref(), sheet)?.write(out_path)
 }
 
 fn compile_xlsx(
     config: &SchemaConfig,
     xlsx_path: &Path,
     sheet: Option<&str>,
-) -> Result<(Vec<u8>, BuildStats)> {
+) -> Result<CompiledIndex> {
     let schema = BuildSchema::from_config(config)?;
     let requested_sheet = sheet.or(config.source.sheet.as_deref());
     let (_sheet_name, headers, rows) = read_spreadsheet_rows(xlsx_path, requested_sheet)?;
     let plan = TabularColumnPlan::resolve(config, &schema, &headers)?;
 
-    let docs = rows
-        .into_iter()
-        .enumerate()
-        .map(|(idx, cells)| plan.extract_document(idx.saturating_add(1), &cells));
-    compile_documents(&schema, docs)
+    let mut rows = rows.into_iter().enumerate();
+    CompiledIndex::from_documents(&schema, SourceCheck::of_table(&schema), |check| {
+        let (idx, cells) = rows.next()?;
+        Some(plan.extract_document(idx.saturating_add(1), &cells, check))
+    })
 }
 
 /// Auto-detects the source format from `source_path` and compiles a `.silt` snapshot atomically.
@@ -440,9 +436,7 @@ pub fn build_from_path(
     options: &ImportOptions,
     out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
-    let (bytes, stats) = compile_path(config, source_path.as_ref(), options)?;
-    write_file_atomically(out_path.as_ref(), &bytes)?;
-    Ok(stats)
+    CompiledIndex::from_path(config, source_path, options)?.write(out_path)
 }
 
 /// Compiles like [`build_from_path`] and encrypts in memory, so that plaintext never touches disk.
@@ -462,24 +456,15 @@ pub fn build_from_path_encrypted(
     key_out: Option<&Path>,
     out_path: impl AsRef<Path>,
 ) -> Result<BuildStats> {
-    let (plain, mut stats) = compile_path(config, source_path.as_ref(), options)?;
-    let encrypted = encrypt_silt_bytes(&plain, key)?;
-    drop(plain);
-    stats.file_bytes = u64::try_from(encrypted.len()).unwrap_or(u64::MAX);
-
-    let staged = StagedFile::write(out_path.as_ref(), &encrypted)?;
-    if let Some(key_out) = key_out {
-        write_key_file_restricted(key_out, key)?;
-    }
-    staged.commit()?;
-    Ok(stats)
+    let index = CompiledIndex::from_path(config, source_path, options)?;
+    index.write_encrypted(key, key_out, out_path)
 }
 
-fn compile_path(
+pub(crate) fn compile_path(
     config: &SchemaConfig,
     path: &Path,
     options: &ImportOptions,
-) -> Result<(Vec<u8>, BuildStats)> {
+) -> Result<CompiledIndex> {
     let format = SourceFormat::from_path(path);
     match format {
         SourceFormat::Sqlite => compile_sqlite(config, path),
@@ -839,7 +824,12 @@ impl TabularColumnPlan {
         })
     }
 
-    fn extract_document(&self, row_num: usize, cells: &[CellValue]) -> Result<BuildDocument> {
+    fn extract_document(
+        &self,
+        row_num: usize,
+        cells: &[CellValue],
+        check: &mut SourceCheck<'_>,
+    ) -> Result<BuildDocument> {
         let external_id = match self.id_col {
             Some(idx) => cells.get(idx).and_then(CellValue::as_i64).ok_or_else(|| {
                 BuildError::InvalidSchema(format!(
@@ -916,11 +906,12 @@ impl TabularColumnPlan {
         }
 
         let mut fast_values = Vec::with_capacity(self.fast_cols.len());
-        for &(idx, kind) in &self.fast_cols {
-            let val = cells.get(idx).map_or_else(
-                || CellValue::Empty.to_fast_value(kind),
-                |cell| cell.to_fast_value(kind),
-            );
+        for (fast_idx, &(idx, kind)) in self.fast_cols.iter().enumerate() {
+            let cell = cells.get(idx).unwrap_or(&CellValue::Empty);
+            let (val, fits) = cell.to_fast_value(kind);
+            if !fits && !matches!(cell, CellValue::Empty) {
+                check.see_misfit(fast_idx, row_num);
+            }
             fast_values.push(val);
         }
 

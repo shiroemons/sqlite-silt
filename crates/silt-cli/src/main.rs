@@ -17,10 +17,10 @@ mod instantsearch;
 mod serve;
 use serde_json::json;
 use silt_builder::{
-    BuildDocument, BuildSchema, ImportOptions, SchemaConfig, SchemaTemplate, SourceFormat,
-    build_from_path, build_from_path_encrypted, build_iter_to_file, default_key_path_for,
-    encrypt_silt_file_atomically, export_synthetic_dataset_with_options, infer_schema_from_path,
-    parse_delimiter_str, write_key_file_restricted,
+    BuildDocument, BuildSchema, CompiledIndex, ImportOptions, SchemaConfig, SchemaTemplate,
+    SourceFormat, build_iter_to_file, default_key_path_for, encrypt_silt_file_atomically,
+    export_synthetic_dataset_with_options, infer_schema_from_path, parse_delimiter_str,
+    write_key_file_restricted,
 };
 use silt_engine::types::u64_to_f64;
 use silt_engine::{
@@ -272,6 +272,10 @@ impl CompressStoredArgs {
 }
 
 #[derive(Debug, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag maps one-to-one to an independent `silt build` switch"
+)]
 struct BuildArgs {
     /// Path to `schema.toml` (optional: when omitted, schema is auto-inferred from `--source`).
     #[arg(long)]
@@ -279,9 +283,15 @@ struct BuildArgs {
     /// Path to source file (`.sqlite`, `.db`, `.jsonl`, `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`).
     #[arg(long)]
     source: PathBuf,
-    /// Destination `.silt` output path.
+    /// Destination `.silt` output path (not needed with `--check`).
+    #[arg(long, required_unless_present = "check")]
+    out: Option<PathBuf>,
+    /// Read the whole source and report mistakes, but write no files.
     #[arg(long)]
-    out: PathBuf,
+    check: bool,
+    /// Fail and write no files if there is any warning.
+    #[arg(long)]
+    deny_warnings: bool,
     /// SQLite table name when `--config` is omitted on a multi-table database.
     #[arg(long)]
     table: Option<String>,
@@ -518,7 +528,9 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
         args.store,
     )?;
     let (mut config, auto_inferred) = if let Some(path) = args.config.as_deref() {
-        let cfg = SchemaConfig::from_toml_file(path).with_context(|| path.display().to_string())?;
+        let cfg = SchemaConfig::from_toml_file(path)
+            .and_then(|cfg| BuildSchema::from_config(&cfg).map(|_| cfg))
+            .with_context(|| path.display().to_string())?;
         (cfg, false)
     } else {
         let inferred = infer_schema_from_path(&args.source, &options)?;
@@ -532,32 +544,52 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
     config.ascii_infix = args.ascii_infix.resolve(config.ascii_infix);
     config.compress_stored = args.compress_stored.resolve(config.compress_stored);
 
+    // `--out` can only be missing with `--check`, which writes nothing.
+    let dest = args.out.filter(|_| !args.check);
+
     // A key that cannot be used has to stop the build before it replaces anything.
     let encryption = if args.no_encrypt {
         None
     } else if let Some(explicit) = args.key.resolve_optional()? {
         Some((explicit, None))
-    } else {
-        let key_dest = args
-            .key_out
-            .unwrap_or_else(|| default_key_path_for(&args.out));
+    } else if let Some(dest) = &dest {
+        let key_dest = args.key_out.unwrap_or_else(|| default_key_path_for(dest));
         Some((SiltKey::generate_random()?, Some(key_dest)))
+    } else {
+        None
     };
+
+    let index = CompiledIndex::from_path(&config, &args.source, &options)?;
+    let warnings: Vec<String> = index.warnings().iter().map(ToString::to_string).collect();
+    let mut stderr = io::stderr().lock();
+    for warning in &warnings {
+        writeln!(stderr, "warning: {warning}")?;
+    }
+    if args.deny_warnings && !warnings.is_empty() {
+        anyhow::bail!("nothing was written because of the warnings (`--deny-warnings`)");
+    }
 
     let format = SourceFormat::from_path(&args.source);
+    let Some(dest) = dest else {
+        let stats = index.stats();
+        let report = json!({
+            "status": "ok",
+            "checked_only": true,
+            "format": format.as_str(),
+            "auto_inferred_schema": auto_inferred,
+            "doc_count": stats.doc_count,
+            "term_count": stats.term_count,
+            "warnings": warnings,
+            "elapsed_ms": elapsed_ms(start),
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+        return Ok(());
+    };
     let stats = match &encryption {
-        None => build_from_path(&config, &args.source, &options, &args.out)?,
-        Some((key, key_out)) => build_from_path_encrypted(
-            &config,
-            &args.source,
-            &options,
-            key,
-            key_out.as_deref(),
-            &args.out,
-        )?,
+        None => index.write(&dest)?,
+        Some((key, key_out)) => index.write_encrypted(key, key_out.as_deref(), &dest)?,
     };
 
-    let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     let key_file = encryption
         .as_ref()
         .and_then(|(_, key_out)| key_out.as_ref())
@@ -567,7 +599,7 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
         "status": "ok",
         "format": format.as_str(),
         "auto_inferred_schema": auto_inferred,
-        "out": args.out.display().to_string(),
+        "out": dest.display().to_string(),
         "doc_count": stats.doc_count,
         "term_count": stats.term_count,
         "file_bytes": stats.file_bytes,
@@ -575,10 +607,15 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
         "cipher": encryption.as_ref().map(|_| CipherKind::XChaCha20Poly1305.as_str()),
         "kdf": encryption.as_ref().map(|(key, _)| key.kdf_kind().as_str()),
         "key_file": key_file,
-        "elapsed_ms": elapsed_ms,
+        "warnings": warnings,
+        "elapsed_ms": elapsed_ms(start),
     });
     writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
     Ok(())
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn open_index_with_optional_key(index_path: &Path, key_args: &KeyArgs) -> Result<Index> {
@@ -724,7 +761,7 @@ fn cmd_sample(
         (false, None)
     };
 
-    let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let elapsed_ms = elapsed_ms(start);
     let sqlite_bytes = sqlite_path
         .and_then(|p| fs::metadata(p).ok())
         .map(|m| m.len());

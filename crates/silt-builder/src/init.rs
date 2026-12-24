@@ -1367,9 +1367,9 @@ mod tests {
             r#"SELECT id, title, "group", "current_date", "full name", "a""b", 商品名 FROM "order""#
         );
         let config = SchemaConfig::from_toml_str(&inferred.render_toml())?;
-        let (bytes, stats) = crate::compile_sqlite(&config, &db_path)?;
-        assert_eq!(stats.doc_count, 1);
-        let index = Index::from_bytes(bytes)?;
+        let compiled = crate::compile_sqlite(&config, &db_path)?;
+        assert_eq!(compiled.stats().doc_count, 1);
+        let index = Index::from_bytes(compiled.bytes)?;
         for word in ["t", "g", "d", "f", "q", "n"] {
             let query = Query::from_json_str(&format!(r#"{{"q":"{word}","typo":false}}"#))?;
             assert_eq!(index.search(&query)?.total_hits, 1, "{word}");

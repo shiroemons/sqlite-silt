@@ -735,3 +735,93 @@ fn cli_build_writes_only_the_encrypted_index_and_its_key() -> anyhow::Result<()>
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+#[test]
+fn cli_build_check_and_deny_warnings_write_no_files() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let dir = temp_path("check", "dir");
+    fs::create_dir(&dir)?;
+    let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (schema, good, bad, out) = (
+        file("schema.toml"),
+        file("good.jsonl"),
+        file("bad.jsonl"),
+        file("items.silt"),
+    );
+    let schema_toml = concat!(
+        "source.id_column = \"id\"\ntokenizer.preset = \"ja_en_default\"\n",
+        "[[fields.text]]\nname = \"title\"\nweight = 1.0\n",
+        "[[fields.fast]]\nname = \"price\"\ntype = \"i64\"\n",
+    );
+    fs::write(&schema, schema_toml)?;
+    fs::write(&good, r#"{"id":1,"title":"mug","price":980}"#)?;
+    fs::write(&bad, r#"{"id":1,"title":"mug","prise":980}"#)?;
+    let files = || -> std::io::Result<Vec<_>> {
+        let mut names = fs::read_dir(&dir)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    };
+    let before = files()?;
+    let build = |source: &str, more: &[&str]| {
+        let args = ["build", "--config", &schema, "--source", source];
+        Command::new(bin).args(args).args(more).output()
+    };
+    let warning = "no row has the column `price` of [[fields.fast]]";
+
+    // `--check` needs no `--out`, and does not use one either.
+    for more in [&["--check"][..], &["--check", "--out", &out]] {
+        let checked = build(&bad, more)?;
+        assert!(checked.status.success());
+        let report: Value = serde_json::from_slice(&checked.stdout)?;
+        assert_eq!(report["checked_only"], true);
+        assert_eq!(report["doc_count"], 1);
+        assert_eq!(report["warnings"], serde_json::json!([warning]));
+        let stderr = String::from_utf8(checked.stderr)?;
+        assert_eq!(stderr.trim_end(), format!("warning: {warning}"));
+        assert_eq!(files()?, before);
+    }
+    assert!(
+        !build(&bad, &["--check", "--deny-warnings"])?
+            .status
+            .success()
+    );
+    assert!(
+        build(&good, &["--check", "--deny-warnings"])?
+            .status
+            .success()
+    );
+    assert!(!build(&good, &[])?.status.success());
+    assert_eq!(files()?, before);
+
+    assert!(
+        build(&good, &["--out", &out, "--deny-warnings"])?
+            .status
+            .success()
+    );
+    let (index, key) = (fs::read(&out)?, fs::read(file("items.silt.key"))?);
+    let written = files()?;
+    assert_eq!(written.len(), before.len() + 2);
+    build(&bad, &["--out", &out, "--check"])?;
+    let denied = build(&bad, &["--out", &out, "--deny-warnings"])?;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8(denied.stderr)?.contains(warning));
+    assert_eq!(files()?, written);
+    assert_eq!(fs::read(&out)?, index);
+    assert_eq!(fs::read(file("items.silt.key"))?, key);
+
+    // An error in the schema names its file.
+    fs::write(&schema, format!("kana_infx = false\n{schema_toml}"))?;
+    let refused = build(&good, &["--check"])?;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8(refused.stderr)?;
+    assert!(
+        stderr.contains("schema.toml") && stderr.contains("line 1"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("did you mean `kana_infix`?"), "{stderr}");
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
