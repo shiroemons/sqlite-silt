@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
-use crate::query::{DiversityConfig, parse_affinity_key};
+use crate::query::{DiversityConfig, Query, parse_affinity_key};
 use crate::text::normalize_text;
 
 /// Normalization mode for numeric Fast Fields used in `Query::boost`.
@@ -136,6 +136,61 @@ pub fn evaluate_rules_with_options(
     enable_rules: bool,
     rule_contexts: &[String],
 ) -> EvaluatedRules {
+    let is_triggered = |_, rule: &MerchandisingRule| {
+        let needle = rule.when_query_contains.as_deref();
+        needle.is_none_or(|needle| normalized_q.contains(&normalize_text(needle)))
+    };
+    evaluate_triggered_rules(
+        rules,
+        is_triggered,
+        query_excludes,
+        enable_rules,
+        rule_contexts,
+    )
+}
+
+/// Normalized `when_query_contains` of all rules of an index. Normalizing them takes much longer than
+/// looking for them in a query, so an index does it once.
+#[derive(Debug)]
+pub(crate) struct RuleTriggers(Vec<Option<String>>);
+
+impl RuleTriggers {
+    pub(crate) fn new(rules: &[MerchandisingRule]) -> Self {
+        let needles = rules.iter().map(|rule| rule.when_query_contains.as_deref());
+        Self(needles.map(|needle| needle.map(normalize_text)).collect())
+    }
+
+    /// Returns whether the text of a query triggers the rule at `idx`.
+    fn matches(&self, idx: usize, normalized_q: &str) -> bool {
+        self.0.get(idx).is_some_and(|needle| {
+            (needle.as_deref()).is_none_or(|needle| normalized_q.contains(needle))
+        })
+    }
+}
+
+/// Same as [`evaluate_rules_with_options`] for `rules` with these `triggers`.
+pub(crate) fn evaluate_rules_with_triggers(
+    rules: &[MerchandisingRule],
+    triggers: &RuleTriggers,
+    normalized_q: &str,
+    query: &Query,
+) -> EvaluatedRules {
+    evaluate_triggered_rules(
+        rules,
+        |idx, _| triggers.matches(idx, normalized_q),
+        &query.exclude,
+        query.enable_rules,
+        &query.rule_contexts,
+    )
+}
+
+fn evaluate_triggered_rules(
+    rules: &[MerchandisingRule],
+    is_triggered: impl Fn(usize, &MerchandisingRule) -> bool,
+    query_excludes: &[i64],
+    enable_rules: bool,
+    rule_contexts: &[String],
+) -> EvaluatedRules {
     let excluded_external_ids: HashSet<i64> = query_excludes.iter().copied().collect();
     if !enable_rules {
         return EvaluatedRules {
@@ -154,10 +209,7 @@ pub fn evaluate_rules_with_options(
     let mut user_data = Vec::new();
 
     for (idx, rule) in rules.iter().enumerate() {
-        let query_matches = rule
-            .when_query_contains
-            .as_deref()
-            .is_none_or(|needle| normalized_q.contains(&normalize_text(needle)));
+        let query_matches = is_triggered(idx, rule);
         let context_matches = rule.contexts.is_empty()
             || rule
                 .contexts

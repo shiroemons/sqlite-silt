@@ -49,7 +49,7 @@ use crate::highlight::{
 use crate::infix::{InfixScripts, KanaInfixDictionary};
 use crate::language::expand_plural_and_variant_forms;
 use crate::merchandising::{
-    BoostNorm, EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options,
+    BoostNorm, EvaluatedRules, RuleTriggers, apply_organic_diversity, evaluate_rules_with_triggers,
     parse_affinity_entries,
 };
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
@@ -810,6 +810,7 @@ pub struct Index {
     footer: FileFooter,
     toc: Vec<TocEntry>,
     metadata: IndexMetadata,
+    rule_triggers: RuleTriggers,
     vocab_range: ByteRange,
     term_table_range: ByteRange,
     postings_range: ByteRange,
@@ -990,6 +991,7 @@ impl Index {
             header,
             footer,
             toc,
+            rule_triggers: RuleTriggers::new(&metadata.rules),
             metadata,
             vocab_range,
             term_table_range,
@@ -1509,12 +1511,11 @@ impl Index {
     ) -> Result<(SearchResponse, WandStats)> {
         let mut stats = WandStats::default();
         let normalized_q = normalize_text(&query.q);
-        let rules = evaluate_rules_with_options(
+        let rules = evaluate_rules_with_triggers(
             &self.metadata.rules,
+            &self.rule_triggers,
             &normalized_q,
-            &query.exclude,
-            query.enable_rules,
-            &query.rule_contexts,
+            query,
         );
         let mut excluded_bm = self.resolve_excluded_bitmap(&rules)?;
         let modifiers = self.resolve_score_modifiers(query, &rules)?;
