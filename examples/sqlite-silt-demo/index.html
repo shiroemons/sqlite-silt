@@ -21,7 +21,7 @@
       property="og:description"
       content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン。約10万件の日本地名 InstantSearch UI（GeoSearch・フレーズ/除外検索・RelevantSort）と SQLite Wasm ライブ在庫 JOIN を体験できます。"
     />
-    <meta property="og:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.12.0-1" />
+    <meta property="og:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.13.0-1" />
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
@@ -38,7 +38,7 @@
       name="twitter:description"
       content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン。約10万件の InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験。"
     />
-    <meta name="twitter:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.12.0-1" />
+    <meta name="twitter:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.13.0-1" />
     <meta
       name="twitter:image:alt"
       content="sqlite-silt — Sub-10ms Japanese & English Search in Browser Wasm"
@@ -46,8 +46,8 @@
     <meta name="theme-color" content="#2563eb" />
     <link rel="icon" href="./favicon.ico" sizes="16x16 32x32 48x48" />
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.12.0-1" as="fetch" crossorigin />
-    <link rel="preload" href="./data/places_jp.silt.gz?v=0.12.0-1" as="fetch" crossorigin />
+    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.13.0-1" as="fetch" crossorigin />
+    <link rel="preload" href="./data/places_jp.silt.gz?v=0.13.0-1" as="fetch" crossorigin />
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css"
@@ -1374,19 +1374,19 @@
       defer
     ></script>
     <script type="module">
-      import * as wasmBindings from "./sdk/wasm/pkg/silt_wasm.js?v=0.12.0-1";
+      import * as wasmBindings from "./sdk/wasm/pkg/silt_wasm.js?v=0.13.0-1";
       import {
         SiltWasm,
         extensionVersion,
         initSiltWasm,
         registerWithSqlJs,
-      } from "./sdk/wasm/src/index.mjs?v=0.12.0-1";
+      } from "./sdk/wasm/src/index.mjs?v=0.13.0-1";
       import {
         createSiltWasmSearchClient,
         getHierarchicalFacets,
-      } from "./sdk/instantsearch/src/index.mjs?v=0.12.0-1";
+      } from "./sdk/instantsearch/src/index.mjs?v=0.13.0-1";
 
-      const ASSET_VERSION = "0.12.0-1";
+      const ASSET_VERSION = "0.13.0-1";
 
       const errorBanner = document.getElementById("error-banner");
       const globalWasmBadge = document.getElementById("global-wasm-badge");
