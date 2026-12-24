@@ -729,6 +729,10 @@ const DENSE_COLLECT_MIN_POSTINGS: u64 = 4_096;
 /// Sparsest group (documents per posting) that is still gathered in the flat bit array.
 const DENSE_COLLECT_DOCS_PER_POSTING: u64 = 256;
 
+/// Documents of one list whose bits are set at once. The list of a common word can have all documents,
+/// and these stay in the CPU cache.
+const DENSE_COLLECT_BATCH_DOCS: usize = 4_096;
+
 /// Average distance between documents up to which their bits are gathered word by word.
 const DENSE_LIST_DOC_GAP: usize = 4;
 
@@ -3337,6 +3341,10 @@ impl Index {
                     &mut scratch.doc_ids,
                 )?;
                 prev_last = Some(header.last_doc_id);
+                if dense && scratch.doc_ids.len() >= DENSE_COLLECT_BATCH_DOCS {
+                    set_bits(&mut scratch.dense_bits, &scratch.doc_ids)?;
+                    scratch.doc_ids.clear();
+                }
             }
 
             if dense {
