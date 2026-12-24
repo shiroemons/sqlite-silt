@@ -7,15 +7,19 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use silt_engine::{Index, Query, SearchPolicy, SearchResponse, SearchScratch, SiltKey, SortSpec};
+use silt_engine::{
+    Index, MemoryBudget, MemoryReservation, Query, SearchPolicy, SearchResponse, SearchScratch,
+    SiltError, SiltKey, SortSpec,
+};
 
 use crate::instantsearch::{
     handle_algolia_facet_values_query, handle_algolia_multi_queries, handle_algolia_single_query,
@@ -23,17 +27,28 @@ use crate::instantsearch::{
 
 const PLAYGROUND_HTML: &str = include_str!("playground.html");
 const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
+/// Most memory that a byte of JSON takes once it is parsed. Something like `[{"":0},{"":0}]` needs it.
+const PARSED_BYTES_PER_JSON_BYTE: usize = 100;
+/// Longest response body that is copied behind its headers.
+const MAX_COPIED_BODY_BYTES: usize = 65_536;
 const MAX_HEADER_LINES: usize = 64;
 const MAX_HEADER_LINE_BYTES: usize = 8_192;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// Shared memory per processor. A third of it is for requests and responses. The rest lets every
+/// processor group a million documents by values of which no two are the same, which takes 37 MB.
+const DEFAULT_MEMORY_BUDGET_PER_CPU: usize = 96 * 1024 * 1024;
 /// Much longer than the searches for one search page take, even while the index is not in memory yet.
-const DEFAULT_MAX_BATCH_TIME: Duration = Duration::from_secs(5);
+const DEFAULT_MAX_SEARCH_DELAY: Duration = Duration::from_secs(5);
 /// Longest pause within a request, and between two requests on one connection.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest pause within a response.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Longest time a request may take to arrive once it has started. Without it, a client could keep a
-/// connection forever by sending one byte before every [`READ_TIMEOUT`].
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest time a request may take to arrive once it has started, and a response until the client has
+/// received it. Without it, a client could keep a connection and the memory of a large response forever
+/// with one byte before every [`READ_TIMEOUT`] or [`WRITE_TIMEOUT`].
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most bytes that are written before the time is checked again.
+const MAX_WRITTEN_BYTES: usize = 65_536;
 /// Pause after a failed `accept`, which fails again at once while no file descriptor is free.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 /// Ends long-lived connections now and then, so that clients spread over new ones.
@@ -64,15 +79,19 @@ pub(crate) struct ServeConfig {
     pub(crate) search_policy: SearchPolicy,
     /// Maximum concurrent TCP worker threads allowed simultaneously.
     pub(crate) max_concurrent_connections: usize,
-    /// Time after which a batch of searches fails instead of starting the next one. The policy limits
-    /// every search, but not all of them together.
-    pub(crate) max_batch_time: Duration,
+    /// Bytes that everything shares which needs more than a little memory, see [`MemoryBudget`]. The
+    /// policy limits every search, but not all of them together.
+    pub(crate) memory_budget: usize,
+    /// Longest time that a search waits for memory, and that a batch waits to start its next search.
+    pub(crate) max_search_delay: Duration,
     /// Optional decryption key for encrypted (`SILTENC\0`) `.silt` snapshots.
     pub(crate) decryption_key: Option<Arc<SiltKey>>,
 }
 
 impl Default for ServeConfig {
     fn default() -> Self {
+        // In a container this is the CPU limit, not the number of processors of the machine.
+        let cpus = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Self {
             api_key: None,
             admin_key: None,
@@ -83,7 +102,8 @@ impl Default for ServeConfig {
             disable_introspection: false,
             search_policy: SearchPolicy::default(),
             max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
-            max_batch_time: DEFAULT_MAX_BATCH_TIME,
+            memory_budget: cpus.saturating_mul(DEFAULT_MEMORY_BUDGET_PER_CPU),
+            max_search_delay: DEFAULT_MAX_SEARCH_DELAY,
             decryption_key: None,
         }
     }
@@ -160,8 +180,8 @@ impl ServeConfig {
     }
 }
 
-/// Thread-safe alias registry shared across HTTP worker threads.
-#[derive(Debug, Default)]
+/// What all HTTP worker threads share: the indexes by alias, and the memory to search them.
+#[derive(Debug)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
@@ -169,14 +189,29 @@ impl ServeConfig {
 pub(crate) struct ServeRegistry {
     indices: RwLock<HashMap<String, Arc<Index>>>,
     decryption_key: Option<Arc<SiltKey>>,
+    /// What [`Self::description`] has made since the last index was replaced.
+    descriptions: Mutex<Vec<Description>>,
+    search_memory: Arc<MemoryBudget>,
+    /// Memory for requests and responses. Those wait for it only while they have no `search_memory`, so
+    /// that the two can never wait for each other.
+    message_memory: Arc<MemoryBudget>,
+}
+
+/// JSON that describes the index `alias`, or all indexes without one, as far as `policy` allows.
+#[derive(Debug)]
+struct Description {
+    alias: Option<String>,
+    policy: SearchPolicy,
+    json: Arc<Vec<u8>>,
 }
 
 impl ServeRegistry {
-    /// Opens an initial `.silt` file under `alias` (decrypting automatically when `key` is set).
+    /// Opens an initial `.silt` file under `alias` (decrypting automatically if `config` has a key).
     ///
     /// # Errors
     /// Returns an error if the index file fails validation or cannot be opened.
-    fn open_initial(alias: &str, path: &Path, key: Option<Arc<SiltKey>>) -> Result<Self> {
+    fn open_initial(alias: &str, path: &Path, config: &ServeConfig) -> Result<Self> {
+        let key = config.decryption_key.clone();
         let opened = key
             .as_deref()
             .map_or_else(|| Index::open(path), |k| Index::open_with_key(path, k));
@@ -184,10 +219,21 @@ impl ServeRegistry {
             Arc::new(opened.with_context(|| format!("failed to open index `{}`", path.display()))?);
         let mut map = HashMap::new();
         map.insert(alias.to_owned(), index);
+        let message_bytes = config.memory_budget / 3;
+        let search_bytes = config.memory_budget.saturating_sub(message_bytes);
+        let budget = |bytes| Arc::new(MemoryBudget::new(bytes, config.max_search_delay));
         Ok(Self {
             indices: RwLock::new(map),
             decryption_key: key,
+            descriptions: Mutex::default(),
+            search_memory: budget(search_bytes),
+            message_memory: budget(message_bytes),
         })
+    }
+
+    /// Returns buffers for searches that share their memory with all others.
+    pub(crate) fn scratch(&self) -> SearchScratch {
+        SearchScratch::with_memory_budget(&self.search_memory)
     }
 
     /// Validates a new `.silt` snapshot before atomically swapping `alias`. The answer tells no more
@@ -202,7 +248,7 @@ impl ServeRegistry {
         path: &str,
         reload_dir: Option<&Path>,
         policy: &SearchPolicy,
-    ) -> std::result::Result<serde_json::Value, (u16, &'static str, String)> {
+    ) -> std::result::Result<serde_json::Value, RequestError> {
         if alias.trim().is_empty() {
             return Err((
                 400,
@@ -253,6 +299,10 @@ impl ServeRegistry {
             })?;
             guard.insert(alias.to_owned(), next)
         };
+        self.descriptions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         Ok(json!({
             "status": "reloaded",
             "alias": alias,
@@ -273,16 +323,69 @@ impl ServeRegistry {
             .ok_or_else(|| format!("index alias `{alias}` not found"))
     }
 
-    /// Describes every index, without the attributes that `policy` hides.
-    fn list_summaries(
+    /// Returns the JSON that describes the index `alias`, or all indexes without one. It leaves out the
+    /// attributes that `policy` hides.
+    ///
+    /// It lists the values of all facets, and making it takes ten times as much memory as it has bytes.
+    /// So this is done once, and all requests get the same copy until an index is replaced.
+    fn description(
+        &self,
+        alias: Option<&str>,
+        policy: &SearchPolicy,
+    ) -> std::result::Result<Arc<Vec<u8>>, RequestError> {
+        // Whoever comes while it is made waits for it here.
+        let mut descriptions = self
+            .descriptions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let known = descriptions
+            .iter()
+            .find(|known| known.alias.as_deref() == alias && known.policy == *policy);
+        if let Some(known) = known {
+            return Ok(Arc::clone(&known.json));
+        }
+        let made = alias.map_or_else(
+            || self.describe_all(policy),
+            |alias| self.describe_index(alias, policy),
+        )?;
+        let json = Arc::new(made.to_string().into_bytes());
+        descriptions.push(Description {
+            alias: alias.map(str::to_owned),
+            policy: policy.clone(),
+            json: Arc::clone(&json),
+        });
+        drop(descriptions);
+        Ok(json)
+    }
+
+    fn describe_index(
+        &self,
+        alias: &str,
+        policy: &SearchPolicy,
+    ) -> std::result::Result<serde_json::Value, RequestError> {
+        let index = self.get(alias).map_err(|msg| (404, "Not Found", msg))?;
+        let info = index.info_with_policy(policy);
+        Ok(json!({
+            "alias": alias,
+            "doc_count": index.doc_count(),
+            "term_count": info.term_count,
+            "fast_fields": info.fast_fields,
+            "info": info,
+        }))
+    }
+
+    fn describe_all(
         &self,
         policy: &SearchPolicy,
-    ) -> std::result::Result<Vec<serde_json::Value>, String> {
+    ) -> std::result::Result<serde_json::Value, RequestError> {
         let mut pairs: Vec<(String, Arc<Index>)> = {
-            let guard = self
-                .indices
-                .read()
-                .map_err(|_| "registry read lock poisoned".to_owned())?;
+            let guard = self.indices.read().map_err(|_| {
+                (
+                    500,
+                    "Internal Server Error",
+                    "registry read lock poisoned".to_owned(),
+                )
+            })?;
             guard
                 .iter()
                 .map(|(k, v)| (k.clone(), Arc::clone(v)))
@@ -308,7 +411,7 @@ impl ServeRegistry {
                 "info": info,
             }));
         }
-        Ok(out)
+        Ok(json!({ "indexes": out }))
     }
 
     fn aliases(&self) -> Vec<String> {
@@ -447,8 +550,10 @@ pub(crate) struct HttpResponse {
     reason: &'static str,
     /// MIME content type.
     content_type: &'static str,
-    /// Response payload bytes.
-    body: Vec<u8>,
+    /// Response payload bytes, which other responses can have in common.
+    body: Arc<Vec<u8>>,
+    /// Memory of `body`, which others can only use once it is sent.
+    memory: Option<MemoryReservation>,
 }
 
 impl HttpResponse {
@@ -462,11 +567,20 @@ impl HttpResponse {
         value: &T,
     ) -> Self {
         let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+        Self::json_bytes(status, reason, body)
+    }
+
+    pub(crate) fn json_bytes(
+        status: u16,
+        reason: &'static str,
+        body: impl Into<Arc<Vec<u8>>>,
+    ) -> Self {
         Self {
             status,
             reason,
             content_type: "application/json; charset=utf-8",
-            body,
+            body: body.into(),
+            memory: None,
         }
     }
 
@@ -475,21 +589,77 @@ impl HttpResponse {
             status: 200,
             reason: "OK",
             content_type: "text/html; charset=utf-8",
-            body: body.as_bytes().to_vec(),
+            body: Arc::new(body.as_bytes().to_vec()),
+            memory: None,
         }
     }
 
-    const fn no_content() -> Self {
+    fn no_content() -> Self {
         Self {
             status: 204,
             reason: "No Content",
             content_type: "text/plain; charset=utf-8",
-            body: Vec::new(),
+            body: Arc::default(),
+            memory: None,
         }
     }
 
     pub(crate) fn error(status: u16, reason: &'static str, message: &str) -> Self {
         Self::json(status, reason, &json!({ "error": message }))
+    }
+}
+
+impl From<RequestError> for HttpResponse {
+    fn from((status, reason, message): RequestError) -> Self {
+        Self::error(status, reason, &message)
+    }
+}
+
+/// Part of the memory for requests and responses that one of each has.
+#[derive(Debug)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) struct MessageMemory {
+    reservation: MemoryReservation,
+    request_bytes: usize,
+}
+
+impl MessageMemory {
+    /// Waits until a request with `body` may be parsed.
+    fn for_request(
+        budget: &Arc<MemoryBudget>,
+        body: &[u8],
+    ) -> std::result::Result<Self, RequestError> {
+        let mut memory = Self {
+            reservation: budget.reservation(),
+            request_bytes: body.len().saturating_mul(PARSED_BYTES_PER_JSON_BYTE),
+        };
+        memory.reserve_response(0)?;
+        Ok(memory)
+    }
+
+    /// Waits until the response may take `bytes`, in addition to what the request takes.
+    pub(crate) fn reserve_response(
+        &mut self,
+        bytes: usize,
+    ) -> std::result::Result<(), RequestError> {
+        self.reservation
+            .grow_to(self.request_bytes.saturating_add(bytes))
+            .map_err(|err| search_error(&err))
+    }
+
+    /// Leaves `response` its memory until it is sent, which can take a while. The request is done with.
+    fn into_response(mut self, mut response: HttpResponse) -> HttpResponse {
+        let bytes = response.body.capacity();
+        self.reservation.shrink_to(bytes);
+        self.request_bytes = 0;
+        if let Err(busy) = self.reserve_response(bytes) {
+            return busy.into();
+        }
+        response.memory = Some(self.reservation);
+        response
     }
 }
 
@@ -510,11 +680,7 @@ pub(crate) fn run_server(
     out: &mut impl Write,
 ) -> Result<()> {
     let config = Arc::new(config.validate()?);
-    let registry = Arc::new(ServeRegistry::open_initial(
-        alias,
-        index_path,
-        config.decryption_key.clone(),
-    )?);
+    let registry = Arc::new(ServeRegistry::open_initial(alias, index_path, &config)?);
     let active_connections = Arc::new(AtomicUsize::new(0));
     let addr = format!("{host}:{port}");
     let listener =
@@ -556,6 +722,11 @@ pub(crate) fn run_server(
         config.search_policy.max_offset,
         config.search_policy.max_total_window,
         config.search_policy.allow_explain
+    )?;
+    writeln!(
+        out,
+        "  Memory     : {} MB for everything that needs more than 1 MB",
+        config.memory_budget / (1024 * 1024)
     )?;
     writeln!(
         out,
@@ -626,21 +797,38 @@ fn describe_public_attributes(policy: &SearchPolicy) -> String {
     )
 }
 
-/// Stream of one connection that stops reading a request once its time is up.
-struct RequestStream<'a> {
+/// Stream of one connection that gives up a request or a response once its time is up.
+struct TimedStream<'a> {
     stream: &'a TcpStream,
     deadline: Option<Instant>,
 }
 
-impl Read for RequestStream<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl TimedStream<'_> {
+    fn check_time(&self, message: &'static str) -> io::Result<()> {
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the request took too long to arrive",
-            ));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, message));
         }
+        Ok(())
+    }
+}
+
+impl Read for TimedStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.check_time("the request took too long to arrive")?;
         self.stream.read(buf)
+    }
+}
+
+impl Write for TimedStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check_time("the client took too long to receive the response")?;
+        // Some systems start the write timeout again whenever a client has received a part of `buf`.
+        self.stream
+            .write(buf.get(..MAX_WRITTEN_BYTES).unwrap_or(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 }
 
@@ -657,7 +845,7 @@ fn handle_connection(
     let cors_origin = config.cors_origin.as_deref();
 
     // The reader lives as long as the connection, because it may already hold the next request.
-    let mut reader = BufReader::new(RequestStream {
+    let mut reader = BufReader::new(TimedStream {
         stream,
         deadline: None,
     });
@@ -666,7 +854,7 @@ fn handle_connection(
         if !matches!(reader.fill_buf(), Ok(buffered) if !buffered.is_empty()) {
             return Ok(());
         }
-        reader.get_mut().deadline = Instant::now().checked_add(REQUEST_TIMEOUT);
+        reader.get_mut().deadline = Instant::now().checked_add(TRANSFER_TIMEOUT);
         let received = read_http_request(&mut reader);
         reader.get_mut().deadline = None;
         let request = match received {
@@ -705,8 +893,20 @@ fn bad_request(message: impl Into<String>) -> RequestError {
     (400, "Bad Request", message.into())
 }
 
+/// Returns the answer to a search that failed with `err`.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) fn search_error(err: &SiltError) -> RequestError {
+    match err {
+        SiltError::Busy => (503, "Service Unavailable", err.to_string()),
+        _ => bad_request(err.to_string()),
+    }
+}
+
 fn read_bounded_line(
-    reader: &mut BufReader<RequestStream<'_>>,
+    reader: &mut BufReader<TimedStream<'_>>,
     buf: &mut String,
 ) -> std::result::Result<usize, RequestError> {
     buf.clear();
@@ -746,7 +946,7 @@ struct RequestHeaders {
 }
 
 impl RequestHeaders {
-    fn read(reader: &mut BufReader<RequestStream<'_>>) -> std::result::Result<Self, RequestError> {
+    fn read(reader: &mut BufReader<TimedStream<'_>>) -> std::result::Result<Self, RequestError> {
         let mut headers = Self::default();
         let mut line = String::new();
         for _ in 0..=MAX_HEADER_LINES {
@@ -819,7 +1019,7 @@ impl RequestHeaders {
 }
 
 fn read_http_request(
-    reader: &mut BufReader<RequestStream<'_>>,
+    reader: &mut BufReader<TimedStream<'_>>,
 ) -> std::result::Result<Option<HttpRequest>, RequestError> {
     let mut request_line = String::new();
     let first = read_bounded_line(reader, &mut request_line)?;
@@ -880,14 +1080,24 @@ struct ResponseFraming {
 }
 
 fn write_http_response(
-    mut stream: &TcpStream,
+    stream: &TcpStream,
     resp: &HttpResponse,
     cors_origin: Option<&str>,
     framing: ResponseFraming,
 ) -> Result<()> {
+    let body = if framing.head_only {
+        &[][..]
+    } else {
+        &resp.body
+    };
     // One write for the whole response: on a connection that stays open, small separate writes would
-    // wait for the client's delayed acknowledgements.
-    let mut message = Vec::with_capacity(resp.body.len().saturating_add(512));
+    // wait for the client's delayed acknowledgements. A large one is not worth another copy.
+    let (copied, separate) = if body.len() <= MAX_COPIED_BODY_BYTES {
+        (body, &[][..])
+    } else {
+        (&[][..], body)
+    };
+    let mut message = Vec::with_capacity(copied.len().saturating_add(1_024));
     write!(
         message,
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n",
@@ -914,10 +1124,13 @@ fn write_http_response(
         "close".to_owned()
     };
     write!(message, "Connection: {connection}\r\n\r\n")?;
-    if !framing.head_only {
-        message.extend_from_slice(&resp.body);
-    }
+    message.extend_from_slice(copied);
+    let mut stream = TimedStream {
+        stream,
+        deadline: Instant::now().checked_add(TRANSFER_TIMEOUT),
+    };
     stream.write_all(&message)?;
+    stream.write_all(separate)?;
     stream.flush()?;
     Ok(())
 }
@@ -985,74 +1198,65 @@ fn dispatch_request(
         if config.disable_introspection {
             return HttpResponse::error(404, "Not Found", "index introspection is disabled");
         }
-        return match registry.list_summaries(&config.search_policy) {
-            Ok(indexes) => HttpResponse::json(200, "OK", &json!({ "indexes": indexes })),
-            Err(msg) => HttpResponse::error(500, "Internal Server Error", &msg),
-        };
+        return describe(None, registry, &config.search_policy);
     }
 
-    if let ["indexes", alias, action] = segments.as_slice() {
-        return match (req.method.as_str(), *action) {
-            ("GET", "info") => {
-                if config.disable_introspection {
-                    HttpResponse::error(404, "Not Found", "index introspection is disabled")
-                } else {
-                    handle_info(alias, registry, &config.search_policy)
-                }
-            }
-            ("POST", "search") => {
-                handle_post_search(alias, &req.body, registry, &config.search_policy)
-            }
-            ("GET", "search") => {
-                handle_get_search(alias, &req.query_string, registry, &config.search_policy)
-            }
-            ("POST", "queries") => handle_algolia_multi_queries(&req.body, registry, config),
-            _ => HttpResponse::error(404, "Not Found", "unsupported endpoint or HTTP method"),
-        };
-    }
-    if req.method == "POST" {
-        if let ["1", "indexes", "*", "queries"] = segments.as_slice() {
-            return handle_algolia_multi_queries(&req.body, registry, config);
+    if let ("GET", ["indexes", alias, "info"]) = (req.method.as_str(), segments.as_slice()) {
+        if config.disable_introspection {
+            return HttpResponse::error(404, "Not Found", "index introspection is disabled");
         }
-        if let ["1", "indexes", index_name, "query"] = segments.as_slice() {
-            return handle_algolia_single_query(
-                index_name,
-                &req.body,
-                registry,
-                &config.search_policy,
-            );
-        }
-        if let ["1", "indexes", index_name, "facets", facet_name, "query"] = segments.as_slice() {
-            return handle_algolia_facet_values_query(
-                index_name,
-                facet_name,
-                &req.body,
-                registry,
-                &config.search_policy,
-            );
-        }
+        return describe(Some(alias), registry, &config.search_policy);
     }
 
-    HttpResponse::error(404, "Not Found", "endpoint not found")
+    let start = Instant::now();
+    match MessageMemory::for_request(&registry.message_memory, &req.body) {
+        Ok(mut memory) => {
+            let response = dispatch_search(req, &segments, registry, config, start, &mut memory);
+            memory.into_response(response)
+        }
+        Err(busy) => busy.into(),
+    }
 }
 
-fn handle_info(alias: &str, registry: &ServeRegistry, policy: &SearchPolicy) -> HttpResponse {
-    let idx = match registry.get(alias) {
-        Ok(idx) => idx,
-        Err(msg) => return HttpResponse::error(404, "Not Found", &msg),
-    };
-    let info = idx.info_with_policy(policy);
-    HttpResponse::json(
-        200,
-        "OK",
-        &json!({
-            "alias": alias,
-            "doc_count": idx.doc_count(),
-            "term_count": info.term_count,
-            "fast_fields": info.fast_fields,
-            "info": info,
-        }),
-    )
+/// Routes the requests that search an index. This one arrived at `start`.
+fn dispatch_search(
+    req: &HttpRequest,
+    segments: &[&str],
+    registry: &ServeRegistry,
+    config: &ServeConfig,
+    start: Instant,
+    memory: &mut MessageMemory,
+) -> HttpResponse {
+    let policy = &config.search_policy;
+    match (req.method.as_str(), segments) {
+        ("POST", ["indexes", alias, "search"]) => {
+            handle_post_search(alias, &req.body, registry, policy)
+        }
+        ("GET", ["indexes", alias, "search"]) => {
+            handle_get_search(alias, &req.query_string, registry, policy)
+        }
+        ("POST", ["indexes", _, "queries"] | ["1", "indexes", "*", "queries"]) => {
+            handle_algolia_multi_queries(&req.body, registry, config, start, memory)
+        }
+        ("POST", ["1", "indexes", index_name, "query"]) => {
+            handle_algolia_single_query(index_name, &req.body, registry, policy)
+        }
+        ("POST", ["1", "indexes", index_name, "facets", facet_name, "query"]) => {
+            handle_algolia_facet_values_query(index_name, facet_name, &req.body, registry, policy)
+        }
+        (_, ["indexes", _, _]) => {
+            HttpResponse::error(404, "Not Found", "unsupported endpoint or HTTP method")
+        }
+        _ => HttpResponse::error(404, "Not Found", "endpoint not found"),
+    }
+}
+
+/// Describes the index `alias`, or all indexes without one.
+fn describe(alias: Option<&str>, registry: &ServeRegistry, policy: &SearchPolicy) -> HttpResponse {
+    match registry.description(alias, policy) {
+        Ok(json) => HttpResponse::json_bytes(200, "OK", json),
+        Err(err) => err.into(),
+    }
 }
 
 fn handle_post_search(
@@ -1111,8 +1315,7 @@ fn execute_search(
         Err(msg) => return HttpResponse::error(404, "Not Found", &msg),
     };
     let start = Instant::now();
-    let mut scratch = SearchScratch::new();
-    match idx.search_with_policy_and_scratch(query, policy, &mut scratch) {
+    match idx.search_with_policy_and_scratch(query, policy, &mut registry.scratch()) {
         Ok(response) => {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
             HttpResponse::json_serializable(
@@ -1124,7 +1327,7 @@ fn execute_search(
                 },
             )
         }
-        Err(err) => HttpResponse::error(400, "Bad Request", &err.to_string()),
+        Err(err) => search_error(&err).into(),
     }
 }
 
@@ -1284,7 +1487,7 @@ mod tests {
             &silt_path,
             true,
         )?;
-        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, &ServeConfig::default())?;
         let cfg = ServeConfig::default();
 
         let home = dispatch_request(&test_req("GET", "/", "", Vec::new()), &reg, &cfg);
@@ -1420,7 +1623,7 @@ mod tests {
             &silt_path,
             true,
         )?;
-        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, &ServeConfig::default())?;
         let health = "GET /health HTTP/1.1\r\nHost: a\r\n\r\n";
         let last = "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
 
@@ -1480,7 +1683,7 @@ mod tests {
             &silt_path,
             true,
         )?;
-        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, &ServeConfig::default())?;
         let hidden = "GET /health HTTP/1.1\r\n\r\n";
         for (headers, status) in [
             ("Transfer-Encoding: chunked\r\n".to_owned(), "501"),
@@ -1531,7 +1734,7 @@ mod tests {
             &silt_path,
             true,
         )?;
-        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, &ServeConfig::default())?;
         let search = |body: &serde_json::Value| -> Result<serde_json::Value> {
             let resp = dispatch_request(
                 &test_req(
@@ -1592,7 +1795,7 @@ mod tests {
             &silt_path,
             true,
         )?;
-        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, &ServeConfig::default())?;
         let cfg = ServeConfig::default();
         let get = |query_string: &str| {
             dispatch_request(
@@ -1642,7 +1845,7 @@ mod tests {
             &silt_path,
             true,
         )?;
-        let reg = ServeRegistry::open_initial("default", &silt_path, None)?;
+        let reg = ServeRegistry::open_initial("default", &silt_path, &ServeConfig::default())?;
         let cfg = ServeConfig::default();
 
         // Algolia InstantSearch multi-search batch (URL-encoded params + virtual replica sort + disjunctive facets)
@@ -1775,7 +1978,7 @@ separator = " > "
 "#,
         )?;
         let _ = silt_builder::build_from_csv(&schema_cfg, &csv_path, &silt_path)?;
-        let reg = ServeRegistry::open_initial("places", &silt_path, None)?;
+        let reg = ServeRegistry::open_initial("places", &silt_path, &ServeConfig::default())?;
         let cfg = ServeConfig::default();
 
         // Simulate algoliasearch-helper batch when drilled down to "関東 > 東京都"
@@ -1879,7 +2082,7 @@ separator = " > "
         )?;
         std::fs::copy(&inside_silt, &outside_silt)?;
 
-        let reg = ServeRegistry::open_initial("default", &inside_silt, None)?;
+        let reg = ServeRegistry::open_initial("default", &inside_silt, &ServeConfig::default())?;
         let cfg = ServeConfig {
             api_key: Some("search-secret-123".to_owned()),
             admin_key: Some("admin-secret-999".to_owned()),
@@ -1979,11 +2182,11 @@ separator = " > "
         Ok(())
     }
 
-    fn small_registry(name: &str) -> Result<(PathBuf, ServeRegistry)> {
+    fn small_registry(name: &str, config: &ServeConfig) -> Result<(PathBuf, ServeRegistry)> {
         let path = std::env::temp_dir().join(format!("silt_{name}_{}.silt", std::process::id()));
         let preset = CatalogPreset::Custom(30);
         let _ = export_synthetic_dataset_with_options(preset, None, &path, true)?;
-        let registry = ServeRegistry::open_initial("default", &path, None)?;
+        let registry = ServeRegistry::open_initial("default", &path, config)?;
         Ok((path, registry))
     }
 
@@ -1993,7 +2196,7 @@ separator = " > "
             std::env::temp_dir().join(format!("silt_serve_pages_{}.silt", std::process::id()));
         let preset = CatalogPreset::Custom(1_200);
         let _ = export_synthetic_dataset_with_options(preset, None, &path, true)?;
-        let reg = ServeRegistry::open_initial("default", &path, None)?;
+        let reg = ServeRegistry::open_initial("default", &path, &ServeConfig::default())?;
         let cfg = ServeConfig::default();
 
         for index_name in ["default", "default:price_yen:desc"] {
@@ -2035,9 +2238,9 @@ separator = " > "
 
     #[test]
     fn a_batch_that_takes_too_long_is_given_up() -> Result<()> {
-        let (path, reg) = small_registry("serve_slow_batch")?;
+        let (path, reg) = small_registry("serve_slow_batch", &ServeConfig::default())?;
         let impatient = ServeConfig {
-            max_batch_time: Duration::ZERO,
+            max_search_delay: Duration::ZERO,
             ..ServeConfig::default()
         };
         let status = |searches: usize, config: &ServeConfig| {
@@ -2056,6 +2259,152 @@ separator = " > "
         Ok(())
     }
 
+    /// Serves an index with thousands of words that start with "a", so that a search for this letter needs
+    /// memory that others have to share.
+    fn dictionary(name: &str, config: &ServeConfig) -> Result<(PathBuf, ServeRegistry)> {
+        let schema = r#"
+            source.id_column = "id"
+            tokenizer.preset = "ja_en_default"
+            [[fields.text]]
+            name = "title"
+            weight = 1.0
+            store = true
+            [[fields.facet]]
+            name = "kind"
+            type = "string"
+        "#;
+        let mut items = Vec::new();
+        let pairs = ('a'..='z').flat_map(|a| ('a'..='z').map(move |b| (a, b)));
+        let words = pairs.flat_map(|(a, b)| ('a'..='l').map(move |c| format!("a{a}{b}{c}x")));
+        for (id, word) in words.enumerate() {
+            writeln!(items, r#"{{"id":{id},"title":"{word}","kind":"word"}}"#)?;
+        }
+        let path = std::env::temp_dir().join(format!("silt_{name}_{}.silt", std::process::id()));
+        let source = path.with_extension("jsonl");
+        std::fs::write(&source, items)?;
+        build_from_jsonl(&SchemaConfig::from_toml_str(schema)?, &source, &path)?;
+        std::fs::remove_file(&source)?;
+        let registry = ServeRegistry::open_initial("default", &path, config)?;
+        Ok((path, registry))
+    }
+
+    #[test]
+    fn only_large_searches_wait_for_memory() -> Result<()> {
+        let config = ServeConfig {
+            memory_budget: 0,
+            max_search_delay: Duration::ZERO,
+            ..ServeConfig::default()
+        };
+        let (path, reg) = dictionary("serve_search_memory", &config)?;
+        let statuses = |q: &str| {
+            let batch = json!({ "requests": [{ "indexName": "default", "query": q }] });
+            let ask = |method: &str, url: &str, params: &str, body: &serde_json::Value| {
+                let req = test_req(method, url, params, body.to_string().into_bytes());
+                dispatch_request(&req, &reg, &config).status
+            };
+            [
+                ask("POST", "/indexes/default/search", "", &json!({ "q": q })),
+                ask(
+                    "GET",
+                    "/indexes/default/search",
+                    &format!("q={q}"),
+                    &json!({}),
+                ),
+                ask("POST", "/indexes/default/queries", "", &batch),
+                ask("POST", "/1/indexes/*/queries", "", &batch),
+                ask(
+                    "POST",
+                    "/1/indexes/default/query",
+                    "",
+                    &json!({ "query": q }),
+                ),
+                ask(
+                    "POST",
+                    "/1/indexes/default/facets/kind/query",
+                    "",
+                    &json!({ "query": q }),
+                ),
+            ]
+        };
+
+        let mut others = reg.search_memory.reservation();
+        others.grow_to(2 * MemoryBudget::UNCOUNTED_BYTES)?;
+        assert_eq!(statuses("a"), [503; 6]);
+        assert_eq!(statuses("abcx"), [200; 6]);
+        drop(others);
+        assert_eq!(statuses("a"), [200; 6]);
+
+        drop(reg);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn large_requests_and_responses_wait_for_memory() -> Result<()> {
+        let config = ServeConfig {
+            memory_budget: 0,
+            max_search_delay: Duration::ZERO,
+            ..ServeConfig::default()
+        };
+        let (path, reg) = small_registry("serve_message_memory", &config)?;
+        let status = |padding: usize| {
+            let body = json!({ "q": "", "unused": " ".repeat(padding) }).to_string();
+            let req = test_req("POST", "/indexes/default/search", "", body.into_bytes());
+            dispatch_request(&req, &reg, &config).status
+        };
+        let respond = |megabytes: usize| -> Result<HttpResponse> {
+            let memory = MessageMemory::for_request(&reg.message_memory, b"{}")
+                .map_err(|(_, _, msg)| anyhow::Error::msg(msg))?;
+            let body = vec![b' '; megabytes * 1024 * 1024];
+            Ok(memory.into_response(HttpResponse::json_bytes(200, "OK", body)))
+        };
+
+        let first = respond(3)?;
+        assert_eq!(first.status, 200);
+        // Others have to wait until it is sent, as long as they need a lot of memory, too.
+        assert_eq!([100, 20_000].map(status), [200, 503]);
+        assert_eq!([respond(1)?.status, respond(2)?.status], [200, 503]);
+        drop(first);
+        assert_eq!([100, 20_000].map(status), [200, 200]);
+        assert_eq!(respond(2)?.status, 200);
+
+        drop(reg);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn descriptions_are_made_once_for_each_index_and_policy() -> Result<()> {
+        let config = ServeConfig::default();
+        let (path, reg) = small_registry("serve_descriptions", &config)?;
+        let description = |alias: Option<&str>, policy: &SearchPolicy| {
+            reg.description(alias, policy)
+                .map_err(|(_, _, msg)| anyhow::Error::msg(msg))
+        };
+        let everything = SearchPolicy::default();
+        let title_only = SearchPolicy::default().with_allowed_attributes(vec!["title".to_owned()]);
+        let default = Some("default");
+
+        let first = description(default, &everything)?;
+        assert!(Arc::ptr_eq(&first, &description(default, &everything)?));
+        for (alias, policy) in [(default, &title_only), (None, &everything)] {
+            let other = description(alias, policy)?;
+            assert_ne!(first, other);
+            assert!(Arc::ptr_eq(&other, &description(alias, policy)?));
+        }
+        assert!(description(Some("unknown"), &everything).is_err());
+
+        reg.reload("another", &path.display().to_string(), None, &everything)
+            .map_err(|(_, _, msg)| anyhow::Error::msg(msg))?;
+        assert!(!Arc::ptr_eq(&first, &description(default, &everything)?));
+        let all = String::from_utf8(description(None, &everything)?.to_vec())?;
+        assert!(all.contains(r#""alias":"another""#));
+
+        drop(reg);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
     #[test]
     fn request_that_arrives_too_slowly_is_given_up() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -2063,7 +2412,7 @@ separator = " > "
         let (server, _) = listener.accept()?;
         client.write_all(b"GET /health HTTP/1.1\r\n\r\nGET /health HTTP/1.1\r\n\r\n")?;
 
-        let mut late = BufReader::new(RequestStream {
+        let mut late = BufReader::new(TimedStream {
             stream: &server,
             deadline: Some(Instant::now()),
         });
@@ -2073,21 +2422,41 @@ separator = " > "
                 .map(|(status, ..)| status),
             Some(400)
         );
-        late.get_mut().deadline = Instant::now().checked_add(REQUEST_TIMEOUT);
+        late.get_mut().deadline = Instant::now().checked_add(TRANSFER_TIMEOUT);
         assert!(matches!(read_http_request(&mut late), Ok(Some(_))));
         Ok(())
     }
 
     #[test]
+    fn response_that_is_received_too_slowly_is_given_up() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+
+        let mut stream = TimedStream {
+            stream: &server,
+            deadline: Some(Instant::now()),
+        };
+        let late = stream.write_all(b"late").map_err(|err| err.kind());
+        assert_eq!(late, Err(io::ErrorKind::TimedOut));
+        stream.deadline = Instant::now().checked_add(TRANSFER_TIMEOUT);
+        stream.write_all(b"in time")?;
+        let mut received = [0; 7];
+        client.read_exact(&mut received)?;
+        assert_eq!(&received, b"in time");
+        Ok(())
+    }
+
+    #[test]
     fn facet_search_limits_the_length_of_highlight_tags() -> Result<()> {
-        let (path, reg) = small_registry("serve_facet_tags")?;
+        let (path, reg) = small_registry("serve_facet_tags", &ServeConfig::default())?;
         let status = |tag: String, cfg: &ServeConfig| -> Result<(u16, String)> {
             let body =
                 json!({ "facetQuery": "キ", "highlightPreTag": tag, "highlightPostTag": "]" });
             let url = "/1/indexes/default/facets/category/query";
             let req = test_req("POST", url, "", serde_json::to_vec(&body)?);
             let resp = dispatch_request(&req, &reg, cfg);
-            Ok((resp.status, String::from_utf8(resp.body)?))
+            Ok((resp.status, String::from_utf8(resp.body.to_vec())?))
         };
         let open = ServeConfig::default();
         let (code, body) = status("[".to_owned(), &open)?;
@@ -2130,7 +2499,7 @@ separator = " > "
 
     #[test]
     fn reload_without_a_key_is_refused_for_other_sites() -> Result<()> {
-        let (path, reg) = small_registry("serve_cross_site")?;
+        let (path, reg) = small_registry("serve_cross_site", &ServeConfig::default())?;
         let body = serde_json::to_vec(&json!({ "path": path.display().to_string() }))?;
         let status = |origin: Option<&str>, cfg: &ServeConfig, key: Option<&str>| {
             let mut req = test_req("POST", "/indexes/default/reload", "", body.clone());
@@ -2204,7 +2573,7 @@ separator = " > "
         std::fs::write(&source, items)?;
         build_from_jsonl(&SchemaConfig::from_toml_str(schema)?, &source, &path)?;
         std::fs::remove_file(&source)?;
-        let registry = ServeRegistry::open_initial("default", &path, None)?;
+        let registry = ServeRegistry::open_initial("default", &path, &ServeConfig::default())?;
         let config = ServeConfig {
             search_policy: SearchPolicy::strict_public()
                 .with_allowed_attributes(vec!["title".to_owned(), "brand".to_owned()])
@@ -2243,7 +2612,7 @@ separator = " > "
                 let req = test_req(method, url, params, body.as_bytes().to_vec());
                 let resp = dispatch_request(&req, &reg, config);
                 assert_eq!(resp.status, 200, "{url} {params} {body}");
-                Ok(String::from_utf8(resp.body)?)
+                Ok(String::from_utf8(resp.body.to_vec())?)
             };
             let secrets = ["supplier", "margin", "Kakushi", "Mitsu", &term_count];
             let tells_secret = |text: &str| secrets.iter().any(|secret| text.contains(secret));
@@ -2263,7 +2632,7 @@ separator = " > "
             let url = "/indexes/default/reload";
             let req = test_req("POST", url, "", body.clone().into_bytes());
             Ok(String::from_utf8(
-                dispatch_request(&req, &reg, &config).body,
+                dispatch_request(&req, &reg, &config).body.to_vec(),
             )?)
         };
         assert!(reload(&everything)?.contains(&term_count));
@@ -2282,7 +2651,7 @@ separator = " > "
             let method = if body.is_empty() { "GET" } else { "POST" };
             let req = test_req(method, url, params, body.as_bytes().to_vec());
             let resp = dispatch_request(&req, &reg, &config);
-            Ok((resp.status, String::from_utf8(resp.body)?))
+            Ok((resp.status, String::from_utf8(resp.body.to_vec())?))
         };
         let (search, instant) = ("/indexes/default/search", "/1/indexes/default/query");
         let mut requests = vec![
@@ -2357,7 +2726,7 @@ separator = " > "
                 let req = test_req("POST", url, "", body.into_bytes());
                 let resp = dispatch_request(&req, &reg, &config);
                 assert_eq!(resp.status, 400, "{url} {length}");
-                let message = String::from_utf8(resp.body)?;
+                let message = String::from_utf8(resp.body.to_vec())?;
                 assert!(message.contains(reason), "{url} {length}: {message}");
             }
         }

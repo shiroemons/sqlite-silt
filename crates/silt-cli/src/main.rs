@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::Arc;
@@ -360,6 +361,9 @@ struct ServeArgs {
     /// Maximum pagination offset / window (`SearchPolicy::max_offset` and `max_total_window`; raises `max_candidate_limit` when it is smaller).
     #[arg(long)]
     max_offset: Option<usize>,
+    /// Memory in MB for everything that needs more than 1 MB: large searches, requests, and responses share it (default: 96 per CPU). Those that need more than is left wait, and get `503 Service Unavailable` after 5 seconds.
+    #[arg(long, value_name = "MB")]
+    memory_budget: Option<NonZeroUsize>,
     /// Comma-separated attributes that clients may see. Queries that use any other attribute are refused, and responses never name one (default: every attribute is public).
     #[arg(long)]
     allowed_attributes: Option<String>,
@@ -423,7 +427,7 @@ fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
             .filter(|v| !v.trim().is_empty())
     });
     let decryption_key = args.key.resolve_optional()?.map(Arc::new);
-    let config = serve::ServeConfig {
+    let mut config = serve::ServeConfig {
         api_key: api_key_resolved,
         admin_key: admin_key_resolved,
         allow_reload: args.allow_reload,
@@ -435,6 +439,9 @@ fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
         decryption_key,
         ..serve::ServeConfig::default()
     };
+    if let Some(megabytes) = args.memory_budget {
+        config.memory_budget = megabytes.get().saturating_mul(1024 * 1024);
+    }
     serve::run_server(&args.index, &args.alias, &args.host, args.port, config, out)
 }
 

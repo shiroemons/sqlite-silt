@@ -58,7 +58,8 @@ Leave data out of the index if one of these would expose it:
 - **Hide the words of a text field**: A search looks into every `[[fields.text]]` field, so it tells which documents contain a word even if the field is not in `allowed_attributes`.
 - **Hide documents**: Callers choose the filters, `pin` returns any document by its ID, and `enable_rules: false` turns off `exclude` rules.
 - **Hide the ID and `user_data` of a rule**: Every query that triggers the rule gets them, and a caller can send any `rule_contexts`.
-- **Limit the request rate, or what all searches need together**: `silt serve` finishes every search it starts. It gives up an InstantSearch request with several searches if some of them have not started after 5 seconds. Searches that run at the same time also add up their memory: in an index with 1M documents, one that groups its hits with `distinct` takes about 20 MB. Limit the rate and the number of concurrent requests in the reverse proxy or gateway in front of it.
+- **Limit the request rate**: `silt serve` finishes every search it starts. It gives up an InstantSearch request with several searches if some of them have not started after 5 seconds. Limit the rate in the reverse proxy or gateway in front of it.
+- **Limit what all searches need together**: `silt serve` does this with a [memory budget](#hardened-http-server-silt-serve). A program that embeds `silt-engine` can do the same: create the `SearchScratch` of every search with the same `MemoryBudget`.
 
 ### Hardened HTTP Server (`silt serve`)
 Recommended production flags for internet-facing deployments:
@@ -89,8 +90,11 @@ Key protections in `silt serve`:
 - **No wildcard CORS by default**: `Access-Control-Allow-Origin` is omitted unless explicitly configured via `--cors-origin`.
 - **Security headers**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on JSON responses.
 - **Bounded resources**: 8 KB max header line length, max 64 header lines, 1 MB max body size, max 32 requests per Algolia batch and 5 seconds to start them all, and bounded concurrent connections (`503 Service Unavailable` under saturation).
+- **Bounded memory**: Everything that needs more than 1 MB shares a budget of 96 MB per CPU (`--memory-budget <MB>`): searches that have to remember many documents or words, request bodies of more than 10 KB, and responses of more than 1 MB. If too little of it is left, they wait up to 5 seconds for others to finish and then return `503 Service Unavailable`. All other requests go on meanwhile. For the memory limit of a container, add to the budget:
+  - the largest search and the largest request, because the one that came first does not count. `distinct` by an attribute that has another value in every document takes about 40 MB per 1M documents, and a request body of 1 MB can take 100 MB.
+  - 2 MB for each of the up to 128 connections.
 - **Bounded keep-alive**: A connection is closed after 5 seconds without data and after 1,000 requests. Once half of the connection slots are in use, every response closes its connection, so idle clients cannot keep others out.
-- **Bounded request time**: A request has to arrive completely within 30 seconds, so a client that sends a few bytes at a time cannot keep a connection slot.
+- **Bounded transfer time**: A request has to arrive completely within 30 seconds, and the client has as long to receive the response. So nobody can keep a connection slot or the memory of a large response by sending or receiving a few bytes at a time.
 - **Unambiguous request framing**: Requests that a proxy could read differently are rejected and end the connection: `Transfer-Encoding` (`501`), conflicting or non-numeric `Content-Length` (`400`), whitespace around header names (`400`), and too many header lines (`431`).
 
 ### SQLite Extension Path Confinement (`silt-sqlite`)

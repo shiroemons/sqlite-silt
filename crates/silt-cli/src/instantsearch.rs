@@ -23,7 +23,9 @@ use silt_engine::{
     parse_tag_filter_atom,
 };
 
-use crate::serve::{HttpResponse, ServeConfig, ServeRegistry, percent_decode};
+use crate::serve::{
+    HttpResponse, MessageMemory, ServeConfig, ServeRegistry, percent_decode, search_error,
+};
 
 const DEFAULT_HITS_PER_PAGE: usize = 20;
 const DEFAULT_MAX_VALUES_PER_FACET: usize = 20;
@@ -88,12 +90,8 @@ struct AlgoliaSearchPayload {
     applied_relevancy_strictness: Option<u32>,
 }
 
-#[derive(Serialize)]
-struct AlgoliaMultiResponse {
-    results: Vec<AlgoliaBatchItem>,
-}
-
-/// Handles `POST /1/indexes/*/queries` (Algolia `InstantSearch` multi-search batch).
+/// Handles `POST /1/indexes/*/queries` (Algolia `InstantSearch` multi-search batch), which arrived at
+/// `start` and has `memory`.
 #[must_use]
 #[expect(
     clippy::redundant_pub_crate,
@@ -103,15 +101,17 @@ pub(crate) fn handle_algolia_multi_queries(
     body: &[u8],
     registry: &ServeRegistry,
     config: &ServeConfig,
+    start: Instant,
+    memory: &mut MessageMemory,
 ) -> HttpResponse {
-    let parsed: Value = match serde_json::from_slice(body) {
+    let mut parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(err) => {
             return HttpResponse::error(400, "Bad Request", &format!("invalid JSON body: {err}"));
         }
     };
 
-    let Some(requests) = parsed.get("requests").and_then(Value::as_array) else {
+    let Some(Value::Array(requests)) = parsed.get_mut("requests").map(Value::take) else {
         return HttpResponse::error(
             400,
             "Bad Request",
@@ -119,41 +119,46 @@ pub(crate) fn handle_algolia_multi_queries(
         );
     };
 
-    if requests.len() > MAX_ALGOLIA_BATCH_REQUESTS {
+    let count = requests.len();
+    if count > MAX_ALGOLIA_BATCH_REQUESTS {
         return HttpResponse::error(
             400,
             "Bad Request",
-            &format!(
-                "batch request count {} exceeds maximum {MAX_ALGOLIA_BATCH_REQUESTS}",
-                requests.len()
-            ),
+            &format!("batch request count {count} exceeds maximum {MAX_ALGOLIA_BATCH_REQUESTS}"),
         );
     }
 
-    let start = Instant::now();
-    let mut results = Vec::with_capacity(requests.len());
-    let mut scratch = SearchScratch::new();
+    // Every result is written as soon as it is there, because it takes ten times the memory before.
+    let mut results = br#"{"results":["#.to_vec();
+    let mut scratch = registry.scratch();
 
-    for req_val in requests {
-        if !results.is_empty() && start.elapsed() >= config.max_batch_time {
-            return HttpResponse::error(
-                503,
-                "Service Unavailable",
-                &format!(
-                    "the batch took too long and was given up after {} of {} requests",
-                    results.len(),
-                    requests.len()
-                ),
-            );
+    for (position, request) in requests.into_iter().enumerate() {
+        if position > 0 {
+            if start.elapsed() >= config.max_search_delay {
+                return HttpResponse::error(
+                    503,
+                    "Service Unavailable",
+                    &format!(
+                        "the batch took too long and was given up after {position} of {count} requests"
+                    ),
+                );
+            }
+            results.push(b',');
         }
-        match execute_single_algolia_request(req_val, registry, &config.search_policy, &mut scratch)
-        {
-            Ok(result_item) => results.push(result_item),
-            Err((status, reason, msg)) => return HttpResponse::error(status, reason, &msg),
+        let result =
+            execute_single_algolia_request(request, registry, &config.search_policy, &mut scratch)
+                .and_then(|item| {
+                    serde_json::to_writer(&mut results, &item)
+                        .map_err(|err| (500, "Internal Server Error", err.to_string()))?;
+                    memory.reserve_response(results.capacity())
+                });
+        if let Err(err) = result {
+            return err.into();
         }
     }
 
-    HttpResponse::json_serializable(200, "OK", &AlgoliaMultiResponse { results })
+    results.extend_from_slice(b"]}");
+    HttpResponse::json_bytes(200, "OK", results)
 }
 
 /// Handles `POST /1/indexes/:indexName/query` (Algolia single-index search endpoint).
@@ -187,8 +192,8 @@ pub(crate) fn handle_algolia_single_query(
     };
     obj.insert("indexName".to_owned(), Value::String(index_name.to_owned()));
 
-    let mut scratch = SearchScratch::new();
-    match execute_single_algolia_request(&body_val, registry, policy, &mut scratch) {
+    let mut scratch = registry.scratch();
+    match execute_single_algolia_request(body_val, registry, policy, &mut scratch) {
         Ok(AlgoliaBatchItem::Search(payload)) => {
             HttpResponse::json_serializable(200, "OK", &payload)
         }
@@ -225,8 +230,8 @@ pub(crate) fn handle_algolia_facet_values_query(
         }
     };
 
-    let params = extract_merged_params(&body_val);
-    let mut scratch = SearchScratch::new();
+    let params = extract_merged_params(body_val);
+    let mut scratch = registry.scratch();
     match execute_algolia_facet_request(
         index_name,
         facet_name,
@@ -296,7 +301,7 @@ fn execute_algolia_facet_request(
     let start = Instant::now();
     let resp = idx
         .search_with_policy_and_scratch(&silt_query, &facet_policy, scratch)
-        .map_err(|err| (400, "Bad Request", err.to_string()))?;
+        .map_err(|err| search_error(&err))?;
 
     let pre_tag = silt_query.highlight_pre_tag.as_deref().unwrap_or("<em>");
     let post_tag = silt_query.highlight_post_tag.as_deref().unwrap_or("</em>");
@@ -328,27 +333,25 @@ fn execute_algolia_facet_request(
 }
 
 fn execute_single_algolia_request(
-    req_val: &Value,
+    request: Value,
     registry: &ServeRegistry,
     policy: &silt_engine::SearchPolicy,
     scratch: &mut SearchScratch,
 ) -> Result<AlgoliaBatchItem, (u16, &'static str, String)> {
-    let raw_index_name = req_val
-        .get("indexName")
-        .and_then(Value::as_str)
-        .ok_or_else(|| (400, "Bad Request", "request missing `indexName`".to_owned()))?;
+    let field = |name| request.get(name).and_then(Value::as_str);
+    let raw_index_name = field("indexName")
+        .ok_or_else(|| (400, "Bad Request", "request missing `indexName`".to_owned()))?
+        .to_owned();
+    let raw_params_str = field("params").unwrap_or("").to_owned();
+    let is_facet_request = field("type").is_some_and(|t| t.eq_ignore_ascii_case("facet"));
 
-    let params = extract_merged_params(req_val);
-    if req_val
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("facet"))
-    {
+    let params = extract_merged_params(request);
+    if is_facet_request {
         let facet_name = get_str_param(&params, "facet")
             .or_else(|| get_str_param(&params, "facetName"))
             .unwrap_or_default();
         return execute_algolia_facet_request(
-            raw_index_name,
+            &raw_index_name,
             &facet_name,
             &params,
             registry,
@@ -358,15 +361,10 @@ fn execute_single_algolia_request(
         .map(AlgoliaBatchItem::Facet);
     }
 
-    let (alias, replica_sort) = resolve_index_name_and_sort(raw_index_name, registry);
+    let (alias, replica_sort) = resolve_index_name_and_sort(&raw_index_name, registry);
     let idx = registry
         .get(&alias)
         .map_err(|msg| (404, "Not Found", msg))?;
-    let raw_params_str = req_val
-        .get("params")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
 
     let page = get_usize_param(&params, "page").unwrap_or(0);
     let hits_per_page = get_usize_param(&params, "hitsPerPage").unwrap_or(DEFAULT_HITS_PER_PAGE);
@@ -423,13 +421,13 @@ fn execute_single_algolia_request(
     let start = Instant::now();
     let search_resp = idx
         .search_with_policy_and_scratch(&silt_query, policy, scratch)
-        .map_err(|err| (400, "Bad Request", err.to_string()))?;
+        .map_err(|err| search_error(&err))?;
     let processing_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let explicit_sort_facets = params.contains_key("sortFacetValuesBy");
     let offset_length = use_offset_length.then_some((query_offset, query_limit));
     let algolia_resp = format_algolia_response(
-        raw_index_name,
+        &raw_index_name,
         &silt_query.q,
         &raw_params_str,
         reported_page,
@@ -466,33 +464,18 @@ fn resolve_index_name_and_sort(
     (index_name.to_owned(), None)
 }
 
-fn extract_merged_params(req_val: &Value) -> Map<String, Value> {
-    let mut merged = Map::new();
-
-    // 1. Copy top-level flattened properties (InstantSearch v5 / direct JSON callers)
-    if let Some(obj) = req_val.as_object() {
-        for (k, v) in obj {
-            if k != "indexName" && k != "params" {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-    }
-
-    // 2. Merge `params` (either URL-encoded string or JSON object)
-    match req_val.get("params") {
-        Some(Value::String(qs)) => {
-            for (k, v) in parse_urlencoded_algolia_params(qs) {
-                merged.insert(k, v);
-            }
-        }
-        Some(Value::Object(obj)) => {
-            for (k, v) in obj {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
+/// Returns the parameters of `request`. They are its own properties (`InstantSearch` v5 and direct JSON
+/// callers) and those in `params`, which is a JSON object or a URL-encoded string and wins.
+fn extract_merged_params(request: Value) -> Map<String, Value> {
+    let Value::Object(mut merged) = request else {
+        return Map::new();
+    };
+    merged.remove("indexName");
+    match merged.remove("params") {
+        Some(Value::String(encoded)) => merged.extend(parse_urlencoded_algolia_params(&encoded)),
+        Some(Value::Object(params)) => merged.extend(params),
         _ => {}
     }
-
     merged
 }
 
