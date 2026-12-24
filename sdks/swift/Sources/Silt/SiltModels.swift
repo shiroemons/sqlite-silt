@@ -367,8 +367,20 @@ public struct SiltQuery: Codable, Sendable, Equatable {
     }
 }
 
+/// Where the limits and permissions of a `SiltSearchPolicy` that are `nil` come from.
+public enum SiltSearchPolicyPreset: String, Codable, Sendable {
+    /// Limits the work of a query.
+    case standard = "default"
+    /// For public endpoints. Needs `allowedAttributes` or `allowAllAttributes`.
+    case strictPublic = "strict-public"
+}
+
 /// Anti-scraping and anti-DoS query policy matching `silt_engine::SearchPolicy`.
 public struct SiltSearchPolicy: Codable, Sendable, Equatable {
+    /// `nil` means `.standard`, but leaves limits alone that do not fit each other.
+    public var preset: SiltSearchPolicyPreset?
+    /// `true` confirms that every attribute of the index is public.
+    public var allowAllAttributes: Bool?
     public var maxQueryBytes: Int?
     public var maxQueryTokens: Int?
     public var maxLimit: Int?
@@ -395,6 +407,8 @@ public struct SiltSearchPolicy: Codable, Sendable, Equatable {
     public var allowedQueryAttributes: [String]?
 
     enum CodingKeys: String, CodingKey {
+        case preset
+        case allowAllAttributes = "allow_all_attributes"
         case maxQueryBytes = "max_query_bytes"
         case maxQueryTokens = "max_query_tokens"
         case maxLimit = "max_limit"
@@ -418,6 +432,8 @@ public struct SiltSearchPolicy: Codable, Sendable, Equatable {
     }
 
     public init(
+        preset: SiltSearchPolicyPreset? = nil,
+        allowAllAttributes: Bool? = nil,
         maxQueryBytes: Int? = nil,
         maxQueryTokens: Int? = nil,
         maxLimit: Int? = nil,
@@ -439,6 +455,8 @@ public struct SiltSearchPolicy: Codable, Sendable, Equatable {
         allowedAttributes: [String]? = nil,
         allowedQueryAttributes: [String]? = nil
     ) {
+        self.preset = preset
+        self.allowAllAttributes = allowAllAttributes
         self.maxQueryBytes = maxQueryBytes
         self.maxQueryTokens = maxQueryTokens
         self.maxLimit = maxLimit

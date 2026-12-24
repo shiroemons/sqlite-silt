@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { ENTRY_POINT, loadSilt, resolveLibraryPath } from "../src/index.mjs";
+import { checkPolicyIsEnforced, policy } from "../../testdata/policy.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..", "..");
@@ -124,6 +125,38 @@ test("node:sqlite E2E: loadSilt, open, search, live-stock JOIN, reload, close", 
 
     const hitsV2 = silt.hits("node_catalog", { q: "まぐかっぷ", limit: 10 });
     assert.equal(hitsV2.length, 3);
+
+    // A policy limits every way to search, and hides the other attributes.
+    const join = `SELECT h.doc_id FROM silt_hits(?, ?, ?) AS h
+      JOIN items AS i ON i.id = h.doc_id WHERE i.stock > ? ORDER BY h.rank`;
+    checkPolicyIsEnforced(
+      {
+        searchWithPolicy: (query, policy) => silt.searchWithPolicy("node_catalog", query, policy),
+        hitsWithPolicy: (query, policy) => silt.hitsWithPolicy("node_catalog", query, policy),
+        queryJoinWithPolicy: (query, policy) =>
+          silt.queryJoinWithPolicy("node_catalog", query, policy, join, [0]),
+      },
+      { infoWithPolicy: (policy) => silt.infoWithPolicy("node_catalog", policy) },
+    );
+    const query = { q: "まぐかっぷ", limit: 10 };
+    const restricted = silt.searchWithPolicy("node_catalog", query, policy);
+    assert.deepEqual(restricted, silt.search("node_catalog", query));
+    assert.equal(restricted.total_hits, 3);
+    assert.deepEqual(
+      silt.hitsWithPolicy("node_catalog", query, policy),
+      silt.hits("node_catalog", query),
+    );
+    const inStock = silt.queryJoinWithPolicy("node_catalog", query, policy, join, [0]);
+    assert.deepEqual(inStock.map((row) => row.doc_id).sort(), [102, 104]);
+    const publicInfo = silt.infoWithPolicy("node_catalog", policy);
+    assert.deepEqual(publicInfo.info.text_fields.map((field) => field.name), ["title"]);
+    assert.equal(publicInfo.policy.max_limit, 50);
+    for (const sql of [join.replace("?, ?, ?", "?, ?"), "SELECT ?, ?, ?"]) {
+      assert.throws(
+        () => silt.queryJoinWithPolicy("node_catalog", query, policy, sql),
+        /silt_hits\(\?, \?, \?\)/,
+      );
+    }
 
     // Default encrypted .silt (XChaCha20-Poly1305 + HKDF-SHA256) via openEncrypted + reloadWithPassphrase
     const indexEnc = path.join(tmpDir, "catalog_enc.silt");

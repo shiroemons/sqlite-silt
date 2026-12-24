@@ -87,6 +87,18 @@ struct SiltSmokeTest {
         policy.allowedQueryAttributes = ["price_yen"]
         let sorted = try index.search(byPrice, policy: policy)
         assertTrue(sorted.totalHits > 0, "expected hits sorted by a query-only attribute")
+
+        // A preset comes with its limits, and the strict one with the need to decide what is public
+        blocked = false
+        do {
+            _ = try index.search(SiltQuery(q: "まぐかっぷ"), policy: SiltSearchPolicy(preset: .strictPublic))
+        } catch SiltError.invalidQuery {
+            blocked = true
+        }
+        assertTrue(blocked, "a strict policy must say which attributes are public")
+        let preset = SiltSearchPolicy(preset: .strictPublic, maxOffset: 5_000, allowedAttributes: ["title"])
+        let deep = try index.search(SiltQuery(q: "まぐかっぷ", limit: 50, offset: 4_950), policy: preset)
+        assertTrue(deep.hits.isEmpty && deep.totalHits > 0, "the window must reach as far as the offset")
         index.close()
 
         // 5. In-memory Data open (CryptoKit decryption pattern) + corrupt rejection

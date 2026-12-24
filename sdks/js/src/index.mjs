@@ -3,6 +3,9 @@ import path from "node:path";
 
 export const ENTRY_POINT = "sqlite3_silt_init";
 
+/** `silt_hits` with a policy as its third argument. */
+const HITS_WITH_POLICY = /\bsilt_hits\s*\(\s*\?\d*\s*,\s*\?\d*\s*,\s*\?\d*\s*\)/i;
+
 /**
  * Returns the platform-specific Silt SQLite extension filename.
  * @param {NodeJS.Platform} [platform=process.platform]
@@ -80,6 +83,38 @@ function readScalar(row, opName) {
     throw new Error(`${opName}: empty result row from SQLite`);
   }
   return values[0];
+}
+
+/**
+ * Encodes a search policy as JSON, and refuses what `JSON.stringify` would leave out: without its
+ * list of attributes, a policy would make all of them public.
+ * @param {import("./index.d.ts").SearchPolicy} policy
+ * @returns {string}
+ */
+function encodePolicy(policy) {
+  if (Object.prototype.toString.call(policy) !== "[object Object]") {
+    throw new TypeError("A search policy must be an object");
+  }
+  return JSON.stringify(policy, (key, value) => {
+    if (value === undefined || typeof value === "function" || typeof value === "symbol") {
+      throw new TypeError(`The search policy has no usable value for \`${key}\``);
+    }
+    return value;
+  });
+}
+
+/**
+ * Converts a row of `silt_hits`.
+ * @param {any} row
+ * @returns {import("./index.d.ts").HitRow}
+ */
+function toHitRow(row) {
+  return {
+    rank: Number(row.rank),
+    doc_id: Number(row.doc_id),
+    score: Number(row.score),
+    pinned: Boolean(row.pinned),
+  };
 }
 
 /**
@@ -182,6 +217,18 @@ export class SiltClient {
   }
 
   /**
+   * Returns what callers under `policy` may know about `alias`. `policy` in the result has a value for
+   * every limit.
+   * @param {string} alias
+   * @param {import("./index.d.ts").SearchPolicy} policy
+   * @returns {import("./index.d.ts").InfoWithPolicyResponse}
+   */
+  infoWithPolicy(alias, policy) {
+    const row = this.db.prepare("SELECT silt_info(?, ?) AS res").get(alias, encodePolicy(policy));
+    return JSON.parse(String(readScalar(row, "silt_info")));
+  }
+
+  /**
    * @param {string} alias
    * @returns {boolean}
    */
@@ -202,6 +249,21 @@ export class SiltClient {
   }
 
   /**
+   * Like `search`, but only as far as `policy` allows it.
+   * @param {string} alias
+   * @param {import("./index.d.ts").SiltQuery} query
+   * @param {import("./index.d.ts").SearchPolicy} policy
+   * @returns {import("./index.d.ts").SearchResponse}
+   */
+  searchWithPolicy(alias, query, policy) {
+    const queryJson = JSON.stringify(query ?? {});
+    const row = this.db
+      .prepare("SELECT silt_search(?, ?, ?) AS res")
+      .get(alias, queryJson, encodePolicy(policy));
+    return JSON.parse(String(readScalar(row, "silt_search")));
+  }
+
+  /**
    * @param {string} alias
    * @param {import("./index.d.ts").SiltQuery} query
    * @returns {import("./index.d.ts").HitRow[]}
@@ -213,12 +275,24 @@ export class SiltClient {
         "SELECT rank, doc_id, score, pinned FROM silt_hits(?, ?) ORDER BY rank ASC",
       )
       .all(alias, queryJson);
-    return rows.map((r) => ({
-      rank: Number(r.rank),
-      doc_id: Number(r.doc_id),
-      score: Number(r.score),
-      pinned: Boolean(r.pinned),
-    }));
+    return rows.map(toHitRow);
+  }
+
+  /**
+   * Like `hits`, but only as far as `policy` allows it.
+   * @param {string} alias
+   * @param {import("./index.d.ts").SiltQuery} query
+   * @param {import("./index.d.ts").SearchPolicy} policy
+   * @returns {import("./index.d.ts").HitRow[]}
+   */
+  hitsWithPolicy(alias, query, policy) {
+    const queryJson = JSON.stringify(query ?? {});
+    const rows = this.db
+      .prepare(
+        "SELECT rank, doc_id, score, pinned FROM silt_hits(?, ?, ?) ORDER BY rank ASC",
+      )
+      .all(alias, queryJson, encodePolicy(policy));
+    return rows.map(toHitRow);
   }
 
   /**
@@ -236,6 +310,31 @@ export class SiltClient {
     const queryJson = JSON.stringify(query ?? {});
     return /** @type {Row[]} */ (
       this.db.prepare(sql).all(alias, queryJson, ...extraParams)
+    );
+  }
+
+  /**
+   * Like `queryJoin`, but only searches as far as `policy` allows it.
+   *
+   * `sql` has to contain `silt_hits(?, ?, ?)`. The first three `?` placeholders must correspond to
+   * `(alias, query_json, policy_json)`.
+   *
+   * @template [Row=Record<string, unknown>]
+   * @param {string} alias
+   * @param {import("./index.d.ts").SiltQuery} query
+   * @param {import("./index.d.ts").SearchPolicy} policy
+   * @param {string} sql
+   * @param {unknown[]} [extraParams=[]]
+   * @returns {Row[]}
+   */
+  queryJoinWithPolicy(alias, query, policy, sql, extraParams = []) {
+    if (!HITS_WITH_POLICY.test(sql)) {
+      // With two arguments, `silt_hits` would search without the policy.
+      throw new TypeError("queryJoinWithPolicy needs SQL with silt_hits(?, ?, ?)");
+    }
+    const queryJson = JSON.stringify(query ?? {});
+    return /** @type {Row[]} */ (
+      this.db.prepare(sql).all(alias, queryJson, encodePolicy(policy), ...extraParams)
     );
   }
 }

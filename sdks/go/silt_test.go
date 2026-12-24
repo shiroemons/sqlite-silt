@@ -1,17 +1,24 @@
 package silt
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"io"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
 
-// lastQueryJSON is what the last search got.
-var lastQueryJSON string
+// lastSQL and lastArgs are what the last call got. lastQueryJSON is its second argument.
+var (
+	lastSQL       string
+	lastArgs      []any
+	lastQueryJSON string
+)
 
 type stubDriver struct{}
 
@@ -29,6 +36,10 @@ func (stubConn) Close() error                           { return nil }
 func (stubConn) Begin() (driver.Tx, error)              { return nil, driver.ErrSkip }
 
 func (stubConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	lastSQL, lastArgs = query, nil
+	for _, arg := range args {
+		lastArgs = append(lastArgs, arg.Value)
+	}
 	switch {
 	case strings.HasPrefix(query, "SELECT silt_open"):
 		return &stubRows{
@@ -43,7 +54,7 @@ func (stubConn) QueryContext(_ context.Context, query string, args []driver.Name
 	case strings.HasPrefix(query, "SELECT silt_info"):
 		return &stubRows{
 			cols: []string{"res"},
-			data: [][]driver.Value{{`{"alias":"catalog","extension_version":"0.1.0","info":{"doc_count":3}}`}},
+			data: [][]driver.Value{{`{"alias":"catalog","extension_version":"0.1.0","info":{"doc_count":3},"policy":{"max_limit":50,"allow_explain":false,"allowed_attributes":["title"]}}`}},
 		}, nil
 	case strings.HasPrefix(query, "SELECT silt_close"):
 		return &stubRows{
@@ -202,6 +213,124 @@ func TestQueriesLeaveTheDefaultsToTheIndex(t *testing.T) {
 		lastQueryJSON = ""
 		if err := call.search(); err != nil || lastQueryJSON != call.want {
 			t.Fatalf("the index got %s instead of %s, err=%v", lastQueryJSON, call.want, err)
+		}
+	}
+}
+
+func newStubClient(t *testing.T) *Client {
+	t.Helper()
+	db, err := sql.Open("silt_stub", ":memory:")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	client, err := NewClient(db)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return client
+}
+
+func TestPoliciesReachTheExtension(t *testing.T) {
+	client := newStubClient(t)
+	ctx := context.Background()
+	raw, err := os.ReadFile("../testdata/policy.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases struct {
+		Policy json.RawMessage `json:"policy"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	var want bytes.Buffer
+	if err := json.Compact(&want, cases.Policy); err != nil {
+		t.Fatal(err)
+	}
+
+	policy := SearchPolicy{Preset: PresetStrictPublic, AllowedAttributes: []string{"title"}}
+	query := Query{Q: "mug"}
+	queryJSON := `{"q":"mug"}`
+	joinSQL := "SELECT h.rank, h.doc_id, h.score, h.pinned FROM Silt_Hits( ?1, ?2 ,?3) AS h WHERE h.rank > ?4"
+	for _, call := range []struct {
+		sql  string
+		args []any
+		run  func() error
+	}{
+		{"SELECT silt_search(?, ?, ?)", []any{"catalog", queryJSON, want.String()}, func() error {
+			_, err := client.SearchWithPolicy(ctx, "catalog", query, policy)
+			return err
+		}},
+		{"SELECT silt_search(?, ?, ?)", []any{"catalog", queryJSON, want.String()}, func() error {
+			_, err := client.SearchJSONWithPolicy(ctx, "catalog", queryJSON, policy)
+			return err
+		}},
+		{"SELECT rank, doc_id, score, pinned FROM silt_hits(?, ?, ?) ORDER BY rank ASC", []any{"catalog", queryJSON, want.String()}, func() error {
+			_, err := client.HitsWithPolicy(ctx, "catalog", query, policy)
+			return err
+		}},
+		{"SELECT rank, doc_id, score, pinned FROM silt_hits(?, ?, ?) ORDER BY rank ASC", []any{"catalog", queryJSON, want.String()}, func() error {
+			_, err := client.HitsJSONWithPolicy(ctx, "catalog", queryJSON, policy)
+			return err
+		}},
+		{"SELECT silt_info(?, ?)", []any{"catalog", want.String()}, func() error {
+			_, err := client.InfoWithPolicy(ctx, "catalog", policy)
+			return err
+		}},
+		{joinSQL, []any{"catalog", queryJSON, want.String(), int64(0)}, func() error {
+			rows, err := client.QueryJoinWithPolicy(ctx, "catalog", query, policy, joinSQL, 0)
+			if err != nil {
+				return err
+			}
+			return rows.Close()
+		}},
+	} {
+		lastSQL, lastArgs = "", nil
+		if err := call.run(); err != nil {
+			t.Fatalf("%s: %v", call.sql, err)
+		}
+		if lastSQL != call.sql || !reflect.DeepEqual(lastArgs, call.args) {
+			t.Fatalf("got %s with %q instead of %s with %q", lastSQL, lastArgs, call.sql, call.args)
+		}
+	}
+
+	info, err := client.InfoWithPolicy(ctx, "catalog", policy)
+	if err != nil || info.Alias != "catalog" || *info.Policy.MaxLimit != 50 || *info.Policy.AllowExplain {
+		t.Fatalf("InfoWithPolicy unexpected: %+v, err=%v", info, err)
+	}
+}
+
+func TestQueryJoinWithPolicyNeedsAPlaceForThePolicy(t *testing.T) {
+	client := newStubClient(t)
+	lastSQL = ""
+	for _, joinSQL := range []string{
+		"SELECT * FROM silt_hits(?, ?)",
+		"SELECT * FROM silt_hits(?, ?) WHERE rank > ?",
+		"SELECT ?, ?, ?",
+	} {
+		_, err := client.QueryJoinWithPolicy(context.Background(), "catalog", Query{}, SearchPolicy{}, joinSQL)
+		if err == nil || !strings.Contains(err.Error(), "silt_hits(?, ?, ?)") || lastSQL != "" {
+			t.Fatalf("%s: err=%v, ran %q", joinSQL, err, lastSQL)
+		}
+	}
+}
+
+func TestPolicyKeepsZeroValues(t *testing.T) {
+	for _, tc := range []struct {
+		policy SearchPolicy
+		want   string
+	}{
+		{SearchPolicy{}, `{}`},
+		{SearchPolicy{Preset: PresetStrictPublic}, `{"preset":"strict-public"}`},
+		{SearchPolicy{Preset: PresetStrictPublic, AllowAllAttributes: true}, `{"preset":"strict-public","allow_all_attributes":true}`},
+		{SearchPolicy{AllowedAttributes: []string{}}, `{"allowed_attributes":[]}`},
+		{SearchPolicy{AllowedQueryAttributes: []string{}}, `{"allowed_query_attributes":[]}`},
+		{SearchPolicy{MaxPinIDs: IntPtr(0), AllowExplain: BoolPtr(false)}, `{"max_pin_ids":0,"allow_explain":false}`},
+	} {
+		got, err := json.Marshal(tc.policy)
+		if err != nil || string(got) != tc.want {
+			t.Fatalf("got %s instead of %s, err=%v", got, tc.want, err)
 		}
 	}
 }

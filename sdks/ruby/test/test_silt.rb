@@ -100,4 +100,49 @@ class SiltRubyTest < Minitest::Test
 
     assert_equal true, client.close("catalog")
   end
+
+  POLICY_CASES = JSON.parse(File.read(File.expand_path("../../testdata/policy.json", __dir__)))
+  JOIN_WITH_POLICY = "SELECT * FROM silt_hits(?, ?, ?) WHERE rank > ?"
+
+  def test_policies_reach_the_extension
+    db = MockSQLiteDB.new
+    client = Silt::Client.new(db)
+    query = { q: "まぐかっぷ", limit: nil }
+    policy = { preset: "strict-public", allowed_attributes: ["title"] }
+
+    assert_equal 1, client.search_with_policy("catalog", query, policy)[:total_hits]
+    assert_equal [102, 104], client.hits_with_policy("catalog", query, policy).map { |hit| hit[:doc_id] }
+    assert_equal 2, client.query_join_with_policy("catalog", JOIN_WITH_POLICY, query, policy, params: [0]).size
+    assert_equal "catalog", client.info_with_policy("catalog", policy)[:alias]
+
+    search, hits, join, info = db.queries
+    assert_equal "SELECT silt_search(?, ?, ?)", search[0]
+    assert_includes hits[0], "FROM silt_hits(?, ?, ?) ORDER BY rank"
+    assert_equal JOIN_WITH_POLICY, join[0]
+    assert_equal "SELECT silt_info(?, ?)", info[0]
+    assert_equal [0], join[1].drop(3)
+    [search, hits, join].each { |_sql, binds| assert_equal '{"q":"まぐかっぷ"}', binds[1] }
+    [search[1][2], hits[1][2], join[1][2], info[1][1]].each do |sent|
+      assert_equal POLICY_CASES["policy"], JSON.parse(sent)
+    end
+  end
+
+  def test_a_policy_that_is_missing_never_becomes_a_search_without_one
+    db = MockSQLiteDB.new
+    client = Silt::Client.new(db)
+    [nil, "", "{}", [], :strict].each do |policy|
+      assert_raises(ArgumentError) { client.search_with_policy("catalog", { q: "まぐかっぷ" }, policy) }
+      assert_raises(ArgumentError) { client.hits_with_policy("catalog", {}, policy) }
+      assert_raises(ArgumentError) { client.info_with_policy("catalog", policy) }
+      assert_raises(ArgumentError) { client.query_join_with_policy("catalog", JOIN_WITH_POLICY, {}, policy) }
+    end
+    ["SELECT * FROM silt_hits(?, ?)", "SELECT ?, ?, ?"].each do |sql|
+      assert_raises(ArgumentError) { client.query_join_with_policy("catalog", sql, {}, {}) }
+    end
+    assert_empty db.queries
+
+    # The extension refuses `null`, so it has to get there.
+    client.search_with_policy("catalog", { q: "まぐかっぷ" }, { allowed_attributes: nil })
+    assert_equal '{"allowed_attributes":null}', db.queries.last[1][2]
+  end
 end

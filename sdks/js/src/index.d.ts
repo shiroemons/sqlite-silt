@@ -125,6 +125,54 @@ export interface SiltQuery {
   query_languages?: string[];
 }
 
+/** Limits and permissions of a search policy. */
+export interface SearchPolicyLimits {
+  max_query_bytes: number;
+  max_query_tokens: number;
+  max_limit: number;
+  max_offset: number;
+  max_total_window: number;
+  max_candidate_limit: number;
+  max_facet_limit: number;
+  max_facets: number;
+  max_filters: number;
+  max_filter_values: number;
+  max_pin_ids: number;
+  max_exclude_ids: number;
+  max_sorts: number;
+  max_boosts: number;
+  max_polygon_vertices: number;
+  allow_empty_query: boolean;
+  allow_explain: boolean;
+  allow_custom_highlight_tags: boolean;
+}
+
+/** Attributes that callers under a search policy may see and use. */
+export interface SearchPolicyAttributes {
+  /** The only attributes that hits contain and that queries may name. */
+  allowed_attributes?: string[];
+  /** Attributes that queries may name as well, although hits leave them out. None may be secret. */
+  allowed_query_attributes?: string[];
+}
+
+/**
+ * What callers may search for (`docs/configuration.md`). What it leaves out comes from its `preset`.
+ *
+ * A value that is `null` or `undefined` is an error, because it would lift a limit by mistake.
+ */
+export interface SearchPolicy extends Partial<SearchPolicyLimits>, SearchPolicyAttributes {
+  /**
+   * `"default"` limits the work of a query. `"strict-public"` is for public endpoints, and needs
+   * `allowed_attributes` or `allow_all_attributes`.
+   */
+  preset?: "default" | "strict-public";
+  /** Confirms that every attribute of the index is public. */
+  allow_all_attributes?: true;
+}
+
+/** A search policy with a value for every limit, as `infoWithPolicy` returns it. */
+export interface ResolvedSearchPolicy extends SearchPolicyLimits, SearchPolicyAttributes {}
+
 export type MatchKind = "exact" | "prefix" | "infix" | "typo1" | "typo2" | "synonym";
 
 export interface TermExplain {
@@ -233,6 +281,11 @@ export interface InfoResponse {
   };
 }
 
+/** What callers under a policy may know about an index. */
+export interface InfoWithPolicyResponse extends InfoResponse {
+  policy: ResolvedSearchPolicy;
+}
+
 export interface HitRow {
   rank: number;
   doc_id: number;
@@ -296,14 +349,23 @@ export class SiltClient {
   /** Returns header metadata and section inventory for an open `alias`. */
   info(alias: string): InfoResponse;
 
+  /** Returns what callers under `policy` may know about `alias`. */
+  infoWithPolicy(alias: string, policy: SearchPolicy): InfoWithPolicyResponse;
+
   /** Closes an open `alias`, returning `true` if it was loaded. */
   close(alias: string): boolean;
 
   /** Executes a full JSON search (hits, total_hits, facets, optional explain). */
   search(alias: string, query: SiltQuery): SearchResponse;
 
+  /** Like `search`, but throws if `policy` does not allow the query. */
+  searchWithPolicy(alias: string, query: SiltQuery, policy: SearchPolicy): SearchResponse;
+
   /** Streams ranked rows from the `silt_hits(alias, query_json)` table-valued function. */
   hits(alias: string, query: SiltQuery): HitRow[];
+
+  /** Like `hits`, but throws if `policy` does not allow the query. */
+  hitsWithPolicy(alias: string, query: SiltQuery, policy: SearchPolicy): HitRow[];
 
   /**
    * Executes a live hybrid SQL `JOIN` query referencing `silt_hits(?, ?)` as the first two `?`
@@ -312,6 +374,20 @@ export class SiltClient {
   queryJoin<Row = Record<string, unknown>>(
     alias: string,
     query: SiltQuery,
+    sql: string,
+    extraParams?: unknown[],
+  ): Row[];
+
+  /**
+   * Like `queryJoin`, but throws if `policy` does not allow the query.
+   *
+   * `sql` has to contain `silt_hits(?, ?, ?)`. The first three `?` placeholders must correspond to
+   * `(alias, query_json, policy_json)`.
+   */
+  queryJoinWithPolicy<Row = Record<string, unknown>>(
+    alias: string,
+    query: SiltQuery,
+    policy: SearchPolicy,
     sql: string,
     extraParams?: unknown[],
   ): Row[];

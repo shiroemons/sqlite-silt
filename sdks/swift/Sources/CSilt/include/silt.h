@@ -162,8 +162,10 @@ int32_t silt_index_search(
 );
 
 /**
- * Executes `query_json` against `handle` after enforcing `policy_json` (`SearchPolicy`).
- * Passing NULL for `policy_json` applies `SearchPolicy::default()`.
+ * Executes `query_json` against `handle` as far as `policy_json` (`SearchPolicy`) allows it.
+ *
+ * `policy_json` can start from a `"preset"`: `"default"`, or `"strict-public"`, which needs
+ * `"allowed_attributes"` or `"allow_all_attributes": true`. NULL applies the default policy.
  */
 int32_t silt_index_search_with_policy(
     const SiltIndexHandle *handle,

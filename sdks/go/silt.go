@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 )
 
@@ -100,6 +101,12 @@ type NumericRange struct {
 
 // Float64Ptr is a convenience helper for constructing NumericRange bounds.
 func Float64Ptr(v float64) *float64 { return &v }
+
+// IntPtr returns a pointer to v for the limits of a SearchPolicy.
+func IntPtr(v int) *int { return &v }
+
+// BoolPtr returns a pointer to v for the permissions of a SearchPolicy.
+func BoolPtr(v bool) *bool { return &v }
 
 // FilterPredicate encodes an integer IN-list (`[10, 20]`), a string label IN-list
 // (`["kitchen", "sale"]`), or a numeric range object.
@@ -258,6 +265,65 @@ type Query struct {
 	QueryLanguages                   []string                   `json:"query_languages,omitempty"`
 }
 
+// Presets that a SearchPolicy can start from.
+const (
+	// PresetDefault limits the work of a query. An empty Preset means the same.
+	PresetDefault = "default"
+	// PresetStrictPublic is for public endpoints, and needs AllowedAttributes or AllowAllAttributes.
+	PresetStrictPublic = "strict-public"
+)
+
+// SearchPolicy says what callers may search for (`docs/configuration.md`).
+//
+// Preset decides about the limits and permissions that are nil.
+type SearchPolicy struct {
+	Preset string `json:"preset,omitempty"`
+	// AllowAllAttributes confirms that every attribute of the index is public.
+	AllowAllAttributes bool `json:"allow_all_attributes,omitempty"`
+	// AllowedAttributes are the only ones that hits contain and that queries may name. An empty list
+	// allows none, but nil means that there is no list. Only PresetStrictPublic refuses nil.
+	AllowedAttributes []string `json:"allowed_attributes,omitempty"`
+	// AllowedQueryAttributes may be named by queries as well, although hits leave them out. None of
+	// them may be secret.
+	AllowedQueryAttributes []string `json:"allowed_query_attributes,omitempty"`
+
+	MaxQueryBytes            *int  `json:"max_query_bytes,omitempty"`
+	MaxQueryTokens           *int  `json:"max_query_tokens,omitempty"`
+	MaxLimit                 *int  `json:"max_limit,omitempty"`
+	MaxOffset                *int  `json:"max_offset,omitempty"`
+	MaxTotalWindow           *int  `json:"max_total_window,omitempty"`
+	MaxCandidateLimit        *int  `json:"max_candidate_limit,omitempty"`
+	MaxFacetLimit            *int  `json:"max_facet_limit,omitempty"`
+	MaxFacets                *int  `json:"max_facets,omitempty"`
+	MaxFilters               *int  `json:"max_filters,omitempty"`
+	MaxFilterValues          *int  `json:"max_filter_values,omitempty"`
+	MaxPinIDs                *int  `json:"max_pin_ids,omitempty"`
+	MaxExcludeIDs            *int  `json:"max_exclude_ids,omitempty"`
+	MaxSorts                 *int  `json:"max_sorts,omitempty"`
+	MaxBoosts                *int  `json:"max_boosts,omitempty"`
+	MaxPolygonVertices       *int  `json:"max_polygon_vertices,omitempty"`
+	AllowEmptyQuery          *bool `json:"allow_empty_query,omitempty"`
+	AllowExplain             *bool `json:"allow_explain,omitempty"`
+	AllowCustomHighlightTags *bool `json:"allow_custom_highlight_tags,omitempty"`
+}
+
+// MarshalJSON keeps empty lists. Leaving them out would allow every attribute instead of none.
+func (p SearchPolicy) MarshalJSON() ([]byte, error) {
+	type fields SearchPolicy
+	return json.Marshal(struct {
+		fields
+		AllowedAttributes      *[]string `json:"allowed_attributes,omitempty"`
+		AllowedQueryAttributes *[]string `json:"allowed_query_attributes,omitempty"`
+	}{fields(p), listPtr(p.AllowedAttributes), listPtr(p.AllowedQueryAttributes)})
+}
+
+func listPtr(list []string) *[]string {
+	if list == nil {
+		return nil
+	}
+	return &list
+}
+
 // TermExplain details a single query token's BM25F score contribution.
 type TermExplain struct {
 	QueryTerm    string  `json:"query_term"`
@@ -339,6 +405,13 @@ type InfoResponse struct {
 	Alias            string          `json:"alias"`
 	ExtensionVersion string          `json:"extension_version"`
 	Info             json.RawMessage `json:"info"`
+}
+
+// InfoWithPolicyResponse is returned by `silt_info` with a policy.
+type InfoWithPolicyResponse struct {
+	InfoResponse
+	// Policy has a value for every limit and permission.
+	Policy SearchPolicy `json:"policy"`
 }
 
 // HitRow represents a row streamed from the `silt_hits(alias, query_json)` virtual table.
@@ -459,6 +532,23 @@ func (c *Client) Info(ctx context.Context, alias string) (*InfoResponse, error) 
 	return &resp, nil
 }
 
+// InfoWithPolicy is like Info, but only returns what callers under policy may know about alias.
+func (c *Client) InfoWithPolicy(ctx context.Context, alias string, policy SearchPolicy) (*InfoWithPolicyResponse, error) {
+	policyJSON, err := json.Marshal(policy)
+	if err != nil {
+		return nil, fmt.Errorf("silt_info encode policy: %w", err)
+	}
+	var raw string
+	if err := c.db.QueryRowContext(ctx, "SELECT silt_info(?, ?)", alias, string(policyJSON)).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("silt_info(%q): %w", alias, err)
+	}
+	var resp InfoWithPolicyResponse
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		return nil, fmt.Errorf("silt_info decode: %w", err)
+	}
+	return &resp, nil
+}
+
 // Close unregisters alias, returning true if an index was closed.
 func (c *Client) Close(ctx context.Context, alias string) (bool, error) {
 	var closed int64
@@ -479,9 +569,32 @@ func (c *Client) Search(ctx context.Context, alias string, query Query) (*Search
 
 // SearchJSON is like Search, but takes the query as JSON (`docs/query-spec.md`).
 func (c *Client) SearchJSON(ctx context.Context, alias, queryJSON string) (*SearchResponse, error) {
+	return c.readSearch(ctx, "SELECT silt_search(?, ?)", alias, queryJSON)
+}
+
+// SearchWithPolicy is like Search, but returns an error if policy does not allow the query.
+func (c *Client) SearchWithPolicy(ctx context.Context, alias string, query Query, policy SearchPolicy) (*SearchResponse, error) {
+	payload, err := json.Marshal(query)
+	if err != nil {
+		return nil, fmt.Errorf("silt_search encode query: %w", err)
+	}
+	return c.SearchJSONWithPolicy(ctx, alias, string(payload), policy)
+}
+
+// SearchJSONWithPolicy is like SearchWithPolicy, but takes the query as JSON (`docs/query-spec.md`).
+// Use it to pass on what a caller sent.
+func (c *Client) SearchJSONWithPolicy(ctx context.Context, alias, queryJSON string, policy SearchPolicy) (*SearchResponse, error) {
+	policyJSON, err := json.Marshal(policy)
+	if err != nil {
+		return nil, fmt.Errorf("silt_search encode policy: %w", err)
+	}
+	return c.readSearch(ctx, "SELECT silt_search(?, ?, ?)", alias, queryJSON, string(policyJSON))
+}
+
+func (c *Client) readSearch(ctx context.Context, query string, args ...any) (*SearchResponse, error) {
 	var raw string
-	if err := c.db.QueryRowContext(ctx, "SELECT silt_search(?, ?)", alias, queryJSON).Scan(&raw); err != nil {
-		return nil, fmt.Errorf("silt_search(%q): %w", alias, err)
+	if err := c.db.QueryRowContext(ctx, query, args...).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("silt_search(%q): %w", args[0], err)
 	}
 	var resp SearchResponse
 	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
@@ -501,14 +614,31 @@ func (c *Client) Hits(ctx context.Context, alias string, query Query) ([]HitRow,
 
 // HitsJSON is like Hits, but takes the query as JSON (`docs/query-spec.md`).
 func (c *Client) HitsJSON(ctx context.Context, alias, queryJSON string) ([]HitRow, error) {
-	rows, err := c.db.QueryContext(
-		ctx,
-		"SELECT rank, doc_id, score, pinned FROM silt_hits(?, ?) ORDER BY rank ASC",
-		alias,
-		queryJSON,
-	)
+	return c.readHits(ctx, "silt_hits(?, ?)", alias, queryJSON)
+}
+
+// HitsWithPolicy is like Hits, but returns an error if policy does not allow the query.
+func (c *Client) HitsWithPolicy(ctx context.Context, alias string, query Query, policy SearchPolicy) ([]HitRow, error) {
+	payload, err := json.Marshal(query)
 	if err != nil {
-		return nil, fmt.Errorf("silt_hits(%q): %w", alias, err)
+		return nil, fmt.Errorf("silt_hits encode query: %w", err)
+	}
+	return c.HitsJSONWithPolicy(ctx, alias, string(payload), policy)
+}
+
+// HitsJSONWithPolicy is like HitsWithPolicy, but takes the query as JSON (`docs/query-spec.md`).
+func (c *Client) HitsJSONWithPolicy(ctx context.Context, alias, queryJSON string, policy SearchPolicy) ([]HitRow, error) {
+	policyJSON, err := json.Marshal(policy)
+	if err != nil {
+		return nil, fmt.Errorf("silt_hits encode policy: %w", err)
+	}
+	return c.readHits(ctx, "silt_hits(?, ?, ?)", alias, queryJSON, string(policyJSON))
+}
+
+func (c *Client) readHits(ctx context.Context, source string, args ...any) ([]HitRow, error) {
+	rows, err := c.db.QueryContext(ctx, "SELECT rank, doc_id, score, pinned FROM "+source+" ORDER BY rank ASC", args...)
+	if err != nil {
+		return nil, fmt.Errorf("silt_hits(%q): %w", args[0], err)
 	}
 	defer rows.Close()
 
@@ -537,6 +667,34 @@ func (c *Client) QueryJoin(ctx context.Context, alias string, query Query, joinS
 	}
 	args := make([]any, 0, 2+len(extraArgs))
 	args = append(args, alias, string(payload))
+	args = append(args, extraArgs...)
+	return c.db.QueryContext(ctx, joinSQL, args...)
+}
+
+// hitsWithPolicy matches `silt_hits` with a policy as its third argument.
+var hitsWithPolicy = regexp.MustCompile(`(?i)\bsilt_hits\s*\(\s*\?\d*\s*,\s*\?\d*\s*,\s*\?\d*\s*\)`)
+
+// QueryJoinWithPolicy is like QueryJoin, but only searches as far as policy allows it.
+//
+// joinSQL has to contain `silt_hits(?, ?, ?)`. Its first three `?` placeholders must correspond to
+// `(alias, query_json, policy_json)`, followed by extraArgs. Errors of the search can come from Err of
+// the rows.
+func (c *Client) QueryJoinWithPolicy(ctx context.Context, alias string, query Query, policy SearchPolicy, joinSQL string, extraArgs ...any) (*sql.Rows, error) {
+	if !hitsWithPolicy.MatchString(joinSQL) {
+		// With two arguments, `silt_hits` would search without the policy, and some drivers ignore the
+		// argument that is left over.
+		return nil, errors.New("silt QueryJoinWithPolicy: the SQL needs silt_hits(?, ?, ?)")
+	}
+	payload, err := json.Marshal(query)
+	if err != nil {
+		return nil, fmt.Errorf("silt QueryJoinWithPolicy encode query: %w", err)
+	}
+	policyJSON, err := json.Marshal(policy)
+	if err != nil {
+		return nil, fmt.Errorf("silt QueryJoinWithPolicy encode policy: %w", err)
+	}
+	args := make([]any, 0, 3+len(extraArgs))
+	args = append(args, alias, string(payload), string(policyJSON))
 	args = append(args, extraArgs...)
 	return c.db.QueryContext(ctx, joinSQL, args...)
 }
