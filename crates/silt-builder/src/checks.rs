@@ -22,7 +22,7 @@ use crate::writer::{BuildSchema, GeoSource, HierarchicalSource};
 use crate::{BuildError, Result, SchemaConfig, lookup_json_path};
 
 /// Presets of `[tokenizer]`.
-const TOKENIZER_PRESETS: [&str; 1] = ["ja_en_default"];
+pub(crate) const TOKENIZER_PRESETS: [&str; 1] = ["ja_en_default"];
 
 /// Something in a schema or its source that builds, but is probably a mistake.
 #[derive(Debug, Clone, PartialEq, Eq)]

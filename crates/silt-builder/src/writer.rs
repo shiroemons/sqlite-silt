@@ -1556,7 +1556,7 @@ fn normalize_synonym_map(
     out
 }
 
-fn parse_facet_field_kind(raw: &str, name: &str) -> Result<FacetFieldKind> {
+pub(crate) fn parse_facet_field_kind(raw: &str, name: &str) -> Result<FacetFieldKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "u32" | "i64" | "int" | "integer" => Ok(FacetFieldKind::Integer),
         "u32[]" | "i64[]" | "int[]" | "integer[]" => Ok(FacetFieldKind::IntegerArray),
@@ -1594,7 +1594,7 @@ fn finalize_string_facets(
     Ok(dictionaries)
 }
 
-fn parse_fast_field_kind(raw: &str, name: &str) -> Result<FastFieldKind> {
+pub(crate) fn parse_fast_field_kind(raw: &str, name: &str) -> Result<FastFieldKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "i64" => Ok(FastFieldKind::I64),
         "u32" => Ok(FastFieldKind::U32),

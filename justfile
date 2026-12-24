@@ -22,6 +22,11 @@ test $SILT_LIB_PATH=debug_ext:
 fmt:
 	cargo fmt --all
 
+# Write the JSON Schema with which editors complete and check `schema.toml`
+json-schema:
+	cargo build -q -p silt-builder --features json-schema --example json_schema
+	cargo run -q -p silt-builder --features json-schema --example json_schema > schemas/schema.toml.json
+
 # Build SQLite loadable extension (.dylib / .so / .dll)
 build-ext:
 	cargo build -p silt-sqlite --profile release-ext

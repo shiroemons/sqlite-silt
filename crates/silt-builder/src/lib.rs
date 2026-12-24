@@ -18,6 +18,8 @@ use thiserror::Error;
 mod checks;
 mod compiled;
 pub mod init;
+#[cfg(feature = "json-schema")]
+pub mod json_schema;
 mod strict;
 pub mod tabular;
 pub mod writer;
@@ -86,55 +88,62 @@ pub enum BuildError {
     InvalidSchema(String),
 }
 
-/// Top-level `schema.toml` configuration.
+/// Settings of an index (`schema.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag maps one-to-one to an independent `schema.toml` switch"
 )]
 pub struct SchemaConfig {
-    /// Source extraction configuration.
+    /// Where the documents come from.
     pub source: SourceConfig,
-    /// Tokenizer preset configuration.
+    /// How text is split into words.
     pub tokenizer: TokenizerConfig,
-    /// Indexed text, facet, and fast fields.
+    /// What to search in, filter by, sort by, and return.
     pub fields: FieldsConfig,
-    /// Optional synonym dictionary (`term -> synonyms`, normalized during build).
+    /// Words that also find others, such as `"マグカップ" = ["mug"]`. These matches score less.
     #[serde(default)]
     pub synonyms: BTreeMap<String, Vec<String>>,
-    /// Optional default merchandising rules (`boost`, `demote`, `exclude`).
+    /// Rules that boost, demote, or exclude documents, or that return data such as a banner.
     #[serde(default, deserialize_with = "strict::rules")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Vec<strict::RuleDef>"))]
     pub rules: Vec<MerchandisingRule>,
-    /// Optional default grouping attribute for `Query::distinct` (facet or Fast Field name).
+    /// Facet or fast field with the groups of which `distinct` keeps only some hits.
     #[serde(default)]
     pub attribute_for_distinct: Option<String>,
-    /// Optional `renderingContent` metadata (`facetOrdering` for `InstantSearch` `dynamicWidgets`).
+    /// Order in which dynamic widgets of `InstantSearch` show facets and their values.
     #[serde(default, deserialize_with = "strict::rendering_content")]
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(with = "Option<strict::RenderingContentDef>")
+    )]
     pub rendering_content: Option<RenderingContent>,
-    /// Values that scores depend on (`[ranking]`).
+    /// What the number of times a word occurs, and the length of fields, mean for the score (BM25).
     #[serde(default)]
     pub ranking: RankingConfig,
-    /// Values for what queries leave out (`[search]`), with the names of the query JSON.
+    /// Values for what queries leave out. Names and values are those of the query JSON.
     #[serde(
         default,
         deserialize_with = "strict::search_defaults",
         skip_serializing_if = "SearchDefaults::is_empty"
     )]
+    #[cfg_attr(feature = "json-schema", schemars(with = "strict::SearchDefaultsDef"))]
     pub search: SearchDefaults,
-    /// When `true`, emit the optional `SectionKind::Positions` (`8`) section for fast exact `"phrase"` search.
+    /// Whether to store the positions of words, which makes searches for an exact `"phrase"` fast.
     #[serde(default)]
     pub store_positions: bool,
-    /// When `true` (default), emit the `SectionKind::KanaInfix` (`9`) dictionary so queries match inside
-    /// kana compounds (`カップ` -> `マグカップ`). Vocabularies without kana compounds omit the section.
+    /// Whether words also match inside kana compounds (`カップ` finds `マグカップ`). The file is smaller
+    /// without this.
     #[serde(default = "enabled_by_default")]
     pub kana_infix: bool,
-    /// When `true` (default), also match inside ASCII words (`book` -> `macbook`) through the same
-    /// section. Vocabularies without such words add nothing.
+    /// Whether words also match inside ASCII words (`book` finds `MacBook`). The file is smaller without
+    /// this.
     #[serde(default = "enabled_by_default")]
     pub ascii_infix: bool,
-    /// When `true` (default), store display fields in LZ4 blocks (`SectionKind::CompressedStoredDocs`,
-    /// `10`). Readers up to v0.7.1 only open the uncompressed `SectionKind::StoredDocs` (`7`).
+    /// Whether to compress stored fields. Set this to `false` if Silt v0.7.1 or older has to open the
+    /// file.
     #[serde(default = "enabled_by_default")]
     pub compress_stored: bool,
 }
@@ -142,11 +151,17 @@ pub struct SchemaConfig {
 /// Values that the scores of an index depend on. Queries cannot change them, because the index contains
 /// the largest score of every block of postings.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct RankingConfig {
     /// How much more a document scores that contains a word more often, from `0` (not at all) to `10`.
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(range(min = 0.0, max = RankingConfig::MAX_BM25_K1))
+    )]
     pub bm25_k1: f64,
     /// How much less long fields score than short ones, from `0` (the same) to `1`.
+    #[cfg_attr(feature = "json-schema", schemars(range(min = 0.0, max = 1.0)))]
     pub bm25_b: f64,
 }
 
@@ -185,49 +200,66 @@ const fn enabled_by_default() -> bool {
 
 /// Source database or tabular file extraction configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
-    /// SQL `SELECT` query used to stream documents from SQLite (optional for JSONL/CSV/TSV/Excel).
+    /// `SELECT` statement that returns the documents of a SQLite database. Other sources do not need it.
     #[serde(default)]
     pub query: String,
-    /// Name of the integer primary ID column (or `"_row"` for auto-assigned 1-based row numbers).
+    /// Column with the integer ID of a document, or `"_row"` to number the rows from 1.
     pub id_column: String,
-    /// Optional single-character delimiter override for CSV/TSV sources (e.g. `","`, `"\t"`, `";"`).
+    /// Character between the values of a CSV or TSV file, such as `";"`. Default: by the file name.
     #[serde(default)]
     pub delimiter: Option<String>,
-    /// Optional worksheet name for Excel/ODS workbooks (defaults to the first sheet).
+    /// Sheet of an Excel or ODS file. Default: the first one.
     #[serde(default)]
     pub sheet: Option<String>,
 }
 
 /// Tokenizer selection configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TokenizerConfig {
-    /// Preset identifier (e.g., `"ja_en_default"`).
+    /// Name of the preset. There is only `"ja_en_default"`, for Japanese and English.
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::tokenizer_preset")
+    )]
     pub preset: String,
 }
 
 /// Grouped field declarations.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "json-schema", schemars(transform = json_schema::require_text))]
 pub struct FieldsConfig {
-    /// Full-text searchable fields with BM25F weights.
+    /// Columns to search in.
     #[serde(default)]
+    #[cfg_attr(feature = "json-schema", schemars(length(min = 1)))]
     pub text: Vec<TextFieldConfig>,
-    /// Categorical fields backed by Roaring Bitmaps.
+    /// Columns to filter by and to count the values of, such as a category.
     #[serde(default)]
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::facet_fields")
+    )]
     pub facet: Vec<TypedFieldConfig>,
-    /// Hierarchical facet trees compiled into `<name>.lvl0`, `<name>.lvl1`, ... Roaring string facets.
+    /// Trees of facets, such as region > prefecture > city, with the names `<name>.lvl0`, `<name>.lvl1`, ...
     #[serde(default)]
     pub hierarchical: Vec<HierarchicalFieldConfig>,
-    /// Columnar fast fields for range filters and business boosts.
+    /// Columns with numbers to sort by, to filter by range, and to boost by.
     #[serde(default)]
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::fast_fields")
+    )]
     pub fast: Vec<TypedFieldConfig>,
-    /// Optional geographic coordinate field (`[fields.geo]`) stored in `__geo_lat` / `__geo_lng`.
+    /// Column or columns with the coordinates for searches by distance or area.
     #[serde(default)]
     pub geo: Option<GeoFieldConfig>,
-    /// Additional non-text columns to store for retrieval (`attributes_to_retrieve`).
+    /// Columns that hits can return although they are not text fields with `store = true`.
     #[serde(default)]
     pub stored: Vec<String>,
 }
@@ -238,18 +270,20 @@ pub struct FieldsConfig {
 /// - `source = "_geoloc"` (default): JSON object `{ "lat": ..., "lng": ... }` or `"lat, lng"` string.
 /// - `lat = "lat"`, `lng = "lng"`: separate numeric columns.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "json-schema", schemars(transform = json_schema::add_geo_aliases))]
 pub struct GeoFieldConfig {
-    /// Single source column containing `{ "lat": ..., "lng": ... }` (defaults to `"_geoloc"`).
+    /// Column with `{ "lat": ..., "lng": ... }` or `"lat, lng"`. Default: `"_geoloc"`.
     #[serde(default)]
     pub source: Option<String>,
-    /// Separate latitude column name (used with `lng`; also accepts `lat_column`).
+    /// Column with the latitude, if it has a column of its own. Needs `lng`.
     #[serde(default, alias = "lat_column")]
     pub lat: Option<String>,
-    /// Separate longitude column name (used with `lat`; also accepts `lng_column`).
+    /// Column with the longitude, if it has a column of its own. Needs `lat`.
     #[serde(default, alias = "lng_column")]
     pub lng: Option<String>,
-    /// When `true`, store synthesized `_geoloc: { "lat": ..., "lng": ... }` in `StoredDocs`.
+    /// Whether hits can return the coordinates, as `_geoloc`.
     #[serde(default)]
     pub store: bool,
 }
@@ -264,54 +298,63 @@ fn default_hierarchical_separator() -> String {
 /// - `columns = ["region", "prefecture", "category"]`: composes cumulative paths from ordered columns.
 /// - `source = "category_path"`: splits a single delimited path column (or JSON array of paths) into levels.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct HierarchicalFieldConfig {
-    /// Logical hierarchy name (generates `<name>.lvl0`, `<name>.lvl1`, ... facet fields).
+    /// Name of the tree. Its levels are the facets `<name>.lvl0`, `<name>.lvl1`, and so on.
     pub name: String,
-    /// Ordered source columns forming each hierarchy level (mutually exclusive with `source`).
+    /// Columns with one level each, from the top. Use either this or `source`.
     #[serde(default)]
     pub columns: Vec<String>,
-    /// Single source column containing a delimited path or array of paths (mutually exclusive with `columns`).
+    /// Column with whole paths, such as `"Kitchen > Cups"`. Use either this or `columns`.
     #[serde(default)]
     pub source: Option<String>,
-    /// Input delimiter used to split `source` paths (defaults to `separator`).
+    /// What separates the levels in the `source` column. Default: the `separator`.
     #[serde(default)]
     pub source_separator: Option<String>,
-    /// Output hierarchy delimiter stored in facet values (defaults to `" > "`, matching Algolia `InstantSearch`).
+    /// What separates the levels in the values of the facets. Default: `" > "`, as in `InstantSearch`.
     #[serde(default = "default_hierarchical_separator")]
     pub separator: String,
-    /// Optional maximum hierarchy depth (`1..=16`; defaults to `columns.len()` or `4` for `source` mode).
+    /// How many levels the tree has at most. Default: the number of `columns`, or 4 with `source`.
     #[serde(default)]
+    #[cfg_attr(feature = "json-schema", schemars(range(min = 1, max = 16)))]
     pub max_depth: Option<usize>,
-    /// When `true`, also store the synthesized `{ "lvl0": ..., "lvl1": ... }` object in `StoredDocs`.
+    /// Whether hits can return the levels, as `{ "lvl0": ..., "lvl1": ... }`.
     #[serde(default)]
     pub store: bool,
 }
 
 /// Configuration for a searchable text field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TextFieldConfig {
     /// Column name.
     pub name: String,
-    /// Relative BM25F field weight.
+    /// How much matches in this column count compared with the others. With `0` they do not count.
+    #[cfg_attr(feature = "json-schema", schemars(range(min = 0.0)))]
     pub weight: f32,
-    /// When `true`, store this field in the `.silt` `StoredDocs` section for retrieval & highlighting.
+    /// Whether hits can return this column, with highlights.
     #[serde(default)]
     pub store: bool,
 }
 
 /// Configuration for a typed facet or fast field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TypedFieldConfig {
     /// Column name.
     pub name: String,
-    /// Field scalar type (`"u32"`, `"i64"`, `"f32"`, `"f64"`).
+    /// Type of the values. Facets have integers and strings, and fast fields have numbers.
     #[serde(rename = "type")]
     pub kind: String,
-    /// Optional boost normalization mode for Fast Fields (`"log1p"` default or `"linear"`).
+    /// How `boost` uses the number: `"log1p"` (default) dampens large ones, and `"linear"` does not.
     #[serde(default)]
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::boost_norm")
+    )]
     pub boost_norm: Option<BoostNorm>,
 }
 

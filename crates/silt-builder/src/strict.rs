@@ -20,40 +20,57 @@ use silt_engine::{
     RuleAction, SearchDefaults, TypoToleranceMode, text::damerau_levenshtein_within,
 };
 
+#[cfg(feature = "json-schema")]
+use crate::json_schema;
 use crate::{BuildError, SchemaConfig};
 
 /// Object that the `toml` crate turns a date into if it is read as something else.
 const TOML_DATE_KEY: &str = "$__toml_private_datetime";
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(remote = "MerchandisingRule", deny_unknown_fields)]
-struct RuleDef {
+pub(crate) struct RuleDef {
+    /// Name of the rule in the `applied_rules` of a response. Default: `"rule-0"`, `"rule-1"`, ...
     #[serde(default)]
     id: Option<String>,
+    /// Text that the query has to contain. Without it, the rule applies to every query.
     #[serde(default)]
     when_query_contains: Option<String>,
+    /// If not empty, the rule only applies to queries with one of these `rule_contexts`.
     #[serde(default)]
     contexts: Vec<String>,
+    /// IDs of the documents to boost, demote, or exclude.
     #[serde(default)]
     external_ids: Vec<i64>,
+    /// What to do with the documents: `{ boost = 0.5 }`, `{ demote = 0.5 }`, `"exclude"`, or `"none"`.
     #[serde(default)]
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::rule_action")
+    )]
     action: RuleAction,
+    /// Any data that the response gets in `user_data` when the rule applies.
     #[serde(default, deserialize_with = "json_with_plain_dates")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<Value>"))]
     user_data: Option<Value>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(
     remote = "RenderingContent",
     rename_all = "camelCase",
     deny_unknown_fields
 )]
-struct RenderingContentDef {
+pub(crate) struct RenderingContentDef {
     #[serde(default, deserialize_with = "facet_ordering")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<FacetOrderingDef>"))]
     facet_ordering: Option<FacetOrdering>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(
     remote = "FacetOrdering",
     rename_all = "camelCase",
@@ -61,12 +78,21 @@ struct RenderingContentDef {
 )]
 struct FacetOrderingDef {
     #[serde(default, deserialize_with = "facet_ordering_facets")]
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(with = "Option<FacetOrderingFacetsDef>")
+    )]
     facets: Option<FacetOrderingFacets>,
     #[serde(default, deserialize_with = "facet_ordering_values")]
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(with = "BTreeMap<String, FacetOrderingValuesDef>")
+    )]
     values: BTreeMap<String, FacetOrderingValues>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(
     remote = "FacetOrderingFacets",
     rename_all = "camelCase",
@@ -78,6 +104,7 @@ struct FacetOrderingFacetsDef {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(
     remote = "FacetOrderingValues",
     rename_all = "camelCase",
@@ -87,32 +114,96 @@ struct FacetOrderingValuesDef {
     #[serde(default)]
     order: Vec<String>,
     #[serde(default)]
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::facet_sort_order")
+    )]
     sort_remaining_by: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(remote = "SearchDefaults", deny_unknown_fields)]
-struct SearchDefaultsDef {
+pub(crate) struct SearchDefaultsDef {
+    /// Hits per page. Default: 20.
     limit: Option<usize>,
+    /// How many of the best matches are ranked and can be paged through. `0` ranks all. Default: 500.
     candidate_limit: Option<usize>,
+    /// How many values a facet has in the response at most. Default: 20.
     facet_limit: Option<usize>,
+    /// Order of the values of a facet: the most frequent first, or by name. Default: `"count"`.
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::facet_sort_order")
+    )]
+    #[serde(default)]
     sort_facet_values_by: Option<FacetSortOrder>,
+    /// Stored fields that hits have. `"*"` stands for all, and `"-name"` leaves one out. Default: none.
     attributes_to_retrieve: Option<Vec<String>>,
+    /// Whether hits also have their stored fields with the matches marked. Default: false.
     highlight: Option<bool>,
+    /// Stored fields to mark matches in. Needs `highlight = true`. Default: those that hits return.
     attributes_to_highlight: Option<Vec<String>>,
+    /// Stored fields to return an excerpt of around the matches. `"description:20"` returns 20 words.
     attributes_to_snippet: Option<Vec<String>>,
+    /// Whether hits need all words of the query, instead of any of them. Default: false.
     match_all_terms: Option<bool>,
+    /// Which words of the query also find longer words that start with them. Default: `"prefixLast"`.
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::query_type")
+    )]
+    #[serde(default)]
     query_type: Option<QueryType>,
+    /// Which words to drop if no document has all of them. With any value, hits need all words at first.
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::remove_words")
+    )]
+    #[serde(default)]
     remove_words_if_no_results: Option<RemoveWordsIfNoResults>,
+    /// Whether words with typos match. `"min"` and `"strict"` keep only hits with the fewest. Default: true.
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::typo_tolerance")
+    )]
+    #[serde(default)]
     typo_tolerance: Option<TypoToleranceMode>,
+    /// Length from which a word may have one typo. Default: 4.
+    #[cfg_attr(feature = "json-schema", schemars(range(min = 2)))]
     min_word_size_for_1_typo: Option<usize>,
+    /// Length from which a word may have two typos. Default: 8.
+    #[cfg_attr(feature = "json-schema", schemars(range(min = 3)))]
     min_word_size_for_2_typos: Option<usize>,
+    /// Text fields in which words with typos do not match.
     disable_typo_tolerance_on_attributes: Option<Vec<String>>,
+    /// Whether to ignore words such as "the", or the languages to do so for. Default: false.
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::languages")
+    )]
+    #[serde(default)]
     remove_stop_words: Option<LanguageOption>,
+    /// Whether singular and plural match each other, or the languages to do so for. Default: false.
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::languages")
+    )]
+    #[serde(default)]
     ignore_plurals: Option<LanguageOption>,
+    /// Languages for `remove_stop_words` and `ignore_plurals` if they are `true`. Default: `["en", "ja"]`.
     query_languages: Option<Vec<String>>,
+    /// Weights of numeric fields that raise the score, such as `{ sales_30d = 0.3 }`.
     boost: Option<BTreeMap<String, f64>>,
+    /// Percentage of the best text score that hits of a sorted search need.
+    #[cfg_attr(feature = "json-schema", schemars(range(min = 0, max = 100)))]
     relevancy_strictness: Option<u32>,
+    /// How many hits to keep of each group. `true` keeps one. Needs `attribute_for_distinct`.
+    #[cfg_attr(
+        feature = "json-schema",
+        schemars(schema_with = "json_schema::distinct")
+    )]
+    #[serde(default)]
     distinct: Option<DistinctConfig>,
 }
 

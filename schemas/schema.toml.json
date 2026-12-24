@@ -1,0 +1,594 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "description": "Settings of an index (`schema.toml`).",
+  "properties": {
+    "ascii_infix": {
+      "default": true,
+      "description": "Whether words also match inside ASCII words (`book` finds `MacBook`). The file is smaller without\nthis.",
+      "type": "boolean"
+    },
+    "attribute_for_distinct": {
+      "description": "Facet or fast field with the groups of which `distinct` keeps only some hits.",
+      "type": "string"
+    },
+    "compress_stored": {
+      "default": true,
+      "description": "Whether to compress stored fields. Set this to `false` if Silt v0.7.1 or older has to open the\nfile.",
+      "type": "boolean"
+    },
+    "fields": {
+      "additionalProperties": false,
+      "description": "What to search in, filter by, sort by, and return.",
+      "properties": {
+        "facet": {
+          "default": [],
+          "description": "Columns to filter by and to count the values of, such as a category.",
+          "items": {
+            "additionalProperties": false,
+            "description": "Configuration for a typed facet or fast field.",
+            "properties": {
+              "boost_norm": {
+                "description": "How `boost` uses the number: `\"log1p\"` (default) dampens large ones, and `\"linear\"` does not.",
+                "enum": [
+                  "log1p",
+                  "linear"
+                ]
+              },
+              "name": {
+                "description": "Column name.",
+                "type": "string"
+              },
+              "type": {
+                "description": "Type of the values. Facets have integers and strings, and fast fields have numbers.",
+                "enum": [
+                  "u32",
+                  "i64",
+                  "u32[]",
+                  "i64[]",
+                  "string",
+                  "string[]"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "type"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "fast": {
+          "default": [],
+          "description": "Columns with numbers to sort by, to filter by range, and to boost by.",
+          "items": {
+            "additionalProperties": false,
+            "description": "Configuration for a typed facet or fast field.",
+            "properties": {
+              "boost_norm": {
+                "description": "How `boost` uses the number: `\"log1p\"` (default) dampens large ones, and `\"linear\"` does not.",
+                "enum": [
+                  "log1p",
+                  "linear"
+                ]
+              },
+              "name": {
+                "description": "Column name.",
+                "type": "string"
+              },
+              "type": {
+                "description": "Type of the values. Facets have integers and strings, and fast fields have numbers.",
+                "enum": [
+                  "u32",
+                  "i64",
+                  "f32",
+                  "f64"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "type"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "geo": {
+          "additionalProperties": false,
+          "description": "Column or columns with the coordinates for searches by distance or area.",
+          "properties": {
+            "lat": {
+              "description": "Column with the latitude, if it has a column of its own. Needs `lng`.",
+              "type": "string"
+            },
+            "lat_column": {
+              "description": "Column with the latitude, if it has a column of its own. Needs `lng`.",
+              "type": "string"
+            },
+            "lng": {
+              "description": "Column with the longitude, if it has a column of its own. Needs `lat`.",
+              "type": "string"
+            },
+            "lng_column": {
+              "description": "Column with the longitude, if it has a column of its own. Needs `lat`.",
+              "type": "string"
+            },
+            "source": {
+              "description": "Column with `{ \"lat\": ..., \"lng\": ... }` or `\"lat, lng\"`. Default: `\"_geoloc\"`.",
+              "type": "string"
+            },
+            "store": {
+              "default": false,
+              "description": "Whether hits can return the coordinates, as `_geoloc`.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "hierarchical": {
+          "default": [],
+          "description": "Trees of facets, such as region > prefecture > city, with the names `<name>.lvl0`, `<name>.lvl1`, ...",
+          "items": {
+            "additionalProperties": false,
+            "description": "Configuration for a hierarchical facet tree (`[[fields.hierarchical]]`).\n\nSupports two source forms (mutually exclusive):\n- `columns = [\"region\", \"prefecture\", \"category\"]`: composes cumulative paths from ordered columns.\n- `source = \"category_path\"`: splits a single delimited path column (or JSON array of paths) into levels.",
+            "properties": {
+              "columns": {
+                "default": [],
+                "description": "Columns with one level each, from the top. Use either this or `source`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "max_depth": {
+                "description": "How many levels the tree has at most. Default: the number of `columns`, or 4 with `source`.",
+                "maximum": 16,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "name": {
+                "description": "Name of the tree. Its levels are the facets `<name>.lvl0`, `<name>.lvl1`, and so on.",
+                "type": "string"
+              },
+              "separator": {
+                "default": " > ",
+                "description": "What separates the levels in the values of the facets. Default: `\" > \"`, as in `InstantSearch`.",
+                "type": "string"
+              },
+              "source": {
+                "description": "Column with whole paths, such as `\"Kitchen > Cups\"`. Use either this or `columns`.",
+                "type": "string"
+              },
+              "source_separator": {
+                "description": "What separates the levels in the `source` column. Default: the `separator`.",
+                "type": "string"
+              },
+              "store": {
+                "default": false,
+                "description": "Whether hits can return the levels, as `{ \"lvl0\": ..., \"lvl1\": ... }`.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "stored": {
+          "default": [],
+          "description": "Columns that hits can return although they are not text fields with `store = true`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "text": {
+          "description": "Columns to search in.",
+          "items": {
+            "additionalProperties": false,
+            "description": "Configuration for a searchable text field.",
+            "properties": {
+              "name": {
+                "description": "Column name.",
+                "type": "string"
+              },
+              "store": {
+                "default": false,
+                "description": "Whether hits can return this column, with highlights.",
+                "type": "boolean"
+              },
+              "weight": {
+                "description": "How much matches in this column count compared with the others. With `0` they do not count.",
+                "minimum": 0.0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "name",
+              "weight"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "kana_infix": {
+      "default": true,
+      "description": "Whether words also match inside kana compounds (`カップ` finds `マグカップ`). The file is smaller\nwithout this.",
+      "type": "boolean"
+    },
+    "ranking": {
+      "additionalProperties": false,
+      "default": {
+        "bm25_b": 0.75,
+        "bm25_k1": 1.2
+      },
+      "description": "What the number of times a word occurs, and the length of fields, mean for the score (BM25).",
+      "properties": {
+        "bm25_b": {
+          "default": 0.75,
+          "description": "How much less long fields score than short ones, from `0` (the same) to `1`.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "bm25_k1": {
+          "default": 1.2,
+          "description": "How much more a document scores that contains a word more often, from `0` (not at all) to `10`.",
+          "maximum": 10.0,
+          "minimum": 0.0,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "rendering_content": {
+      "additionalProperties": false,
+      "description": "Order in which dynamic widgets of `InstantSearch` show facets and their values.",
+      "properties": {
+        "facetOrdering": {
+          "additionalProperties": false,
+          "properties": {
+            "facets": {
+              "additionalProperties": false,
+              "properties": {
+                "order": {
+                  "default": [],
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "values": {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "order": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "sortRemainingBy": {
+                    "enum": [
+                      "count",
+                      "alpha"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "default": {},
+              "type": "object"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "rules": {
+      "default": [],
+      "description": "Rules that boost, demote, or exclude documents, or that return data such as a banner.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "enum": [
+                  "none",
+                  "exclude"
+                ]
+              },
+              {
+                "additionalProperties": false,
+                "maxProperties": 1,
+                "minProperties": 1,
+                "properties": {
+                  "boost": {
+                    "description": "Added to the score of the documents.",
+                    "type": "number"
+                  },
+                  "demote": {
+                    "description": "Subtracted from the score of the documents.",
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              }
+            ],
+            "default": "none",
+            "description": "What to do with the documents: `{ boost = 0.5 }`, `{ demote = 0.5 }`, `\"exclude\"`, or `\"none\"`."
+          },
+          "contexts": {
+            "default": [],
+            "description": "If not empty, the rule only applies to queries with one of these `rule_contexts`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "external_ids": {
+            "default": [],
+            "description": "IDs of the documents to boost, demote, or exclude.",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Name of the rule in the `applied_rules` of a response. Default: `\"rule-0\"`, `\"rule-1\"`, ...",
+            "type": "string"
+          },
+          "user_data": {
+            "description": "Any data that the response gets in `user_data` when the rule applies."
+          },
+          "when_query_contains": {
+            "description": "Text that the query has to contain. Without it, the rule applies to every query.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "search": {
+      "additionalProperties": false,
+      "description": "Values for what queries leave out. Names and values are those of the query JSON.",
+      "properties": {
+        "attributes_to_highlight": {
+          "description": "Stored fields to mark matches in. Needs `highlight = true`. Default: those that hits return.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "attributes_to_retrieve": {
+          "description": "Stored fields that hits have. `\"*\"` stands for all, and `\"-name\"` leaves one out. Default: none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "attributes_to_snippet": {
+          "description": "Stored fields to return an excerpt of around the matches. `\"description:20\"` returns 20 words.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "boost": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "description": "Weights of numeric fields that raise the score, such as `{ sales_30d = 0.3 }`.",
+          "type": "object"
+        },
+        "candidate_limit": {
+          "description": "How many of the best matches are ranked and can be paged through. `0` ranks all. Default: 500.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "disable_typo_tolerance_on_attributes": {
+          "description": "Text fields in which words with typos do not match.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "distinct": {
+          "description": "How many hits to keep of each group. `true` keeps one. Needs `attribute_for_distinct`.",
+          "minimum": 0,
+          "type": [
+            "boolean",
+            "integer"
+          ]
+        },
+        "facet_limit": {
+          "description": "How many values a facet has in the response at most. Default: 20.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "highlight": {
+          "description": "Whether hits also have their stored fields with the matches marked. Default: false.",
+          "type": "boolean"
+        },
+        "ignore_plurals": {
+          "description": "Whether singular and plural match each other, or the languages to do so for. Default: false.",
+          "items": {
+            "enum": [
+              "en",
+              "ja"
+            ]
+          },
+          "type": [
+            "boolean",
+            "array",
+            "string"
+          ]
+        },
+        "limit": {
+          "description": "Hits per page. Default: 20.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "match_all_terms": {
+          "description": "Whether hits need all words of the query, instead of any of them. Default: false.",
+          "type": "boolean"
+        },
+        "min_word_size_for_1_typo": {
+          "description": "Length from which a word may have one typo. Default: 4.",
+          "minimum": 2,
+          "type": "integer"
+        },
+        "min_word_size_for_2_typos": {
+          "description": "Length from which a word may have two typos. Default: 8.",
+          "minimum": 3,
+          "type": "integer"
+        },
+        "query_languages": {
+          "description": "Languages for `remove_stop_words` and `ignore_plurals` if they are `true`. Default: `[\"en\", \"ja\"]`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "query_type": {
+          "description": "Which words of the query also find longer words that start with them. Default: `\"prefixLast\"`.",
+          "enum": [
+            "prefixLast",
+            "prefixAll",
+            "prefixNone"
+          ]
+        },
+        "relevancy_strictness": {
+          "description": "Percentage of the best text score that hits of a sorted search need.",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remove_stop_words": {
+          "description": "Whether to ignore words such as \"the\", or the languages to do so for. Default: false.",
+          "items": {
+            "enum": [
+              "en",
+              "ja"
+            ]
+          },
+          "type": [
+            "boolean",
+            "array",
+            "string"
+          ]
+        },
+        "remove_words_if_no_results": {
+          "description": "Which words to drop if no document has all of them. With any value, hits need all words at first.",
+          "enum": [
+            "none",
+            "lastWords",
+            "firstWords",
+            "allOptional"
+          ]
+        },
+        "sort_facet_values_by": {
+          "description": "Order of the values of a facet: the most frequent first, or by name. Default: `\"count\"`.",
+          "enum": [
+            "count",
+            "alpha"
+          ]
+        },
+        "typo_tolerance": {
+          "description": "Whether words with typos match. `\"min\"` and `\"strict\"` keep only hits with the fewest. Default: true.",
+          "enum": [
+            true,
+            false,
+            "min",
+            "strict"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "source": {
+      "additionalProperties": false,
+      "description": "Where the documents come from.",
+      "properties": {
+        "delimiter": {
+          "description": "Character between the values of a CSV or TSV file, such as `\";\"`. Default: by the file name.",
+          "type": "string"
+        },
+        "id_column": {
+          "description": "Column with the integer ID of a document, or `\"_row\"` to number the rows from 1.",
+          "type": "string"
+        },
+        "query": {
+          "default": "",
+          "description": "`SELECT` statement that returns the documents of a SQLite database. Other sources do not need it.",
+          "type": "string"
+        },
+        "sheet": {
+          "description": "Sheet of an Excel or ODS file. Default: the first one.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id_column"
+      ],
+      "type": "object"
+    },
+    "store_positions": {
+      "default": false,
+      "description": "Whether to store the positions of words, which makes searches for an exact `\"phrase\"` fast.",
+      "type": "boolean"
+    },
+    "synonyms": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "default": {},
+      "description": "Words that also find others, such as `\"マグカップ\" = [\"mug\"]`. These matches score less.",
+      "type": "object"
+    },
+    "tokenizer": {
+      "additionalProperties": false,
+      "description": "How text is split into words.",
+      "properties": {
+        "preset": {
+          "description": "Name of the preset. There is only `\"ja_en_default\"`, for Japanese and English.",
+          "enum": [
+            "ja_en_default"
+          ]
+        }
+      },
+      "required": [
+        "preset"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "source",
+    "tokenizer",
+    "fields"
+  ],
+  "title": "SchemaConfig",
+  "type": "object"
+}
