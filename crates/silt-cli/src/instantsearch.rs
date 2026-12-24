@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use serde::Serialize;
 use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use silt_engine::{
     AroundPrecision, AroundRadius, DistinctConfig, FacetBucket, FacetOrderingFacets,
@@ -712,8 +712,13 @@ fn apply_matching_control_params(
     Ok(())
 }
 
+/// Converts a part of a request without a copy of it, which could take as much memory as the request.
+fn parse_param<'a, T: Deserialize<'a>>(val: &'a Value) -> Result<T, String> {
+    T::deserialize(val).map_err(|e| e.to_string())
+}
+
 fn parse_language_option_param(val: &Value) -> Result<LanguageOption, String> {
-    serde_json::from_value(val.clone()).map_err(|e| format!("invalid language option: {e}"))
+    parse_param(val).map_err(|e| format!("invalid language option: {e}"))
 }
 
 fn apply_geo_params(params: &Map<String, Value>, query: &mut Query) -> Result<(), String> {
@@ -721,7 +726,7 @@ fn apply_geo_params(params: &Map<String, Value>, query: &mut Query) -> Result<()
         let parsed: Option<GeoPoint> = match val {
             Value::String(s) if s.trim().is_empty() => None,
             Value::Null => None,
-            other => Some(serde_json::from_value(other.clone()).map_err(|e| e.to_string())?),
+            other => Some(parse_param(other)?),
         };
         query.around_lat_lng = parsed;
     }
@@ -729,7 +734,7 @@ fn apply_geo_params(params: &Map<String, Value>, query: &mut Query) -> Result<()
         let parsed: Option<AroundRadius> = match val {
             Value::String(s) if s.trim().is_empty() => None,
             Value::Null => None,
-            other => Some(serde_json::from_value(other.clone()).map_err(|e| e.to_string())?),
+            other => Some(parse_param(other)?),
         };
         query.around_radius = parsed;
     }
@@ -737,7 +742,7 @@ fn apply_geo_params(params: &Map<String, Value>, query: &mut Query) -> Result<()
         let parsed: Option<AroundPrecision> = match val {
             Value::String(s) if s.trim().is_empty() => None,
             Value::Null => None,
-            other => Some(serde_json::from_value(other.clone()).map_err(|e| e.to_string())?),
+            other => Some(parse_param(other)?),
         };
         query.around_precision = parsed;
     }
