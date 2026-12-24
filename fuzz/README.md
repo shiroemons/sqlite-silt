@@ -2,8 +2,8 @@
 
 Fuzz targets protecting Silt's two untrusted input boundaries:
 
-1. `silt_binary_open`: Feeds arbitrary byte slices into `Index::from_bytes`, `Index::info`, `Index::verify_payload`, and `Index::search_with_scratch` to verify untrusted/corrupted `.silt` files never panic or trigger UB.
-2. `query_json_decode`: Feeds arbitrary byte slices into `serde_json::from_slice::<Query>`, `Query::validate`, and `Index::search_with_scratch` against a valid catalog index to verify adversarial JSON queries never panic.
+1. `silt_binary_open`: Feeds arbitrary byte slices into `Index::from_bytes`, `Index::info`, `Index::verify_payload`, `Index::default_query`, and `Index::search_with_scratch` to verify untrusted/corrupted `.silt` files never panic or trigger UB.
+2. `query_json_decode`: Feeds arbitrary byte slices into `serde_json::from_slice::<Query>`, `Query::validate`, `Index::query_from_json`, and `Index::search_with_scratch` against a valid catalog index with search defaults to verify adversarial JSON queries never panic.
 
 ## Running Locally
 

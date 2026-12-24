@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
-use silt_engine::{Index, Query, SearchScratch};
+use silt_engine::{Index, Query, SearchPolicy, SearchScratch};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(index) = Index::from_bytes(data.to_vec()) else {
@@ -11,6 +11,9 @@ fuzz_target!(|data: &[u8]| {
 
     let _info = index.info();
     let _verified = index.verify_payload();
+    let _defaults = index
+        .search_defaults()
+        .check_with_policy(&SearchPolicy::strict_public());
 
     let mut scratch = SearchScratch::new();
     // Kana and ASCII tokens read the infix dictionary in different ways.
@@ -26,4 +29,5 @@ fuzz_target!(|data: &[u8]| {
         };
         let _ = index.search_with_scratch(&probe, &mut scratch);
     }
+    let _ = index.search_with_scratch(&index.default_query(), &mut scratch);
 });
