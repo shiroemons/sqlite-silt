@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 
 use silt_builder::{BuildDocument, BuildSchema, Result, build_to_bytes};
 use silt_engine::{
-    CatalogPreset, DistinctConfig, FilterPredicate, Index, NumericRange, Query, QueryType,
-    ReferenceDocument, ReferenceEngine, ReferenceSchema, SearchResponse, SearchScratch, SortSpec,
-    SyntheticCatalogIter, SyntheticItem,
+    CatalogPreset, DistinctConfig, DiversityConfig, FilterPredicate, Index, NumericRange, Query,
+    QueryType, ReferenceDocument, ReferenceEngine, ReferenceSchema, SearchResponse, SearchScratch,
+    SortSpec, SyntheticCatalogIter, SyntheticItem,
 };
 
 const DOC_COUNT: u32 = 9_000;
@@ -245,6 +245,127 @@ fn dense_retrieval_with_other_features_matches_the_reference_engine_even_cases()
 #[test]
 fn dense_retrieval_with_other_features_matches_the_reference_engine_odd_cases() {
     assert_cases_agree(&combination_cases().unwrap(), |idx| !idx.is_multiple_of(2)).unwrap();
+}
+
+/// Groups come from a facet or from the numbers of a column, and keep one document or several. Each of
+/// them remembers in its own way what a group has so far.
+fn distinct_cases() -> Result<Vec<(&'static str, Query)>> {
+    let distinct = |q: &str, field: &str, max: usize| Query {
+        distinct: Some(DistinctConfig::count(max)),
+        attribute_for_distinct: Some(field.to_owned()),
+        facets: vec!["category_id".to_owned()],
+        facet_stats: vec!["price_yen".to_owned()],
+        ..query(q)
+    };
+    let by_rating = vec![
+        SortSpec::parse("rating_x10:desc")?,
+        SortSpec::parse("price_yen:asc")?,
+    ];
+    let boost = BTreeMap::from([("sales_30d".to_owned(), 0.4)]);
+    Ok(vec![
+        ("few numbers", distinct("common half", "rating_x10", 1)),
+        ("many numbers", distinct("common half", "price_yen", 1)),
+        ("one document each", distinct("", "__external_id", 1)),
+        ("two per number", distinct("", "price_yen", 2)),
+        ("three per facet", distinct("common fifth", "brand_id", 3)),
+        ("more than there are", distinct("common", "brand_id", 9_000)),
+        (
+            "sorted",
+            Query {
+                sort: by_rating.clone(),
+                ..distinct("common", "brand_id", 1)
+            },
+        ),
+        (
+            "browsing sorted",
+            Query {
+                sort: by_rating.clone(),
+                ..distinct("", "price_yen", 1)
+            },
+        ),
+        (
+            "lowest score first",
+            Query {
+                sort: vec![SortSpec::parse("_score:asc")?],
+                ..distinct("common half", "brand_id", 2)
+            },
+        ),
+        (
+            "boosted",
+            Query {
+                boost: boost.clone(),
+                ..distinct("fifth common", "price_yen", 1)
+            },
+        ),
+        (
+            "browsing boosted and sorted",
+            Query {
+                sort: vec![SortSpec::parse("rating_x10:desc")?],
+                boost,
+                ..distinct("", "brand_id", 2)
+            },
+        ),
+        (
+            "relevant ones",
+            Query {
+                relevancy_strictness: Some(70),
+                sort: by_rating,
+                ..distinct("common rare", "price_yen", 1)
+            },
+        ),
+    ])
+}
+
+#[test]
+fn dense_distinct_searches_match_the_reference_engine_even_cases() {
+    assert_cases_agree(&distinct_cases().unwrap(), |idx| idx.is_multiple_of(2)).unwrap();
+}
+
+#[test]
+fn dense_distinct_searches_match_the_reference_engine_odd_cases() {
+    assert_cases_agree(&distinct_cases().unwrap(), |idx| !idx.is_multiple_of(2)).unwrap();
+}
+
+/// Without a limit on candidates, every match is ranked by its final score.
+#[test]
+fn ranking_every_match_again_matches_the_reference_engine() {
+    let boosted = |q: &str| Query {
+        candidate_limit: 0,
+        boost: BTreeMap::from([("sales_30d".to_owned(), 0.4), ("freshness".to_owned(), 0.2)]),
+        ..query(q)
+    };
+    let cases = [
+        ("one term", boosted("common")),
+        ("several terms", boosted("common half")),
+        (
+            "sorted",
+            Query {
+                sort: vec![SortSpec::parse("rating_x10:asc").unwrap()],
+                ..boosted("common half")
+            },
+        ),
+        ("browsing", boosted("")),
+        (
+            "browsing sorted",
+            Query {
+                sort: vec![SortSpec::parse("rating_x10:desc").unwrap()],
+                ..boosted("")
+            },
+        ),
+        (
+            "diverse",
+            Query {
+                candidate_limit: 0,
+                diversity: Some(DiversityConfig {
+                    field: "brand_id".to_owned(),
+                    max_per_window: 2,
+                    window: 10,
+                }),
+                ..query("common")
+            },
+        ),
+    ];
+    assert_cases_agree(&cases, |_| true).unwrap();
 }
 
 /// Many documents have the same score, so the limit falls between equal ones and later clauses have

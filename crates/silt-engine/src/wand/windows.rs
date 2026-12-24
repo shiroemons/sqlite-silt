@@ -52,26 +52,29 @@ pub(super) fn pays_off(groups: &[GroupCursor<'_>], doc_count: u32, max_allowed: 
         && candidates.saturating_mul(MAX_DOCS_PER_CANDIDATE) >= u64::from(doc_count)
 }
 
-/// Offers every document that `first` may still keep to it, and returns what it kept.
-pub(super) fn first_hits<S: PostingScorer, F: DocFilter>(
+/// Offers every document that `first` may still keep to it.
+pub(super) fn offer_first<S: PostingScorer, F: DocFilter>(
     groups: Vec<GroupCursor<'_>>,
-    mut first: FirstHits<()>,
+    first: &mut FirstHits<()>,
     ctx: &RetrievalContext<'_, S, F>,
     stats: &mut WandStats,
-) -> Result<Vec<WandHit>> {
-    WindowScorer::new(groups, ctx).run(&mut first, stats)?;
-    Ok(first.into_hits(|()| Vec::new()))
+) -> Result<()> {
+    WindowScorer::new(groups, ctx).run(first, stats)
 }
 
-/// Returns every document with a positive score in ascending `doc_id` order.
-pub(super) fn all_hits<S: PostingScorer, F: DocFilter>(
+/// Passes every document with a positive score to `visit`, in ascending `doc_id` order.
+pub(super) fn visit_all_hits<S: PostingScorer, F: DocFilter>(
     groups: Vec<GroupCursor<'_>>,
     ctx: &RetrievalContext<'_, S, F>,
     stats: &mut WandStats,
-) -> Result<Vec<WandHit>> {
-    let mut sink = AllHitsSink(Vec::new());
+    visit: impl FnMut(WandHit) -> Result<()>,
+) -> Result<()> {
+    let mut sink = AllHitsSink {
+        visit,
+        failure: None,
+    };
     WindowScorer::new(groups, ctx).run(&mut sink, stats)?;
-    Ok(sink.0)
+    sink.failure.map_or(Ok(()), Err)
 }
 
 /// Receives scored documents in ascending `doc_id` order.
@@ -97,9 +100,13 @@ impl HitSink for FirstHits<()> {
     }
 }
 
-struct AllHitsSink(Vec<WandHit>);
+/// Passes all hits on until that fails.
+struct AllHitsSink<V> {
+    visit: V,
+    failure: Option<SiltError>,
+}
 
-impl HitSink for AllHitsSink {
+impl<V: FnMut(WandHit) -> Result<()>> HitSink for AllHitsSink<V> {
     fn floor(&self) -> f64 {
         0.0
     }
@@ -109,11 +116,14 @@ impl HitSink for AllHitsSink {
     }
 
     fn push(&mut self, doc_id: DocId, score: f64) {
-        self.0.push(WandHit {
-            doc_id,
-            score,
-            terms: Vec::new(),
-        });
+        if self.failure.is_none() {
+            self.failure = (self.visit)(WandHit {
+                doc_id,
+                score,
+                terms: Vec::new(),
+            })
+            .err();
+        }
     }
 }
 
@@ -832,7 +842,7 @@ mod tests {
 
     use roaring::RoaringBitmap;
 
-    use super::super::{AllowAllFilter, BitmapFilter, Rarity};
+    use super::super::{AllowAllFilter, BitmapFilter, FirstByScore, Rarity};
     use super::*;
     use crate::format::{TermTableEntry, quantize_max_score_q16};
     use crate::postings::{PostingInput, encode_posting_list};
@@ -919,10 +929,27 @@ mod tests {
             scorer: &TfScorer(doc_count),
             filter: &AllowAllFilter,
         };
-        let first = FirstHits::new(SortOrder::Desc, 3, false);
-        let mut hits = first_hits(groups, first, &ctx, &mut WandStats::default())?;
-        hits.sort_unstable_by_key(|hit| hit.doc_id);
-        Ok(hits.iter().map(|hit| hit.doc_id.as_u32()).collect())
+        let hits = first_hits(groups, SortOrder::Desc, 3, &ctx)?;
+        Ok(hits.iter().map(|&(doc_id, _)| doc_id).collect())
+    }
+
+    /// Returns the first hits in `doc_id` order.
+    fn first_hits<S: PostingScorer, F: DocFilter>(
+        groups: Vec<GroupCursor<'_>>,
+        order: SortOrder,
+        top_k: usize,
+        ctx: &RetrievalContext<'_, S, F>,
+    ) -> Result<Vec<(u32, f64)>> {
+        let mut first = FirstHits::new(FirstByScore {
+            order,
+            top_k,
+            keep_ties: false,
+        });
+        offer_first(groups, &mut first, ctx, &mut WandStats::default())?;
+        let hits = first.into_hits(|()| Vec::new());
+        let mut hits: Vec<_> = hits.map(|hit| (hit.doc_id.as_u32(), hit.score)).collect();
+        hits.sort_by_key(|&(doc_id, _)| doc_id);
+        Ok(hits)
     }
 
     /// A posting list with the kind its term matched by.
@@ -1055,10 +1082,12 @@ mod tests {
                 let totals = scan(groups, allowed);
                 let label = format!("query {query}, filter {filter_idx}");
 
-                let all = all_hits(cursors(groups), &ctx, &mut WandStats::default());
-                let all = all.unwrap().into_iter();
-                let all: BTreeMap<u32, f64> =
-                    all.map(|hit| (hit.doc_id.as_u32(), hit.score)).collect();
+                let mut all = BTreeMap::new();
+                visit_all_hits(cursors(groups), &ctx, &mut WandStats::default(), |hit| {
+                    all.insert(hit.doc_id.as_u32(), hit.score);
+                    Ok(())
+                })
+                .unwrap();
                 assert_eq!(all, totals, "{label}");
 
                 for (order, top_k) in [
@@ -1076,14 +1105,7 @@ mod tests {
                     expected.truncate(top_k);
                     expected.sort_by_key(|&(doc_id, _)| doc_id);
 
-                    let first = FirstHits::new(order, top_k, false);
-                    let groups = cursors(groups);
-                    let mut got = first_hits(groups, first, &ctx, &mut WandStats::default())
-                        .unwrap()
-                        .iter()
-                        .map(|hit| (hit.doc_id.as_u32(), hit.score))
-                        .collect::<Vec<_>>();
-                    got.sort_by_key(|&(doc_id, _)| doc_id);
+                    let got = first_hits(cursors(groups), order, top_k, &ctx).unwrap();
                     assert_eq!(got, expected, "{label}, {order:?} {top_k}");
                 }
             }

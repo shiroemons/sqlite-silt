@@ -1027,8 +1027,16 @@ pub fn block_max_wand<S: PostingScorer, F: DocFilter>(
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
     let ctx = RetrievalContext { scorer, filter };
-    let order = SortOrder::Desc;
-    let mut hits = retrieve_first(groups, top_k, order, false, &ctx, want_explain, stats)?;
+    let wanted = FirstByScore {
+        order: SortOrder::Desc,
+        top_k,
+        keep_ties: false,
+    };
+    let mut hits = Vec::new();
+    retrieve_first(groups, wanted, &ctx, want_explain, stats, |hit| {
+        hits.push(hit);
+        Ok(())
+    })?;
     hits.sort_unstable_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -1056,49 +1064,77 @@ pub fn first_by_score_with_ties<S: PostingScorer, F: DocFilter>(
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
     let ctx = RetrievalContext { scorer, filter };
-    let mut hits = retrieve_first(groups, top_k, order, true, &ctx, want_explain, stats)?;
+    let wanted = FirstByScore {
+        order,
+        top_k,
+        keep_ties: true,
+    };
+    let mut hits = Vec::new();
+    retrieve_first(groups, wanted, &ctx, want_explain, stats, |hit| {
+        hits.push(hit);
+        Ok(())
+    })?;
     hits.sort_unstable_by_key(|hit| hit.doc_id);
     Ok(hits)
 }
 
-/// Retrieves the first `top_k` documents by score in no particular order, along with those tied with
-/// the last one if `keep_ties` is set. Pruning never skips a document that can reach the threshold, so
-/// none is missed.
+/// Passes the documents that are `wanted` to `visit`, in no particular order.
+///
+/// All documents in the index can be tied, so callers should keep only what they need of each.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if any posting block or Fast Field is malformed, or an error of
+/// `visit`.
+pub(crate) fn visit_first_by_score<S: PostingScorer, F: DocFilter>(
+    groups: Vec<GroupCursor<'_>>,
+    wanted: FirstByScore,
+    scorer: &S,
+    filter: &F,
+    stats: &mut WandStats,
+    visit: impl FnMut(WandHit) -> Result<()>,
+) -> Result<()> {
+    let ctx = RetrievalContext { scorer, filter };
+    retrieve_first(groups, wanted, &ctx, false, stats, visit)
+}
+
+/// Passes the documents that are `wanted` to `visit`, in no particular order. Pruning never skips a
+/// document that can reach the threshold, so none is missed.
 fn retrieve_first<S: PostingScorer, F: DocFilter>(
     groups: Vec<GroupCursor<'_>>,
-    top_k: usize,
-    order: SortOrder,
-    keep_ties: bool,
+    wanted: FirstByScore,
     ctx: &RetrievalContext<'_, S, F>,
     want_explain: bool,
     stats: &mut WandStats,
-) -> Result<Vec<WandHit>> {
-    if top_k == 0 {
-        return Ok(Vec::new());
+    visit: impl FnMut(WandHit) -> Result<()>,
+) -> Result<()> {
+    if wanted.top_k == 0 {
+        return Ok(());
     }
     if !want_explain && windows::pays_off(&groups, ctx.scorer.doc_count(), ctx.filter.max_allowed())
     {
-        let first = FirstHits::new(order, top_k, keep_ties);
-        return windows::first_hits(groups, first, ctx, stats);
+        let mut first = FirstHits::new(wanted);
+        windows::offer_first(groups, &mut first, ctx, stats)?;
+        return first.into_hits(|()| Vec::new()).try_for_each(visit);
     }
-    let first = FirstHits::new(order, top_k, keep_ties);
-    visit_documents(groups, first, ctx, want_explain, stats)
+    let first = FirstHits::new(wanted);
+    let first = visit_documents(groups, first, ctx, want_explain, stats)?;
+    first.into_hits(|terms| terms).try_for_each(visit)
 }
 
-/// Retrieves the first hits one document at a time, which is best when few documents are visited and is
-/// the only way to explain them.
+/// Offers the documents that `best` may still keep to it, one at a time, and returns it. This is the
+/// better way when few documents are visited, and the only one to explain them.
 fn visit_documents<S: PostingScorer, F: DocFilter>(
     mut groups: Vec<GroupCursor<'_>>,
     mut best: FirstHits<Vec<TermExplain>>,
     ctx: &RetrievalContext<'_, S, F>,
     want_explain: bool,
     stats: &mut WandStats,
-) -> Result<Vec<WandHit>> {
+) -> Result<FirstHits<Vec<TermExplain>>> {
     let RetrievalContext { scorer, filter } = *ctx;
     prepare_groups(&mut groups, ctx, stats)?;
     groups.retain(|g| g.doc_id() != EXHAUSTED_DOC);
     if groups.is_empty() {
-        return Ok(Vec::new());
+        return Ok(best);
     }
 
     loop {
@@ -1192,7 +1228,7 @@ fn visit_documents<S: PostingScorer, F: DocFilter>(
         }
     }
 
-    Ok(best.into_hits(|terms| terms))
+    Ok(best)
 }
 
 fn prepare_groups<S: PostingScorer, F: DocFilter>(
@@ -1355,14 +1391,37 @@ pub fn score_single_doc<S: PostingScorer>(
 /// # Errors
 /// Returns [`SiltError::InvalidFormat`] if any posting block or Fast Field is malformed.
 pub fn score_bitmap_docs<S: PostingScorer>(
-    mut groups: Vec<GroupCursor<'_>>,
+    groups: Vec<GroupCursor<'_>>,
     matched: &RoaringBitmap,
     scorer: &S,
     want_explain: bool,
     stats: &mut WandStats,
 ) -> Result<Vec<WandHit>> {
+    let mut hits = Vec::new();
+    visit_scored_docs(groups, matched, scorer, want_explain, stats, |hit| {
+        hits.push(hit);
+        Ok(())
+    })?;
+    Ok(hits)
+}
+
+/// Like [`score_bitmap_docs`], but passes the hits to `visit` in `doc_id` order instead of listing them.
+///
+/// Every document in the index can be a hit, so callers should keep only what they need of each.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] if any posting block or Fast Field is malformed, or an error of
+/// `visit`.
+pub(crate) fn visit_scored_docs<S: PostingScorer>(
+    mut groups: Vec<GroupCursor<'_>>,
+    matched: &RoaringBitmap,
+    scorer: &S,
+    want_explain: bool,
+    stats: &mut WandStats,
+    mut visit: impl FnMut(WandHit) -> Result<()>,
+) -> Result<()> {
     if matched.is_empty() || groups.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     groups.sort_by_key(GroupCursor::query_pos);
     let filter = BitmapFilter {
@@ -1373,11 +1432,9 @@ pub fn score_bitmap_docs<S: PostingScorer>(
         filter: &filter,
     };
     if !want_explain && windows::pays_off(&groups, scorer.doc_count(), matched.len()) {
-        return windows::all_hits(groups, &ctx, stats);
+        return windows::visit_all_hits(groups, &ctx, stats, visit);
     }
     prepare_groups(&mut groups, &ctx, stats)?;
-    let cap = usize::try_from(matched.len()).unwrap_or(0).min(65_536);
-    let mut hits = Vec::with_capacity(cap);
 
     for raw_id in matched {
         let doc_id = DocId(raw_id);
@@ -1400,15 +1457,15 @@ pub fn score_bitmap_docs<S: PostingScorer>(
 
         stats.docs_scored = stats.docs_scored.saturating_add(1);
         if total_score > 0.0 {
-            hits.push(WandHit {
+            visit(WandHit {
                 doc_id,
                 score: total_score,
                 terms: explains,
-            });
+            })?;
         }
     }
 
-    Ok(hits)
+    Ok(())
 }
 
 /// Returns the documents of `matched` that need the fewest typos, counting for every group the term that
@@ -1495,6 +1552,15 @@ impl<T> Ord for RankedHit<T> {
     }
 }
 
+/// Documents to retrieve by score: the first `top_k` in this order, and with `keep_ties` every one that
+/// scores the same as the last of them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FirstByScore {
+    pub(crate) order: SortOrder,
+    pub(crate) top_k: usize,
+    pub(crate) keep_ties: bool,
+}
+
 /// The first `top_k` hits so far by score, and on request those that miss them only by a later clause.
 struct FirstHits<T> {
     order: SortOrder,
@@ -1511,13 +1577,13 @@ struct FirstHits<T> {
 }
 
 impl<T> FirstHits<T> {
-    fn new(order: SortOrder, top_k: usize, keep_ties: bool) -> Self {
+    fn new(wanted: FirstByScore) -> Self {
         Self {
-            order,
-            top_k,
+            order: wanted.order,
+            top_k: wanted.top_k,
             filling: Vec::new(),
             heap: BinaryHeap::new(),
-            tied: keep_ties.then(Vec::new),
+            tied: wanted.keep_ties.then(Vec::new),
             floor: 0.0,
             ceiling: f64::INFINITY,
         }
@@ -1576,7 +1642,10 @@ impl<T> FirstHits<T> {
     }
 
     /// Returns the kept hits in no particular order.
-    fn into_hits(mut self, into_terms: impl Fn(T) -> Vec<TermExplain>) -> Vec<WandHit> {
+    fn into_hits(
+        mut self,
+        into_terms: impl Fn(T) -> Vec<TermExplain>,
+    ) -> impl Iterator<Item = WandHit> {
         let heap = std::mem::take(&mut self.heap);
         let tied = self.tied.take().unwrap_or_default();
         let filling = std::mem::take(&mut self.filling);
@@ -1584,28 +1653,31 @@ impl<T> FirstHits<T> {
             .into_iter()
             .chain(heap)
             .chain(tied)
-            .map(|hit| WandHit {
+            .map(move |hit| WandHit {
                 doc_id: hit.doc_id,
                 score: self.score(hit.rank),
                 terms: into_terms(hit.details),
             })
-            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FirstHits, SortOrder};
+    use super::{FirstByScore, FirstHits, SortOrder};
     use crate::types::DocId;
 
     fn kept(order: SortOrder, top_k: usize, keep_ties: bool) -> Vec<(u32, f64)> {
-        let mut first = FirstHits::new(order, top_k, keep_ties);
+        let mut first = FirstHits::new(FirstByScore {
+            order,
+            top_k,
+            keep_ties,
+        });
         let scores = [2.0, 1.0, 3.0, 2.0, 1.0, 3.0, 2.0];
         for (doc_id, score) in (0_u32..).zip(scores) {
             first.push(DocId(doc_id), score, ());
         }
         let hits = first.into_hits(|()| Vec::new());
-        let mut kept: Vec<_> = hits.iter().map(|h| (h.doc_id.as_u32(), h.score)).collect();
+        let mut kept: Vec<_> = hits.map(|h| (h.doc_id.as_u32(), h.score)).collect();
         kept.sort_by_key(|&(doc_id, _)| doc_id);
         kept
     }

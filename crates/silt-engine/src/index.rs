@@ -5,6 +5,8 @@
 //! facets, numeric Fast Field range filters, Block-Max WAND Top-K retrieval, and full
 //! merchandising (business boosts, affinity, rules, diversity, pinning, and explain).
 
+mod candidates;
+
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
@@ -65,10 +67,14 @@ use crate::text::{
 };
 use crate::types::{ByteOffset, DocId, FieldId, TermId, i64_to_f64, to_index, u64_to_f64};
 use crate::wand::{
-    BitmapFilter, GroupCursor, PostingScorer, Rarity, TermCursor, WandHit, WandStats,
-    block_max_wand, docs_with_fewest_typos, first_by_score_with_ties, score_bitmap_docs,
+    BitmapFilter, FirstByScore, GroupCursor, PostingScorer, Rarity, TermCursor, WandStats,
+    docs_with_fewest_typos, score_bitmap_docs, visit_first_by_score, visit_scored_docs,
 };
 use crate::{FOOTER_SIZE, HEADER_SIZE};
+use candidates::{
+    Candidate, CandidateOrder, ColumnValues, DistinctGroups, FirstCandidates, FirstPerGroup,
+    SortValue, ValueNumbers,
+};
 
 /// Backing byte storage for an immutable `.silt` snapshot.
 #[derive(Debug)]
@@ -209,45 +215,6 @@ struct ResolvedBoost {
     col: RuntimeFastColumn,
     norm: BoostNorm,
     weight: f64,
-}
-
-/// Comparable Fast Field or geo-distance value preserving exact precision.
-#[derive(Debug, Clone, Copy)]
-enum SortKey {
-    I64(i64),
-    F64(f64),
-    GeoDist(Option<u64>),
-}
-
-impl SortKey {
-    fn cmp_with_order(self, other: Self, order: SortOrder) -> std::cmp::Ordering {
-        match (self, other) {
-            (Self::GeoDist(Some(a)), Self::GeoDist(Some(b))) => match order {
-                SortOrder::Asc => a.cmp(&b),
-                SortOrder::Desc => b.cmp(&a),
-            },
-            // Missing geo coordinates always sort last regardless of direction.
-            (Self::GeoDist(Some(_)), Self::GeoDist(None)) => std::cmp::Ordering::Less,
-            (Self::GeoDist(None), Self::GeoDist(Some(_))) => std::cmp::Ordering::Greater,
-            (Self::GeoDist(None), Self::GeoDist(None)) => std::cmp::Ordering::Equal,
-            (a, b) => match order {
-                SortOrder::Asc => a.cmp_asc(b),
-                SortOrder::Desc => b.cmp_asc(a),
-            },
-        }
-    }
-
-    fn cmp_asc(self, other: Self) -> std::cmp::Ordering {
-        match (self, other) {
-            (Self::I64(a), Self::I64(b)) => a.cmp(&b),
-            (Self::F64(a), Self::F64(b)) => a.total_cmp(&b),
-            (Self::I64(a), Self::F64(b)) => i64_to_f64(a).total_cmp(&b),
-            (Self::F64(a), Self::I64(b)) => a.total_cmp(&i64_to_f64(b)),
-            (Self::GeoDist(a), Self::GeoDist(b)) => a.cmp(&b),
-            (Self::GeoDist(_), _) => std::cmp::Ordering::Greater,
-            (_, Self::GeoDist(_)) => std::cmp::Ordering::Less,
-        }
-    }
 }
 
 /// Locations of all documents.
@@ -404,35 +371,14 @@ struct SearchPlan<'a> {
     filters: &'a PreparedFilters,
     excluded: &'a RoaringBitmap,
     sorts: &'a [ResolvedSort],
+    /// How the sort clauses order candidates.
+    order: &'a CandidateOrder<'a>,
+    /// How far documents are away, if a sort clause depends on it.
+    distances: Option<Distances<'a>>,
     modifiers: &'a ScoreModifiers<'a>,
     /// Whether anything besides the text adds to scores.
     modifies_scores: bool,
     relevancy_strictness: u32,
-}
-
-/// Organic candidate with its final score.
-#[derive(Debug, Clone, Copy)]
-struct RankedCandidate {
-    doc_id: DocId,
-    /// Position of its sort keys in the [`CandidateOrder`] it was ranked with.
-    row: u32,
-    text_score: f64,
-    score: f64,
-}
-
-/// Order of ranked candidates: by the sort clauses, then by score, then by document.
-struct CandidateOrder<'a> {
-    sorts: &'a [ResolvedSort],
-    /// One key per sort clause and candidate.
-    keys: Vec<SortKey>,
-}
-
-impl CandidateOrder<'_> {
-    fn compare(&self, a: &RankedCandidate, b: &RankedCandidate) -> std::cmp::Ordering {
-        compare_sort_rows(&self.keys, to_index(a.row), to_index(b.row), self.sorts)
-            .then_with(|| b.score.total_cmp(&a.score))
-            .then_with(|| a.doc_id.cmp(&b.doc_id))
-    }
 }
 
 /// How many documents matched, and what was counted over all of them.
@@ -792,8 +738,10 @@ const MIN_TOP_K_BUFFER: usize = 1_024;
 /// Sparsest result set (documents per hit) for which numeric columns are scanned as a whole.
 const COLUMN_SCAN_DOCS_PER_HIT: u64 = 4;
 
-/// Cost of finding the group of one document in a hash map, in document reads.
-const DISTINCT_HASH_READS: u64 = 20;
+/// Weight of listing the group of one document for a single search, in document reads. The list also takes
+/// four bytes per document of the index each time, so switching to a column that all searches share is
+/// worth more than the time it saves.
+const DISTINCT_LIST_READS: u64 = 20;
 
 /// Reusable scratch buffers for low-allocation hot query execution.
 #[derive(Debug, Default)]
@@ -1546,18 +1494,27 @@ impl Index {
             !text_plan.active_tokens.is_empty() && text_plan.expanded_groups.is_empty();
         let (summary, mut organic) = match prepared.as_ref() {
             Some(filters) if !matches_no_term => {
+                let by_distance =
+                    |sort: &ResolvedSort| matches!(sort, ResolvedSort::GeoDistance(_));
+                let distances = if resolved_sorts.iter().any(by_distance) {
+                    Some(self.distances(query)?)
+                } else {
+                    None
+                };
                 let plan = SearchPlan {
                     query,
                     text: &text_plan,
                     filters,
                     excluded: &excluded_bm,
                     sorts: &resolved_sorts,
+                    order: &self.candidate_order(&resolved_sorts)?,
+                    distances,
                     modifiers: &modifiers,
                     modifies_scores: modifies_scores(query, &rules),
                     relevancy_strictness: applied_relevancy_strictness.unwrap_or(0),
                 };
-                if let Some((field, max_per_value)) = self.resolve_distinct_target(query) {
-                    self.retrieve_distinct(&plan, field, max_per_value, scratch, &mut stats)?
+                if let Some(target) = self.resolve_distinct_target(query) {
+                    self.retrieve_distinct(&plan, target, scratch, &mut stats)?
                 } else {
                     self.retrieve_ranked(&plan, scratch, &mut stats)?
                 }
@@ -1642,20 +1599,20 @@ impl Index {
         plan: &SearchPlan<'_>,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
-    ) -> Result<(MatchSummary, Vec<RankedCandidate>)> {
-        let (summary, hits) = if plan.text.active_tokens.is_empty() {
-            self.retrieve_browse_candidates(plan)?
-        } else if plan.relevancy_strictness > 0 {
-            self.retrieve_relevant_candidates(plan, scratch, stats)?
-        } else {
-            self.retrieve_text_candidates(plan, scratch, stats)?
+    ) -> Result<(MatchSummary, Vec<Candidate>)> {
+        let mut first = FirstCandidates::new(plan.order, organic_window(plan.query));
+        let visit = |doc_id, text_score| {
+            first.push(self.rank_candidate(plan, doc_id, text_score)?);
+            Ok(())
         };
-        let scores = hits.iter().map(|hit| (hit.doc_id, hit.score));
-        let (mut candidates, order) = self.rank_candidates(plan, scores)?;
-        sort_first(&mut candidates, organic_window(plan.query), |a, b| {
-            order.compare(a, b)
-        });
-        Ok((summary, candidates))
+        let summary = if plan.text.active_tokens.is_empty() {
+            self.visit_browse_candidates(plan, visit)?
+        } else if plan.relevancy_strictness > 0 {
+            self.visit_relevant_candidates(plan, scratch, stats, visit)?
+        } else {
+            self.visit_text_candidates(plan, scratch, stats, visit)?
+        };
+        Ok((summary, first.into_sorted()))
     }
 
     /// Like [`Self::retrieve_ranked`], but keeps only the first `max_per_value` candidates per value
@@ -1663,86 +1620,93 @@ impl Index {
     fn retrieve_distinct(
         &self,
         plan: &SearchPlan<'_>,
-        field: &str,
-        max_per_value: usize,
+        (field, max_per_value): (&str, usize),
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
-    ) -> Result<(MatchSummary, Vec<RankedCandidate>)> {
-        let (mut candidates, order) = if plan.text.active_tokens.is_empty() {
-            let eligible = self.apply_filters(None, plan.filters, plan.excluded)?;
-            self.rank_candidates(plan, eligible.iter().map(|raw_id| (DocId(raw_id), 0.0)))?
+    ) -> Result<(MatchSummary, Vec<Candidate>)> {
+        let has_text = !plan.text.active_tokens.is_empty();
+        let matched = if has_text {
+            self.matched_docs(plan, scratch)?
         } else {
-            let matched = self.matched_docs(plan, scratch)?;
-            let cursors = self.build_group_cursors(&plan.text.expanded_groups)?;
-            let mut hits = score_bitmap_docs(cursors, &matched, self, false, stats)?;
-            if plan.relevancy_strictness > 0 {
-                retain_relevant(&mut hits, plan.relevancy_strictness);
-            }
-            self.rank_candidates(plan, hits.iter().map(|hit| (hit.doc_id, hit.score)))?
+            Cow::Owned(self.apply_filters(None, plan.filters, plan.excluded)?)
         };
-        if candidates.is_empty() {
+        let mut groups = self.distinct_groups(field, &matched)?;
+        let mut first_per_group = FirstPerGroup::new(plan.order, max_per_value);
+        let mut first = FirstCandidates::new(plan.order, organic_window(plan.query));
+        let mut docs = RoaringBitmap::new();
+        let mut visit = |doc_id, text_score| {
+            let candidate = self.rank_candidate(plan, doc_id, text_score)?;
+            if let Some(group) = groups.group_of(doc_id) {
+                first_per_group.push(candidate, group);
+            } else {
+                // Documents without a value do not stand for each other.
+                docs.insert(doc_id.as_u32());
+                first.push(candidate);
+            }
+            Ok(())
+        };
+        if !has_text {
+            visit_docs(&matched, |raw_id| visit(DocId(raw_id), 0.0))?;
+        } else if plan.relevancy_strictness > 0 {
+            for (doc_id, text_score) in self.score_relevant_docs(plan, &matched, stats)? {
+                visit(doc_id, text_score)?;
+            }
+        } else {
+            let cursors = self.build_group_cursors(&plan.text.expanded_groups)?;
+            visit_scored_docs(cursors, &matched, self, false, stats, |hit| {
+                visit(hit.doc_id, hit.score)
+            })?;
+        }
+
+        for candidate in first_per_group.into_unsorted() {
+            docs.insert(candidate.doc_id.as_u32());
+            first.push(candidate);
+        }
+        if docs.is_empty() {
             return Ok((MatchSummary::empty(plan.query), Vec::new()));
         }
-
-        let (groups, group_count) = self.distinct_groups(&candidates, field)?;
-        keep_first_per_group(&mut candidates, &groups, group_count, max_per_value, &order);
-        let kept = doc_id_bitmap(candidates.iter().map(|cand| cand.doc_id))?;
-        let summary = self.summarize(&kept, plan.query)?;
-        sort_first(&mut candidates, organic_window(plan.query), |a, b| {
-            order.compare(a, b)
-        });
-        Ok((summary, candidates))
+        Ok((self.summarize(&docs, plan.query)?, first.into_sorted()))
     }
 
-    /// Returns the group of every candidate by its value of `field`, and how many groups there are.
-    /// Candidates without a facet value get a group past the last one.
-    fn distinct_groups(
-        &self,
-        candidates: &[RankedCandidate],
-        field: &str,
-    ) -> Result<(Vec<u32>, usize)> {
-        if let Some(&field_id) = self.facet_name_to_id.get(field) {
-            let facets_sec = self.facets_section_slice()?;
-            let entries = self.facet_store.entries_for_field(field_id);
-            let docs = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
-            let saving = self
-                .bitmap_intersection_cost(docs, entries.len())
-                .saturating_add(docs.saturating_mul(DISTINCT_HASH_READS));
-            let groups = if let Some(ordinals) =
-                self.facet_store
-                    .ordinals(facets_sec, field_id, self.header.doc_count, saving)
-            {
-                let group = |entry: usize| u32::try_from(entry).unwrap_or(u32::MAX);
-                (candidates.iter())
-                    .map(|cand| group(ordinals.entry_of(cand.doc_id)))
-                    .collect()
-            } else {
-                let docs = doc_id_bitmap(candidates.iter().map(|cand| cand.doc_id))?;
-                let mut group_by_doc: HashMap<u32, u32> =
-                    HashMap::with_capacity(candidates.len().min(65_536));
-                for (group, entry) in (0_u32..).zip(entries) {
-                    for raw_id in &docs & entry.bitmap(facets_sec)? {
-                        group_by_doc.entry(raw_id).or_insert(group);
-                    }
-                }
-                let group = |cand: &RankedCandidate| group_by_doc.get(&cand.doc_id.as_u32());
-                (candidates.iter())
-                    .map(|cand| group(cand).copied().unwrap_or(u32::MAX))
-                    .collect()
+    /// Prepares looking up by which value of `field` each of the `matched` documents is grouped.
+    fn distinct_groups(&self, field: &str, matched: &RoaringBitmap) -> Result<DistinctGroups<'_>> {
+        let Some(&field_id) = self.facet_name_to_id.get(field) else {
+            let Some(&col) = self.fast_columns.get(field) else {
+                return Ok(DistinctGroups::Listed(Vec::new()));
             };
-            return Ok((groups, entries.len()));
-        }
-        let Some(&col) = self.fast_columns.get(field) else {
-            return Ok((vec![u32::MAX; candidates.len()], 0));
+            let values = self.column_values(col)?;
+            return Ok(DistinctGroups::Numbered(values, ValueNumbers::default()));
         };
-        let mut group_by_value: HashMap<u64, u32> = HashMap::new();
-        let mut groups = Vec::with_capacity(candidates.len());
-        for cand in candidates {
-            let value = canonical_f64_bits(self.read_fast_value_f64(col, cand.doc_id)?);
-            let next = u32::try_from(group_by_value.len()).unwrap_or(u32::MAX);
-            groups.push(*group_by_value.entry(value).or_insert(next));
+        let facets_sec = self.facets_section_slice()?;
+        let entries = self.facet_store.entries_for_field(field_id);
+        let docs = matched.len();
+        let saving = self
+            .bitmap_intersection_cost(docs, entries.len())
+            .saturating_add(docs.saturating_mul(DISTINCT_LIST_READS));
+        if let Some(ordinals) =
+            self.facet_store
+                .ordinals(facets_sec, field_id, self.header.doc_count, saving)
+        {
+            return Ok(DistinctGroups::Ordinals(ordinals, entries.len()));
         }
-        Ok((groups, group_by_value.len()))
+        let mut groups = vec![0_u32; to_index(self.header.doc_count)];
+        for (group, entry) in (1_u32..).zip(entries) {
+            let mut list = |raw_id| {
+                // Documents with several values belong to the first of them.
+                if let Some(slot @ 0) = groups.get_mut(to_index(raw_id)) {
+                    *slot = group;
+                }
+            };
+            let bitmap = entry.bitmap(facets_sec)?;
+            // Nobody asks for the group of other documents, so they only have to be left out if that
+            // is less work.
+            if bitmap.len() <= docs {
+                bitmap.iter().for_each(&mut list);
+            } else {
+                (matched & bitmap).iter().for_each(&mut list);
+            }
+        }
+        Ok(DistinctGroups::Listed(groups))
     }
 
     /// Returns the documents that match the text and pass all filters.
@@ -2367,12 +2331,14 @@ impl Index {
         Ok(terms)
     }
 
-    fn retrieve_text_candidates(
+    /// Passes the documents that take part in re-ranking to `visit`, with the scores of their text.
+    fn visit_text_candidates(
         &self,
         plan: &SearchPlan<'_>,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
-    ) -> Result<(MatchSummary, Vec<WandHit>)> {
+        mut visit: impl FnMut(DocId, f64) -> Result<()>,
+    ) -> Result<MatchSummary> {
         let SearchPlan {
             query,
             text,
@@ -2392,7 +2358,9 @@ impl Index {
             || !query.facets.is_empty()
             || !query.facet_stats.is_empty()
             || !query.rating_facets.is_empty()
-            || text.total_expanded_terms > 1;
+            || text.total_expanded_terms > 1
+            // Without a limit there is nothing to select, and hits do not have to be collected for it.
+            || retrieval_top_k(plan, u64::MAX) == usize::MAX;
 
         let (summary, matched) = if need_matched_bitmap {
             let matched = self.matched_docs(plan, scratch)?;
@@ -2408,13 +2376,23 @@ impl Index {
 
         let top_k = retrieval_top_k(plan, summary.total_hits);
         if top_k == 0 {
-            return Ok((summary, Vec::new()));
+            return Ok(summary);
         }
-        if let Some(matched) = &matched
-            && !orders_by_score_first(sorts)
-        {
-            let candidates = self.score_sorted_candidates(plan, matched, top_k, stats)?;
-            return Ok((summary, candidates));
+        let cursors = self.build_group_cursors(&text.expanded_groups)?;
+        let selected = match &matched {
+            Some(matched) if selects_all(top_k, &summary) => Some(Cow::Borrowed(matched.as_ref())),
+            Some(matched) if !orders_by_score_first(sorts) => {
+                Some(Cow::Owned(self.first_in_sort_order(plan, matched, top_k)?))
+            }
+            _ => None,
+        };
+        if let Some(selected) = &selected {
+            // One pass over all selected documents: preparing the cursors again for each of them would
+            // multiply the cost of a token that expands to thousands of terms.
+            visit_scored_docs(cursors, selected, self, false, stats, |hit| {
+                visit(hit.doc_id, hit.score)
+            })?;
+            return Ok(summary);
         }
 
         let doc_filter = BitmapFilter {
@@ -2422,69 +2400,96 @@ impl Index {
             // testing candidates against it could never reject one.
             allowed_bitmap: matched.as_deref().filter(|_| restricts_candidates),
         };
-        let cursors = self.build_group_cursors(&text.expanded_groups)?;
-        let order = match sorts {
-            [ResolvedSort::Score(SortOrder::Asc), ..] => SortOrder::Asc,
-            [ResolvedSort::Score(SortOrder::Desc), _, ..] => SortOrder::Desc,
-            // The best scores come first and equal ones by `doc_id`, so no ties are left to decide.
-            _ => {
-                let hits = block_max_wand(cursors, top_k, self, &doc_filter, false, stats)?;
-                return Ok((summary, hits));
-            }
+        let wanted = FirstByScore {
+            order: match sorts {
+                [ResolvedSort::Score(SortOrder::Asc), ..] => SortOrder::Asc,
+                _ => SortOrder::Desc,
+            },
+            top_k,
+            // Among equal scores the retrieval already prefers the earlier document. Only further
+            // clauses can decide otherwise.
+            keep_ties: sorts.len() > 1,
         };
-        let mut hits =
-            first_by_score_with_ties(cursors, top_k, order, self, &doc_filter, false, stats)?;
-        self.truncate_in_sort_order(query, &mut hits, sorts, top_k)?;
-        Ok((summary, hits))
+        let mut first = FirstCandidates::new(plan.order, top_k);
+        visit_first_by_score(cursors, wanted, self, &doc_filter, stats, |hit| {
+            first.push(self.candidate(plan, hit.doc_id, hit.score)?);
+            Ok(())
+        })?;
+        for candidate in first.into_unsorted() {
+            visit(candidate.doc_id, candidate.score)?;
+        }
+        Ok(summary)
     }
 
-    /// Like [`Self::retrieve_text_candidates`], but drops documents that are not relevant enough
-    /// compared to the best one. They do not count as hits either.
-    fn retrieve_relevant_candidates(
+    /// Like [`Self::visit_text_candidates`], but drops documents that are not relevant enough compared
+    /// to the best one. They do not count as hits either.
+    fn visit_relevant_candidates(
         &self,
         plan: &SearchPlan<'_>,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
-    ) -> Result<(MatchSummary, Vec<WandHit>)> {
+        mut visit: impl FnMut(DocId, f64) -> Result<()>,
+    ) -> Result<MatchSummary> {
         let matched = self.matched_docs(plan, scratch)?;
         if matched.is_empty() {
-            return Ok((MatchSummary::empty(plan.query), Vec::new()));
+            return Ok(MatchSummary::empty(plan.query));
         }
-        let cursors = self.build_group_cursors(&plan.text.expanded_groups)?;
-        let mut hits = score_bitmap_docs(cursors, &matched, self, false, stats)?;
-        retain_relevant(&mut hits, plan.relevancy_strictness);
-        let relevant = doc_id_bitmap(hits.iter().map(|hit| hit.doc_id))?;
+        let hits = self.score_relevant_docs(plan, &matched, stats)?;
+        let relevant = doc_id_bitmap(hits.iter().map(|&(doc_id, _)| doc_id))?;
         let summary = self.summarize(&relevant, plan.query)?;
         // Often most matches are relevant enough. Re-ranking all of them only to drop those past the
         // limit would cost several times as much as scoring them.
         let top_k = retrieval_top_k(plan, summary.total_hits);
-        if hits.len() > top_k {
-            let selected = self.first_in_sort_order(plan.query, &relevant, plan.sorts, top_k)?;
-            hits.retain(|hit| selected.contains(hit.doc_id.as_u32()));
-            if !plan.modifies_scores {
-                self.truncate_in_sort_order(plan.query, &mut hits, plan.sorts, top_k)?;
+        let selected = if hits.len() > top_k {
+            self.first_in_sort_order(plan, &relevant, top_k)?
+        } else {
+            relevant
+        };
+        for (doc_id, text_score) in hits {
+            if selected.contains(doc_id.as_u32()) {
+                visit(doc_id, text_score)?;
             }
         }
-        Ok((summary, hits))
+        Ok(summary)
     }
 
-    fn retrieve_browse_candidates(
+    /// Scores the `matched` documents and returns those that are relevant enough compared to the best
+    /// one, in `doc_id` order.
+    fn score_relevant_docs(
         &self,
         plan: &SearchPlan<'_>,
-    ) -> Result<(MatchSummary, Vec<WandHit>)> {
+        matched: &RoaringBitmap,
+        stats: &mut WandStats,
+    ) -> Result<Vec<(DocId, f64)>> {
+        let cursors = self.build_group_cursors(&plan.text.expanded_groups)?;
+        let mut hits = Vec::with_capacity(usize::try_from(matched.len()).unwrap_or(0));
+        let mut max_score = 0.0_f64;
+        visit_scored_docs(cursors, matched, self, false, stats, |hit| {
+            max_score = max_score.max(hit.score);
+            hits.push((hit.doc_id, hit.score));
+            Ok(())
+        })?;
+        let threshold = relevancy_score_threshold(max_score, plan.relevancy_strictness);
+        hits.retain(|&(_, score)| score >= threshold);
+        Ok(hits)
+    }
+
+    fn visit_browse_candidates(
+        &self,
+        plan: &SearchPlan<'_>,
+        mut visit: impl FnMut(DocId, f64) -> Result<()>,
+    ) -> Result<MatchSummary> {
         let eligible = self.apply_filters(None, plan.filters, plan.excluded)?;
         let summary = self.summarize(&eligible, plan.query)?;
         let top_k = retrieval_top_k(plan, summary.total_hits);
-        let candidates = self
-            .select_browse_candidates(plan, &eligible, top_k)?
-            .into_iter()
-            .map(|doc_id| WandHit {
-                doc_id,
-                score: 0.0,
-                terms: Vec::new(),
-            })
-            .collect();
-        Ok((summary, candidates))
+        if selects_all(top_k, &summary) {
+            visit_docs(&eligible, |raw_id| visit(DocId(raw_id), 0.0))?;
+            return Ok(summary);
+        }
+        for doc_id in self.select_browse_candidates(plan, &eligible, top_k)? {
+            visit(doc_id, 0.0)?;
+        }
+        Ok(summary)
     }
 
     /// Returns the documents that take part in re-ranking: the first `top_k` in sort order, and those
@@ -2557,44 +2562,52 @@ impl Index {
         })
     }
 
-    /// Computes the final scores and sort keys of documents from their text scores.
-    fn rank_candidates<'p>(
+    /// Returns `doc_id` as a candidate with its final score.
+    fn rank_candidate(
         &self,
-        plan: &SearchPlan<'p>,
-        text_scores: impl Iterator<Item = (DocId, f64)>,
-    ) -> Result<(Vec<RankedCandidate>, CandidateOrder<'p>)> {
-        let mut candidates = Vec::with_capacity(text_scores.size_hint().0);
-        for (row, (doc_id, text_score)) in (0_u32..).zip(text_scores) {
-            let score = if plan.modifies_scores {
-                self.score_parts(doc_id, text_score, plan.modifiers)?
-                    .total()
-            } else {
-                text_score
-            };
-            candidates.push(RankedCandidate {
-                doc_id,
-                row,
-                text_score,
-                score,
-            });
-        }
-        let scores = candidates.iter().map(|cand| (cand.doc_id, cand.score));
-        let order = CandidateOrder {
-            sorts: plan.sorts,
-            keys: self.sort_keys(plan.query, scores, plan.sorts)?,
+        plan: &SearchPlan<'_>,
+        doc_id: DocId,
+        text_score: f64,
+    ) -> Result<Candidate> {
+        let score = if plan.modifies_scores {
+            self.score_parts(doc_id, text_score, plan.modifiers)?
+                .total()
+        } else {
+            text_score
         };
-        Ok((candidates, order))
+        self.candidate(plan, doc_id, score)
+    }
+
+    /// Returns `doc_id` as a candidate with everything that [`SearchPlan::order`] compares.
+    fn candidate(&self, plan: &SearchPlan<'_>, doc_id: DocId, score: f64) -> Result<Candidate> {
+        if doc_id.as_u32() >= self.header.doc_count {
+            return Err(SiltError::InvalidFormat(format!(
+                "doc_id {} out of bounds",
+                doc_id.as_u32()
+            )));
+        }
+        let distance = match &plan.distances {
+            Some(distances) => distances.rounded(doc_id)?,
+            None => None,
+        };
+        // No two places on Earth are far enough apart for the conversion to fail.
+        let distance = distance.and_then(|meters| u32::try_from(meters).ok());
+        Ok(Candidate {
+            doc_id,
+            distance: distance.unwrap_or(Candidate::NO_DISTANCE),
+            score,
+        })
     }
 
     /// Puts the pinned documents in front of `organic`. Returns whether each document is pinned.
     fn apply_pinning(
         &self,
         query: &Query,
-        organic: Vec<RankedCandidate>,
+        organic: Vec<Candidate>,
         expanded_groups: &[ExpandedGroup],
         modifiers: &ScoreModifiers<'_>,
         prepared_filters: Option<&PreparedFilters>,
-    ) -> Result<Vec<(RankedCandidate, bool)>> {
+    ) -> Result<Vec<(Candidate, bool)>> {
         let mut pinned_ids = BTreeSet::new();
         let mut pinned = Vec::new();
         for &external_id in &query.pin {
@@ -2634,10 +2647,9 @@ impl Index {
             for doc_id in pinned {
                 let hit = hits.iter().find(|hit| hit.doc_id == doc_id);
                 let text_score = hit.map_or(0.0, |hit| hit.score);
-                let candidate = RankedCandidate {
+                let candidate = Candidate {
                     doc_id,
-                    row: 0,
-                    text_score,
+                    distance: Candidate::NO_DISTANCE,
                     score: self.score_parts(doc_id, text_score, modifiers)?.total(),
                 };
                 page.push((candidate, true));
@@ -2657,23 +2669,23 @@ impl Index {
     fn describe_hits(
         &self,
         query: &Query,
-        page: &[(RankedCandidate, bool)],
+        page: &[(Candidate, bool)],
         text_plan: &ResolvedTextPlan,
         modifiers: &ScoreModifiers<'_>,
     ) -> Result<Vec<SearchHit>> {
         let wants_details = query.explain || query.get_ranking_info;
-        let mut terms_by_doc = HashMap::new();
+        let mut text_hits = HashMap::new();
         if wants_details && !page.is_empty() && !text_plan.expanded_groups.is_empty() {
             let docs = page.iter().map(|(cand, _)| cand.doc_id.as_u32()).collect();
             let cursors = self.build_group_cursors(&text_plan.expanded_groups)?;
             let explained =
                 score_bitmap_docs(cursors, &docs, self, true, &mut WandStats::default())?;
-            terms_by_doc.extend(explained.into_iter().map(|hit| (hit.doc_id, hit.terms)));
+            text_hits.extend(explained.into_iter().map(|hit| (hit.doc_id, hit)));
         }
 
         let mut hits = Vec::with_capacity(page.len());
         for &(candidate, pinned) in page {
-            let RankedCandidate { doc_id, score, .. } = candidate;
+            let Candidate { doc_id, score, .. } = candidate;
             let mut hit = SearchHit {
                 doc_id,
                 external_id: self.read_external_id(doc_id)?,
@@ -2687,8 +2699,10 @@ impl Index {
                 snippet_result: None,
             };
             if wants_details {
-                let parts = self.score_parts(doc_id, candidate.text_score, modifiers)?;
-                let terms = terms_by_doc.remove(&doc_id).unwrap_or_default();
+                let (text_score, terms) = text_hits
+                    .remove(&doc_id)
+                    .map_or_else(Default::default, |hit| (hit.score, hit.terms));
+                let parts = self.score_parts(doc_id, text_score, modifiers)?;
                 if query.get_ranking_info {
                     let mut info = build_ranking_info(
                         &text_plan.active_tokens,
@@ -3745,71 +3759,18 @@ impl Index {
             })
     }
 
-    /// Scores the documents that take part in re-ranking: the first `top_k` in sort order, and those
-    /// tied with the last one if the final scores still have to decide between them.
-    fn score_sorted_candidates(
-        &self,
-        plan: &SearchPlan<'_>,
-        matched: &RoaringBitmap,
-        top_k: usize,
-        stats: &mut WandStats,
-    ) -> Result<Vec<WandHit>> {
-        let selected = self.first_in_sort_order(plan.query, matched, plan.sorts, top_k)?;
-        // One pass over all selected documents: preparing the cursors again for each of them would
-        // multiply the cost of a token that expands to thousands of terms.
-        let cursors = self.build_group_cursors(&plan.text.expanded_groups)?;
-        let mut hits = score_bitmap_docs(cursors, &selected, self, false, stats)?;
-        if !plan.modifies_scores {
-            self.truncate_in_sort_order(plan.query, &mut hits, plan.sorts, top_k)?;
-        }
-        Ok(hits)
-    }
-
     /// Returns the first `top_k` of `matched` in sort order, and those tied with the last one as far
     /// as scores are not needed to tell.
     fn first_in_sort_order(
         &self,
-        query: &Query,
+        plan: &SearchPlan<'_>,
         matched: &RoaringBitmap,
-        resolved_sorts: &[ResolvedSort],
         top_k: usize,
     ) -> Result<RoaringBitmap> {
         let selection =
-            self.select_top_k_by_fast_sort(query, matched, resolved_sorts, top_k, true)?;
+            self.select_top_k_by_fast_sort(plan.query, matched, plan.sorts, top_k, true)?;
         let doc_ids = selection.chosen.iter().chain(&selection.tied);
         Ok(doc_ids.map(|doc_id| doc_id.as_u32()).collect())
-    }
-
-    /// Cuts `hits`, which are in `doc_id` order, to the first `top_k` in sort order by text scores.
-    fn truncate_in_sort_order(
-        &self,
-        query: &Query,
-        hits: &mut Vec<WandHit>,
-        resolved_sorts: &[ResolvedSort],
-        top_k: usize,
-    ) -> Result<()> {
-        if hits.len() <= top_k {
-            return Ok(());
-        }
-        let scores = hits.iter().map(|hit| (hit.doc_id, hit.score));
-        let keys = self.sort_keys(query, scores, resolved_sorts)?;
-        let score = |row: usize| hits.get(row).map_or(0.0, |hit| hit.score);
-        let mut rows: Vec<usize> = (0..hits.len()).collect();
-        rows.select_nth_unstable_by(top_k, |&a, &b| {
-            compare_sort_rows(&keys, a, b, resolved_sorts)
-                .then_with(|| score(b).total_cmp(&score(a)))
-                .then_with(|| a.cmp(&b))
-        });
-        rows.truncate(top_k);
-        rows.sort_unstable();
-        let mut kept_rows = rows.into_iter().peekable();
-        let mut row = 0_usize;
-        hits.retain(|_| {
-            let keep = kept_rows.next_if_eq(&row).is_some();
-            row = row.saturating_add(1);
-            keep
-        });
-        Ok(())
     }
 
     /// Reads the stored field map for `doc_id` from the optional stored documents section.
@@ -4003,31 +3964,28 @@ impl Index {
         Ok(resolved)
     }
 
-    /// Reads one key per sort clause for each of the scored documents into a single allocation.
-    fn sort_keys(
-        &self,
-        query: &Query,
-        scores: impl Iterator<Item = (DocId, f64)>,
-        resolved_sorts: &[ResolvedSort],
-    ) -> Result<Vec<SortKey>> {
-        if resolved_sorts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let distances = self.distances(query)?;
-        let docs = scores.size_hint().0;
-        let mut keys = Vec::with_capacity(docs.saturating_mul(resolved_sorts.len()));
-        for (doc_id, score) in scores {
-            for &spec in resolved_sorts {
-                keys.push(match spec {
-                    ResolvedSort::Score(_) => SortKey::F64(score),
-                    ResolvedSort::FastField(col, _) => {
-                        self.read_fast_value(col, doc_id, SortKey::I64, SortKey::F64)?
-                    }
-                    ResolvedSort::GeoDistance(_) => SortKey::GeoDist(distances.rounded(doc_id)?),
-                });
-            }
-        }
-        Ok(keys)
+    /// Prepares comparing candidates by the sort clauses.
+    fn candidate_order(&self, resolved_sorts: &[ResolvedSort]) -> Result<CandidateOrder<'_>> {
+        let clauses = match resolved_sorts {
+            // Better scores come first anyway if nothing else decides.
+            [first @ .., ResolvedSort::Score(SortOrder::Desc)] => first,
+            all => all,
+        };
+        let clauses = clauses.iter().map(|sort| {
+            Ok(match *sort {
+                ResolvedSort::Score(order) => (SortValue::Score, order),
+                ResolvedSort::FastField(col, order) => {
+                    (SortValue::Column(self.column_values(col)?), order)
+                }
+                ResolvedSort::GeoDistance(order) => (SortValue::Distance, order),
+            })
+        });
+        Ok(CandidateOrder(clauses.collect::<Result<_>>()?))
+    }
+
+    fn column_values(&self, col: RuntimeFastColumn) -> Result<ColumnValues<'_>> {
+        let column = col.range.slice(self.backing.as_bytes())?;
+        Ok(ColumnValues::new(col.kind, column))
     }
 
     /// Prepares measuring how far documents are from the center of `query`.
@@ -4092,7 +4050,7 @@ impl Index {
                     selection.tied = step.tied;
                     break;
                 }
-                let at_cut = self.split_off_ties_with_last(query, &mut step.chosen, spec)?;
+                let at_cut = step.chosen.split_off(step.last_tie);
                 selection.chosen.append(&mut step.chosen);
                 let doc_ids = at_cut
                     .iter()
@@ -4103,40 +4061,7 @@ impl Index {
                 undecided = Cow::Owned(ties);
             }
         }
-        self.sort_by_fast_keys(query, &mut selection.chosen, &fast_only)?;
         Ok(selection)
-    }
-
-    /// Splits off the documents of the sorted, non-empty `chosen` that `spec` ranks equal to the last.
-    fn split_off_ties_with_last(
-        &self,
-        query: &Query,
-        chosen: &mut Vec<DocId>,
-        spec: ResolvedSort,
-    ) -> Result<Vec<DocId>> {
-        let keys = self.sort_keys(query, chosen.iter().map(|&doc_id| (doc_id, 0.0)), &[spec])?;
-        let last = chosen.len().saturating_sub(1);
-        let first_tie = (0..last)
-            .find(|&row| compare_sort_rows(&keys, row, last, &[spec]).is_eq())
-            .unwrap_or(last);
-        Ok(chosen.split_off(first_tie))
-    }
-
-    /// Sorts `doc_ids` by clauses that do not depend on scores, with ties broken by document id.
-    fn sort_by_fast_keys(
-        &self,
-        query: &Query,
-        doc_ids: &mut Vec<DocId>,
-        sorts: &[ResolvedSort],
-    ) -> Result<()> {
-        let keys = self.sort_keys(query, doc_ids.iter().map(|&doc_id| (doc_id, 0.0)), sorts)?;
-        let mut order: Vec<(usize, DocId)> = doc_ids.iter().copied().enumerate().collect();
-        order.sort_unstable_by(|a, b| {
-            compare_sort_rows(&keys, a.0, b.0, sorts).then_with(|| a.1.cmp(&b.1))
-        });
-        doc_ids.clear();
-        doc_ids.extend(order.into_iter().map(|(_, doc_id)| doc_id));
-        Ok(())
     }
 
     /// Selects the Top-K documents for one sort clause while holding only `O(top_k)` entries.
@@ -4813,32 +4738,6 @@ fn build_facet_label_index(
     Ok(facet_label_to_id)
 }
 
-/// Compares two documents whose sort keys are stored as rows of `resolved_sorts.len()` keys.
-fn compare_sort_rows(
-    keys: &[SortKey],
-    row_a: usize,
-    row_b: usize,
-    resolved_sorts: &[ResolvedSort],
-) -> std::cmp::Ordering {
-    let width = resolved_sorts.len();
-    let row = |idx: usize| {
-        let start = idx.saturating_mul(width);
-        keys.get(start..start.saturating_add(width)).unwrap_or(&[])
-    };
-    for ((a, b), spec) in row(row_a).iter().zip(row(row_b)).zip(resolved_sorts) {
-        let order = match *spec {
-            ResolvedSort::Score(o)
-            | ResolvedSort::FastField(_, o)
-            | ResolvedSort::GeoDistance(o) => o,
-        };
-        let ord = a.cmp_with_order(*b, order);
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    std::cmp::Ordering::Equal
-}
-
 /// Maps an `i64` to a `u64` with the same order.
 const fn i64_order_key(value: i64) -> u64 {
     value.cast_unsigned() ^ (1 << 63)
@@ -4857,8 +4756,11 @@ const fn f64_order_key(value: f64) -> u64 {
 /// Documents chosen by the sort clauses that can be evaluated before scoring.
 #[derive(Debug, Default)]
 struct SortSelection {
-    /// The first documents in sort order, with ties broken by document id.
+    /// The first documents in sort order, with ties broken by document id. A selection by several
+    /// clauses does not sort them.
     chosen: Vec<DocId>,
+    /// Where in `chosen` the documents start that sort equal to the last one.
+    last_tie: usize,
     /// Documents left out although they sort equal to the last chosen one. Later clauses and scores
     /// may still prefer them. Only collected on request.
     tied: Vec<DocId>,
@@ -4900,6 +4802,9 @@ fn select_top_k(
     }
     kept.truncate(top_k);
 
+    let last_key = kept.last().map(|&(key, _)| key);
+    let last_tie = kept.partition_point(|&(key, _)| Some(key) < last_key);
+
     let mut tied = Vec::new();
     if let Some(&(last_key, last_id)) = kept.last()
         && collect_ties
@@ -4913,6 +4818,7 @@ fn select_top_k(
     }
     Ok(SortSelection {
         chosen: kept.into_iter().map(|(_, raw_id)| DocId(raw_id)).collect(),
+        last_tie,
         tied,
     })
 }
@@ -4990,6 +4896,11 @@ fn retrieval_top_k(plan: &SearchPlan<'_>, total_hits: u64) -> usize {
         limit => limit,
     };
     candidates.min(usize::try_from(total_hits).unwrap_or(usize::MAX))
+}
+
+/// Returns whether the first `top_k` matches are all there are.
+fn selects_all(top_k: usize, summary: &MatchSummary) -> bool {
+    usize::try_from(summary.total_hits).is_ok_and(|total_hits| total_hits <= top_k)
 }
 
 fn all_docs_bitmap(doc_count: u32) -> RoaringBitmap {
@@ -5326,13 +5237,6 @@ fn compute_applied_relevancy_strictness(query: &Query, has_text_tokens: bool) ->
     }
 }
 
-/// Drops the hits that score too low compared to the best one.
-fn retain_relevant(hits: &mut Vec<WandHit>, strictness: u32) {
-    let max_score = hits.iter().map(|hit| hit.score).fold(0.0_f64, f64::max);
-    let threshold = relevancy_score_threshold(max_score, strictness);
-    hits.retain(|hit| hit.score >= threshold);
-}
-
 /// Returns whether anything besides text relevance contributes to the score of a document.
 fn modifies_scores(query: &Query, rules: &EvaluatedRules) -> bool {
     !query.boost.is_empty()
@@ -5400,107 +5304,6 @@ fn top_facet_buckets(
             count: item.count,
         })
         .collect()
-}
-
-/// Keeps the first `count` of `items` in the given order and sorts them.
-fn sort_first<T>(items: &mut Vec<T>, count: usize, compare: impl Fn(&T, &T) -> std::cmp::Ordering) {
-    if count < items.len() {
-        items.select_nth_unstable_by(count, &compare);
-        items.truncate(count);
-    }
-    items.sort_unstable_by(compare);
-}
-
-/// Candidates of one group that may be among its first ones.
-#[derive(Default)]
-struct GroupFinalists {
-    /// Where the group keeps the positions of its finalists.
-    start: usize,
-    len: usize,
-    size: usize,
-    /// A candidate that enough others of the group come before.
-    bound: Option<usize>,
-}
-
-/// Keeps the first `max` candidates of every group by `order`, without changing how `candidates` are
-/// arranged. A group past `group_count` marks candidates that belong to none and are all kept.
-///
-/// Like [`select_top_k`], each group collects up to twice as many finalists as it keeps before it
-/// cuts them back, so most candidates cost a single comparison.
-fn keep_first_per_group(
-    candidates: &mut Vec<RankedCandidate>,
-    groups: &[u32],
-    group_count: usize,
-    max: usize,
-    order: &CandidateOrder<'_>,
-) {
-    let mut finalists: Vec<GroupFinalists> = Vec::new();
-    finalists.resize_with(group_count, GroupFinalists::default);
-    for &group in groups {
-        if let Some(group) = finalists.get_mut(to_index(group)) {
-            group.size = group.size.saturating_add(1);
-        }
-    }
-    let trim_len = max.saturating_mul(2);
-    let mut slots = 0_usize;
-    for group in &mut finalists {
-        group.start = slots;
-        slots = slots.saturating_add(group.size.min(trim_len));
-    }
-
-    let compare = |a: usize, b: usize| match (candidates.get(a), candidates.get(b)) {
-        (Some(a), Some(b)) => order.compare(a, b),
-        _ => std::cmp::Ordering::Equal,
-    };
-    let last_kept = max.saturating_sub(1);
-    let mut positions = vec![0_usize; slots];
-    let mut kept = vec![false; candidates.len()];
-    for ((position, &group), kept) in groups.iter().enumerate().zip(&mut kept) {
-        let Some(group) = finalists.get_mut(to_index(group)) else {
-            *kept = true;
-            continue;
-        };
-        if group
-            .bound
-            .is_some_and(|bound| compare(bound, position).is_lt())
-        {
-            continue;
-        }
-        let slots = positions.get_mut(group.start..).unwrap_or(&mut []);
-        if let Some(slot) = slots.get_mut(group.len) {
-            *slot = position;
-        }
-        group.len = group.len.saturating_add(1);
-        if group.len == trim_len
-            && let Some(full) = slots.get_mut(..trim_len)
-        {
-            let (_, bound, _) = full.select_nth_unstable_by(last_kept, |&a, &b| compare(a, b));
-            group.bound = Some(*bound);
-            group.len = max;
-        }
-    }
-    for group in finalists {
-        let slots = positions.get_mut(group.start..).unwrap_or(&mut []);
-        let finalists = slots.get_mut(..group.len).unwrap_or(&mut []);
-        if finalists.len() > max {
-            finalists.select_nth_unstable_by(last_kept, |&a, &b| compare(a, b));
-        }
-        for &position in finalists.iter().take(max) {
-            if let Some(kept) = kept.get_mut(position) {
-                *kept = true;
-            }
-        }
-    }
-    let mut kept = kept.into_iter();
-    candidates.retain(|_| kept.next().unwrap_or(false));
-}
-
-fn canonical_f64_bits(v: f64) -> u64 {
-    if v == 0.0 {
-        0.0_f64.to_bits()
-    } else {
-        v.to_bits()
-    }
 }
 
 #[cfg(test)]
@@ -5603,48 +5406,5 @@ mod tests {
         attempts.next_slice();
         assert!(ask_for(&mut attempts, "b"));
         assert!(!ask_for(&mut attempts, "b"));
-    }
-
-    #[test]
-    fn keep_first_per_group_equals_sorting_everything() {
-        let sorts = [ResolvedSort::Score(SortOrder::Asc)];
-        // Few distinct scores and keys, so that ties reach the document id.
-        let mut candidates = Vec::new();
-        let mut keys = Vec::new();
-        for (row, hash) in (0..3_000_u32).map(|row| (row, row.wrapping_mul(2_654_435_761))) {
-            candidates.push(RankedCandidate {
-                doc_id: DocId(row.saturating_mul(3)),
-                row,
-                text_score: 0.0,
-                score: f64::from(hash >> 29),
-            });
-            keys.push(SortKey::F64(f64::from((hash >> 20) & 3)));
-        }
-        let groups: Vec<u32> = (0..3_000_u32).map(|row| row * row % 7).collect();
-        let group_count = 5;
-        for sorts in [&sorts[..], &[]] {
-            let order = CandidateOrder {
-                sorts,
-                keys: keys.clone(),
-            };
-            for max in [1, 2, 3, 10, 400, 1_000, usize::MAX] {
-                let mut sorted = candidates.clone();
-                sorted.sort_by(|a, b| order.compare(a, b));
-                let mut counts = vec![0_usize; group_count];
-                sorted.retain(|cand| {
-                    let group = to_index(groups[to_index(cand.row)]);
-                    counts.get_mut(group).is_none_or(|count| {
-                        *count += 1;
-                        *count <= max
-                    })
-                });
-                sorted.sort_by_key(|cand| cand.doc_id);
-
-                let mut kept = candidates.clone();
-                keep_first_per_group(&mut kept, &groups, group_count, max, &order);
-                let rows = |of: &[RankedCandidate]| of.iter().map(|c| c.row).collect::<Vec<_>>();
-                assert_eq!(rows(&kept), rows(&sorted), "max={max}");
-            }
-        }
     }
 }
