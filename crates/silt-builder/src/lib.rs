@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use silt_engine::{
     BoostNorm, CatalogPreset, DEFAULT_HIERARCHICAL_SEPARATOR, FastFieldKind, GeoPoint,
-    MerchandisingRule, RenderingContent, SyntheticCatalogIter,
+    MerchandisingRule, RenderingContent, SearchDefaults, SyntheticCatalogIter,
 };
 use thiserror::Error;
 
@@ -111,6 +111,13 @@ pub struct SchemaConfig {
     /// Optional `renderingContent` metadata (`facetOrdering` for `InstantSearch` `dynamicWidgets`).
     #[serde(default, deserialize_with = "strict::rendering_content")]
     pub rendering_content: Option<RenderingContent>,
+    /// Values for what queries leave out (`[search]`), with the names of the query JSON.
+    #[serde(
+        default,
+        deserialize_with = "strict::search_defaults",
+        skip_serializing_if = "SearchDefaults::is_empty"
+    )]
+    pub search: SearchDefaults,
     /// When `true`, emit the optional `SectionKind::Positions` (`8`) section for fast exact `"phrase"` search.
     #[serde(default)]
     pub store_positions: bool,

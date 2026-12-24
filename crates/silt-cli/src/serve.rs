@@ -1272,15 +1272,9 @@ fn handle_post_search(
             return HttpResponse::error(400, "Bad Request", &format!("invalid UTF-8: {err}"));
         }
     };
-    // `Query::from_json_str` would parse `filters` before the policy can refuse its length.
-    let query: Query = match serde_json::from_slice(body_str.as_bytes()) {
-        Ok(q) => q,
-        Err(err) => {
-            let msg = format!("invalid query: JSON parse error: {err}");
-            return HttpResponse::error(400, "Bad Request", &msg);
-        }
-    };
-    execute_search(alias, &query, registry, policy)
+    execute_search(alias, registry, policy, |index| {
+        index.query_from_json_with_policy(body_str, policy)
+    })
 }
 
 fn handle_get_search(
@@ -1289,11 +1283,9 @@ fn handle_get_search(
     registry: &ServeRegistry,
     policy: &SearchPolicy,
 ) -> HttpResponse {
-    let query = match parse_get_query_params(query_string) {
-        Ok(q) => q,
-        Err(msg) => return HttpResponse::error(400, "Bad Request", &msg),
-    };
-    execute_search(alias, &query, registry, policy)
+    execute_search(alias, registry, policy, |index| {
+        parse_get_query_params(query_string, index, policy)
+    })
 }
 
 /// Body of a successful search: every field of the engine response plus the time spent on it.
@@ -1304,18 +1296,23 @@ struct TimedSearchResponse {
     processing_time_ms: f64,
 }
 
+/// Searches the index `alias` for what `parse_query` returns, which needs the defaults of the index.
 fn execute_search(
     alias: &str,
-    query: &Query,
     registry: &ServeRegistry,
     policy: &SearchPolicy,
+    parse_query: impl FnOnce(&Index) -> silt_engine::Result<Query>,
 ) -> HttpResponse {
     let idx = match registry.get(alias) {
         Ok(i) => i,
         Err(msg) => return HttpResponse::error(404, "Not Found", &msg),
     };
+    let query = match parse_query(&idx) {
+        Ok(query) => query,
+        Err(err) => return search_error(&err).into(),
+    };
     let start = Instant::now();
-    match idx.search_with_policy_and_scratch(query, policy, &mut registry.scratch()) {
+    match idx.search_with_policy_and_scratch(&query, policy, &mut registry.scratch()) {
         Ok(response) => {
             let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
             HttpResponse::json_serializable(
@@ -1357,11 +1354,14 @@ fn handle_reload(
     }
 }
 
-fn parse_get_query_params(qs: &str) -> std::result::Result<Query, String> {
-    let mut query = Query::default();
-    if qs.is_empty() {
-        return Ok(query);
-    }
+fn parse_get_query_params(
+    qs: &str,
+    index: &Index,
+    policy: &SearchPolicy,
+) -> silt_engine::Result<Query> {
+    let invalid = |message: String| SiltError::InvalidQuery(message);
+    let mut query = index.default_query_with_policy(policy);
+    let mut has_limit = false;
     for pair in qs.split('&') {
         if pair.is_empty() {
             continue;
@@ -1374,12 +1374,13 @@ fn parse_get_query_params(qs: &str) -> std::result::Result<Query, String> {
             "limit" => {
                 query.limit = val
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid limit `{val}`"))?;
+                    .map_err(|_| invalid(format!("invalid limit `{val}`")))?;
+                has_limit = true;
             }
             "offset" => {
                 query.offset = val
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid offset `{val}`"))?;
+                    .map_err(|_| invalid(format!("invalid offset `{val}`")))?;
             }
             "facets" => {
                 query.facets = val
@@ -1390,9 +1391,7 @@ fn parse_get_query_params(qs: &str) -> std::result::Result<Query, String> {
             }
             "sort" => {
                 for clause in val.split(',').filter(|s| !s.trim().is_empty()) {
-                    query
-                        .sort
-                        .push(SortSpec::parse(clause).map_err(|e| e.to_string())?);
+                    query.sort.push(SortSpec::parse(clause)?);
                 }
             }
             "attributes" | "attributes_to_retrieve" => {
@@ -1408,14 +1407,17 @@ fn parse_get_query_params(qs: &str) -> std::result::Result<Query, String> {
             // Dropping an unknown key such as `filter` would return unfiltered hits that look
             // like a successful filtered search.
             _ => {
-                return Err(format!(
+                return Err(invalid(format!(
                     "unsupported query parameter `{key}` for GET search; \
                      use POST with a JSON body for filters and other options"
-                ));
+                )));
             }
         }
     }
-    query.validate().map_err(|e| e.to_string())?;
+    if !has_limit && query.offset > 0 {
+        index.check_offset_without_limit(policy)?;
+    }
+    query.validate()?;
     Ok(query)
 }
 
@@ -1456,6 +1458,9 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod defaults_tests;
 
 #[cfg(test)]
 mod tests {

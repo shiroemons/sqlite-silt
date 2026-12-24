@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use serde_json::json;
-use silt_engine::{Index, Query, SearchPolicy, SearchResponse, SearchScratch, SiltKey};
+use silt_engine::{Index, SearchPolicy, SearchResponse, SearchScratch, SiltKey};
 
 thread_local! {
     static THREAD_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
@@ -252,7 +252,7 @@ impl FfiIndex {
     /// # Errors
     /// Returns [`FfiError`] with [`StatusCode::Query`] or [`StatusCode::Internal`].
     pub fn search_json(&self, query_json: &str) -> FfiResult<String> {
-        let query = Query::from_json_str(query_json).map_err(|err| {
+        let query = (self.index.query_from_json(query_json)).map_err(|err| {
             FfiError::new(StatusCode::Query, format!("invalid query JSON: {err}"))
         })?;
         let response =
@@ -271,10 +271,6 @@ impl FfiIndex {
         query_json: &str,
         policy_json: Option<&str>,
     ) -> FfiResult<String> {
-        // `Query::from_json_str` would parse `filters` before the policy can refuse its length.
-        let query: Query = serde_json::from_slice(query_json.as_bytes()).map_err(|err| {
-            FfiError::new(StatusCode::Query, format!("invalid query JSON: {err}"))
-        })?;
         let policy = match policy_json {
             Some(raw) if !raw.trim().is_empty() => {
                 SearchPolicy::from_json_str(raw).map_err(|err| {
@@ -283,6 +279,10 @@ impl FfiIndex {
             }
             _ => SearchPolicy::default(),
         };
+        let query =
+            (self.index.query_from_json_with_policy(query_json, &policy)).map_err(|err| {
+                FfiError::new(StatusCode::Query, format!("invalid query JSON: {err}"))
+            })?;
         let response = run_with_thread_scratch(|scratch| {
             self.index
                 .search_with_policy_and_scratch(&query, &policy, scratch)

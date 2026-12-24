@@ -30,7 +30,7 @@ use silt_engine::postings::{PostingInput, encode_posting_list};
 use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
 use silt_engine::text::{normalize_text, tokenize_document_with_positions};
 use silt_engine::types::{i64_to_f64, u64_to_f64};
-use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SyntheticItem};
+use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SearchDefaults, SyntheticItem};
 
 mod stored;
 
@@ -381,6 +381,8 @@ pub struct BuildSchema {
     pub attribute_for_distinct: Option<String>,
     /// Optional `renderingContent` metadata persisted into `.silt` metadata.
     pub rendering_content: Option<RenderingContent>,
+    /// Values for what queries leave out, persisted into `.silt` metadata.
+    pub search_defaults: SearchDefaults,
     /// When `true`, emit optional positional postings (`SectionKind::Positions = 8`) for fast
     /// exact `"phrase"` search (`advancedSyntax`).
     pub store_positions: bool,
@@ -517,6 +519,7 @@ impl BuildSchema {
             stored_fields,
             attribute_for_distinct: config.attribute_for_distinct.clone(),
             rendering_content: config.rendering_content.clone(),
+            search_defaults: config.search.clone(),
             store_positions: config.store_positions,
             kana_infix: config.kana_infix,
             ascii_infix: config.ascii_infix,
@@ -611,6 +614,7 @@ impl BuildSchema {
             stored_fields: Vec::new(),
             attribute_for_distinct: None,
             rendering_content: None,
+            search_defaults: SearchDefaults::default(),
             store_positions: false,
             kana_infix: true,
             ascii_infix: true,
@@ -1076,6 +1080,7 @@ pub(crate) fn compile_documents(
             .as_ref()
             .map(|(scripts, _)| *scripts)
             .filter(|scripts| *scripts != InfixScripts::KANA),
+        search_defaults: schema.search_defaults.to_metadata()?,
     };
     let metadata_bytes = serde_json::to_vec(&metadata)?;
     let schema_hash = compute_schema_hash(&metadata_bytes);

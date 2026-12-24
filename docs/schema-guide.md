@@ -104,6 +104,7 @@ Map every column in your source table to one of five roles:
 | `kana_infix` (default `true`; `false` or `silt build --no-kana-infix` disables it) | `{"q": "カップ"}` (also finds `マグカップ` and `コーヒーカップ`) |
 | `ascii_infix` (default `true`; `false` or `silt build --no-ascii-infix` disables it) | `{"q": "book"}` (also finds `MacBook` and `Notebook`) |
 | `attribute_for_distinct = "product_group"` | `{"q": "coffee", "distinct": true}` (variant deduplication with consistent `facets`) |
+| `[search] limit = 24, highlight = true` | `{"q": "coffee"}` (same as `{"q": "coffee", "limit": 24, "highlight": true}`). See [all keys that can have a default](query-spec.md#defaults-of-the-index-search) |
 | `[source] id_column = "id"` | Returned as `external_id` / `silt_hits.doc_id`, and used in `pin` / `exclude` |
 
 ---
@@ -218,6 +219,15 @@ boost_norm = "log1p"  # Optional: "log1p" (default) or "linear"
 # [Optional] Facet ordering metadata for Algolia InstantSearch `dynamicWidgets`
 # [rendering_content.facetOrdering.facets]
 # order = ["category_id", "tags"]
+
+# [Optional] What queries get for the parameters that they leave out. Names and values are those of the query JSON.
+[search]
+limit = 24                                        # Default: 20
+attributes_to_retrieve = ["title", "price_yen"]   # Default: none
+# match_all_terms = true
+# highlight = true
+# disable_typo_tolerance_on_attributes = ["title"]
+# boost = { sales_30d = 0.3 }
 
 # [Optional] Synonym dictionary (expanded at query time with 0.6x decay)
 [synonyms]

@@ -368,3 +368,121 @@ type = "string"
     assert_eq!(found.hits.first().map(|hit| hit.external_id), Some(1));
     Ok(())
 }
+
+/// Returns [`SCHEMA`] with stored fields and `search` in its `[search]`.
+fn with_search(search: &str) -> String {
+    let schema = SCHEMA
+        .replace(
+            "stored = [\"url\"]",
+            "stored = [\"url\", \"author\", \"maker.name\"]",
+        )
+        .replace("weight = 2.0", "weight = 2.0\nstore = true");
+    format!("{schema}\n[search]\n{search}\n")
+}
+
+#[test]
+fn search_defaults_that_fit_have_no_warnings() -> TestResult {
+    let search = r#"
+limit = 500
+candidate_limit = 500
+facet_limit = 1000
+highlight = true
+attributes_to_retrieve = ["*", "-url", "-maker.name"]
+attributes_to_highlight = ["title", "author.name"]
+attributes_to_snippet = ["title:10", "author.bio:5"]
+min_word_size_for_1_typo = 2
+min_word_size_for_2_typos = 3
+disable_typo_tolerance_on_attributes = ["body"]
+boost = { stock = 1, rating = 0.5 }
+distinct = 2
+"#;
+    let row = ROW.replace(
+        r#""url":"/1""#,
+        r#""url":"/1","author":{"name":"A"},"maker.name":"B""#,
+    );
+    assert_eq!(warnings(&with_search(search), &row)?, [""; 0]);
+    // Everything in one search still finds something.
+    let file = TempFile::new("silt");
+    compile(&with_search(search), &TempFile::with("jsonl", &row)?)?.write(&file.0)?;
+    let index = Index::open(&file.0)?;
+    let response = index.search(&index.query_from_json(r#"{"q":"mug"}"#)?)?;
+    assert_eq!(response.hits.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn search_defaults_that_no_search_can_use_are_refused() {
+    let stored = "(available: title, url, author, maker.name)";
+    for (search, reason) in [
+        // Names
+        (
+            r#"attributes_to_retrieve = ["titel"]"#,
+            "did you mean `title`?",
+        ),
+        (r#"attributes_to_retrieve = ["-price"]"#, stored),
+        (r#"attributes_to_retrieve = ["body"]"#, "Add `store = true`"),
+        (
+            r#"attributes_to_retrieve = ["author.name"]"#,
+            "Use `author`",
+        ),
+        (r#"attributes_to_retrieve = ["maker.name"]"#, "Add `maker`"),
+        (
+            "highlight = true\nattributes_to_highlight = [\"brand\"]",
+            stored,
+        ),
+        (
+            r#"attributes_to_snippet = ["maker.name:10"]"#,
+            "Add `maker`",
+        ),
+        (
+            r#"attributes_to_snippet = ["-titel"]"#,
+            "did you mean `title`?",
+        ),
+        (
+            r#"disable_typo_tolerance_on_attributes = ["brand"]"#,
+            "(available: title, body)",
+        ),
+        (
+            "boost = { brand = 1.0 }",
+            "(available: price, stock, rating)",
+        ),
+        // Values
+        ("limit = 501", "its candidate_limit, which is 500"),
+        ("candidate_limit = 19", "limit is 20"),
+        (
+            "attributes_to_highlight = [\"title\"]",
+            "`highlight = true`",
+        ),
+        ("min_word_size_for_1_typo = 1", "below the policy minimum 2"),
+        (
+            "min_word_size_for_2_typos = 2",
+            "below the policy minimum 3",
+        ),
+        ("relevancy_strictness = 101", "0..=100"),
+        ("boost = { price = inf }", "must be finite"),
+        ("distinct = { field = \"brand\" }", "attribute_for_distinct"),
+    ] {
+        let message = error_of(&with_search(search));
+        assert!(message.contains(reason), "{search}\n{message}");
+        assert!(message.contains("search"), "{search}\n{message}");
+    }
+}
+
+#[test]
+fn candidate_limits_of_0_have_no_limit() {
+    let message = error_of(&with_search("limit = 5000\ncandidate_limit = 0"));
+    assert!(message.starts_with("no error"), "{message}");
+}
+
+#[test]
+fn a_default_for_distinct_needs_an_attribute() -> TestResult {
+    let ungrouped = |search| with_search(search).replace("attribute_for_distinct = \"brand\"", "");
+    let row = ROW.replace(
+        r#""url":"/1""#,
+        r#""url":"/1","author":"A","maker.name":"B""#,
+    );
+    let expected = "[search] has distinct, which has no effect without attribute_for_distinct";
+    assert_eq!(warnings(&ungrouped("distinct = true"), &row)?, [expected]);
+    assert_eq!(warnings(&ungrouped("distinct = false"), &row)?, [""; 0]);
+    Ok(())
+}

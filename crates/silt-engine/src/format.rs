@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{Result, SiltError};
 use crate::infix::InfixScripts;
@@ -725,6 +726,13 @@ pub struct IndexMetadata {
     /// written up to v0.8.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infix_scripts: Option<InfixScripts>,
+    /// Defaults for what queries leave out ([`SearchDefaults`](crate::SearchDefaults)), by the names of
+    /// the query JSON.
+    ///
+    /// The values have no type here, so that a value which only a later version knows does not keep
+    /// this one from opening the index.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub search_defaults: BTreeMap<String, Value>,
 }
 
 /// Kept out of line because the reads below are inlined into every scan, where building the message

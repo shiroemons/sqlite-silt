@@ -28,4 +28,5 @@ silt-engine = { workspace = true, default-features = false }
 zeroize.workspace = true
 
 [dev-dependencies]
+serde.workspace = true
 silt-builder.workspace = true

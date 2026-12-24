@@ -1,0 +1,121 @@
+//! Tests that searches with the CLI and over HTTP use the defaults of the index.
+
+use super::*;
+use crate::{KeyArgs, cmd_query};
+
+#[path = "../../../silt-builder/tests/common/search_defaults.rs"]
+mod common;
+
+use common::{TempIndex, TestResult, check_every_key};
+
+/// Serves the index at `path` for a single request, and returns the status and the body.
+fn request(
+    path: &Path,
+    policy: &SearchPolicy,
+    method: &str,
+    query_string: &str,
+    body: &str,
+) -> TestResult<(u16, serde_json::Value)> {
+    let config = ServeConfig {
+        search_policy: policy.clone(),
+        ..ServeConfig::default()
+    };
+    let registry = ServeRegistry::open_initial("default", path, &config)?;
+    let request = HttpRequest {
+        method: method.to_owned(),
+        path: "/indexes/default/search".to_owned(),
+        query_string: query_string.to_owned(),
+        authorization: None,
+        api_key_header: None,
+        host: None,
+        origin: None,
+        keep_alive: false,
+        body: body.as_bytes().to_vec(),
+    };
+    let response = dispatch_request(&request, &registry, &config);
+    let mut body: serde_json::Value = serde_json::from_slice(&response.body)?;
+    if let Some(body) = body.as_object_mut() {
+        body.remove("processing_time_ms");
+    }
+    Ok((response.status, body))
+}
+
+fn get(path: &Path, policy: &SearchPolicy, query: &str) -> TestResult<(u16, serde_json::Value)> {
+    request(path, policy, "GET", query, "")
+}
+
+fn ids(response: &serde_json::Value) -> Vec<i64> {
+    let hits = response.get("hits").and_then(serde_json::Value::as_array);
+    let ids = hits
+        .into_iter()
+        .flatten()
+        .filter_map(|hit| hit.get("external_id")?.as_i64());
+    ids.collect()
+}
+
+#[test]
+fn queries_on_the_command_line_use_the_defaults() -> TestResult {
+    check_every_key(|path, query| {
+        let mut out = Vec::new();
+        cmd_query(path, query, &KeyArgs::default(), &mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    })
+}
+
+#[test]
+fn posted_queries_use_the_defaults() -> TestResult {
+    let policy = SearchPolicy {
+        max_candidate_limit: usize::MAX,
+        ..SearchPolicy::default()
+    };
+    check_every_key(|path, query| {
+        let (status, response) = request(path, &policy, "POST", "", query)?;
+        assert_eq!(status, 200, "{response}");
+        Ok(response)
+    })
+}
+
+#[test]
+fn queries_in_urls_use_the_defaults_except_for_what_they_have() -> TestResult {
+    let policy = SearchPolicy::default();
+    let search = "limit = 2\nhighlight = true\nattributes_to_retrieve = [\"title\"]\n\
+                  match_all_terms = true";
+    let index = TempIndex::with_defaults(search)?;
+    let plain = TempIndex::with_defaults("")?;
+    let posted = |query: &str| request(plain.path(), &policy, "POST", "", query);
+
+    let all = r#"{"q":"blue mug","limit":2,"highlight":true,"attributes_to_retrieve":["title"],"match_all_terms":true}"#;
+    assert_eq!(get(index.path(), &policy, "q=blue+mug")?, posted(all)?);
+    let other =
+        r#"{"q":"blue mug","limit":1,"attributes_to_retrieve":["price"],"match_all_terms":true}"#;
+    let query = "q=blue+mug&limit=1&highlight=false&attributes=price";
+    assert_eq!(get(index.path(), &policy, query)?, posted(other)?);
+    Ok(())
+}
+
+#[test]
+fn a_smaller_max_limit_lowers_the_default_but_refuses_other_limits() -> TestResult {
+    let plain = TempIndex::with_defaults("")?;
+    let policy = SearchPolicy {
+        max_limit: 2,
+        ..SearchPolicy::default()
+    };
+    let post = |body: &str| request(plain.path(), &policy, "POST", "", body);
+    for (status, response) in [
+        get(plain.path(), &policy, "q=mug")?,
+        post(r#"{"q":"mug"}"#)?,
+    ] {
+        assert_eq!((status, ids(&response).len()), (200, 2), "{response}");
+    }
+    for (status, response) in [
+        get(plain.path(), &policy, "q=mug&limit=3")?,
+        get(plain.path(), &policy, "q=mug&offset=2")?,
+        post(r#"{"q":"mug","limit":3}"#)?,
+        post(r#"{"q":"mug","offset":2}"#)?,
+    ] {
+        assert_eq!(status, 400, "{response}");
+    }
+    let (status, _) = get(plain.path(), &policy, "q=mug&offset=2&limit=2")?;
+    assert_eq!(status, 200);
+    Ok(())
+}

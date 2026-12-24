@@ -9,6 +9,8 @@
     reason = "pub(crate) satisfies rustc unreachable_pub inside private module checks"
 )]
 
+mod search;
+
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -53,6 +55,8 @@ pub enum BuildWarning {
         /// The name that is not known.
         name: String,
     },
+    /// `[search]` keeps some hits of each group, but nothing tells what the groups are.
+    DistinctWithoutAttribute,
     /// Several `[[rules]]` have the same `id`.
     DuplicateRuleId {
         /// The `id` that they share.
@@ -92,6 +96,9 @@ impl fmt::Display for BuildWarning {
                 f,
                 "[rendering_content] orders `{name}`, which is neither a facet nor a fast field"
             ),
+            Self::DistinctWithoutAttribute => f.write_str(
+                "[search] has distinct, which has no effect without attribute_for_distinct",
+            ),
             Self::DuplicateRuleId { id } => write!(f, "several [[rules]] have the id `{id}`"),
             Self::RuleWithoutEffect { id } => write!(
                 f,
@@ -116,6 +123,11 @@ pub(crate) fn check_names(config: &SchemaConfig, schema: &BuildSchema) -> Result
     if !TOKENIZER_PRESETS.contains(&preset) {
         return Err(unknown_name("tokenizer.preset", preset, &TOKENIZER_PRESETS));
     }
+    check_distinct(config, schema)?;
+    search::check(&config.search, schema)
+}
+
+fn check_distinct(config: &SchemaConfig, schema: &BuildSchema) -> Result<()> {
     let Some(name) = config.attribute_for_distinct.as_deref() else {
         return Ok(());
     };
@@ -288,6 +300,11 @@ fn definition_warnings(schema: &BuildSchema) -> Vec<BuildWarning> {
     let mut warnings = Vec::new();
     if schema.text_fields.iter().all(|field| field.weight <= 0.0) {
         warnings.push(BuildWarning::NoTextWeight);
+    }
+
+    let distinct = schema.search_defaults.distinct.as_ref();
+    if schema.attribute_for_distinct.is_none() && distinct.is_some_and(|it| it.max_per_group > 0) {
+        warnings.push(BuildWarning::DistinctWithoutAttribute);
     }
 
     let known = attributes(schema);

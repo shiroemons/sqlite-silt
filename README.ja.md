@@ -149,7 +149,7 @@ silt serve catalog.silt --key-file catalog.silt.key --alias catalog
 
 PowerShell と `cmd.exe` では、コマンドに直接書いた JSON の引用符の扱いが異なります。Windows ではクエリをファイルに保存し、`--query-file query.json` で渡してください。
 
-自分のデータを使う場合は、`silt init --source app.sqlite --out schema.toml` でコメント付きのスキーマを生成します。重み、ファセット、同義語の調整方法は[スキーマガイド][schema-guide]にあります。スキーマがデータに合っているかは、`silt build --check` で確かめられます。
+自分のデータを使う場合は、`silt init --source app.sqlite --out schema.toml` でコメント付きのスキーマを生成します。重み、ファセット、同義語、検索の既定値の調整方法は[スキーマガイド][schema-guide]にあります。スキーマがデータに合っているかは、`silt build --check` で確かめられます。
 
 ## インストール
 

@@ -256,6 +256,14 @@ fn write_schema_footer(
 
     let _ = writeln!(
         out,
+        "# Optional: defaults for what queries leave out (names and values as in the query JSON)"
+    );
+    let _ = writeln!(out, "# [search]");
+    let _ = writeln!(out, "# limit = 24");
+    let _ = writeln!(out, "# match_all_terms = true");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
         "# Optional: synonyms (uncomment to expand query terms with 0.6x decay)"
     );
     let _ = writeln!(out, "# [synonyms]");

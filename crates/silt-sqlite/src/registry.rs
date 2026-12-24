@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use serde_json::json;
-use silt_engine::{Index, Query, SearchResponse, SiltKey};
+use silt_engine::{Index, SearchResponse, SiltKey};
 
 use crate::extension_version;
 
@@ -245,7 +245,8 @@ impl IndexRegistry {
     /// Returns an error string if `alias` is absent, `query_json` is invalid, or search fails.
     pub fn search_response(&self, alias: &str, query_json: &str) -> Result<SearchResponse, String> {
         let index = self.get_index(alias)?;
-        let query = Query::from_json_str(query_json)
+        let query = index
+            .query_from_json(query_json)
             .map_err(|err| format!("silt invalid query JSON: {err}"))?;
         index
             .search(&query)

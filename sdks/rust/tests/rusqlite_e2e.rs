@@ -11,6 +11,11 @@ use silt_builder::{BuildDocument, BuildSchema, FacetInput, FastFieldValue, build
 use silt_engine::Query;
 use silt_rusqlite::{SiltConnectionExt, resolve_library_path};
 
+#[path = "../../../crates/silt-builder/tests/common/search_defaults.rs"]
+mod common;
+
+use common::{TestResult, check_every_key};
+
 fn unique_temp_path(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -202,4 +207,22 @@ fn rusqlite_encrypted_hkdf_and_passphrase_e2e() {
 
     let _ = fs::remove_file(&enc_path);
     let _ = fs::remove_file(&pass_path);
+}
+
+#[test]
+fn sql_functions_use_the_defaults_of_the_index() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    let silt = conn.load_silt(Some(&built_extension_path()))?;
+    check_every_key(|path, query| {
+        silt.open("defaults", path)?;
+        let search = "SELECT silt_search('defaults', ?1)";
+        let found: String = conn.query_row(search, params![query], |row| row.get(0))?;
+        let hits = "SELECT group_concat(doc_id) FROM (SELECT doc_id FROM silt_hits('defaults', ?1) ORDER BY rank)";
+        let ids: Option<String> = conn.query_row(hits, params![query], |row| row.get(0))?;
+        silt.close("defaults")?;
+        Ok(serde_json::json!([
+            serde_json::from_str::<serde_json::Value>(&found)?,
+            ids
+        ]))
+    })
 }

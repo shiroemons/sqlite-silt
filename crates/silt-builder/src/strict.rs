@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 //! Finds typing mistakes in the keys of a `schema.toml`.
 //!
-//! Rules and `rendering_content` are part of `.silt` files, too. An index that a later version built may
-//! have keys that this one does not know, so their types in `silt-engine` ignore those. The definitions
-//! here have the same fields, which the compiler checks, but refuse all others.
+//! Rules, `rendering_content`, and `[search]` are part of `.silt` files, too. An index that a later
+//! version built may have keys that this one does not know, so their types in `silt-engine` ignore
+//! those. The definitions here have the same fields, which the compiler checks, but refuse all others.
 
 #![expect(
     clippy::redundant_pub_crate,
@@ -15,8 +15,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use silt_engine::{
-    FacetOrdering, FacetOrderingFacets, FacetOrderingValues, MerchandisingRule, RenderingContent,
-    RuleAction, text::damerau_levenshtein_within,
+    DistinctConfig, FacetOrdering, FacetOrderingFacets, FacetOrderingValues, FacetSortOrder,
+    LanguageOption, MerchandisingRule, QueryType, RemoveWordsIfNoResults, RenderingContent,
+    RuleAction, SearchDefaults, TypoToleranceMode, text::damerau_levenshtein_within,
 };
 
 use crate::{BuildError, SchemaConfig};
@@ -87,6 +88,40 @@ struct FacetOrderingValuesDef {
     order: Vec<String>,
     #[serde(default)]
     sort_remaining_by: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "SearchDefaults", deny_unknown_fields)]
+struct SearchDefaultsDef {
+    limit: Option<usize>,
+    candidate_limit: Option<usize>,
+    facet_limit: Option<usize>,
+    sort_facet_values_by: Option<FacetSortOrder>,
+    attributes_to_retrieve: Option<Vec<String>>,
+    highlight: Option<bool>,
+    attributes_to_highlight: Option<Vec<String>>,
+    attributes_to_snippet: Option<Vec<String>>,
+    match_all_terms: Option<bool>,
+    query_type: Option<QueryType>,
+    remove_words_if_no_results: Option<RemoveWordsIfNoResults>,
+    typo_tolerance: Option<TypoToleranceMode>,
+    min_word_size_for_1_typo: Option<usize>,
+    min_word_size_for_2_typos: Option<usize>,
+    disable_typo_tolerance_on_attributes: Option<Vec<String>>,
+    remove_stop_words: Option<LanguageOption>,
+    ignore_plurals: Option<LanguageOption>,
+    query_languages: Option<Vec<String>>,
+    boost: Option<BTreeMap<String, f64>>,
+    relevancy_strictness: Option<u32>,
+    distinct: Option<DistinctConfig>,
+}
+
+/// Reads `[search]`.
+pub(crate) fn search_defaults<'de, D>(deserializer: D) -> Result<SearchDefaults, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    SearchDefaultsDef::deserialize(deserializer)
 }
 
 /// Reads `[[rules]]`.

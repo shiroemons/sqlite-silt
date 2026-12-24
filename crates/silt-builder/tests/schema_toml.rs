@@ -62,6 +62,7 @@ fn unknown_keys_are_refused_in_every_table() {
         "[[fields.hierarchical]]\nseperator = \"/\"",
         "[fields.geo]\nlatt = \"y\"",
         "[[rules]]\nexternal_id = [1]",
+        "[search]\nlimt = 24",
         "[rendering_content]\nfacetOrderin = {}",
         "[rendering_content.facetOrdering]\nfacet = {}",
         "[rendering_content.facetOrdering.facets]\nordr = []",
@@ -159,6 +160,7 @@ fn the_reference_in_the_guide_is_right() -> TestResult {
         assert!(config.fields.geo.is_some() && config.rendering_content.is_some());
         let rule = config.rules.first().ok_or("no rule")?;
         assert!(rule.user_data.is_some() && !rule.contexts.is_empty());
+        assert!(config.search.boost.is_some() && config.search.highlight == Some(true));
     }
     Ok(())
 }
@@ -194,5 +196,6 @@ fn what_silt_init_writes_is_right() -> TestResult {
     let rule = config.rules.first().ok_or("no rule")?;
     assert_eq!(rule.action, RuleAction::Boost(0.5));
     assert!(rule.when_query_contains.is_some() && !config.synonyms.is_empty());
+    assert_eq!(config.search.limit, Some(24));
     Ok(())
 }

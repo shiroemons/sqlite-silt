@@ -670,7 +670,7 @@ fn cmd_query(
     out: &mut impl Write,
 ) -> Result<()> {
     let index = open_index_with_optional_key(index_path, key_args)?;
-    let query = Query::from_json_str(query_json)?;
+    let query = index.query_from_json(query_json)?;
     let response = index.search(&query)?;
     writeln!(out, "{}", serde_json::to_string_pretty(&response)?)?;
     Ok(())

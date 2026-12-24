@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 use serde_json::json;
-use silt_engine::{Index, Query, SearchResponse, SearchScratch, SiltKey};
+use silt_engine::{Index, SearchResponse, SearchScratch, SiltKey};
 
 /// Ranked hit row matching `silt-sqlite`'s `silt_hits(alias, query_json)` schema.
 ///
@@ -137,7 +137,9 @@ impl WasmIndex {
     /// # Errors
     /// Returns an error string if `query_json` is invalid or search execution fails.
     pub fn search(&mut self, query_json: &str) -> Result<SearchResponse, String> {
-        let query = Query::from_json_str(query_json)
+        let query = self
+            .index
+            .query_from_json(query_json)
             .map_err(|err| format!("silt invalid query JSON: {err}"))?;
         self.index
             .search_with_scratch(&query, &mut self.scratch)
@@ -367,12 +369,13 @@ impl WasmRegistry {
     /// # Errors
     /// Returns an error string if `alias` is not open, `query_json` is invalid, or search fails.
     pub fn search(&mut self, alias: &str, query_json: &str) -> Result<SearchResponse, String> {
-        let query = Query::from_json_str(query_json)
-            .map_err(|err| format!("silt invalid query JSON: {err}"))?;
         let index = self
             .indices
             .get(alias)
             .ok_or_else(|| format!("silt index alias `{alias}` is not open"))?;
+        let query = index
+            .query_from_json(query_json)
+            .map_err(|err| format!("silt invalid query JSON: {err}"))?;
         index
             .search_with_scratch(&query, &mut self.scratch)
             .map_err(|err| format!("silt search failed for `{alias}`: {err}"))

@@ -102,6 +102,41 @@ LIMIT 20;
 }
 ```
 
+### Defaults of the Index (`[search]`)
+An index can have its own defaults for what a query leaves out. Set them in `[search]` of `schema.toml` and build the index. Then the SQL functions, `silt query`, `silt serve`, Wasm, and the C ABI all use them for queries written as JSON.
+
+```toml
+[search]
+limit = 24
+match_all_terms = true
+highlight = true
+attributes_to_retrieve = ["title", "price_yen"]
+boost = { sales_30d = 0.3 }
+```
+
+Names and values are those of the query JSON. These keys can have a default:
+- Counts: `limit`, `candidate_limit`, `facet_limit`, `sort_facet_values_by`
+- Returned attributes: `attributes_to_retrieve`, `highlight`, `attributes_to_highlight`, `attributes_to_snippet`
+- Matching: `match_all_terms`, `query_type`, `remove_words_if_no_results`
+- Typos: `typo_tolerance`, `min_word_size_for_1_typo`, `min_word_size_for_2_typos`, `disable_typo_tolerance_on_attributes`
+- Languages: `remove_stop_words`, `ignore_plurals`, `query_languages`
+- Ranking and grouping: `boost`, `relevancy_strictness`, `distinct`
+
+A query that has a key replaces the default as a whole. `boost`, for example, is not merged. `null` counts as left out where a query may have it: in the three lists of returned attributes, the two word sizes, `remove_words_if_no_results`, `relevancy_strictness`, and `distinct`. To search without a default:
+
+| Default | In the query |
+| :--- | :--- |
+| `boost` | `"boost": {}` |
+| `distinct` | `"distinct": false` |
+| `attributes_to_retrieve` | `"attributes_to_retrieve": []` |
+| `attributes_to_snippet` | `"attributes_to_snippet": []` |
+| `remove_words_if_no_results` | `"match_all_terms": false`, because `"none"` still needs all words |
+
+- `distinct` is a number or a boolean here. The attribute belongs into `attribute_for_distinct` at the top of `schema.toml`.
+- `boost` only reorders the `candidate_limit` best matches, and an empty `q` has the first documents of the index as candidates. Use `sort` to rank all matches by a number.
+- Indexes with `[search]` open in older versions, which ignore it. If a later version wrote a value that this one does not know, only that default has no effect. `ignored_search_defaults` in the index information names it.
+- In Rust, `Index::query_from_json` and `Index::default_query` return queries with the defaults. `Index::search` takes a `Query` as it is.
+
 ### Filter Predicates, Boolean AST, Optional Filters & Dynamic Facet Stats
 - **Integer facets (`u32`, `i64`, `u32[]`, `i64[]`)**: Pass an integer array (e.g. `"category_id": [10, 12]`).
 - **String facets (`string`, `string[]`)**: Pass a string array (e.g. `"tags": ["gift", "sale"]`). Dictionary-encoded string buckets include `"label"` alongside `"value"` and `"count"` in `response.facets`.
@@ -200,6 +235,12 @@ Every policy also has these limits:
 - `attributes_to_retrieve`, `attributes_to_highlight`, and `attributes_to_snippet` may have 256 entries each, `around_precision` 32 ranges.
 - `min_word_size_for_1_typo` must be at least 2, and `min_word_size_for_2_typos` at least 3. Shorter words would match most of the vocabulary.
 - If the index has no positions but stores its text fields, a search reads the stored text of every document that contains all words of a phrase. It may read `100 * max_candidate_limit` texts for all of its phrases together, and fails if it needs more. Excluded phrases count as well: in documents that match the words and filters of the query, or in the whole index if the query only excludes. So do excluded words that are split into several, such as `-東京タワー`. Build the index with `store_positions = true` to find phrases without reading any text.
+
+What a query leaves out is never too large for a policy: the defaults of the index, and the built-in ones, are lowered to `max_limit` (or `max_total_window`), `max_facet_limit`, and `max_candidate_limit`. With `silt serve --max-limit 10`, a query without `limit` gets 10 hits.
+- Then a query with an `offset` also needs a `limit`. Otherwise its pages would be shorter than the caller expects, and the hits in between would be missing from all of them.
+- A limit of `0` lowers nothing, so queries that ask for no hits have to say so.
+- Defaults have to use attributes that the policy allows. If they do not, every query that relies on them fails. `SearchDefaults::check_with_policy` tells you before the first search.
+- The index information has the defaults that apply under the policy.
 
 The [security guide](security.md#engine-level-anti-scraping--anti-dos-searchpolicy) explains what the attribute lists protect and what they do not.
 

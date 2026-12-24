@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::automaton::{TokenExpandOptions, VocabMatch, expand_vocabulary};
 use crate::budget::{MemoryBudget, MemoryReservation};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
+use crate::defaults::SearchDefaults;
 use crate::error::{Result, SiltError};
 use crate::facets::{FacetEntry, FacetStore};
 use crate::filter::{
@@ -714,6 +715,13 @@ pub struct IndexInfo {
     /// Optional Algolia-compatible `renderingContent` metadata (`facetOrdering`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendering_content: Option<RenderingContent>,
+    /// Values for what queries leave out. [`Index::info_with_policy`] lowers those that are larger than
+    /// the policy allows.
+    #[serde(default, skip_serializing_if = "SearchDefaults::is_empty")]
+    pub search_defaults: SearchDefaults,
+    /// Search defaults in this index that have no effect, because only a later version knows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_search_defaults: Vec<String>,
     /// TOC entries recorded in the file.
     pub sections: Vec<TocEntry>,
     /// `true` when this index stores geographic `_geoloc` coordinate Fast Fields (`__geo_lat`/`__geo_lng`).
@@ -810,6 +818,8 @@ pub struct Index {
     footer: FileFooter,
     toc: Vec<TocEntry>,
     metadata: IndexMetadata,
+    search_defaults: SearchDefaults,
+    ignored_search_defaults: Vec<String>,
     rule_triggers: RuleTriggers,
     vocab_range: ByteRange,
     term_table_range: ByteRange,
@@ -938,15 +948,9 @@ impl Index {
             validate_positions_section(range.slice(bytes)?, header.term_count)?;
         }
 
-        let meta_bytes = meta_range.slice(bytes)?;
-        if compute_schema_hash(meta_bytes) != header.schema_hash {
-            return Err(SiltError::InvalidFormat(
-                "metadata schema_hash mismatch".to_owned(),
-            ));
-        }
-        let metadata: IndexMetadata = serde_json::from_slice(meta_bytes)
-            .map_err(|err| SiltError::InvalidFormat(format!("invalid metadata JSON: {err}")))?;
-        validate_metadata(&metadata)?;
+        let metadata = parse_metadata(meta_range.slice(bytes)?, &header)?;
+        let (search_defaults, ignored_search_defaults) =
+            SearchDefaults::from_metadata(&metadata.search_defaults);
         let kana_infix = parse_kana_infix_section(
             bytes,
             &toc,
@@ -993,6 +997,8 @@ impl Index {
             toc,
             rule_triggers: RuleTriggers::new(&metadata.rules),
             metadata,
+            search_defaults,
+            ignored_search_defaults,
             vocab_range,
             term_table_range,
             postings_range,
@@ -1071,6 +1077,8 @@ impl Index {
             stored_fields: self.metadata.stored_fields.clone(),
             attribute_for_distinct: self.metadata.attribute_for_distinct.clone(),
             rendering_content: self.metadata.rendering_content.clone(),
+            search_defaults: self.search_defaults.clone(),
+            ignored_search_defaults: self.ignored_search_defaults.clone(),
             sections: self.toc.clone(),
             has_geo: self.has_geo(),
             has_positions: self.has_positions(),
@@ -1088,6 +1096,7 @@ impl Index {
     #[must_use]
     pub fn info_with_policy(&self, policy: &SearchPolicy) -> IndexInfo {
         let mut info = self.info();
+        info.search_defaults = info.search_defaults.under(policy);
         if policy.allowed_attributes.is_none() {
             return info;
         }
@@ -1122,6 +1131,7 @@ impl Index {
             .rendering_content
             .take()
             .and_then(|content| content.restricted_to(policy));
+        info.search_defaults = info.search_defaults.restricted_to(policy);
         info.has_geo &= policy.allows_attribute(GEO_ATTRIBUTE);
         info
     }
@@ -1210,6 +1220,19 @@ impl Index {
     #[must_use]
     pub const fn metadata(&self) -> &IndexMetadata {
         &self.metadata
+    }
+
+    /// Returns the values that this index has for what queries leave out.
+    #[must_use]
+    pub const fn search_defaults(&self) -> &SearchDefaults {
+        &self.search_defaults
+    }
+
+    /// Returns the names of the search defaults in this index that have no effect, because only a
+    /// later version knows them.
+    #[must_use]
+    pub fn ignored_search_defaults(&self) -> &[String] {
+        &self.ignored_search_defaults
     }
 
     /// Computes finite `(min, max)` bounds for every user-defined numeric Fast Field.
@@ -5076,6 +5099,18 @@ fn require_section(
         .get(&kind)
         .copied()
         .ok_or_else(|| SiltError::InvalidFormat(format!("missing required section: {kind:?}")))
+}
+
+fn parse_metadata(bytes: &[u8], header: &FileHeader) -> Result<IndexMetadata> {
+    if compute_schema_hash(bytes) != header.schema_hash {
+        return Err(SiltError::InvalidFormat(
+            "metadata schema_hash mismatch".to_owned(),
+        ));
+    }
+    let metadata: IndexMetadata = serde_json::from_slice(bytes)
+        .map_err(|err| SiltError::InvalidFormat(format!("invalid metadata JSON: {err}")))?;
+    validate_metadata(&metadata)?;
+    Ok(metadata)
 }
 
 fn validate_metadata(metadata: &IndexMetadata) -> Result<()> {

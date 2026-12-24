@@ -6,6 +6,7 @@
 pub mod automaton;
 pub mod budget;
 pub mod crypto;
+pub mod defaults;
 pub mod error;
 pub mod facets;
 pub mod filter;
@@ -34,6 +35,7 @@ pub use crypto::{
     KdfKind, RAW_KEY_LEN, SiltKey, decrypt_silt_bytes, encrypt_silt_bytes,
     inspect_encrypted_header, is_encrypted_silt,
 };
+pub use defaults::{LoweredDefault, SearchDefaults};
 pub use error::{Result, SiltError};
 pub use filter::{
     DEFAULT_OPTIONAL_FILTER_SCORE, FilterExpr, FilterValue, MAX_FILTER_DEPTH, NumericOp,
