@@ -110,6 +110,8 @@ Map every column in your source table to one of five roles:
 
 ## 5. Full `schema.toml` Reference
 
+A key that does not exist stops the build. The error shows its line and the keys that exist there.
+
 ```toml
 # [Optional] Default grouping attribute for `distinct: true | N` deduplication
 # attribute_for_distinct = "product_group"
@@ -211,14 +213,14 @@ boost_norm = "log1p"  # Optional: "log1p" (default) or "linear"
 [synonyms]
 "マグカップ" = ["コーヒーカップ", "mug"]
 
-# [Optional] Default merchandising rules ("boost", "demote", or "exclude")
+# [Optional] Default merchandising rules. `action` is { boost = N }, { demote = N }, "exclude", or "none"
 [[rules]]
-name = "boost-featured-brand"
-if_query_contains = "マグカップ"
-action = "boost"
-target_field = "brand_id"
-target_values = [1]
-weight = 0.5
+id = "boost-mugs"
+when_query_contains = "マグカップ"  # Optional: without it, the rule applies to every query
+external_ids = [1001, 1002]
+action = { boost = 0.5 }
+# contexts = ["campaign"]            # Optional: only for queries with one of these `rule_contexts`
+# user_data = { banner = "mug-week" }  # Optional: returned in the `user_data` of the response
 ```
 
 ---

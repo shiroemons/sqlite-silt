@@ -15,9 +15,11 @@ use silt_engine::{
 use thiserror::Error;
 
 pub mod init;
+mod strict;
 pub mod tabular;
 pub mod writer;
 
+use strict::explain_parse_error;
 use writer::{compile_documents, write_file_atomically};
 
 pub use init::{InferredSchema, SchemaTemplate, infer_schema_from_jsonl, infer_schema_from_sqlite};
@@ -81,6 +83,7 @@ pub enum BuildError {
 
 /// Top-level `schema.toml` configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag maps one-to-one to an independent `schema.toml` switch"
@@ -96,13 +99,13 @@ pub struct SchemaConfig {
     #[serde(default)]
     pub synonyms: BTreeMap<String, Vec<String>>,
     /// Optional default merchandising rules (`boost`, `demote`, `exclude`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::rules")]
     pub rules: Vec<MerchandisingRule>,
     /// Optional default grouping attribute for `Query::distinct` (facet or Fast Field name).
     #[serde(default)]
     pub attribute_for_distinct: Option<String>,
     /// Optional `renderingContent` metadata (`facetOrdering` for `InstantSearch` `dynamicWidgets`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict::rendering_content")]
     pub rendering_content: Option<RenderingContent>,
     /// When `true`, emit the optional `SectionKind::Positions` (`8`) section for fast exact `"phrase"` search.
     #[serde(default)]
@@ -127,6 +130,7 @@ const fn enabled_by_default() -> bool {
 
 /// Source database or tabular file extraction configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceConfig {
     /// SQL `SELECT` query used to stream documents from SQLite (optional for JSONL/CSV/TSV/Excel).
     #[serde(default)]
@@ -143,6 +147,7 @@ pub struct SourceConfig {
 
 /// Tokenizer selection configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenizerConfig {
     /// Preset identifier (e.g., `"ja_en_default"`).
     pub preset: String,
@@ -150,6 +155,7 @@ pub struct TokenizerConfig {
 
 /// Grouped field declarations.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FieldsConfig {
     /// Full-text searchable fields with BM25F weights.
     #[serde(default)]
@@ -177,6 +183,7 @@ pub struct FieldsConfig {
 /// - `source = "_geoloc"` (default): JSON object `{ "lat": ..., "lng": ... }` or `"lat, lng"` string.
 /// - `lat = "lat"`, `lng = "lng"`: separate numeric columns.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GeoFieldConfig {
     /// Single source column containing `{ "lat": ..., "lng": ... }` (defaults to `"_geoloc"`).
     #[serde(default)]
@@ -202,6 +209,7 @@ fn default_hierarchical_separator() -> String {
 /// - `columns = ["region", "prefecture", "category"]`: composes cumulative paths from ordered columns.
 /// - `source = "category_path"`: splits a single delimited path column (or JSON array of paths) into levels.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HierarchicalFieldConfig {
     /// Logical hierarchy name (generates `<name>.lvl0`, `<name>.lvl1`, ... facet fields).
     pub name: String,
@@ -227,6 +235,7 @@ pub struct HierarchicalFieldConfig {
 
 /// Configuration for a searchable text field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TextFieldConfig {
     /// Column name.
     pub name: String,
@@ -239,6 +248,7 @@ pub struct TextFieldConfig {
 
 /// Configuration for a typed facet or fast field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TypedFieldConfig {
     /// Column name.
     pub name: String,
@@ -254,11 +264,11 @@ impl SchemaConfig {
     /// Parses a TOML string into a validated [`SchemaConfig`].
     ///
     /// # Errors
-    /// Returns [`BuildError::SchemaParse`] on TOML syntax errors or
-    /// [`BuildError::InvalidSchema`] if required fields are empty.
+    /// Returns [`BuildError::SchemaParse`] on TOML syntax errors and unknown keys, or
+    /// [`BuildError::InvalidSchema`] if required fields are empty or a key is misspelled.
     pub fn from_toml_str(input: &str) -> Result<Self> {
         let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
-        let cfg: Self = toml::from_str(stripped)?;
+        let cfg: Self = toml::from_str(stripped).map_err(explain_parse_error)?;
         if cfg.source.id_column.trim().is_empty() {
             return Err(BuildError::InvalidSchema(
                 "source.id_column must not be empty".to_owned(),

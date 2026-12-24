@@ -266,12 +266,10 @@ fn write_schema_footer(
         "# Optional: default merchandising rules (boost / demote / exclude)"
     );
     let _ = writeln!(out, "# [[rules]]");
-    let _ = writeln!(out, "# name = \"boost-featured\"");
-    let _ = writeln!(out, "# if_query_contains = \"マグカップ\"");
-    let _ = writeln!(out, "# action = \"boost\"");
-    let _ = writeln!(out, "# target_field = \"brand_id\"");
-    let _ = writeln!(out, "# target_values = [1]");
-    let _ = writeln!(out, "# weight = 0.5");
+    let _ = writeln!(out, "# id = \"boost-mugs\"");
+    let _ = writeln!(out, "# when_query_contains = \"マグカップ\"");
+    let _ = writeln!(out, "# external_ids = [1001, 1002]");
+    let _ = writeln!(out, "# action = {{ boost = 0.5 }}");
 }
 
 /// Inspects an existing SQLite database and infers a starter [`InferredSchema`].

@@ -10,7 +10,7 @@ use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 
 mod instantsearch;
@@ -518,7 +518,8 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
         args.store,
     )?;
     let (mut config, auto_inferred) = if let Some(path) = args.config.as_deref() {
-        (SchemaConfig::from_toml_file(path)?, false)
+        let cfg = SchemaConfig::from_toml_file(path).with_context(|| path.display().to_string())?;
+        (cfg, false)
     } else {
         let inferred = infer_schema_from_path(&args.source, &options)?;
         let cfg = SchemaConfig::from_toml_str(&inferred.render_toml())?;
