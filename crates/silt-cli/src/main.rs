@@ -386,6 +386,9 @@ struct ServeArgs {
     /// Block empty browse-all queries (`q == ""`).
     #[arg(long)]
     disable_empty_query: bool,
+    /// Allow empty queries in spite of `--strict-public`. `InstantSearch` sends one to fill its first page.
+    #[arg(long, conflicts_with = "disable_empty_query")]
+    allow_empty_query: bool,
     /// Disable the embedded HTML playground (`GET /`).
     #[arg(long)]
     disable_playground: bool,
@@ -419,6 +422,9 @@ fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
     }
     if args.disable_empty_query {
         search_policy.allow_empty_query = false;
+    }
+    if args.allow_empty_query {
+        search_policy.allow_empty_query = true;
     }
     let parse_names = |list: String| -> Vec<String> {
         let names = list.split(',').map(|name| name.trim().to_owned());

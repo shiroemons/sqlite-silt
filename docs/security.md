@@ -38,7 +38,7 @@ Silt provides built-in defenses against every one of these server-side vectors. 
 ### Engine-Level Anti-Scraping & Anti-DoS (`SearchPolicy`)
 `silt_engine::SearchPolicy` (invoked via `Index::search_with_policy` / `search_with_policy_and_scratch`, `silt serve`, and `silt-ffi`) enforces strict bounds before query execution:
 - **`max_limit` / `max_offset` / `max_total_window`**: Caps page size and total reachable pagination depth (e.g. `max_total_window = 500` in `SearchPolicy::strict_public()`), stopping single-request dumps and deep-pagination scraping.
-- **`allow_empty_query = false`**: Blocks browse-all extraction queries: `q: ""` and every other query without a word to search for, such as `"-"` or only `-term` exclusions.
+- **`allow_empty_query = false`**: Blocks browse-all extraction queries: `q: ""` and every other query without a word to search for, such as `"-"` or only `-term` exclusions. InstantSearch sends such a query to fill its first page. `silt serve --strict-public --allow-empty-query` allows it and keeps all other limits.
 - **`allow_explain = false`**: Prevents leaking internal BM25F weights, synonyms, and merchandising rules.
 - **`allowed_attributes`**: Lists the attributes that callers may see. **Without it every attribute is public, even in `SearchPolicy::strict_public()`.**
   - Any other attribute is refused wherever a query can name one: to return or highlight it, in filters, facets, statistics, sorting, boosts, and `distinct`, as a searched attribute, and as `_geoloc` in geographic search. The message is the same as for an attribute that does not exist.

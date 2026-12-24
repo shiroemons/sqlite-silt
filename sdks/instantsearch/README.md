@@ -25,8 +25,10 @@ First build and serve any CSV, TSV, Excel, JSONL, or SQLite dataset with `--stor
 ```bash
 # `silt build` encrypts by default (writes `places.silt.key`)
 silt build --source places.tsv --store --out places.silt
-silt serve places.silt --key-file places.silt.key --alias places --port 7700 --api-key "$SILT_API_KEY" --strict-public
+silt serve places.silt --key-file places.silt.key --alias places --port 7700 --api-key "$SILT_API_KEY" --strict-public --allow-empty-query
 ```
+
+`--strict-public` alone refuses the empty query that InstantSearch sends to fill its first page, so `--allow-empty-query` is needed, too.
 
 Then connect InstantSearch.js:
 

@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
-//! End-to-end CLI tests for `silt build`, `silt inspect --verify`, and `silt query`.
+//! End-to-end CLI tests for `silt build`, `silt inspect --verify`, `silt query`, and `silt serve`.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -823,5 +825,95 @@ fn cli_build_check_and_deny_warnings_write_no_files() -> anyhow::Result<()> {
     assert!(stderr.contains("did you mean `kana_infix`?"), "{stderr}");
 
     fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// A running `silt serve`, which ends with the test.
+struct Server {
+    process: Child,
+    port: u16,
+}
+
+impl Server {
+    fn start(bin: &str, index: &str, args: &[&str]) -> anyhow::Result<Self> {
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let process = Command::new(bin)
+            .args(["serve", index, "--port", &port.to_string()])
+            .args(args)
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut server = Self { process, port };
+        let start = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            anyhow::ensure!(server.process.try_wait()?.is_none(), "the server has ended");
+            anyhow::ensure!(start.elapsed() < Duration::from_secs(20), "no connection");
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(server)
+    }
+
+    /// Returns the whole response to `body`.
+    fn post(&self, path: &str, body: &str) -> anyhow::Result<String> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port))?;
+        let length = body.len();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n{body}"
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[test]
+fn cli_serve_can_fill_the_first_page_of_instantsearch_with_a_strict_policy() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let index_path = temp_path("first_page", "silt");
+    let index = index_path.to_str().unwrap_or("");
+    run_silt_json(
+        bin,
+        &["sample", "--preset", "50", "--store", "--out", index],
+    )?;
+
+    // What InstantSearch.js sends before the visitor types anything.
+    let params = "facets=%5B%22brand_id%22%2C%22category_id%22%5D\
+        &highlightPostTag=__%2Fais-highlight__&highlightPreTag=__ais-highlight__\
+        &hitsPerPage=20&maxValuesPerFacet=20&page=0&query=";
+    let first = serde_json::json!({ "requests": [{ "indexName": "default", "params": params }] });
+    let status = |args: &[&str]| -> anyhow::Result<(String, String)> {
+        let server = Server::start(bin, index, args)?;
+        let first = server.post("/1/indexes/*/queries", &first.to_string())?;
+        let too_many = server.post("/indexes/default/search", r#"{"q":"","limit":500}"#)?;
+        let code = |response: &str| response.split(' ').nth(1).unwrap_or_default().to_owned();
+        if code(&first) == "200" {
+            assert!(first.contains("\"nbHits\":50"), "{first}");
+        }
+        Ok((code(&first), code(&too_many)))
+    };
+    let expected = |first: &str, too_many: &str| (first.to_owned(), too_many.to_owned());
+    assert_eq!(status(&["--strict-public"])?, expected("400", "400"));
+    // All other limits of the policy stay.
+    assert_eq!(
+        status(&["--strict-public", "--allow-empty-query"])?,
+        expected("200", "400")
+    );
+
+    let both = [
+        "serve",
+        index,
+        "--allow-empty-query",
+        "--disable-empty-query",
+    ];
+    assert!(!Command::new(bin).args(both).output()?.status.success());
+    fs::remove_file(&index_path)?;
     Ok(())
 }
