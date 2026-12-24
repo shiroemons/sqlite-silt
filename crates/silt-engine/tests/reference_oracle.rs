@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 use silt_engine::{
-    CatalogPreset, DiversityConfig, FilterPredicate, MatchKind, NumericRange, Query,
+    CatalogPreset, DiversityConfig, FilterPredicate, MatchKind, Number, NumericRange, Query,
     ReferenceDocument, ReferenceEngine, ReferenceRule, ReferenceSchema, RuleAction,
     SyntheticCatalogIter, SyntheticItem,
 };
@@ -223,8 +223,8 @@ fn facet_counts_match_independent_linear_scan() {
     query.filter.insert(
         "price_yen".to_owned(),
         FilterPredicate::Range(NumericRange {
-            gte: Some(1_000.0),
-            lte: Some(10_000.0),
+            gte: Some(Number::Int(1_000)),
+            lte: Some(Number::Int(10_000)),
             ..NumericRange::default()
         }),
     );

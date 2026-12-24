@@ -118,7 +118,7 @@ fn combination_cases() -> Result<Vec<(&'static str, Query)>> {
     let price_filter = BTreeMap::from([(
         "price_yen".to_owned(),
         FilterPredicate::Range(NumericRange {
-            gte: Some(3_000.0),
+            gte: Some(3_000.into()),
             ..NumericRange::default()
         }),
     )]);

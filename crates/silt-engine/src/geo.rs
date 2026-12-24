@@ -141,8 +141,8 @@ pub fn haversine_distance_u64(a: GeoPoint, b: GeoPoint) -> u64 {
 /// Coordinates between two parallels and two meridians.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GeoBounds {
-    pub(crate) lat: ValueRange,
-    pub(crate) lng: ValueRange,
+    pub(crate) lat: ValueRange<f64>,
+    pub(crate) lng: ValueRange<f64>,
 }
 
 impl GeoBounds {
@@ -152,7 +152,10 @@ impl GeoBounds {
     };
 
     const fn contains(self, point: GeoPoint) -> bool {
-        self.lat.contains(point.lat) && self.lng.contains(point.lng)
+        self.lat.low <= point.lat
+            && point.lat <= self.lat.high
+            && self.lng.low <= point.lng
+            && point.lng <= self.lng.high
     }
 
     /// The smallest bounds around both.
@@ -163,7 +166,7 @@ impl GeoBounds {
         }
     }
 
-    pub(crate) const fn intersect(self, other: Self) -> Self {
+    pub(crate) fn intersect(self, other: Self) -> Self {
         Self {
             lat: self.lat.intersect(other.lat),
             lng: self.lng.intersect(other.lng),

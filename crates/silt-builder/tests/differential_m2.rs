@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use silt_builder::{BuildDocument, BuildSchema, build_to_bytes};
 use silt_engine::{
-    CatalogPreset, FilterPredicate, Index, NumericRange, Query, ReferenceDocument, ReferenceEngine,
-    ReferenceSchema, SearchScratch, SyntheticCatalogIter, SyntheticItem,
+    CatalogPreset, FilterPredicate, Index, Number, NumericRange, Query, ReferenceDocument,
+    ReferenceEngine, ReferenceSchema, SearchScratch, SyntheticCatalogIter, SyntheticItem,
 };
 
 fn assert_full_agreement(
@@ -79,8 +79,8 @@ fn build_m2_query_cases() -> Vec<(&'static str, Query)> {
     filter_combo.insert(
         "price_yen".to_owned(),
         FilterPredicate::Range(NumericRange {
-            gte: Some(1_000.0),
-            lte: Some(5_000.0),
+            gte: Some(1_000.into()),
+            lte: Some(5_000.into()),
             ..NumericRange::default()
         }),
     );
@@ -90,8 +90,8 @@ fn build_m2_query_cases() -> Vec<(&'static str, Query)> {
     browse_filter.insert(
         "price_yen".to_owned(),
         FilterPredicate::Range(NumericRange {
-            gt: Some(1_500.0),
-            lt: Some(50_000.0),
+            gt: Some(1_500.into()),
+            lt: Some(50_000.into()),
             ..NumericRange::default()
         }),
     );
@@ -205,11 +205,11 @@ fn assert_numeric_filters_agree(field: &str) -> silt_builder::Result<()> {
     let broad: Vec<i64> = categories.iter().copied().skip(1).collect();
 
     let mut cases = Vec::new();
-    let mut values: Vec<f64> = reference_docs
+    let mut values: Vec<Number> = reference_docs
         .iter()
         .filter_map(|doc| doc.fast_fields.get(field).copied())
         .collect();
-    values.sort_by(f64::total_cmp);
+    values.sort_by(|a, b| a.as_f64().total_cmp(&b.as_f64()));
     for position in [0, values.len() / 2, values.len().saturating_sub(1)] {
         // A value that occurs in the index, so inclusive and exclusive bounds differ.
         let Some(&bound) = values.get(position) else {
@@ -261,7 +261,7 @@ fn assert_numeric_filters_agree(field: &str) -> silt_builder::Result<()> {
                 }
                 let by_expression = Query {
                     filter: filter.clone(),
-                    filters: Some(format!("{field} {operator} {bound}")),
+                    filters: Some(format!("{field} {operator} {}", bound.as_f64())),
                     ..make_query("", &["brand_id".to_owned()])
                 };
                 filter.insert(field.to_owned(), FilterPredicate::Range(range));
@@ -269,7 +269,7 @@ fn assert_numeric_filters_agree(field: &str) -> silt_builder::Result<()> {
                     filter,
                     ..make_query("", &["brand_id".to_owned()])
                 };
-                let label = format!("{field} {operator} {bound} in {scope}");
+                let label = format!("{field} {operator} {bound:?} in {scope}");
                 cases.push((format!("{label} (range)"), by_range));
                 cases.push((format!("{label} (expression)"), by_expression));
             }

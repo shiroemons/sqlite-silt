@@ -166,12 +166,12 @@ fn algolia_filters_negations_and_dynamic_facets_stats_match_reference_on_10k()
                         FilterExpr::Numeric {
                             field: "price_yen".to_owned(),
                             cmp: NumericOp::Lt,
-                            value: 1500.0,
+                            value: 1500.into(),
                         },
                         FilterExpr::Numeric {
                             field: "price_yen".to_owned(),
                             cmp: NumericOp::Gt,
-                            value: 9000.0,
+                            value: 9000.into(),
                         },
                     ],
                 },
@@ -195,7 +195,7 @@ fn algolia_filters_negations_and_dynamic_facets_stats_match_reference_on_10k()
         filter: BTreeMap::from([(
             "price_yen".to_owned(),
             FilterPredicate::Range(NumericRange {
-                gt: Some(1_000_000_000.0),
+                gt: Some(1_000_000_000.into()),
                 ..NumericRange::default()
             }),
         )]),
@@ -401,10 +401,7 @@ fn build_rich_string_facet_pair() -> silt_builder::Result<(Index, ReferenceEngin
             text_fields: BTreeMap::from([(FieldId(0), title)]),
             facet_fields: BTreeMap::new(),
             string_facets,
-            fast_fields: BTreeMap::from([(
-                "price".to_owned(),
-                f64::from(i.saturating_add(1)) * 100.0,
-            )]),
+            fast_fields: BTreeMap::from([("price".to_owned(), price.into())]),
             geo: None,
         });
     }

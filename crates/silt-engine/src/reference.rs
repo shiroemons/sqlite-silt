@@ -8,7 +8,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::Result;
-use crate::filter::{FilterExpr, FilterValue, OptionalFilterGroup, parse_algolia_filters};
+use crate::filter::{
+    FilterExpr, FilterValue, NumericOp, OptionalFilterGroup, parse_algolia_filters,
+};
 use crate::format::RenderingContent;
 use crate::geo::{
     AroundPrecision, AroundRadius, GeoPoint, compute_minimum_around_radius_cutoff,
@@ -33,7 +35,7 @@ use crate::text::{
     QueryTokenSpec, damerau_levenshtein_within, max_typo_distance_with_thresholds, normalize_text,
     parse_advanced_query, tokenize_document_with_positions, tokenize_query,
 };
-use crate::types::{DocId, FieldId, i64_to_f64, u64_to_f64};
+use crate::types::{DocId, FieldId, Number, u64_to_f64};
 
 /// Default BM25F `k1` term saturation parameter (`docs/query-spec.md`).
 pub const DEFAULT_BM25_K1: f64 = 1.2;
@@ -135,8 +137,8 @@ pub struct ReferenceDocument {
     pub facet_fields: BTreeMap<String, i64>,
     /// Categorical string / `string[]` facet values (`field_name -> labels`).
     pub string_facets: BTreeMap<String, Vec<String>>,
-    /// Numeric fast field values (`field_name -> f64`).
-    pub fast_fields: BTreeMap<String, f64>,
+    /// Numeric fast field values, as integers for `i64` and `u32` columns.
+    pub fast_fields: BTreeMap<String, Number>,
     /// Optional geographic coordinate (`_geoloc`).
     pub geo: Option<GeoPoint>,
 }
@@ -157,10 +159,10 @@ impl ReferenceDocument {
         facet_fields.insert("condition_id".to_owned(), i64::from(item.condition_id));
 
         let mut fast_fields = BTreeMap::new();
-        fast_fields.insert("price_yen".to_owned(), i64_to_f64(item.price_yen));
-        fast_fields.insert("sales_30d".to_owned(), f64::from(item.sales_30d));
-        fast_fields.insert("freshness".to_owned(), f64::from(item.freshness));
-        fast_fields.insert("rating_x10".to_owned(), f64::from(item.rating_x10));
+        fast_fields.insert("price_yen".to_owned(), item.price_yen.into());
+        fast_fields.insert("sales_30d".to_owned(), f64::from(item.sales_30d).into());
+        fast_fields.insert("freshness".to_owned(), f64::from(item.freshness).into());
+        fast_fields.insert("rating_x10".to_owned(), item.rating_x10.into());
 
         Self {
             doc_id: item.doc_id,
@@ -184,7 +186,7 @@ struct IndexedDoc {
     field_lengths: BTreeMap<FieldId, u32>,
     facet_fields: BTreeMap<String, i64>,
     string_facets: BTreeMap<String, Vec<String>>,
-    fast_fields: BTreeMap<String, f64>,
+    fast_fields: BTreeMap<String, Number>,
     geo: Option<GeoPoint>,
 }
 
@@ -1336,7 +1338,7 @@ impl ReferenceEngine {
                 .get(field)
                 .copied()
                 .unwrap_or(BoostNorm::Log1p);
-            sum = weight.mul_add(norm.apply(val), sum);
+            sum = weight.mul_add(norm.apply(val.as_f64()), sum);
         }
         sum
     }
@@ -1710,8 +1712,9 @@ fn build_ref_fallback_slices(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DistinctGroupKey {
-    Facet(i64),
-    Fast(u64),
+    Integer(i64),
+    /// Bits of an `f64`.
+    Float(u64),
 }
 
 /// Returns the facet value `doc` is grouped by: the smallest one when the field holds several.
@@ -1737,17 +1740,14 @@ fn lookup_reference_distinct_key(
     string_label_to_id: &BTreeMap<String, HashMap<String, i64>>,
 ) -> Option<DistinctGroupKey> {
     if let Some(value) = lookup_reference_facet_value(doc, field, string_label_to_id) {
-        return Some(DistinctGroupKey::Facet(value));
+        return Some(DistinctGroupKey::Integer(value));
     }
-    if let Some(&val) = doc.fast_fields.get(field) {
-        let bits = if val == 0.0 {
-            0.0_f64.to_bits()
-        } else {
-            val.to_bits()
-        };
-        return Some(DistinctGroupKey::Fast(bits));
-    }
-    None
+    Some(match *doc.fast_fields.get(field)? {
+        Number::Int(value) => DistinctGroupKey::Integer(value),
+        // Also matches negative zero, whose bits differ.
+        Number::Float(0.0) => DistinctGroupKey::Float(0.0_f64.to_bits()),
+        Number::Float(value) => DistinctGroupKey::Float(value.to_bits()),
+    })
 }
 
 fn build_combined_filter_expr(query: &Query) -> Result<Option<FilterExpr>> {
@@ -1905,7 +1905,7 @@ fn doc_matches_filter_expr(doc: &IndexedDoc, expr: &FilterExpr) -> bool {
         FilterExpr::NumericRange { field, gte, lte } => doc
             .fast_fields
             .get(field)
-            .is_some_and(|&v| v >= *gte && v <= *lte),
+            .is_some_and(|&v| NumericOp::Gte.matches(v, *gte) && NumericOp::Lte.matches(v, *lte)),
     }
 }
 
@@ -1940,7 +1940,8 @@ fn accumulate_facets_stats(
     requested: &BTreeSet<&str>,
     acc: &mut BTreeMap<String, (f64, f64, f64, u64)>,
 ) {
-    for (field, &val) in &doc.fast_fields {
+    for (field, val) in &doc.fast_fields {
+        let val = val.as_f64();
         if !val.is_finite() {
             continue;
         }
@@ -2003,7 +2004,8 @@ fn accumulate_rating_facets(
         let Some(counts) = acc.get_mut(&spec.field) else {
             continue;
         };
-        if let Some(&val) = doc.fast_fields.get(&spec.field) {
+        if let Some(val) = doc.fast_fields.get(&spec.field) {
+            let val = val.as_f64();
             if val.is_finite() && val >= 1.0 {
                 for (idx, slot) in counts.iter_mut().enumerate() {
                     let threshold = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
@@ -2198,23 +2200,20 @@ fn compare_in_sort_order(
             }
             continue;
         }
-        let (va, vb) = if spec.field == "_score" {
-            (a.score, b.score)
-        } else {
-            (
-                doc_a
-                    .and_then(|d| d.fast_fields.get(&spec.field))
-                    .copied()
-                    .unwrap_or(0.0),
-                doc_b
-                    .and_then(|d| d.fast_fields.get(&spec.field))
-                    .copied()
-                    .unwrap_or(0.0),
-            )
+        let value_of = |doc: Option<&IndexedDoc>, score: f64| {
+            if spec.field == "_score" {
+                return Number::Float(score);
+            }
+            let value = doc.and_then(|d| d.fast_fields.get(&spec.field));
+            value.copied().unwrap_or(Number::Float(0.0))
+        };
+        let ascending = match (value_of(doc_a, a.score), value_of(doc_b, b.score)) {
+            (Number::Int(va), Number::Int(vb)) => va.cmp(&vb),
+            (va, vb) => va.as_f64().total_cmp(&vb.as_f64()),
         };
         let ord = match spec.order {
-            SortOrder::Asc => va.total_cmp(&vb),
-            SortOrder::Desc => vb.total_cmp(&va),
+            SortOrder::Asc => ascending,
+            SortOrder::Desc => ascending.reverse(),
         };
         if ord != Ordering::Equal {
             return ord;

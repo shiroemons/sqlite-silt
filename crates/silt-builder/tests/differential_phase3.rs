@@ -264,8 +264,8 @@ fn build_fixture() -> silt_builder::Result<(Index, ReferenceEngine)> {
         ref_str_facets.insert("brand".to_owned(), vec![item.brand.to_owned()]);
 
         let mut ref_fast = BTreeMap::new();
-        ref_fast.insert("price".to_owned(), f64::from(item.price));
-        ref_fast.insert("rating".to_owned(), f64::from(item.rating));
+        ref_fast.insert("price".to_owned(), item.price.into());
+        ref_fast.insert("rating".to_owned(), f64::from(item.rating).into());
 
         ref_docs.push(ReferenceDocument {
             doc_id: DocId(u32::try_from(idx).unwrap_or(0)),

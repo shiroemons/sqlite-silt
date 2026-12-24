@@ -76,7 +76,7 @@ pub use reference::{
     ReferenceTextField,
 };
 pub use synth::{CatalogPreset, SyntheticCatalogIter, SyntheticItem};
-pub use types::{ByteOffset, CharSpan, DocId, FieldId, TermId};
+pub use types::{ByteOffset, CharSpan, DocId, FieldId, Number, TermId};
 pub use wand::WandStats;
 
 /// Magic bytes at the start of every `.silt` v1 file.

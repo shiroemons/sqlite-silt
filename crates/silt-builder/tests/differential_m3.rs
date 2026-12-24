@@ -210,7 +210,7 @@ fn synonyms_and_pin_ignore_filters_match_reference() {
     filter.insert(
         "price_yen".to_owned(),
         FilterPredicate::Range(NumericRange {
-            lte: Some(3_000.0),
+            lte: Some(3_000.into()),
             ..NumericRange::default()
         }),
     );

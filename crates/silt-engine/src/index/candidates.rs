@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use crate::facets::{FacetEntry, Ordinals};
 use crate::format::FastFieldKind;
 use crate::query::SortOrder;
-use crate::types::{DocId, i64_to_f64, to_index};
+use crate::types::{DocId, to_index};
 
 /// Fewest candidates that [`FirstCandidates`] collects before it drops some, so that a small limit does
 /// not make it do that after every few of them.
@@ -73,16 +73,26 @@ impl<'a> ColumnValues<'a> {
                 let value = |doc_id| u32::from_le_bytes(value_at(values, doc_id));
                 value(a).cmp(&value(b))
             }
-            Self::F32(_) | Self::F64(_) => self.as_f64(a).total_cmp(&self.as_f64(b)),
+            Self::F32(values) => {
+                let value = |doc_id| f64::from(f32::from_le_bytes(value_at(values, doc_id)));
+                value(a).total_cmp(&value(b))
+            }
+            Self::F64(values) => {
+                let value = |doc_id| f64::from_le_bytes(value_at(values, doc_id));
+                value(a).total_cmp(&value(b))
+            }
         }
     }
 
-    fn as_f64(self, doc_id: DocId) -> f64 {
+    /// Returns a number that `doc_id` shares exactly with the documents of the same value.
+    fn key(self, doc_id: DocId) -> u64 {
         match self {
-            Self::I64(values) => i64_to_f64(i64::from_le_bytes(value_at(values, doc_id))),
-            Self::U32(values) => f64::from(u32::from_le_bytes(value_at(values, doc_id))),
-            Self::F32(values) => f64::from(f32::from_le_bytes(value_at(values, doc_id))),
-            Self::F64(values) => f64::from_le_bytes(value_at(values, doc_id)),
+            Self::I64(values) => u64::from_le_bytes(value_at(values, doc_id)),
+            Self::U32(values) => u32::from_le_bytes(value_at(values, doc_id)).into(),
+            Self::F32(values) => {
+                canonical_f64_bits(f32::from_le_bytes(value_at(values, doc_id)).into())
+            }
+            Self::F64(values) => canonical_f64_bits(f64::from_le_bytes(value_at(values, doc_id))),
         }
     }
 }
@@ -219,9 +229,7 @@ impl DistinctGroups<'_> {
                 (entry < *values).then(|| u32::try_from(entry).ok())?
             }
             Self::Listed(_, groups) => groups.get(doc_id.as_usize())?.checked_sub(1),
-            Self::Numbered(column, numbers) => {
-                Some(numbers.number_of(canonical_f64_bits(column.as_f64(doc_id))))
-            }
+            Self::Numbered(column, numbers) => Some(numbers.number_of(column.key(doc_id))),
         }
     }
 

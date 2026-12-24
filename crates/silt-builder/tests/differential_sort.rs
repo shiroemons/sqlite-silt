@@ -92,8 +92,8 @@ fn build_sort_cases() -> Vec<(&'static str, Query)> {
                     (
                         "price_yen".to_owned(),
                         FilterPredicate::Range(NumericRange {
-                            gte: Some(500.0),
-                            lte: Some(10_000.0),
+                            gte: Some(500.into()),
+                            lte: Some(10_000.into()),
                             ..NumericRange::default()
                         }),
                     ),
@@ -352,11 +352,8 @@ fn signed_float_and_missing_geo_keys_match_reference() -> Result<(), String> {
             facet_fields: BTreeMap::new(),
             string_facets: BTreeMap::new(),
             fast_fields: BTreeMap::from([
-                (
-                    "balance".to_owned(),
-                    f64::from(i32::try_from(balance).map_err(|e| e.to_string())?),
-                ),
-                ("delta".to_owned(), delta),
+                ("balance".to_owned(), balance.into()),
+                ("delta".to_owned(), delta.into()),
             ]),
             geo,
         });

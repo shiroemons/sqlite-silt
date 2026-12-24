@@ -1068,8 +1068,8 @@ fn build_simple_bench_query() -> Query {
     filter.insert(
         "price_yen".to_owned(),
         FilterPredicate::Range(NumericRange {
-            gte: Some(500.0),
-            lte: Some(5_000.0),
+            gte: Some(500.into()),
+            lte: Some(5_000.into()),
             ..NumericRange::default()
         }),
     );

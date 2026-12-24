@@ -28,8 +28,8 @@ use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::error::{Result, SiltError};
 use crate::facets::{FacetEntry, FacetStore};
 use crate::filter::{
-    ColumnTest, FilterExpr, FilterValue, OptionalFilterGroup, doc_id_bitmap, filter_docs,
-    visit_docs, visit_elements,
+    ColumnTest, FilterExpr, FilterValue, OptionalFilterGroup, ValueTest, doc_id_bitmap,
+    filter_docs, visit_docs, visit_elements,
 };
 use crate::format::{
     EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
@@ -67,7 +67,7 @@ use crate::text::{
     QueryTokenSpec, max_typo_distance_with_thresholds, normalize_into, normalize_text,
     text_contains_exact_phrase, tokenize_query,
 };
-use crate::types::{ByteOffset, DocId, FieldId, TermId, i64_to_f64, to_index, u64_to_f64};
+use crate::types::{ByteOffset, DocId, FieldId, Number, TermId, i64_to_f64, to_index, u64_to_f64};
 use crate::wand::{
     BitmapFilter, FirstByScore, GroupCursor, PostingScorer, Rarity, TermCursor, WandStats,
     docs_with_fewest_typos, score_bitmap_docs, visit_first_by_score, visit_scored_docs,
@@ -2893,7 +2893,8 @@ impl Index {
                     let Some(&col) = self.fast_columns.get(field) else {
                         return Ok(None);
                     };
-                    column_tests.extend(ColumnTest::of_range(range).map(|test| (col, test)));
+                    let tests = ColumnTest::of_range(range, col.kind);
+                    column_tests.extend(tests.map(|test| (col, test)));
                     continue;
                 }
             };
@@ -3033,8 +3034,8 @@ impl Index {
             .filter(|_| self.prefers_column_scan(source.len()));
         let source = if let Some(bounds) = bounds {
             let tests = [
-                (lat_col, ColumnTest::Within(bounds.lat)),
-                (lng_col, ColumnTest::Within(bounds.lng)),
+                (lat_col, ColumnTest::F64(ValueTest::Within(bounds.lat))),
+                (lng_col, ColumnTest::F64(ValueTest::Within(bounds.lng))),
             ];
             Cow::Owned(self.filter_by_columns(Some(source), &tests)?)
         } else {
@@ -3180,21 +3181,20 @@ impl Index {
         scope: Option<&RoaringBitmap>,
     ) -> Result<RoaringBitmap> {
         let mut tests: Vec<(RuntimeFastColumn, ColumnTest)> = Vec::with_capacity(clauses.len());
-        for (field, test) in clauses
-            .iter()
-            .filter_map(|expr| ColumnTest::of_clause(expr))
-        {
+        for (field, range) in clauses.iter().filter_map(|expr| expr.as_numeric_range()) {
             let Some(&col) = self.fast_columns.get(field) else {
                 return Ok(RoaringBitmap::new());
             };
-            // `price > 10 AND price < 20` is one condition, which saves reading the column twice.
-            let merged = tests.iter_mut().find_map(|(other, earlier)| {
-                let merged = earlier.merge(test).filter(|_| other.range == col.range)?;
-                *earlier = merged;
-                Some(())
-            });
-            if merged.is_none() {
-                tests.push((col, test));
+            for test in ColumnTest::of_predicate(&range, col.kind) {
+                // `price > 10 AND price < 20` is one condition, which saves reading the column twice.
+                let merged = tests.iter_mut().find_map(|(other, earlier)| {
+                    let merged = earlier.merge(test).filter(|_| other.range == col.range)?;
+                    *earlier = merged;
+                    Some(())
+                });
+                if merged.is_none() {
+                    tests.push((col, test));
+                }
             }
         }
         self.filter_by_columns(scope, &tests)
@@ -3225,9 +3225,14 @@ impl Index {
                 Ok(bm.is_some_and(|b| b.contains(doc_id.as_u32())))
             }
             FilterExpr::Numeric { .. } | FilterExpr::NumericRange { .. } => {
-                let test = ColumnTest::of_clause(expr)
-                    .and_then(|(field, test)| Some((*self.fast_columns.get(field)?, test)));
-                test.map_or(Ok(false), |test| self.passes_tests(doc_id, &[test]))
+                let condition = expr
+                    .as_numeric_range()
+                    .and_then(|(field, range)| Some((self.fast_columns.get(field)?, range)));
+                let Some((&col, range)) = condition else {
+                    return Ok(false);
+                };
+                let value = self.read_number(col, doc_id)?;
+                Ok(ColumnTest::of_predicate(&range, col.kind).all(|test| test.accepts(value)))
             }
         }
     }
@@ -3297,7 +3302,7 @@ impl Index {
     fn compute_business_boost(&self, doc_id: DocId, boosts: &[ResolvedBoost]) -> Result<f64> {
         let mut sum = 0.0_f64;
         for boost in boosts {
-            let raw = self.read_fast_value_f64(boost.col, doc_id)?;
+            let raw = self.read_number(boost.col, doc_id)?.as_f64();
             sum = boost.weight.mul_add(boost.norm.apply(raw), sum);
         }
         Ok(sum)
@@ -3477,33 +3482,10 @@ impl Index {
         docs.saturating_mul(COLUMN_SCAN_DOCS_PER_HIT) >= u64::from(self.header.doc_count)
     }
 
-    /// Returns one set bit per document, ready to be narrowed by [`Self::retain_column_matches`].
+    /// Returns one set bit per document, ready to be narrowed by [`ColumnTest::retain`].
     fn all_docs_bits(&self) -> Vec<u8> {
         let bytes = usize::try_from(self.header.doc_count.div_ceil(8)).unwrap_or(0);
         vec![u8::MAX; bytes]
-    }
-
-    /// Clears the bit of every document whose value in `col` fails `test`.
-    fn retain_column_matches(
-        &self,
-        col: RuntimeFastColumn,
-        bits: &mut [u8],
-        test: ColumnTest,
-    ) -> Result<()> {
-        let column = col.range.slice(self.backing.as_bytes())?;
-        match col.kind {
-            FastFieldKind::I64 => {
-                test.retain(column, bits, |raw| i64_to_f64(i64::from_le_bytes(raw)));
-            }
-            FastFieldKind::U32 => {
-                test.retain(column, bits, |raw| f64::from(u32::from_le_bytes(raw)));
-            }
-            FastFieldKind::F32 => {
-                test.retain(column, bits, |raw| f64::from(f32::from_le_bytes(raw)));
-            }
-            FastFieldKind::F64 => test.retain(column, bits, f64::from_le_bytes),
-        }
-        Ok(())
     }
 
     /// Returns the documents of `scope`, or of the whole index without one, that pass all `tests`.
@@ -3512,24 +3494,19 @@ impl Index {
         scope: Option<&RoaringBitmap>,
         tests: &[(RuntimeFastColumn, ColumnTest)],
     ) -> Result<RoaringBitmap> {
+        let bytes = self.backing.as_bytes();
         if let Some(scope) = scope
             && !self.prefers_column_scan(scope.len())
         {
             let mut docs = Cow::Borrowed(scope);
-            for &(col, test) in tests {
-                let mut kept = Vec::new();
-                self.for_each_value(col, &docs, |doc_id, value| {
-                    if test.accepts(value) {
-                        kept.push(doc_id);
-                    }
-                })?;
-                docs = Cow::Owned(doc_id_bitmap(kept.into_iter())?);
+            for (col, test) in tests {
+                docs = Cow::Owned(test.select(col.range.slice(bytes)?, &docs)?);
             }
             return Ok(docs.into_owned());
         }
         let mut bits = self.all_docs_bits();
-        for &(col, test) in tests {
-            self.retain_column_matches(col, &mut bits, test)?;
+        for (col, test) in tests {
+            test.retain(col.range.slice(bytes)?, &mut bits);
         }
         let mut docs = RoaringBitmap::from_lsb0_bytes(0, &bits);
         if let Some(scope) = scope {
@@ -3544,7 +3521,7 @@ impl Index {
         tests: &[(RuntimeFastColumn, ColumnTest)],
     ) -> Result<bool> {
         for &(col, test) in tests {
-            if !test.accepts(self.read_fast_value_f64(col, doc_id)?) {
+            if !test.accepts(self.read_number(col, doc_id)?) {
                 return Ok(false);
             }
         }
@@ -3553,7 +3530,7 @@ impl Index {
 
     /// Calls `visit` with every document of `docs` and its value in `col`, in document order.
     ///
-    /// Like [`Self::retain_column_matches`], resolves the value type once per column.
+    /// Like [`ColumnTest::retain`], resolves the value type once per column.
     fn for_each_value(
         &self,
         col: RuntimeFastColumn,
@@ -4217,17 +4194,7 @@ impl Index {
         }
     }
 
-    fn read_fast_value_f64(&self, col: RuntimeFastColumn, doc_id: DocId) -> Result<f64> {
-        self.read_fast_value(col, doc_id, i64_to_f64, |value| value)
-    }
-
-    fn read_fast_value<T>(
-        &self,
-        col: RuntimeFastColumn,
-        doc_id: DocId,
-        integer: impl FnOnce(i64) -> T,
-        float: impl FnOnce(f64) -> T,
-    ) -> Result<T> {
+    fn read_number(&self, col: RuntimeFastColumn, doc_id: DocId) -> Result<Number> {
         if doc_id.as_u32() >= self.header.doc_count {
             return Err(SiltError::InvalidFormat(format!(
                 "doc_id {} out of bounds",
@@ -4241,10 +4208,10 @@ impl Index {
             .checked_mul(elem)
             .ok_or_else(|| SiltError::InvalidFormat("fast field offset overflow".to_owned()))?;
         Ok(match col.kind {
-            FastFieldKind::I64 => integer(read_i64_le(slice, offset)?),
-            FastFieldKind::U32 => integer(i64::from(read_u32_le(slice, offset)?)),
-            FastFieldKind::F32 => float(f64::from(read_f32_le(slice, offset)?)),
-            FastFieldKind::F64 => float(f64::from_bits(read_u64_le(slice, offset)?)),
+            FastFieldKind::I64 => read_i64_le(slice, offset)?.into(),
+            FastFieldKind::U32 => read_u32_le(slice, offset)?.into(),
+            FastFieldKind::F32 => f64::from(read_f32_le(slice, offset)?).into(),
+            FastFieldKind::F64 => f64::from_bits(read_u64_le(slice, offset)?).into(),
         })
     }
 

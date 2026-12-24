@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Query, filter, merchandising, and response types for `silt-engine`.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use crate::geo::{
 use crate::highlight::{HighlightNode, SnippetNode, parse_snippet_attribute_spec};
 use crate::language::{LanguageOption, apply_stop_word_removal};
 use crate::text::{ParsedAdvancedQuery, QueryTokenSpec, parse_advanced_query, tokenize_query};
-use crate::types::DocId;
+use crate::types::{DocId, Number};
 
 /// Default maximum number of hits returned when `limit` is omitted.
 pub const DEFAULT_LIMIT: usize = 20;
@@ -339,51 +340,37 @@ pub enum RemoveWordsIfNoResults {
 pub struct NumericRange {
     /// Inclusive lower bound (`>=`).
     #[serde(default)]
-    pub gte: Option<f64>,
+    pub gte: Option<Number>,
     /// Exclusive lower bound (`>`).
     #[serde(default)]
-    pub gt: Option<f64>,
+    pub gt: Option<Number>,
     /// Inclusive upper bound (`<=`).
     #[serde(default)]
-    pub lte: Option<f64>,
+    pub lte: Option<Number>,
     /// Exclusive upper bound (`<`).
     #[serde(default)]
-    pub lt: Option<f64>,
+    pub lt: Option<Number>,
     /// Exclusion bound (`!=`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ne: Option<f64>,
+    pub ne: Option<Number>,
 }
 
 impl NumericRange {
-    /// Returns `true` if `value` satisfies every bound specified in this range.
+    /// Returns `true` if the `value` of a Fast Field satisfies every bound specified in this range. An
+    /// integer is compared exactly.
     #[must_use]
-    pub fn matches(&self, value: f64) -> bool {
-        if let Some(bound) = self.gte
-            && value < bound
-        {
-            return false;
-        }
-        if let Some(bound) = self.gt
-            && value <= bound
-        {
-            return false;
-        }
-        if let Some(bound) = self.lte
-            && value > bound
-        {
-            return false;
-        }
-        if let Some(bound) = self.lt
-            && value >= bound
-        {
-            return false;
-        }
-        if let Some(bound) = self.ne
-            && value.partial_cmp(&bound) == Some(std::cmp::Ordering::Equal)
-        {
-            return false;
-        }
-        true
+    pub fn matches(&self, value: impl Into<Number>) -> bool {
+        let value = value.into();
+        let violates = |bound: Option<Number>, is_violation: fn(Ordering) -> bool| {
+            bound
+                .and_then(|bound| value.compare(bound))
+                .is_some_and(is_violation)
+        };
+        !(violates(self.gte, Ordering::is_lt)
+            || violates(self.gt, Ordering::is_le)
+            || violates(self.lte, Ordering::is_gt)
+            || violates(self.lt, Ordering::is_ge)
+            || violates(self.ne, Ordering::is_eq))
     }
 
     /// Validates that all provided bounds are finite and non-contradictory.
@@ -2123,7 +2110,7 @@ pub struct TermExplain {
     )
 )]
 fn is_zero_f64(value: &f64) -> bool {
-    value.partial_cmp(&0.0) == Some(std::cmp::Ordering::Equal)
+    value.partial_cmp(&0.0) == Some(Ordering::Equal)
 }
 
 /// Complete score breakdown for a single hit when `Query::explain` is `true`.
@@ -2388,6 +2375,7 @@ pub(crate) fn relevancy_score_threshold(max_text_score: f64, strictness: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::NumericOp;
 
     #[test]
     fn parses_spec_example_query_json() {
@@ -2416,6 +2404,41 @@ mod tests {
         assert_eq!(parsed.pin, vec![90124]);
         assert_eq!(parsed.exclude, vec![55102]);
         assert!(parsed.explain);
+    }
+
+    #[test]
+    fn numeric_conditions_accept_numbers_as_text() -> Result<()> {
+        const ID: i64 = (1 << 53) + 1;
+        let query_with = |bound: &str| {
+            Query::from_json_str(&format!(
+                r#"{{
+                    "filter": {{ "id": {{ "gte": {bound} }} }},
+                    "filter_expr": {{ "op": "numeric", "field": "id", "cmp": "eq", "value": {bound} }}
+                }}"#
+            ))
+        };
+        let expected = Query {
+            filter: BTreeMap::from([(
+                "id".to_owned(),
+                FilterPredicate::Range(NumericRange {
+                    gte: Some(ID.into()),
+                    ..NumericRange::default()
+                }),
+            )]),
+            filter_expr: Some(FilterExpr::Numeric {
+                field: "id".to_owned(),
+                cmp: NumericOp::Eq,
+                value: ID.into(),
+            }),
+            ..Query::default()
+        };
+        assert_eq!(query_with("9007199254740993")?, expected);
+        assert_eq!(query_with(r#""9007199254740993""#)?, expected);
+        for wrong in ["many", "", "NaN", "inf", "-1e999"] {
+            let query = query_with(&format!("{wrong:?}")).and_then(|query| query.validate());
+            assert!(query.is_err(), "{wrong:?}");
+        }
+        Ok(())
     }
 
     #[test]

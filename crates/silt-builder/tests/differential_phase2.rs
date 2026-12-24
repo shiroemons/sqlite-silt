@@ -496,11 +496,8 @@ fn build_phase2_pair() -> silt_builder::Result<(Index, ReferenceEngine)> {
                 ("brand".to_owned(), vec![item.brand.to_owned()]),
             ]),
             fast_fields: BTreeMap::from([
-                (
-                    "price".to_owned(),
-                    f64::from(i32::try_from(item.price).unwrap_or(0)),
-                ),
-                ("rating".to_owned(), f64::from(item.rating)),
+                ("price".to_owned(), item.price.into()),
+                ("rating".to_owned(), f64::from(item.rating).into()),
             ]),
             geo: None,
         });

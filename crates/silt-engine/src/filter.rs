@@ -5,12 +5,15 @@
 //! columnar numeric Fast Fields in [`crate::Index`], and matched identically by
 //! [`crate::ReferenceEngine`] for differential testing.
 
+use std::cmp::Ordering;
+
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
+use crate::format::FastFieldKind;
 use crate::query::NumericRange;
-use crate::types::{DocId, to_index};
+use crate::types::{DocId, Number, f64_to_i128, to_index};
 
 /// Maximum nesting depth allowed in a [`FilterExpr`] AST or parsed Algolia `filters` string.
 pub const MAX_FILTER_DEPTH: usize = 32;
@@ -85,16 +88,17 @@ pub enum NumericOp {
 }
 
 impl NumericOp {
-    /// Evaluates `lhs <op> rhs` for finite numeric Fast Field values.
+    /// Evaluates `lhs <op> rhs` for the value `lhs` of a numeric Fast Field, exactly if it is an integer.
     #[must_use]
-    pub fn matches(self, lhs: f64, rhs: f64) -> bool {
+    pub fn matches(self, lhs: impl Into<Number>, rhs: impl Into<Number>) -> bool {
+        let order = lhs.into().compare(rhs.into());
         match self {
-            Self::Eq => lhs.partial_cmp(&rhs) == Some(std::cmp::Ordering::Equal),
-            Self::Ne => lhs.partial_cmp(&rhs) != Some(std::cmp::Ordering::Equal),
-            Self::Gt => lhs > rhs,
-            Self::Gte => lhs >= rhs,
-            Self::Lt => lhs < rhs,
-            Self::Lte => lhs <= rhs,
+            Self::Eq => order.is_some_and(Ordering::is_eq),
+            Self::Ne => !order.is_some_and(Ordering::is_eq),
+            Self::Gt => order.is_some_and(Ordering::is_gt),
+            Self::Gte => order.is_some_and(Ordering::is_ge),
+            Self::Lt => order.is_some_and(Ordering::is_lt),
+            Self::Lte => order.is_some_and(Ordering::is_le),
         }
     }
 }
@@ -132,16 +136,16 @@ pub enum FilterExpr {
         /// Comparison operator (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`).
         cmp: NumericOp,
         /// Finite numeric comparison target.
-        value: f64,
+        value: Number,
     },
     /// Inclusive numeric Fast Field range (`field:gte TO lte`).
     NumericRange {
         /// Fast Field name.
         field: String,
         /// Inclusive lower bound.
-        gte: f64,
+        gte: Number,
         /// Inclusive upper bound.
-        lte: f64,
+        lte: Number,
     },
 }
 
@@ -249,6 +253,31 @@ impl FilterExpr {
     #[must_use]
     pub const fn is_numeric_leaf(&self) -> bool {
         matches!(self, Self::Numeric { .. } | Self::NumericRange { .. })
+    }
+
+    /// Returns the field of a predicate on a number and the range it stands for, or `None` for any other.
+    pub(crate) fn as_numeric_range(&self) -> Option<(&str, NumericRange)> {
+        let mut range = NumericRange::default();
+        let field = match self {
+            Self::Numeric { field, cmp, value } => {
+                let bound = Some(*value);
+                match cmp {
+                    NumericOp::Eq => (range.gte, range.lte) = (bound, bound),
+                    NumericOp::Ne => range.ne = bound,
+                    NumericOp::Gt => range.gt = bound,
+                    NumericOp::Gte => range.gte = bound,
+                    NumericOp::Lt => range.lt = bound,
+                    NumericOp::Lte => range.lte = bound,
+                }
+                field
+            }
+            Self::NumericRange { field, gte, lte } => {
+                (range.gte, range.lte) = (Some(*gte), Some(*lte));
+                field
+            }
+            _ => return None,
+        };
+        Some((field, range))
     }
 
     /// Calls `visit` with the attribute of every predicate and stops at the first error.
@@ -454,8 +483,8 @@ pub fn parse_numeric_filter_atom(raw: &str) -> Result<Option<FilterExpr>> {
                 "numericFilter `{trimmed}` has an empty field name"
             )));
         }
-        let lo = parse_finite_f64(raw_lo.trim(), trimmed)?;
-        let hi = parse_finite_f64(raw_hi.trim(), trimmed)?;
+        let lo = parse_finite_number(raw_lo.trim(), trimmed)?;
+        let hi = parse_finite_number(raw_hi.trim(), trimmed)?;
         return Ok(Some(FilterExpr::NumericRange {
             field,
             gte: lo,
@@ -478,7 +507,7 @@ pub fn parse_numeric_filter_atom(raw: &str) -> Result<Option<FilterExpr>> {
                     "numericFilter `{trimmed}` has an empty field name"
                 )));
             }
-            let num = parse_finite_f64(raw_num.trim(), trimmed)?;
+            let num = parse_finite_number(raw_num.trim(), trimmed)?;
             return Ok(Some(FilterExpr::Numeric {
                 field,
                 cmp,
@@ -557,9 +586,9 @@ fn extract_optional_score_suffix(raw: &str) -> Result<(&str, f64)> {
     if !key.trim().eq_ignore_ascii_case("score") {
         return Ok((raw, DEFAULT_OPTIONAL_FILTER_SCORE));
     }
-    let score = parse_finite_f64(val_str.trim(), raw)?;
+    let score = parse_finite_number(val_str.trim(), raw)?;
     let prefix = raw.get(..open_idx).unwrap_or("");
-    Ok((prefix, score))
+    Ok((prefix, score.as_f64()))
 }
 
 fn split_case_insensitive_to(s: &str) -> Option<(&str, &str)> {
@@ -570,8 +599,8 @@ fn split_case_insensitive_to(s: &str) -> Option<(&str, &str)> {
     Some((lo, hi))
 }
 
-fn parse_finite_f64(raw: &str, context: &str) -> Result<f64> {
-    let parsed = raw.parse::<f64>().map_err(|_| {
+fn parse_finite_number(raw: &str, context: &str) -> Result<Number> {
+    let parsed: Number = raw.parse().map_err(|_| {
         SiltError::InvalidQuery(format!("invalid numeric value `{raw}` in `{context}`"))
     })?;
     if !parsed.is_finite() {
@@ -812,7 +841,7 @@ impl<'a> FilterParser<'a> {
                         )));
                     }
                 };
-                let value = parse_finite_f64(raw_num, &field_or_tag)?;
+                let value = parse_finite_number(raw_num, &field_or_tag)?;
                 if field_or_tag.trim().is_empty() {
                     return Err(SiltError::InvalidQuery(
                         "numeric filter field name must not be empty".to_owned(),
@@ -864,9 +893,8 @@ impl<'a> FilterParser<'a> {
         if !was_quoted
             && matches!(self.peek(), Some(Token::Word(w)) if w.eq_ignore_ascii_case("TO"))
             && let Some(Token::Word(hi_str)) = self.peek_offset(1)
-            && let (Ok(lo), Ok(hi)) = (raw_val.parse::<f64>(), hi_str.parse::<f64>())
-            && lo.is_finite()
-            && hi.is_finite()
+            && let Ok(lo) = parse_finite_number(&raw_val, &field)
+            && let Ok(hi) = parse_finite_number(hi_str, &field)
         {
             let _ = self.next();
             let _ = self.next();
@@ -922,43 +950,37 @@ pub fn parse_algolia_filters(input: &str) -> Result<Option<FilterExpr>> {
 
 /// Values from `low` to `high`, both included.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ValueRange {
-    pub(crate) low: f64,
-    pub(crate) high: f64,
+pub(crate) struct ValueRange<T> {
+    pub(crate) low: T,
+    pub(crate) high: T,
 }
 
-impl ValueRange {
-    pub(crate) const NONE: Self = Self::new(f64::INFINITY, f64::NEG_INFINITY);
-
-    pub(crate) const fn new(low: f64, high: f64) -> Self {
+impl<T: Copy + PartialOrd> ValueRange<T> {
+    pub(crate) const fn new(low: T, high: T) -> Self {
         Self { low, high }
     }
 
-    const fn at_least(low: f64) -> Self {
-        Self::new(low, f64::INFINITY)
-    }
-
-    const fn at_most(high: f64) -> Self {
-        Self::new(f64::NEG_INFINITY, high)
-    }
-
-    /// Values above the finite `bound`.
-    const fn above(bound: f64) -> Self {
-        Self::at_least(bound.next_up())
-    }
-
-    /// Values below the finite `bound`.
-    const fn below(bound: f64) -> Self {
-        Self::at_most(bound.next_down())
-    }
-
-    pub(crate) const fn contains(self, value: f64) -> bool {
+    pub(crate) fn contains(self, value: T) -> bool {
         self.low <= value && value <= self.high
     }
 
-    pub(crate) const fn intersect(self, other: Self) -> Self {
-        Self::new(self.low.max(other.low), self.high.min(other.high))
+    pub(crate) fn intersect(self, other: Self) -> Self {
+        let low = if self.low < other.low {
+            other.low
+        } else {
+            self.low
+        };
+        let high = if self.high > other.high {
+            other.high
+        } else {
+            self.high
+        };
+        Self::new(low, high)
     }
+}
+
+impl ValueRange<f64> {
+    pub(crate) const NONE: Self = Self::new(f64::INFINITY, f64::NEG_INFINITY);
 
     /// The smallest range with all values of both.
     pub(crate) const fn cover(self, other: Self) -> Self {
@@ -966,51 +988,173 @@ impl ValueRange {
     }
 }
 
-/// Condition on the values of a numeric column.
+/// Condition on the values of a numeric column. Integers are compared as such, because an `f64` cannot
+/// tell all of them apart.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ColumnTest {
-    Within(ValueRange),
-    /// Neither below nor above the range, which also holds for NaN.
-    NotOutside(ValueRange),
-    NotEqual(f64),
+    I64(ValueTest<i64>),
+    U32(ValueTest<u32>),
+    F32(ValueTest<f64>),
+    F64(ValueTest<f64>),
 }
 
 impl ColumnTest {
-    /// Splits `range` into tests that hold together exactly when [`NumericRange::matches`] does.
-    pub(crate) fn of_range(range: &NumericRange) -> impl Iterator<Item = Self> {
-        let bounds = [
-            range.gte.map(ValueRange::at_least),
-            range.gt.map(ValueRange::above),
-            range.lte.map(ValueRange::at_most),
-            range.lt.map(ValueRange::below),
-        ];
-        let allowed = bounds.into_iter().flatten().reduce(ValueRange::intersect);
-        let not_equal = range.ne.map(Self::NotEqual);
-        allowed.map(Self::NotOutside).into_iter().chain(not_equal)
+    /// Returns tests for a column of `kind` that hold together exactly when [`NumericRange::matches`]
+    /// does. There is at least one unless `range` has no bounds.
+    pub(crate) fn of_range(
+        range: &NumericRange,
+        kind: FastFieldKind,
+    ) -> impl Iterator<Item = Self> + use<> {
+        Self::of_bounds(range, kind, ValueTest::NotOutside)
     }
 
-    /// Returns the field and test of a filter clause on a number, or `None` for any other clause.
-    pub(crate) fn of_clause(clause: &FilterExpr) -> Option<(&str, Self)> {
-        let (field, range) = match clause {
-            FilterExpr::Numeric { field, cmp, value } => {
-                let range = match cmp {
-                    NumericOp::Ne => return Some((field, Self::NotEqual(*value))),
-                    NumericOp::Eq => ValueRange::new(*value, *value),
-                    NumericOp::Gt => ValueRange::above(*value),
-                    NumericOp::Gte => ValueRange::at_least(*value),
-                    NumericOp::Lt => ValueRange::below(*value),
-                    NumericOp::Lte => ValueRange::at_most(*value),
-                };
-                (field, range)
+    /// Like [`Self::of_range`] for the range of a [`FilterExpr`], in which NaN never is.
+    pub(crate) fn of_predicate(
+        range: &NumericRange,
+        kind: FastFieldKind,
+    ) -> impl Iterator<Item = Self> + use<> {
+        Self::of_bounds(range, kind, ValueTest::Within)
+    }
+
+    fn of_bounds(
+        range: &NumericRange,
+        kind: FastFieldKind,
+        within: fn(ValueRange<f64>) -> ValueTest<f64>,
+    ) -> impl Iterator<Item = Self> + use<> {
+        let tests = match kind {
+            FastFieldKind::I64 => {
+                let all = ValueRange::new(i64::MIN, i64::MAX);
+                ValueTest::of_integers(range, all).map(|test| test.map(Self::I64))
             }
-            FilterExpr::NumericRange { field, gte, lte } => (field, ValueRange::new(*gte, *lte)),
-            _ => return None,
+            FastFieldKind::U32 => {
+                let all = ValueRange::new(u32::MIN, u32::MAX);
+                ValueTest::of_integers(range, all).map(|test| test.map(Self::U32))
+            }
+            FastFieldKind::F32 => {
+                ValueTest::of_floats(range, within).map(|test| test.map(Self::F32))
+            }
+            FastFieldKind::F64 => {
+                ValueTest::of_floats(range, within).map(|test| test.map(Self::F64))
+            }
         };
-        Some((field, Self::Within(range)))
+        tests.into_iter().flatten()
     }
 
     /// Returns the one test that holds when both do, if there is such a test.
-    pub(crate) const fn merge(self, other: Self) -> Option<Self> {
+    pub(crate) fn merge(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::I64(a), Self::I64(b)) => a.merge(b).map(Self::I64),
+            (Self::U32(a), Self::U32(b)) => a.merge(b).map(Self::U32),
+            (Self::F32(a), Self::F32(b)) => a.merge(b).map(Self::F32),
+            (Self::F64(a), Self::F64(b)) => a.merge(b).map(Self::F64),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this holds for the `value` of a column of its kind.
+    pub(crate) fn accepts(self, value: Number) -> bool {
+        match (self, value) {
+            (Self::I64(test), Number::Int(value)) => test.accepts(value),
+            (Self::U32(test), Number::Int(value)) => {
+                u32::try_from(value).is_ok_and(|value| test.accepts(value))
+            }
+            (Self::F32(test) | Self::F64(test), Number::Float(value)) => test.accepts(value),
+            _ => false,
+        }
+    }
+
+    /// Clears bit `i` of `bits` unless this holds for element `i` of `column`.
+    pub(crate) fn retain(self, column: &[u8], bits: &mut [u8]) {
+        match self {
+            Self::I64(test) => test.retain(column, bits, i64::from_le_bytes),
+            Self::U32(test) => test.retain(column, bits, u32::from_le_bytes),
+            Self::F32(test) => test.retain(column, bits, |raw| f32::from_le_bytes(raw).into()),
+            Self::F64(test) => test.retain(column, bits, f64::from_le_bytes),
+        }
+    }
+
+    /// Returns the documents of `docs` for whose element of `column` this holds.
+    pub(crate) fn select(self, column: &[u8], docs: &RoaringBitmap) -> Result<RoaringBitmap> {
+        match self {
+            Self::I64(test) => test.select(column, docs, i64::from_le_bytes),
+            Self::U32(test) => test.select(column, docs, u32::from_le_bytes),
+            Self::F32(test) => test.select(column, docs, |raw| f32::from_le_bytes(raw).into()),
+            Self::F64(test) => test.select(column, docs, f64::from_le_bytes),
+        }
+    }
+}
+
+/// Condition on a value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ValueTest<T> {
+    Within(ValueRange<T>),
+    /// Neither below nor above the range, which also holds for NaN.
+    NotOutside(ValueRange<T>),
+    NotEqual(T),
+}
+
+impl<T: Copy + PartialOrd + Into<i128> + TryFrom<i128>> ValueTest<T> {
+    /// Returns tests for integers in the range `all` of their type.
+    fn of_integers(range: &NumericRange, all: ValueRange<T>) -> [Option<Self>; 2] {
+        // The first integer above a bound follows the last one that is not above it.
+        let above = |bound| floor(bound).saturating_add(1);
+        let below = |bound| ceil(bound).saturating_sub(1);
+        let lows = [range.gte.map(ceil), range.gt.map(above)];
+        let highs = [range.lte.map(floor), range.lt.map(below)];
+        let low = lows.into_iter().flatten().max();
+        let high = highs.into_iter().flatten().min();
+
+        let within = (low.is_some() || high.is_some()).then(|| {
+            let low = low.unwrap_or(i128::MIN).max(all.low.into());
+            let high = high.unwrap_or(i128::MAX).min(all.high.into());
+            match (T::try_from(low), T::try_from(high)) {
+                (Ok(low), Ok(high)) => ValueRange::new(low, high),
+                _ => ValueRange::new(all.high, all.low),
+            }
+        });
+        let not_equal = range.ne.map(|bound| match T::try_from(floor(bound)) {
+            Ok(value) if floor(bound) == ceil(bound) => Self::NotEqual(value),
+            _ => Self::Within(all),
+        });
+        [within.map(Self::Within), not_equal]
+    }
+}
+
+/// Returns the largest integer that is not above `bound`.
+fn floor(bound: Number) -> i128 {
+    match bound {
+        Number::Int(value) => value.into(),
+        Number::Float(value) => f64_to_i128(value.floor()),
+    }
+}
+
+/// Returns the smallest integer that is not below `bound`.
+fn ceil(bound: Number) -> i128 {
+    match bound {
+        Number::Int(value) => value.into(),
+        Number::Float(value) => f64_to_i128(value.ceil()),
+    }
+}
+
+impl ValueTest<f64> {
+    /// Returns tests for floating point numbers, of which `within` makes the one for a range.
+    fn of_floats(range: &NumericRange, within: fn(ValueRange<f64>) -> Self) -> [Option<Self>; 2] {
+        let at_least = |low| ValueRange::new(low, f64::INFINITY);
+        let at_most = |high| ValueRange::new(f64::NEG_INFINITY, high);
+        let bounds = [
+            range.gte.map(|bound| at_least(bound.as_f64())),
+            range.gt.map(|bound| at_least(bound.as_f64().next_up())),
+            range.lte.map(|bound| at_most(bound.as_f64())),
+            range.lt.map(|bound| at_most(bound.as_f64().next_down())),
+        ];
+        let allowed = bounds.into_iter().flatten().reduce(ValueRange::intersect);
+        let not_equal = range.ne.map(|bound| Self::NotEqual(bound.as_f64()));
+        [allowed.map(within), not_equal]
+    }
+}
+
+impl<T: Copy + PartialOrd> ValueTest<T> {
+    fn merge(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Within(a), Self::Within(b)) => Some(Self::Within(a.intersect(b))),
             (Self::NotOutside(a), Self::NotOutside(b)) => Some(Self::NotOutside(a.intersect(b))),
@@ -1018,22 +1162,33 @@ impl ColumnTest {
         }
     }
 
-    pub(crate) fn accepts(self, value: f64) -> bool {
+    fn accepts(self, value: T) -> bool {
         match self {
             Self::Within(range) => range.contains(value),
             Self::NotOutside(range) => !(value < range.low || value > range.high),
-            Self::NotEqual(other) => value.partial_cmp(&other) != Some(std::cmp::Ordering::Equal),
+            Self::NotEqual(other) => value != other,
         }
     }
 
-    /// Clears bit `i` of `bits` unless the test accepts the value `decode` gives for element `i` of
-    /// `column`. Tests are told apart once per column, so that each has a loop without branches.
-    pub(crate) fn retain<const N: usize>(
+    /// Returns the documents of `docs` for which this accepts the value that `decode` gives.
+    fn select<const N: usize>(
         self,
         column: &[u8],
-        bits: &mut [u8],
-        decode: impl Fn([u8; N]) -> f64,
-    ) {
+        docs: &RoaringBitmap,
+        decode: impl Fn([u8; N]) -> T,
+    ) -> Result<RoaringBitmap> {
+        let mut kept = Vec::new();
+        visit_elements(column, docs, |doc_id, raw| {
+            if self.accepts(decode(raw)) {
+                kept.push(doc_id);
+            }
+        })?;
+        doc_id_bitmap(kept.into_iter())
+    }
+
+    /// Clears bit `i` of `bits` unless this accepts the value that `decode` gives for element `i` of
+    /// `column`. Tests are told apart once per column, so that each has a loop without branches.
+    fn retain<const N: usize>(self, column: &[u8], bits: &mut [u8], decode: impl Fn([u8; N]) -> T) {
         match self {
             Self::Within(ValueRange { low, high }) => retain_bits(column, bits, |raw| {
                 let value = decode(raw);
@@ -1181,7 +1336,7 @@ mod tests {
                         FilterExpr::Numeric {
                             field: "price".to_owned(),
                             cmp: NumericOp::Lt,
-                            value: 5000.0,
+                            value: Number::Int(5000),
                         },
                         FilterExpr::Facet {
                             field: "sale".to_owned(),
@@ -1209,8 +1364,8 @@ mod tests {
                 filters.first(),
                 Some(&FilterExpr::NumericRange {
                     field: "price".to_owned(),
-                    gte: 100.0,
-                    lte: 500.0,
+                    gte: Number::Int(100),
+                    lte: Number::Int(500),
                 })
             );
             assert_eq!(
@@ -1218,7 +1373,7 @@ mod tests {
                 Some(&FilterExpr::Numeric {
                     field: "price".to_owned(),
                     cmp: NumericOp::Ne,
-                    value: 250.0,
+                    value: Number::Int(250),
                 })
             );
             assert_eq!(
@@ -1240,6 +1395,31 @@ mod tests {
         } else {
             return Err(SiltError::InvalidQuery("expected And root".to_owned()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_integers_exact() -> Result<()> {
+        const ID: i64 = (1 << 53) + 1;
+        let field = || "id".to_owned();
+        let equals = Some(FilterExpr::Numeric {
+            field: field(),
+            cmp: NumericOp::Eq,
+            value: ID.into(),
+        });
+        assert_eq!(parse_algolia_filters(&format!("id = {ID}"))?, equals);
+        assert_eq!(parse_numeric_filter_atom(&format!("id={ID}"))?, equals);
+
+        let range = Some(FilterExpr::NumericRange {
+            field: field(),
+            gte: (-ID).into(),
+            lte: ID.into(),
+        });
+        assert_eq!(parse_algolia_filters(&format!("id:-{ID} TO {ID}"))?, range);
+        assert_eq!(
+            parse_numeric_filter_atom(&format!("id:-{ID} to {ID}"))?,
+            range
+        );
         Ok(())
     }
 
@@ -1295,7 +1475,7 @@ mod tests {
             Some(FilterExpr::Numeric {
                 field: "price".to_owned(),
                 cmp: NumericOp::Ne,
-                value: 1000.0,
+                value: Number::Int(1000),
             })
         );
         assert_eq!(
@@ -1324,7 +1504,34 @@ mod tests {
 mod column_tests {
     use super::*;
 
-    const VALUES: [f64; 12] = [
+    const KINDS: [FastFieldKind; 4] = [
+        FastFieldKind::I64,
+        FastFieldKind::U32,
+        FastFieldKind::F32,
+        FastFieldKind::F64,
+    ];
+
+    /// Integers at the limits of the column types and of what an `f64` can tell apart.
+    const INTEGERS: [i64; 16] = [
+        i64::MIN,
+        i64::MIN + 1,
+        -(1 << 53) - 1,
+        -(1 << 53),
+        -2,
+        -1,
+        0,
+        1,
+        7,
+        (1 << 32) - 1,
+        1 << 32,
+        1 << 53,
+        (1 << 53) + 1,
+        (1 << 53) + 2,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+
+    const FLOATS: [f64; 12] = [
         f64::NEG_INFINITY,
         f64::MIN,
         -1.5,
@@ -1339,44 +1546,121 @@ mod column_tests {
         f64::NAN,
     ];
 
-    fn finite() -> impl Iterator<Item = f64> {
-        VALUES.into_iter().filter(|value| value.is_finite())
+    const SMALL_FLOATS: [f32; 10] = [
+        f32::NEG_INFINITY,
+        f32::MIN,
+        -1.5,
+        -0.0,
+        0.0,
+        1.0,
+        1.0 + f32::EPSILON,
+        7.0,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+
+    /// Returns values of a column of `kind` and how it stores them.
+    fn elements(kind: FastFieldKind) -> Vec<(Number, Vec<u8>)> {
+        match kind {
+            FastFieldKind::I64 => INTEGERS
+                .iter()
+                .map(|&value| (value.into(), value.to_le_bytes().to_vec()))
+                .collect(),
+            FastFieldKind::U32 => INTEGERS
+                .iter()
+                .filter_map(|&value| u32::try_from(value).ok())
+                .map(|value| (value.into(), value.to_le_bytes().to_vec()))
+                .collect(),
+            FastFieldKind::F32 => SMALL_FLOATS
+                .iter()
+                .map(|&value| (f64::from(value).into(), value.to_le_bytes().to_vec()))
+                .collect(),
+            FastFieldKind::F64 => FLOATS
+                .iter()
+                .map(|&value| (value.into(), value.to_le_bytes().to_vec()))
+                .collect(),
+        }
+    }
+
+    /// Bounds that are values of a column, between two of them, or past all of them.
+    fn bounds() -> Vec<Number> {
+        let between = [-0.5, 0.5, 6.5, 4_294_967_295.5, 9_007_199_254_740_992.0];
+        let past = [-9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0];
+        FLOATS
+            .into_iter()
+            .chain(between)
+            .chain(past)
+            .filter(|bound| bound.is_finite())
+            .map(Number::Float)
+            .chain(INTEGERS.map(Number::Int))
+            .collect()
+    }
+
+    fn all_accept(tests: &[ColumnTest], value: Number) -> bool {
+        tests.iter().all(|test| test.accepts(value))
     }
 
     #[test]
     fn tests_of_a_range_agree_with_it() {
-        let bounds: Vec<Option<f64>> = std::iter::once(None).chain(finite().map(Some)).collect();
+        let bounds: Vec<Option<Number>> = std::iter::once(None)
+            .chain(bounds().into_iter().map(Some))
+            .collect();
         let pick = |seed: usize| bounds[seed % bounds.len()];
-        for seed in 0..4_000 {
-            let range = NumericRange {
-                gte: pick(seed),
-                gt: pick(seed / 3),
-                lte: pick(seed / 5),
-                lt: pick(seed / 7),
-                ne: pick(seed / 11),
-            };
-            for value in VALUES {
-                let accepted = ColumnTest::of_range(&range).all(|test| test.accepts(value));
-                assert_eq!(accepted, range.matches(value), "{range:?} on {value}");
+        for kind in KINDS {
+            for seed in 0..12_000 {
+                let range = NumericRange {
+                    gte: pick(seed),
+                    gt: pick(seed / 3),
+                    lte: pick(seed / 5),
+                    lt: pick(seed / 7),
+                    ne: pick(seed / 11),
+                };
+                let tests: Vec<_> = ColumnTest::of_range(&range, kind).collect();
+                assert_eq!(tests.is_empty(), range == NumericRange::default());
+                for (value, _) in elements(kind) {
+                    let expected = range.matches(value);
+                    assert_eq!(
+                        all_accept(&tests, value),
+                        expected,
+                        "{range:?} on {value:?}"
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn tests_of_a_clause_agree_with_it() {
+    fn tests_of_a_predicate_agree_with_it() {
         use NumericOp::{Eq, Gt, Gte, Lt, Lte, Ne};
-        for bound in finite() {
-            for cmp in [Eq, Ne, Gt, Gte, Lt, Lte] {
-                let clause = FilterExpr::Numeric {
-                    field: "price".to_owned(),
-                    cmp,
-                    value: bound,
-                };
-                let (field, test) = ColumnTest::of_clause(&clause).unwrap();
-                assert_eq!(field, "price");
-                for value in VALUES {
-                    let expected = cmp.matches(value, bound);
-                    assert_eq!(test.accepts(value), expected, "{value} {cmp:?} {bound}");
+        let field = || "price".to_owned();
+        for kind in KINDS {
+            let agree = |clause: &FilterExpr, expected: &dyn Fn(Number) -> bool| {
+                let (name, range) = clause.as_numeric_range().unwrap();
+                let tests: Vec<_> = ColumnTest::of_predicate(&range, kind).collect();
+                assert!(name == "price" && !tests.is_empty());
+                for (value, _) in elements(kind) {
+                    let accepted = all_accept(&tests, value);
+                    assert_eq!(accepted, expected(value), "{clause:?} on {value:?}");
+                }
+            };
+            for bound in bounds() {
+                for cmp in [Eq, Ne, Gt, Gte, Lt, Lte] {
+                    let clause = FilterExpr::Numeric {
+                        field: field(),
+                        cmp,
+                        value: bound,
+                    };
+                    agree(&clause, &|value| cmp.matches(value, bound));
+                }
+                for lte in bounds() {
+                    let clause = FilterExpr::NumericRange {
+                        field: field(),
+                        gte: bound,
+                        lte,
+                    };
+                    agree(&clause, &|value| {
+                        Gte.matches(value, bound) && Lte.matches(value, lte)
+                    });
                 }
             }
         }
@@ -1384,58 +1668,91 @@ mod column_tests {
 
     #[test]
     fn merged_tests_hold_when_both_do() {
-        let ranges = [
-            ValueRange::at_least(f64::NEG_INFINITY),
-            ValueRange::above(0.0),
-            ValueRange::below(1.0),
-            ValueRange::new(-1.5, 7.0),
-            ValueRange::new(7.0, 1.0),
-        ];
-        let tests = [ColumnTest::Within, ColumnTest::NotOutside];
-        for (a, b) in ranges.iter().flat_map(|&a| ranges.map(|b| (a, b))) {
-            for of in tests {
-                let merged = of(a).merge(of(b)).unwrap();
-                for value in VALUES {
-                    let both = of(a).accepts(value) && of(b).accepts(value);
-                    assert_eq!(merged.accepts(value), both, "{a:?} {b:?} on {value}");
+        let bounds = bounds();
+        let above = |bound| NumericRange {
+            gt: Some(bound),
+            ..NumericRange::default()
+        };
+        let below = |bound| NumericRange {
+            lt: Some(bound),
+            ..NumericRange::default()
+        };
+        for kind in KINDS {
+            let mut pairs = 0;
+            for (&low, &high) in bounds
+                .iter()
+                .flat_map(|a| bounds.iter().map(move |b| (a, b)))
+            {
+                let (low, high) = (above(low), below(high));
+                for (a, b) in ColumnTest::of_range(&low, kind)
+                    .zip(ColumnTest::of_range(&high, kind))
+                    .chain(
+                        ColumnTest::of_predicate(&low, kind)
+                            .zip(ColumnTest::of_predicate(&high, kind)),
+                    )
+                {
+                    let merged = a.merge(b).unwrap();
+                    pairs += 1;
+                    for (value, _) in elements(kind) {
+                        let both = a.accepts(value) && b.accepts(value);
+                        assert_eq!(merged.accepts(value), both, "{a:?} {b:?} on {value:?}");
+                    }
                 }
             }
+            assert_eq!(pairs, 2 * bounds.len() * bounds.len());
         }
-        assert_eq!(tests[0](ranges[0]).merge(tests[1](ranges[0])), None);
-        assert_eq!(tests[0](ranges[0]).merge(ColumnTest::NotEqual(1.0)), None);
+
+        let within = ValueTest::Within(ValueRange::new(0.0, 1.0));
+        assert_eq!(within.merge(ValueTest::NotEqual(1.0)), None);
+        assert_eq!(
+            within.merge(ValueTest::NotOutside(ValueRange::new(0.0, 1.0))),
+            None
+        );
+        assert_eq!(ColumnTest::F64(within).merge(ColumnTest::F32(within)), None);
     }
 
     #[test]
-    fn retain_clears_exactly_the_rejected_elements() {
-        let tests = [
-            ColumnTest::Within(ValueRange::new(-1.5, 1.0)),
-            ColumnTest::NotOutside(ValueRange::new(-1.5, 1.0)),
-            ColumnTest::NotEqual(0.0),
-        ];
-        for len in [0_usize, 1, 7, 8, 9, 63, 64, 65, 200, 1_000] {
-            let values: Vec<f64> = (0..len).map(|i| VALUES[i * i % VALUES.len()]).collect();
-            let column: Vec<u8> = values
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
+    fn scans_keep_exactly_the_accepted_elements() {
+        let range = NumericRange {
+            gte: Some((-1.5).into()),
+            lt: Some(((1_i64 << 53) + 1).into()),
+            ne: Some(0.into()),
+            ..NumericRange::default()
+        };
+        let docs = |bits: &[u8]| RoaringBitmap::from_lsb0_bytes(0, bits);
+        for (kind, len) in KINDS
+            .into_iter()
+            .flat_map(|kind| [0_usize, 1, 7, 8, 9, 63, 64, 65, 200, 1_000].map(|len| (kind, len)))
+        {
+            let pool = elements(kind);
+            let stored: Vec<_> = (0..len)
+                .map(|i| &pool[(i * i + i / 3) % pool.len()])
                 .collect();
-            let docs = |bits: &[u8]| RoaringBitmap::from_lsb0_bytes(0, bits);
+            let column: Vec<u8> = stored.iter().flat_map(|(_, raw)| raw.clone()).collect();
+            let tests: Vec<_> = ColumnTest::of_range(&range, kind)
+                .chain(ColumnTest::of_predicate(&range, kind))
+                .collect();
+            assert_eq!(tests.len(), 4);
             // The second mask leaves whole blocks empty.
             for mask in [u8::MAX, 0b0101_1010] {
                 let mut bits = vec![mask; len.div_ceil(8)];
                 for byte in bits.iter_mut().skip(16).take(40) {
                     *byte &= mask.wrapping_add(1);
                 }
-                for test in tests {
-                    let mut kept = bits.clone();
-                    test.retain(&column, &mut kept, f64::from_le_bytes);
-                    let mut expected = docs(&bits);
-                    for (raw_id, &value) in (0_u32..).zip(&values) {
-                        if !test.accepts(value) {
+                let mut scope = docs(&bits);
+                scope.remove_range(u32::try_from(len).unwrap()..);
+                for test in &tests {
+                    let mut expected = scope.clone();
+                    for (raw_id, (value, _)) in (0_u32..).zip(&stored) {
+                        if !test.accepts(*value) {
                             expected.remove(raw_id);
                         }
                     }
-                    expected.remove_range(u32::try_from(len).unwrap()..);
+                    let mut kept = bits.clone();
+                    test.retain(&column, &mut kept);
                     assert_eq!(docs(&kept), expected, "{test:?}, {len} values");
+                    let selected = test.select(&column, &scope).unwrap();
+                    assert_eq!(selected, expected, "{test:?}, {len} values");
                 }
             }
         }
