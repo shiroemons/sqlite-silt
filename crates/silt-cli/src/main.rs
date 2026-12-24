@@ -26,8 +26,8 @@ use silt_builder::{
 use silt_engine::types::u64_to_f64;
 use silt_engine::{
     CatalogPreset, CipherKind, ENCRYPTED_HEADER_SIZE, EncryptedHeader, FilterPredicate, Index,
-    NumericRange, Query, SearchPolicy, SearchScratch, SiltKey, SyntheticCatalogIter, WandStats,
-    encrypt_silt_bytes, is_encrypted_silt,
+    NumericRange, PageLimits, Query, SearchPolicy, SearchScratch, SiltKey, SyntheticCatalogIter,
+    WandStats, encrypt_silt_bytes, is_encrypted_silt,
 };
 
 #[derive(Debug, Parser)]
@@ -399,25 +399,16 @@ struct ServeArgs {
 }
 
 fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
-    let mut search_policy = if args.strict_public {
+    let base_policy = if args.strict_public {
         SearchPolicy::strict_public()
     } else {
         SearchPolicy::default()
     };
-    if let Some(lim) = args.max_limit {
-        search_policy.max_limit = lim;
-        if search_policy.max_total_window < lim {
-            search_policy.max_total_window = lim;
-        }
-    }
-    if let Some(off) = args.max_offset {
-        search_policy.max_offset = off;
-        search_policy.max_total_window = off.max(search_policy.max_limit);
-    }
-    // Pages past the candidate pool are empty, so a wider window needs a pool of at least its size.
-    search_policy.max_candidate_limit = search_policy
-        .max_candidate_limit
-        .max(search_policy.max_total_window);
+    let mut search_policy = base_policy.with_page_limits(PageLimits {
+        max_limit: args.max_limit,
+        max_offset: args.max_offset,
+        ..PageLimits::default()
+    });
     if args.disable_explain {
         search_policy.allow_explain = false;
     }

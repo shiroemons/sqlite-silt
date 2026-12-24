@@ -1,0 +1,32 @@
+{
+  "policy": { "preset": "strict-public", "allowed_attributes": ["title"] },
+  "refused_queries": [
+    {
+      "query": { "q": "mug", "limit": 51 },
+      "reason": "limit 51 exceeds policy max_limit 50"
+    },
+    {
+      "query": { "q": "mug", "sort": ["sales_30d:desc"] },
+      "reason": "attribute `sales_30d` is not permitted by search policy"
+    },
+    {
+      "query": { "q": "" },
+      "reason": "empty browse-all queries are disabled by search policy"
+    }
+  ],
+  "refused_policies": [
+    {
+      "policy": { "preset": "strict-public" },
+      "reason": "the preset strict-public needs allowed_attributes"
+    },
+    {
+      "policy": { "preset": "strict", "allowed_attributes": ["title"] },
+      "reason": "unknown variant `strict`"
+    },
+    {
+      "policy": { "preset": "strict-public", "allowed_attributes": null },
+      "reason": "allowed_attributes is null"
+    }
+  ],
+  "refused_policy_texts": ["", "null", "undefined", "[]"]
+}

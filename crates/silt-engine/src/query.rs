@@ -772,14 +772,14 @@ pub struct SearchPolicy {
     /// need `_geoloc`.
     ///
     /// Words in the indexed text fields can still be found by searching for them.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_attributes: Option<Vec<String>>,
     /// Attributes besides [`Self::allowed_attributes`] that queries may use, although hits leave them
     /// out.
     ///
     /// This only shortens the hits. Facets, statistics, and scores tell the values of these attributes,
     /// so none of them may be secret.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_query_attributes: Option<Vec<String>>,
 }
 
@@ -839,18 +839,6 @@ impl SearchPolicy {
             allowed_attributes: None,
             allowed_query_attributes: None,
         }
-    }
-
-    /// Parses a [`SearchPolicy`] from JSON, filling any omitted fields with [`Self::default`].
-    ///
-    /// # Errors
-    /// Returns [`SiltError::InvalidQuery`] if the JSON is malformed or has an unknown key, or if the
-    /// policy is not [valid](Self::validate).
-    pub fn from_json_str(input: &str) -> Result<Self> {
-        let policy: Self = serde_json::from_slice(input.as_bytes())
-            .map_err(|err| SiltError::InvalidQuery(format!("policy JSON parse error: {err}")))?;
-        policy.validate()?;
-        Ok(policy)
     }
 
     /// Restricts the attributes that callers of this policy may see to `attributes`.

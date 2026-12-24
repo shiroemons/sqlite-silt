@@ -19,6 +19,7 @@ pub mod language;
 pub mod merchandising;
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 pub mod mmap;
+pub mod policy;
 pub mod positions;
 pub mod postings;
 pub mod query;
@@ -66,6 +67,7 @@ pub use language::{
     is_stop_word, parse_language_option_str,
 };
 pub use merchandising::{BoostNorm, MerchandisingRule, RuleAction};
+pub use policy::{PageLimits, PolicyInfo};
 pub use positions::PositionEntryInput;
 pub use query::{
     DEFAULT_RATING_FACET_MAX, DistinctConfig, DiversityConfig, FacetBucket, FacetSortOrder,

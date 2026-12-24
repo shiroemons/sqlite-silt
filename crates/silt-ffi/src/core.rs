@@ -652,6 +652,41 @@ type = "i64"
     }
 
     #[test]
+    fn policies_mean_the_same_as_in_the_other_languages() -> FfiResult<()> {
+        let cases = include_str!("../../../sdks/testdata/policy.json");
+        let cases: serde_json::Value = serde_json::from_str(cases)
+            .map_err(|err| FfiError::new(StatusCode::Internal, err.to_string()))?;
+        let idx = FfiIndex::from_bytes(sample_silt_bytes()?, true)?;
+        let policy = cases["policy"].to_string();
+        let message = |query: &str, policy: &str| {
+            let found = idx.search_with_policy_json(query, Some(policy));
+            found.unwrap_or_else(|err| err.message)
+        };
+        assert!(message(r#"{"q":"mug"}"#, &policy).starts_with("{\"hits\""));
+        for case in cases["refused_queries"].as_array().into_iter().flatten() {
+            let error = message(&case["query"].to_string(), &policy);
+            let reason = case["reason"].as_str().unwrap_or("no reason");
+            assert!(error.contains(reason), "{case}: {error}");
+        }
+        for text in cases["refused_policy_texts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let text = text.as_str().unwrap_or_default();
+            let answer = message(r#"{"q":"mug"}"#, text);
+            // These functions have always taken an empty text for the default policy, as NULL.
+            let expected = if text.is_empty() {
+                "{\"hits\""
+            } else {
+                "expected a JSON object"
+            };
+            assert!(answer.contains(expected), "{text}: {answer}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ffi_registry_supports_atomic_reload_and_concurrent_reads() -> FfiResult<()> {
         let bytes = sample_silt_bytes()?;
         let reg = Arc::new(FfiRegistry::new());
