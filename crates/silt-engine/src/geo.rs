@@ -3,6 +3,8 @@
 //! `aroundPrecision`, `minimumAroundRadius`, `insideBoundingBox`, `insidePolygon`), and
 //! `_rankingInfo` geo diagnostics.
 
+use std::collections::BinaryHeap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
@@ -972,6 +974,40 @@ pub(crate) fn compute_minimum_around_radius_cutoff(
     min_radius.max(kth_dist)
 }
 
+/// Finds the same radius as [`compute_minimum_around_radius_cutoff`], but remembers only the shortest
+/// distances: a search without words may offer the distance of every document in the index.
+pub(crate) struct NearestDistances {
+    wanted: usize,
+    /// The longest of them is on top.
+    shortest: BinaryHeap<u64>,
+}
+
+impl NearestDistances {
+    pub(crate) fn new(wanted: usize) -> Self {
+        Self {
+            wanted: wanted.max(1),
+            shortest: BinaryHeap::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, distance: u64) {
+        if self.shortest.len() < self.wanted {
+            self.shortest.push(distance);
+        } else if let Some(mut longest) = self.shortest.peek_mut()
+            && distance < *longest
+        {
+            *longest = distance;
+        }
+    }
+
+    /// Returns the shortest radius from `min_radius` up that holds as many documents as wanted.
+    pub(crate) fn radius_from(&self, min_radius: u64) -> u64 {
+        self.shortest
+            .peek()
+            .map_or(min_radius, |&longest| longest.max(min_radius))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1193,5 +1229,30 @@ mod tests {
             compute_minimum_around_radius_cutoff(&mut d3, 1_000, 5),
             1_000
         );
+    }
+
+    #[test]
+    fn nearest_distances_find_the_same_radius_as_sorting_all() {
+        let mut state = 7;
+        let distances: Vec<u64> = (0..500_u32)
+            .map(|_| u64::from(next_unit(&mut state) < 0.5) + (state >> 52))
+            .collect();
+        for count in [0, 1, 2, 5, 100, 500] {
+            let offered = distances.get(..count).unwrap_or(&[]);
+            for wanted in [0, 1, 2, 5, 99, 100, 101, usize::MAX] {
+                let mut nearest = NearestDistances::new(wanted);
+                for &distance in offered {
+                    nearest.push(distance);
+                }
+                for min_radius in [0, 1, 300, 2_000, 5_000] {
+                    let mut all = offered.to_vec();
+                    assert_eq!(
+                        nearest.radius_from(min_radius),
+                        compute_minimum_around_radius_cutoff(&mut all, min_radius, wanted),
+                        "count={count} wanted={wanted} min_radius={min_radius}"
+                    );
+                }
+            }
+        }
     }
 }

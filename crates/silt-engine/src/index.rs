@@ -35,7 +35,7 @@ use crate::format::{
 };
 use crate::geo::{
     AroundPrecision, AroundRadius, BoundedPolygon, GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoBoundingBox,
-    GeoBounds, GeoOrigin, GeoPoint, RadiusFilter, compute_minimum_around_radius_cutoff,
+    GeoBounds, GeoOrigin, GeoPoint, NearestDistances, RadiusFilter,
 };
 use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
@@ -2956,19 +2956,14 @@ impl Index {
                 grown,
             } => {
                 let origin = GeoOrigin::new(*center);
-                let mut distances = Vec::new();
+                let mut nearest = NearestDistances::new(*target_k);
                 visit_docs(&source, |raw_id| {
                     if let Some(point) = points.get(DocId(raw_id))? {
-                        distances.push(origin.distance_u64(point));
+                        nearest.push(origin.distance_u64(point));
                     }
                     Ok(())
                 })?;
-                let radius = compute_minimum_around_radius_cutoff(
-                    &mut distances,
-                    *min_radius_meters,
-                    *target_k,
-                );
-                let circle = RadiusFilter::new(*center, radius);
+                let circle = RadiusFilter::new(*center, nearest.radius_from(*min_radius_meters));
                 grown.set(circle);
                 self.filter_bitmap_by_geo(&source, &PreparedGeoFilter::Radius(circle))
             }
