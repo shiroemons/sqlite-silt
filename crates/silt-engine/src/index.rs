@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::automaton::{TokenExpandOptions, VocabMatch, expand_vocabulary};
 use crate::budget::{MemoryBudget, MemoryReservation};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
-use crate::defaults::SearchDefaults;
+use crate::defaults::{IndexDefaults, SearchDefaults};
 use crate::error::{Result, SiltError};
 use crate::facets::{FacetEntry, FacetStore};
 use crate::filter::{
@@ -818,8 +818,9 @@ pub struct Index {
     footer: FileFooter,
     toc: Vec<TocEntry>,
     metadata: IndexMetadata,
-    search_defaults: SearchDefaults,
-    ignored_search_defaults: Vec<String>,
+    /// In a box, so that the fields which every score needs stay close together. Otherwise CPUs need
+    /// more instructions to load them.
+    pub(crate) defaults: Box<IndexDefaults>,
     rule_triggers: RuleTriggers,
     vocab_range: ByteRange,
     term_table_range: ByteRange,
@@ -949,8 +950,7 @@ impl Index {
         }
 
         let metadata = parse_metadata(meta_range.slice(bytes)?, &header)?;
-        let (search_defaults, ignored_search_defaults) =
-            SearchDefaults::from_metadata(&metadata.search_defaults);
+        let defaults = Box::new(IndexDefaults::from_metadata(&metadata.search_defaults));
         let kana_infix = parse_kana_infix_section(
             bytes,
             &toc,
@@ -997,8 +997,7 @@ impl Index {
             toc,
             rule_triggers: RuleTriggers::new(&metadata.rules),
             metadata,
-            search_defaults,
-            ignored_search_defaults,
+            defaults,
             vocab_range,
             term_table_range,
             postings_range,
@@ -1077,8 +1076,8 @@ impl Index {
             stored_fields: self.metadata.stored_fields.clone(),
             attribute_for_distinct: self.metadata.attribute_for_distinct.clone(),
             rendering_content: self.metadata.rendering_content.clone(),
-            search_defaults: self.search_defaults.clone(),
-            ignored_search_defaults: self.ignored_search_defaults.clone(),
+            search_defaults: self.defaults.known.clone(),
+            ignored_search_defaults: self.defaults.ignored.clone(),
             sections: self.toc.clone(),
             has_geo: self.has_geo(),
             has_positions: self.has_positions(),
@@ -1225,14 +1224,14 @@ impl Index {
     /// Returns the values that this index has for what queries leave out.
     #[must_use]
     pub const fn search_defaults(&self) -> &SearchDefaults {
-        &self.search_defaults
+        &self.defaults.known
     }
 
     /// Returns the names of the search defaults in this index that have no effect, because only a
     /// later version knows them.
     #[must_use]
     pub fn ignored_search_defaults(&self) -> &[String] {
-        &self.ignored_search_defaults
+        &self.defaults.ignored
     }
 
     /// Computes finite `(min, max)` bounds for every user-defined numeric Fast Field.

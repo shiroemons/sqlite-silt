@@ -274,23 +274,39 @@ impl SearchDefaults {
             .and_then(serde_json::from_value)
             .map_err(|err| SiltError::InvalidFormat(format!("search defaults: {err}")))
     }
+}
 
-    /// Reads what [`Self::to_metadata`] wrote, and returns the keys that mean nothing to this version
-    /// besides. A later version may have written them, and its indexes can still be searched.
-    pub(crate) fn from_metadata(metadata: &BTreeMap<String, Value>) -> (Self, Vec<String>) {
-        let mut defaults = Self::default();
+/// The defaults in the metadata of an index.
+#[derive(Debug)]
+pub(crate) struct IndexDefaults {
+    pub(crate) known: SearchDefaults,
+    /// Keys that mean nothing to this version. A later version may have written them, and its indexes
+    /// can still be searched.
+    pub(crate) ignored: Vec<String>,
+    /// Whether nothing is known, which every query needs to find out.
+    is_empty: bool,
+}
+
+impl IndexDefaults {
+    /// Reads what [`SearchDefaults::to_metadata`] wrote.
+    pub(crate) fn from_metadata(metadata: &BTreeMap<String, Value>) -> Self {
+        let mut known = SearchDefaults::default();
         let mut ignored = Vec::new();
         for (key, value) in metadata {
-            let mut next = defaults.clone();
+            let mut next = known.clone();
             let is_known = serde_json::to_vec(value)
                 .is_ok_and(|json| next.set_from_json(key, &json) && next.check().is_ok());
             if is_known {
-                defaults = next;
+                known = next;
             } else {
                 ignored.push(key.clone());
             }
         }
-        (defaults, ignored)
+        Self {
+            is_empty: known.is_empty(),
+            known,
+            ignored,
+        }
     }
 }
 
@@ -305,7 +321,7 @@ impl Index {
     /// Returns [`SiltError::InvalidQuery`] on JSON syntax errors or invalid parameter values.
     pub fn query_from_json(&self, json: &str) -> Result<Query> {
         let mut query = parse_query(json)?;
-        if !self.search_defaults().is_empty() {
+        if !self.defaults.is_empty {
             self.search_defaults()
                 .complete(&mut query, json.as_bytes())?;
         }
@@ -325,7 +341,7 @@ impl Index {
     pub fn query_from_json_with_policy(&self, json: &str, policy: &SearchPolicy) -> Result<Query> {
         let mut query = parse_query(json)?;
         let defaults = self.search_defaults();
-        if defaults.is_empty() && defaults.lowered_by(policy).next().is_none() {
+        if self.defaults.is_empty && defaults.lowered_by(policy).next().is_none() {
             return Ok(query);
         }
         let given = (defaults.under(policy)).complete(&mut query, json.as_bytes())?;
@@ -383,7 +399,8 @@ mod tests {
     fn read(metadata: Value) -> Result<(SearchDefaults, Vec<String>)> {
         let metadata = serde_json::from_value(metadata)
             .map_err(|err| SiltError::InvalidFormat(err.to_string()))?;
-        Ok(SearchDefaults::from_metadata(&metadata))
+        let defaults = IndexDefaults::from_metadata(&metadata);
+        Ok((defaults.known, defaults.ignored))
     }
 
     #[test]
@@ -426,10 +443,7 @@ mod tests {
         let metadata = defaults.to_metadata()?;
         let json = json!({ "typo_tolerance": "min", "boost": { "stock": 0.3 }, "distinct": 2 });
         assert_eq!(json!(metadata), json);
-        assert_eq!(
-            SearchDefaults::from_metadata(&metadata),
-            (defaults, Vec::new())
-        );
+        assert_eq!(read(json!(metadata))?, (defaults, Vec::new()));
         Ok(())
     }
 }
