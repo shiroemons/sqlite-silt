@@ -303,7 +303,7 @@ Closed and hyphenated compounds such as `MacBook` and `T-shirt` are one term as 
 - The two settings are independent. Indexes built with v0.8.0 or older need to be rebuilt to match inside ASCII words.
 
 ## Scoring & Merchandising Order
-1. **Text Relevance**: `text_score = sum(BM25F(term) * match_decay)` (configurable per-field weights, default `k1 = 1.2`, `b = 0.75`). A field with weight `0` adds no score, so a document whose query terms match only there is not a hit. Quoted phrases and exclusions still look at it.
+1. **Text Relevance**: `text_score = sum(BM25F(term) * match_decay)` (configurable per-field weights, and `k1` and `b` from `[ranking]` in `schema.toml`, which are `1.2` and `0.75` by default). A field with weight `0` adds no score, so a document whose query terms match only there is not a hit. Quoted phrases and exclusions still look at it.
 2. **Re-ranking Score (Top-K)**:
    `final_score = text_score + business_boost + affinity_boost + optional_filter_boost + rule_boost - rule_penalty`
    - Numeric Fast Fields used in `boost` apply `log1p(max(0, v))` normalization unless configured linear.

@@ -494,6 +494,7 @@ impl BuildSchema {
             .map(compile_geo_field)
             .transpose()?;
 
+        config.ranking.validate()?;
         let synonyms = normalize_synonym_map(&config.synonyms);
 
         for rule in &config.rules {
@@ -504,8 +505,8 @@ impl BuildSchema {
 
         let schema = Self {
             tokenizer_preset: config.tokenizer.preset.clone(),
-            bm25_k1: DEFAULT_BM25_K1,
-            bm25_b: DEFAULT_BM25_B,
+            bm25_k1: config.ranking.bm25_k1,
+            bm25_b: config.ranking.bm25_b,
             text_fields,
             facet_fields,
             explicit_facet_count,
@@ -2005,7 +2006,7 @@ fn compute_posting_bm25f(
     if weighted_tf <= 0.0 {
         return 0.0;
     }
-    idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1)
+    idf * ((weighted_tf * (k1 + 1.0)) / (weighted_tf + k1))
 }
 
 /// Joins the encoded sections into one file image, and frees each of them as soon as it is copied.

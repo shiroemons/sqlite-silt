@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use silt_builder::{BuildSchema, CompiledIndex, ImportOptions, SchemaConfig, build_from_path};
 use silt_engine::{Index, Query};
 
-type TestResult = Result<(), Box<dyn Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// A schema in which every column has its own name, for [`ROW`].
 const SCHEMA: &str = r#"
@@ -484,5 +484,39 @@ fn a_default_for_distinct_needs_an_attribute() -> TestResult {
     let expected = "[search] has distinct, which has no effect without attribute_for_distinct";
     assert_eq!(warnings(&ungrouped("distinct = true"), &row)?, [expected]);
     assert_eq!(warnings(&ungrouped("distinct = false"), &row)?, [""; 0]);
+    Ok(())
+}
+
+#[test]
+fn ranking_values_reach_the_index_within_their_range() -> TestResult {
+    let build = |ranking: &str| -> TestResult<Index> {
+        let file = TempFile::new("silt");
+        let schema = format!("{SCHEMA}\n[ranking]\n{ranking}\n");
+        compile(&schema, &TempFile::with("jsonl", ROW)?)?.write(&file.0)?;
+        Ok(Index::open(&file.0)?)
+    };
+    for (ranking, expected) in [
+        ("", (1.2, 0.75)),
+        ("bm25_k1 = 0", (0.0, 0.75)),
+        ("bm25_k1 = 10\nbm25_b = 1", (10.0, 1.0)),
+        ("bm25_b = 0.0", (1.2, 0.0)),
+    ] {
+        let info = build(ranking)?.info();
+        let found = (info.bm25_k1, info.bm25_b);
+        assert!(found == expected, "{ranking}: {found:?}");
+    }
+    for (ranking, reason) in [
+        (
+            "bm25_k1 = 10.1",
+            "`bm25_k1` in [ranking] must be from 0 to 10",
+        ),
+        ("bm25_k1 = -0.1", "`bm25_k1`"),
+        ("bm25_k1 = nan", "`bm25_k1`"),
+        ("bm25_b = 1.1", "`bm25_b` in [ranking] must be from 0 to 1"),
+        ("bm25_b = -inf", "`bm25_b`"),
+    ] {
+        let error = build(ranking).err().ok_or("no error")?.to_string();
+        assert!(error.contains(reason), "{ranking}: {error}");
+    }
     Ok(())
 }

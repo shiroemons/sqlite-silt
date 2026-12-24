@@ -4319,7 +4319,9 @@ impl PostingScorer for Index {
         if weighted_tf <= 0.0 {
             return Ok(0.0);
         }
-        Ok(idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1))
+        // With a `k1` of 0, the division gives exactly 1. In another order, rounding errors would put
+        // documents with the same score in an order.
+        Ok(idf * ((weighted_tf * (k1 + 1.0)) / (weighted_tf + k1)))
     }
 }
 

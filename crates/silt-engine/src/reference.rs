@@ -1323,7 +1323,7 @@ impl ReferenceEngine {
         let df_f64 = f64::from(expanded.counted_df);
         let idf = ((n - df_f64 + 0.5) / (df_f64 + 0.5)).ln_1p();
         let k1 = self.schema.bm25_k1;
-        idf * (weighted_tf * (k1 + 1.0)) / (weighted_tf + k1)
+        idf * ((weighted_tf * (k1 + 1.0)) / (weighted_tf + k1))
     }
 
     fn compute_business_boost(&self, doc: &IndexedDoc, boosts: &BTreeMap<String, f64>) -> f64 {

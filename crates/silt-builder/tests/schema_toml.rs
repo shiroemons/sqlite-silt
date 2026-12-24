@@ -5,7 +5,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
-use silt_builder::{InferredSchema, SchemaConfig, SchemaTemplate};
+use silt_builder::{InferredSchema, RankingConfig, SchemaConfig, SchemaTemplate};
 use silt_engine::RuleAction;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -63,6 +63,7 @@ fn unknown_keys_are_refused_in_every_table() {
         "[fields.geo]\nlatt = \"y\"",
         "[[rules]]\nexternal_id = [1]",
         "[search]\nlimt = 24",
+        "[ranking]\nbm25_k = 1.5",
         "[rendering_content]\nfacetOrderin = {}",
         "[rendering_content.facetOrdering]\nfacet = {}",
         "[rendering_content.facetOrdering.facets]\nordr = []",
@@ -161,6 +162,7 @@ fn the_reference_in_the_guide_is_right() -> TestResult {
         let rule = config.rules.first().ok_or("no rule")?;
         assert!(rule.user_data.is_some() && !rule.contexts.is_empty());
         assert!(config.search.boost.is_some() && config.search.highlight == Some(true));
+        assert_eq!(config.ranking, RankingConfig::default());
     }
     Ok(())
 }

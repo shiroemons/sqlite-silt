@@ -229,6 +229,11 @@ attributes_to_retrieve = ["title", "price_yen"]   # Default: none
 # disable_typo_tolerance_on_attributes = ["title"]
 # boost = { sales_30d = 0.3 }
 
+# [Optional] How the number of times a word occurs, and the length of fields, change the score (BM25)
+# [ranking]
+# bm25_k1 = 1.2   # 0..=10. With 0, a word counts the same however often it occurs in a document
+# bm25_b = 0.75   # 0..=1. With 0, a word counts the same in long and short fields
+
 # [Optional] Synonym dictionary (expanded at query time with 0.6x decay)
 [synonyms]
 "マグカップ" = ["コーヒーカップ", "mug"]

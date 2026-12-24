@@ -8,6 +8,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
+use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
 use silt_engine::{
     BoostNorm, CatalogPreset, DEFAULT_HIERARCHICAL_SEPARATOR, FastFieldKind, GeoPoint,
     MerchandisingRule, RenderingContent, SearchDefaults, SyntheticCatalogIter,
@@ -111,6 +112,9 @@ pub struct SchemaConfig {
     /// Optional `renderingContent` metadata (`facetOrdering` for `InstantSearch` `dynamicWidgets`).
     #[serde(default, deserialize_with = "strict::rendering_content")]
     pub rendering_content: Option<RenderingContent>,
+    /// Values that scores depend on (`[ranking]`).
+    #[serde(default)]
+    pub ranking: RankingConfig,
     /// Values for what queries leave out (`[search]`), with the names of the query JSON.
     #[serde(
         default,
@@ -133,6 +137,46 @@ pub struct SchemaConfig {
     /// `10`). Readers up to v0.7.1 only open the uncompressed `SectionKind::StoredDocs` (`7`).
     #[serde(default = "enabled_by_default")]
     pub compress_stored: bool,
+}
+
+/// Values that the scores of an index depend on. Queries cannot change them, because the index contains
+/// the largest score of every block of postings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RankingConfig {
+    /// How much more a document scores that contains a word more often, from `0` (not at all) to `10`.
+    pub bm25_k1: f64,
+    /// How much less long fields score than short ones, from `0` (the same) to `1`.
+    pub bm25_b: f64,
+}
+
+impl Default for RankingConfig {
+    fn default() -> Self {
+        Self {
+            bm25_k1: DEFAULT_BM25_K1,
+            bm25_b: DEFAULT_BM25_B,
+        }
+    }
+}
+
+impl RankingConfig {
+    /// Largest `bm25_k1`. The index stores at most 256 as the largest score of a block of postings, and
+    /// no word can score more up to this value.
+    const MAX_BM25_K1: f64 = 10.0;
+
+    fn validate(self) -> Result<()> {
+        for (key, value, max) in [
+            ("bm25_k1", self.bm25_k1, Self::MAX_BM25_K1),
+            ("bm25_b", self.bm25_b, 1.0),
+        ] {
+            if !(0.0..=max).contains(&value) {
+                return Err(BuildError::InvalidSchema(format!(
+                    "`{key}` in [ranking] must be from 0 to {max} (got {value})"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 const fn enabled_by_default() -> bool {
