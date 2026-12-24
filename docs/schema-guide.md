@@ -68,6 +68,18 @@ silt query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit"
 # silt query catalog.silt --query-file query.json --key-file catalog.silt.key
 ```
 
+### Let Your Editor Help
+
+The first line that `silt init` writes tells your editor which keys exist:
+
+```toml
+#:schema https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/schemas/schema.toml.json
+```
+
+Editors that use [Taplo](https://taplo.tamasfe.dev/) for TOML, such as VS Code with the *Even Better TOML* extension, then suggest keys and values, explain them, and mark mistakes while you type. `silt init` links to the file of its own version instead of `main`. Add the line above to a `schema.toml` that you already have.
+
+The editor does not know your data. Whether the columns exist, for example, only `silt build --check` tells you.
+
 ---
 
 ## 3. Classifying Your Columns (5 Buckets)

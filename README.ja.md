@@ -149,7 +149,7 @@ silt serve catalog.silt --key-file catalog.silt.key --alias catalog
 
 PowerShell と `cmd.exe` では、コマンドに直接書いた JSON の引用符の扱いが異なります。Windows ではクエリをファイルに保存し、`--query-file query.json` で渡してください。
 
-自分のデータを使う場合は、`silt init --source app.sqlite --out schema.toml` でコメント付きのスキーマを生成します。重み、ファセット、同義語、検索の既定値の調整方法は[スキーマガイド][schema-guide]にあります。スキーマがデータに合っているかは、`silt build --check` で確かめられます。
+自分のデータを使う場合は、`silt init --source app.sqlite --out schema.toml` でコメント付きのスキーマを生成します。このファイルでは、[エディターの補完と書き間違いの検査][schema-editor]が使えます。重み、ファセット、同義語、検索の既定値の調整方法は[スキーマガイド][schema-guide]にあります。スキーマがデータに合っているかは、`silt build --check` で確かめられます。
 
 ## インストール
 
@@ -391,6 +391,7 @@ flowchart TD
 [releases]: https://github.com/shiroemons/sqlite-silt/releases
 [roadmap]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/roadmap.md
 [schema-guide]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/schema-guide.md
+[schema-editor]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/schema-guide.md#let-your-editor-help
 [sdk-android]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/android/README.md
 [sdk-go]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/go/README.md
 [sdk-instantsearch]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/instantsearch/README.md

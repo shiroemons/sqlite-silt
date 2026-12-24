@@ -147,7 +147,7 @@ silt serve catalog.silt --key-file catalog.silt.key --alias catalog
 
 PowerShell and `cmd.exe` handle quotes in inline JSON differently. On Windows, put the query in a file and pass `--query-file query.json` instead.
 
-For your own data, run `silt init --source app.sqlite --out schema.toml` to get a commented schema, then tune weights, facets, synonyms, and search defaults with the [schema guide][schema-guide]. `silt build --check` tells you if the schema does not fit your data.
+For your own data, run `silt init --source app.sqlite --out schema.toml` to get a commented schema that [editors can complete and check][schema-editor], then tune weights, facets, synonyms, and search defaults with the [schema guide][schema-guide]. `silt build --check` tells you if the schema does not fit your data.
 
 ## Installation
 
@@ -389,6 +389,7 @@ Licensed under either [MIT][license-mit] or [Apache-2.0][license-apache], at you
 [releases]: https://github.com/shiroemons/sqlite-silt/releases
 [roadmap]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/roadmap.md
 [schema-guide]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/schema-guide.md
+[schema-editor]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/schema-guide.md#let-your-editor-help
 [sdk-android]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/android/README.md
 [sdk-go]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/go/README.md
 [sdk-instantsearch]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/instantsearch/README.md

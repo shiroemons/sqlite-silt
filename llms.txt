@@ -22,7 +22,7 @@ Key facts to know before integrating or modifying Silt:
 ## Core Documentation
 
 - [Project Overview](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/README.md): Architecture overview, 3-command quick start, runnable examples, SDK matrix, and 100K/1M/5M benchmark results.
-- [Schema & Getting Started Guide](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/schema-guide.md): Step-by-step guide to `silt init`, column classification, full `schema.toml` reference, and mapping schema fields to query JSON.
+- [Schema & Getting Started Guide](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/schema-guide.md): Step-by-step guide to `silt init`, editor completion with the JSON Schema in `schemas/schema.toml.json`, column classification, full `schema.toml` reference, and mapping schema fields to query JSON.
 - [Query & Merchandising Specification](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/query-spec.md): SQL API (`silt_open*`, `silt_reload*`, `silt_search`, `silt_hits`), Query JSON schema, `silt serve` HTTP & Algolia InstantSearch endpoints, typo thresholds, BM25F scoring, and merchandising precedence.
 - [Configuration Guide](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/configuration.md): Which setting belongs in `schema.toml`, the search policy, or the query, and how to limit client queries with a policy in `silt serve`, SQL, and every SDK.
 - [Security & Data Protection Guide](https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/docs/security.md): Threat model, default `XChaCha20-Poly1305` encryption, `SearchPolicy` anti-scraping guardrails, hardened `silt serve` flags, SQLite `SILT_ALLOWED_DIR` path confinement, and mobile/macOS key management.

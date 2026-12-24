@@ -145,26 +145,42 @@ fn schemas_of_the_repository_have_no_unknown_keys() -> TestResult {
 #[test]
 fn the_reference_in_the_guide_is_right() -> TestResult {
     let guide = std::fs::read_to_string(repository_file("docs/schema-guide.md"))?;
-    let schemas: Vec<&str> = guide
+    let blocks: Vec<&str> = guide
         .split("```toml\n")
         .skip(1)
         .filter_map(|rest| rest.split("```").next())
         .collect();
-    assert_eq!(schemas.len(), 1);
-    for schema in schemas {
-        let config = SchemaConfig::from_toml_str(schema)?;
-        let rule = config.rules.first().ok_or("no rule")?;
-        assert_eq!(rule.action, RuleAction::Boost(0.5));
+    let [editor_line, schema] = blocks.as_slice() else {
+        return Err(format!("{} TOML blocks", blocks.len()).into());
+    };
+    let file = editor_line
+        .strip_prefix("#:schema https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/")
+        .ok_or("no link to the JSON Schema")?;
+    assert!(repository_file(file.trim_end()).is_file(), "{file}");
 
-        let config = SchemaConfig::from_toml_str(&uncommented(schema))?;
-        assert!(!config.kana_infix && config.store_positions);
-        assert!(config.fields.geo.is_some() && config.rendering_content.is_some());
-        let rule = config.rules.first().ok_or("no rule")?;
-        assert!(rule.user_data.is_some() && !rule.contexts.is_empty());
-        assert!(config.search.boost.is_some() && config.search.highlight == Some(true));
-        assert_eq!(config.ranking, RankingConfig::default());
-    }
+    let config = SchemaConfig::from_toml_str(schema)?;
+    let rule = config.rules.first().ok_or("no rule")?;
+    assert_eq!(rule.action, RuleAction::Boost(0.5));
+
+    let config = SchemaConfig::from_toml_str(&uncommented(schema))?;
+    assert!(!config.kana_infix && config.store_positions);
+    assert!(config.fields.geo.is_some() && config.rendering_content.is_some());
+    let rule = config.rules.first().ok_or("no rule")?;
+    assert!(rule.user_data.is_some() && !rule.contexts.is_empty());
+    assert!(config.search.boost.is_some() && config.search.highlight == Some(true));
+    assert_eq!(config.ranking, RankingConfig::default());
     Ok(())
+}
+
+/// Checks that the first line tells editors where the JSON Schema of this version is.
+fn assert_editors_find_the_keys(schema: &str) {
+    let file = "schemas/schema.toml.json";
+    let line = format!(
+        "#:schema https://raw.githubusercontent.com/shiroemons/sqlite-silt/v{}/{file}",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(schema.lines().next(), Some(line.as_str()));
+    assert!(repository_file(file).is_file());
 }
 
 #[test]
@@ -174,6 +190,7 @@ fn what_silt_init_writes_is_right() -> TestResult {
         SchemaTemplate::Blog,
         SchemaTemplate::Docs,
     ] {
+        assert_editors_find_the_keys(template.render_toml());
         SchemaConfig::from_toml_str(template.render_toml())?;
         SchemaConfig::from_toml_str(&uncommented(template.render_toml()))?;
     }
@@ -193,6 +210,7 @@ fn what_silt_init_writes_is_right() -> TestResult {
         skipped_columns: vec![("image".to_owned(), "a BLOB".to_owned())],
     };
     let schema = inferred.render_toml();
+    assert_editors_find_the_keys(&schema);
     assert_eq!(SchemaConfig::from_toml_str(&schema)?.rules.len(), 0);
     let config = SchemaConfig::from_toml_str(&uncommented(&schema))?;
     let rule = config.rules.first().ok_or("no rule")?;
