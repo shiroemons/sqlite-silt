@@ -72,6 +72,12 @@ func main() {
 }
 ```
 
+`Query` leaves out fields with their zero value, so the defaults of the index (`[search]` in `schema.toml`) apply to them. To replace a default by a zero value, pass the query as JSON to `SearchJSON` or `HitsJSON`:
+
+```go
+res, err := client.SearchJSON(ctx, "catalog", `{"q": "まぐかっぷ", "highlight": false}`)
+```
+
 ## Optional: Live SQLite `JOIN` (e.g. Real-Time Stock)
 
 To filter or enrich hits with live SQLite columns, open your SQLite file (e.g. `"file:/data/app.sqlite?mode=ro"`) and call `QueryJoin`:

@@ -60,6 +60,10 @@ let query = Query {
 };
 let res = silt.search("catalog", &query)?;
 
+// If the index has defaults (`[search]` in schema.toml), start from them instead of `Query::default()`:
+//   Query { q: "まぐかっぷ".to_owned(), ..silt.default_query("catalog")? }
+// Without SQLite, use `index.default_query()`, or `index.query_from_json(json)`.
+
 // Live-stock JOIN via silt_hits()
 let q_json = serde_json::to_string(&query)?;
 let mut stmt = silt.connection().prepare(

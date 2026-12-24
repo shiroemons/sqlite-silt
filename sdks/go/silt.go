@@ -194,6 +194,10 @@ type FacetStats struct {
 }
 
 // Query mirrors Silt's JSON query specification (`docs/query-spec.md`).
+//
+// Fields with their zero value are left out, so that the defaults of the index (`[search]` in
+// schema.toml) apply. Use SearchJSON or HitsJSON to replace such a default by a zero value, for example
+// with {"highlight": false}.
 type Query struct {
 	Q                                string                     `json:"q,omitempty"`
 	Filter                           map[string]FilterPredicate `json:"filter,omitempty"`
@@ -470,8 +474,13 @@ func (c *Client) Search(ctx context.Context, alias string, query Query) (*Search
 	if err != nil {
 		return nil, fmt.Errorf("silt_search encode query: %w", err)
 	}
+	return c.SearchJSON(ctx, alias, string(payload))
+}
+
+// SearchJSON is like Search, but takes the query as JSON (`docs/query-spec.md`).
+func (c *Client) SearchJSON(ctx context.Context, alias, queryJSON string) (*SearchResponse, error) {
 	var raw string
-	if err := c.db.QueryRowContext(ctx, "SELECT silt_search(?, ?)", alias, string(payload)).Scan(&raw); err != nil {
+	if err := c.db.QueryRowContext(ctx, "SELECT silt_search(?, ?)", alias, queryJSON).Scan(&raw); err != nil {
 		return nil, fmt.Errorf("silt_search(%q): %w", alias, err)
 	}
 	var resp SearchResponse
@@ -487,11 +496,16 @@ func (c *Client) Hits(ctx context.Context, alias string, query Query) ([]HitRow,
 	if err != nil {
 		return nil, fmt.Errorf("silt_hits encode query: %w", err)
 	}
+	return c.HitsJSON(ctx, alias, string(payload))
+}
+
+// HitsJSON is like Hits, but takes the query as JSON (`docs/query-spec.md`).
+func (c *Client) HitsJSON(ctx context.Context, alias, queryJSON string) ([]HitRow, error) {
 	rows, err := c.db.QueryContext(
 		ctx,
 		"SELECT rank, doc_id, score, pinned FROM silt_hits(?, ?) ORDER BY rank ASC",
 		alias,
-		string(payload),
+		queryJSON,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("silt_hits(%q): %w", alias, err)

@@ -10,6 +10,9 @@ import (
 	"testing"
 )
 
+// lastQueryJSON is what the last search got.
+var lastQueryJSON string
+
 type stubDriver struct{}
 
 type stubConn struct{}
@@ -48,18 +51,13 @@ func (stubConn) QueryContext(_ context.Context, query string, args []driver.Name
 			data: [][]driver.Value{{int64(1)}},
 		}, nil
 	case strings.HasPrefix(query, "SELECT silt_search"):
-		// Verify query JSON parses cleanly.
-		var decoded map[string]any
-		if len(args) >= 2 {
-			if raw, ok := args[1].Value.(string); ok {
-				_ = json.Unmarshal([]byte(raw), &decoded)
-			}
-		}
+		lastQueryJSON, _ = args[1].Value.(string)
 		return &stubRows{
 			cols: []string{"res"},
 			data: [][]driver.Value{{`{"hits":[{"doc_id":1,"external_id":102,"score":0.95,"pinned":false}],"total_hits":1,"facets":{"category_id":[{"value":10,"count":1}]}}`}},
 		}, nil
 	default:
+		lastQueryJSON, _ = args[1].Value.(string)
 		return &stubRows{
 			cols: []string{"rank", "doc_id", "score", "pinned"},
 			data: [][]driver.Value{
@@ -175,5 +173,35 @@ func TestClientLifecycleAndSearch(t *testing.T) {
 	closed, err := client.Close(ctx, "catalog")
 	if err != nil || !closed {
 		t.Fatalf("Close unexpected: closed=%v, err=%v", closed, err)
+	}
+}
+
+func TestQueriesLeaveTheDefaultsToTheIndex(t *testing.T) {
+	db, err := sql.Open("silt_stub", ":memory:")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer db.Close()
+	client, err := NewClient(db)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx := context.Background()
+	query := Query{Q: "mug"}
+	queryJSON := `{"q":"mug","highlight":false,"boost":{}}`
+	for _, call := range []struct {
+		search func() error
+		want   string
+	}{
+		{func() error { _, err := client.Search(ctx, "catalog", query); return err }, `{"q":"mug"}`},
+		{func() error { _, err := client.Hits(ctx, "catalog", query); return err }, `{"q":"mug"}`},
+		{func() error { _, err := client.SearchJSON(ctx, "catalog", queryJSON); return err }, queryJSON},
+		{func() error { _, err := client.HitsJSON(ctx, "catalog", queryJSON); return err }, queryJSON},
+	} {
+		lastQueryJSON = ""
+		if err := call.search(); err != nil || lastQueryJSON != call.want {
+			t.Fatalf("the index got %s instead of %s, err=%v", lastQueryJSON, call.want, err)
+		}
 	}
 }

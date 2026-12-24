@@ -14,7 +14,7 @@ use silt_rusqlite::{SiltConnectionExt, resolve_library_path};
 #[path = "../../../crates/silt-builder/tests/common/search_defaults.rs"]
 mod common;
 
-use common::{TestResult, check_every_key};
+use common::{TempIndex, TestResult, check_every_key};
 
 fn unique_temp_path(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -225,4 +225,35 @@ fn sql_functions_use_the_defaults_of_the_index() -> TestResult {
             ids
         ]))
     })
+}
+
+#[test]
+fn typed_queries_can_start_from_the_defaults_of_the_index() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    let silt = conn.load_silt(Some(&built_extension_path()))?;
+    let index = TempIndex::with_defaults("limit = 2\nboost = { price = 1.5 }")?;
+    silt.open("typed_defaults", index.path())?;
+
+    let query = Query {
+        q: "mug".to_owned(),
+        ..silt.default_query("typed_defaults")?
+    };
+    let found = silt.search("typed_defaults", &query)?;
+    let ids: Vec<i64> = found.hits.iter().map(|hit| hit.external_id).collect();
+    let json = r#"{"q":"mug"}"#;
+    let search = "SELECT group_concat(doc_id) FROM (SELECT doc_id FROM silt_hits('typed_defaults', ?1) ORDER BY rank)";
+    let expected: String = conn.query_row(search, params![json], |row| row.get(0))?;
+    let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    assert_eq!(ids.join(","), expected);
+    assert_eq!(ids.len(), 2);
+
+    let own_defaults = Query {
+        q: "mug".to_owned(),
+        ..Query::default()
+    };
+    let without = silt.search("typed_defaults", &own_defaults)?;
+    assert_eq!(without.hits.len(), 6);
+    assert!(silt.default_query("unknown").is_err());
+    silt.close("typed_defaults")?;
+    Ok(())
 }

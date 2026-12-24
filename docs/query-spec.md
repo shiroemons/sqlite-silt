@@ -136,7 +136,8 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
 - `boost` only reorders the `candidate_limit` best matches, and an empty `q` has the first documents of the index as candidates. Use `sort` to rank all matches by a number.
 - Indexes with `[search]` open in older versions, which ignore it. If a later version wrote a value that this one does not know, only that default has no effect. `ignored_search_defaults` in the index information names it.
 - InstantSearch takes what a request leaves out from `[search]`, and only then from its own defaults: 20 hits per page, 20 values per facet, hits with all words, and all stored attributes with highlights. The candidates always fill every page, even if `candidate_limit` is smaller.
-- In Rust, `Index::query_from_json` and `Index::default_query` return queries with the defaults. `Index::search` takes a `Query` as it is.
+- In Rust, `Index::query_from_json` and `Index::default_query` return queries with the defaults, and so does `SiltConn::default_query` of `silt-rusqlite`. A `Query` made in another way has none of them.
+- In Go, `Query` cannot say `false`, `0`, or an empty list. Use `SearchJSON` or `HitsJSON` to replace a default by one of them.
 
 ### Filter Predicates, Boolean AST, Optional Filters & Dynamic Facet Stats
 - **Integer facets (`u32`, `i64`, `u32[]`, `i64[]`)**: Pass an integer array (e.g. `"category_id": [10, 12]`).

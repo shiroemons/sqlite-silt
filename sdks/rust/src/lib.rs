@@ -317,6 +317,18 @@ impl<'conn> SiltConn<'conn> {
         Ok(serde_json::from_str(&raw)?)
     }
 
+    /// Returns an empty query that has the defaults of the index `alias` (`[search]` in its schema).
+    ///
+    /// [`Self::search`] and [`Self::hits`] send every field of a [`Query`], so [`Query::default`] would
+    /// replace these defaults. This reads all of the index information. Call it once after the index
+    /// was opened or reloaded, and clone the result for each search.
+    ///
+    /// # Errors
+    /// Returns [`SiltAdapterError`] if `alias` is unknown or JSON decoding fails.
+    pub fn default_query(&self, alias: &str) -> Result<Query> {
+        Ok(self.info(alias)?.info.search_defaults.query())
+    }
+
     /// Closes an open `alias`, returning `true` if an index was loaded.
     ///
     /// # Errors
