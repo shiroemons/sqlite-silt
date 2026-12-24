@@ -69,22 +69,24 @@ impl MemoryBudget {
     }
 
     /// Notes that the part `known`, or a new one, has to grow by `more` bytes. Returns its number.
-    fn want(&self, known: Option<u64>, more: usize) -> u64 {
+    fn want(&self, known: Option<u64>, more: usize) -> (u64, MutexGuard<'_, BudgetState>) {
         let mut state = self.state();
         let number = known.unwrap_or(state.next_number);
         if known.is_none() {
             state.next_number = number.wrapping_add(1);
         }
         state.parts.entry(number).or_default().wanted = Some(more);
-        number
+        (number, state)
     }
 
-    /// Waits up to `max_delay` until the part `number` can grow by the `more` bytes it wants. Returns
-    /// whether it did.
-    fn wait_for(&self, number: u64, more: usize, max_delay: Duration) -> bool {
+    /// Waits up to `max_delay` until the part `known`, or a new one, can grow by `more` bytes. Returns its
+    /// number and whether it did.
+    fn wait_for(&self, known: Option<u64>, more: usize, max_delay: Duration) -> (u64, bool) {
+        // Others make way for whoever wants more, so they must not see it before it really has to wait.
+        let (number, state) = self.want(known, more);
         let (mut state, _) = self
             .changed
-            .wait_timeout_while(self.state(), max_delay, |state| {
+            .wait_timeout_while(state, max_delay, |state| {
                 !state.allows(number, more, self.bytes)
             })
             .unwrap_or_else(PoisonError::into_inner);
@@ -98,7 +100,7 @@ impl MemoryBudget {
         drop(state);
         // There may be enough left for the next one, too.
         self.changed.notify_all();
-        is_allowed
+        (number, is_allowed)
     }
 
     fn state(&self) -> MutexGuard<'_, BudgetState> {
@@ -145,11 +147,10 @@ impl MemoryReservation {
         if more <= MemoryBudget::UNCOUNTED_BYTES {
             return Ok(());
         }
-        let number = self.budget.want(self.number, more);
-        self.number = Some(number);
         let start = Instant::now();
         let max_delay = self.budget.max_delay.saturating_sub(self.waited);
-        let is_allowed = self.budget.wait_for(number, more, max_delay);
+        let (number, is_allowed) = self.budget.wait_for(self.number, more, max_delay);
+        self.number = Some(number);
         self.waited = self.waited.saturating_add(start.elapsed());
         if is_allowed {
             self.bytes = bytes;
@@ -268,6 +269,22 @@ mod tests {
         assert!(matches!(reserve(&budget, more), Err(SiltError::Busy)));
         drop(first);
         assert!(reserve(&budget, more).is_ok());
+        assert_eq!(sizes(&budget), NONE);
+    }
+
+    #[test]
+    fn nobody_is_turned_away_while_there_is_enough_for_all() {
+        let budget = budget(100 * MB, Duration::ZERO);
+        thread::scope(|scope| {
+            for thread in 0..8 {
+                let budget = &budget;
+                scope.spawn(move || {
+                    for _ in 0..2_000 {
+                        assert!(reserve(budget, (2 + thread) * MB).is_ok());
+                    }
+                });
+            }
+        });
         assert_eq!(sizes(&budget), NONE);
     }
 
