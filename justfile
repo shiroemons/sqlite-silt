@@ -5,7 +5,7 @@ debug_dir := justfile_directory() / "target/debug"
 debug_ext := debug_dir / (if os() == "macos" { "libsilt.dylib" } else if os() == "windows" { "silt.dll" } else { "libsilt.so" })
 
 # Single quality gate: must pass with zero warnings before every commit
-check:
+check $SILT_LIB_PATH=debug_ext:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 	cargo build -p silt-sqlite
@@ -14,7 +14,8 @@ check:
 	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 # Fast test iteration
-test:
+test $SILT_LIB_PATH=debug_ext:
+	cargo build -p silt-sqlite
 	cargo nextest run --workspace
 
 # Format all crates
