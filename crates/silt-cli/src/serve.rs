@@ -296,7 +296,8 @@ impl ServeRegistry {
         })?);
         if let Err(err) = next.search_defaults().check_with_policy(policy) {
             // The reason may name an attribute that the policy hides, so only the operator gets it.
-            let _ = writeln!(io::stderr(), "warning: reload refused for `{alias}`: {err}");
+            let refused = format!("reload refused for `{alias}`: {err}");
+            let _ = writeln!(io::stderr(), "warning: {}", refused.escape_debug());
             return Err((
                 400,
                 "Bad Request",

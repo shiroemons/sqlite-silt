@@ -5,6 +5,9 @@ use std::io::{self, Write};
 
 use silt_engine::{Index, SearchDefaults, SearchPolicy};
 
+/// Most characters that a warning has for names from an index.
+const MAX_NAMES_LEN: usize = 200;
+
 /// Prints a warning for each default of `index` that has no effect, or another one under `policy`.
 ///
 /// # Errors
@@ -32,9 +35,12 @@ fn warnings(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if !ignored.is_empty() {
+        // Whoever made the index chose the names. They must not reach the terminal as control characters,
+        // or fill the log.
+        let names = ignored.join(", ");
+        let names: String = names.escape_debug().take(MAX_NAMES_LEN).collect();
         warnings.push(format!(
-            "this version of Silt does not know these search defaults of the index, so they have no effect: {}",
-            ignored.join(", ")
+            "this version of Silt does not know these search defaults of the index, so they have no effect: {names}"
         ));
     }
     for lowered in policy
@@ -76,6 +82,12 @@ mod tests {
         ];
         assert_eq!(warnings(&defaults, &ignored, Some(&policy)), expected);
         assert_eq!(warnings(&defaults, &[], None), [""; 0]);
+        let hostile = ["\u{1b}[2J\nwarning: ".to_owned() + &"x".repeat(1000)];
+        let hostile = warnings(&defaults, &hostile, None).concat();
+        assert!(
+            !hostile.contains(char::is_control) && hostile.len() < 300,
+            "{hostile}"
+        );
         for policy in [SearchPolicy::default(), policy] {
             let warnings = warnings(&SearchDefaults::default(), &[], Some(&policy));
             assert_eq!(warnings, [""; 0]);
