@@ -202,7 +202,81 @@ export interface SiltInProcessSearchClientOptions {
   policy?: SearchPolicy;
   /** Optional post-processor to enrich or reshape each Algolia hit object. */
   transformHit?: (hit: AlgoliaHit, rawSiltHit: Record<string, unknown>) => AlgoliaHit;
+  /**
+   * Gets a record of every search for your own log, like a line of `silt serve --search-log`.
+   *
+   * It is called before `search` returns. Searches with `analytics: false`, such as those with which
+   * InstantSearch counts facet values, have no record. An error in this function goes to the console, and
+   * the search goes on.
+   */
+  onSearch?: (record: SearchRecord) => void | Promise<void>;
 }
+
+/** What is the same in all records of a search log. Keys without a value are left out. */
+interface LogRecord {
+  /** Time of the record in UTC, such as `2026-12-25T03:55:40.811Z`. */
+  time: string;
+  /** `WARNING` if the search failed. Cloud Logging reads this key. */
+  severity: "INFO" | "WARNING";
+  /** Alias of the index. */
+  index: string;
+  /** The `userToken` of the request, unless it has characters that Algolia does not allow. */
+  user_token?: string;
+}
+
+/** A search, as `onSearch` gets it. One that failed has only an `error` and what the request says. */
+export interface SearchRecord extends LogRecord {
+  event: "search";
+  /** Searched text as typed, up to 1,024 bytes. */
+  query: string;
+  /** `query` in the form the index compares, so that spellings that find the same can be counted together. */
+  query_normalized?: string;
+  /** Connects the search with its events. Needs `clickAnalytics`. */
+  query_id?: string;
+  total_hits?: number;
+  /** External IDs of the first 100 returned hits. */
+  hit_ids?: string[];
+  offset?: number;
+  limit?: number;
+  /** All filters of the query in the syntax of `filters`. */
+  filters?: string;
+  /** `<field>:asc` or `<field>:desc`, separated by commas. */
+  sort?: string;
+  applied_rules?: string[];
+  /** Always about `0` in Cloudflare Workers, where clocks stand still while code runs. */
+  duration_ms?: number;
+  error?: string;
+  /** The `analyticsTags` of the request. */
+  tags?: string[];
+}
+
+/** What a user did with the hits or filters of a search. */
+export interface SearchEventRecord extends LogRecord {
+  event: "click" | "conversion" | "view";
+  event_name: string;
+  event_subtype?: "addToCart" | "purchase";
+  /** The first search that led to this event. */
+  query_id?: string;
+  /** All searches that led to this event, if there are several. */
+  query_ids?: string[];
+  object_ids?: string[];
+  /** Positions of the objects among all hits, from 1 on. */
+  positions?: number[];
+  filters?: string;
+  value?: number;
+  currency?: string;
+  /** When it happened by the clock of the client, which can be wrong. */
+  client_time?: string;
+}
+
+/**
+ * Reads the events that `search-insights` and the `insights` option of InstantSearch send to
+ * `POST /1/events`, and returns them as records for a search log.
+ *
+ * Like Algolia, it takes either all events or none, and throws a `TypeError` that tells which one is not
+ * valid. `aliases` has the indexes that can have events.
+ */
+export function parseInsightsEvents(body: unknown, aliases: readonly string[] | ReadonlySet<string>): SearchEventRecord[];
 
 export function parseIndexNameAndSort(
   indexName: string,

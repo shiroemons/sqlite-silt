@@ -233,6 +233,64 @@ const searchClient = createSiltLocalSearchClient(silt, {
 
 InstantSearch sends an empty query to fill its first page, so `allow_empty_query` is needed. A policy protects an index only on a server: in a browser, users have the whole file. The [configuration guide](../../docs/configuration.md) explains policies.
 
+### Search Log & Click Analytics
+
+With `silt serve --search-log`, the server logs searches and events itself. Send the events of InstantSearch there:
+
+```js
+const search = instantsearch({
+  indexName: "places",
+  searchClient,
+  insights: {
+    insightsInitParams: {
+      appId: "silt", // any text
+      apiKey: "<the search API key, or any text if the server has none>",
+      host: "https://search.example.com", // without it, the events go to Algolia
+    },
+  },
+});
+```
+
+If the page has another origin than the server, start it with `--cors-origin`.
+
+The other two clients pass a record of every search to `onSearch`, with the same keys as a line in the log of the server. `parseInsightsEvents` does the same for events. What happens with the records is up to you, because this package sends nothing anywhere:
+
+```js
+import { createSiltWasmSearchClient, parseInsightsEvents } from "@shiroemons/silt-instantsearch";
+
+// Search on a server, such as in a Cloudflare Worker:
+const searchClient = createSiltWasmSearchClient(silt, {
+  onSearch: (record) => console.log(JSON.stringify(record)),
+});
+
+// `POST /1/events` of the same server:
+async function handleEvents(request) {
+  try {
+    for (const record of parseInsightsEvents(await request.json(), silt.aliases())) {
+      console.log(JSON.stringify(record));
+    }
+    return Response.json({ status: 200, message: "OK" });
+  } catch (err) {
+    return Response.json({ status: 422, message: err.message }, { status: 422 });
+  }
+}
+```
+
+If the search runs in the browser, there is no such server. `onEvent` then gets the events:
+
+```js
+insights: {
+  insightsClient: null, // does not load `search-insights`
+  onEvent({ eventType, payload }) {
+    if (eventType === "view") return;
+    const events = [{ eventType, ...payload }];
+    for (const record of parseInsightsEvents({ events }, silt.aliases())) keep(record);
+  },
+},
+```
+
+Searches have a `query_id` only with `clickAnalytics`, which `insights` switches on. Searches with `analytics: false` have no record. InstantSearch sets it for the additional searches with which it counts facet values.
+
 ---
 
 ## Live Demo & Tests

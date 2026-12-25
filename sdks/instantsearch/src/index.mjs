@@ -1810,6 +1810,206 @@ export function createSiltHttpSearchClient(options) {
   };
 }
 
+/** Longest text in a record of a search log, in bytes. */
+const MAX_LOG_TEXT_BYTES = 1024;
+const MAX_LOG_TAGS = 10;
+const MAX_LOG_TAG_CHARS = 100;
+const MAX_EVENTS = 1000;
+const MAX_EVENT_NAME_CHARS = 64;
+/** Most objects or filters of one event. */
+const MAX_EVENT_TEXTS = 20;
+const MAX_EVENT_TEXT_CHARS = 512;
+/** Last millisecond that has a year of four digits. */
+const MAX_TIMESTAMP = 253_402_300_799_999;
+
+/**
+ * Returns as much of `text` as a record may have.
+ * @param {unknown} text
+ * @returns {string}
+ */
+function logText(text) {
+  const bytes = new TextEncoder().encode(String(text)).subarray(0, MAX_LOG_TEXT_BYTES);
+  // As a stream, because that leaves out half a character at the end.
+  return new TextDecoder().decode(bytes, { stream: true });
+}
+
+/**
+ * Returns `token` as a text if it has only characters that Algolia allows. Others, such as those of an
+ * e-mail address, are a sign that it tells who the user is.
+ * @param {unknown} token
+ * @returns {string | undefined}
+ */
+function validUserToken(token) {
+  const text = typeof token === "number" ? String(token) : token;
+  return typeof text === "string" && /^[A-Za-z0-9_=/+-]{1,128}$/.test(text) ? text : undefined;
+}
+
+/**
+ * Reads the events that `search-insights` and the `insights` option of InstantSearch send to
+ * `POST /1/events`, and returns them as records for a search log, like `silt serve --search-log`.
+ *
+ * Like Algolia, it takes either all events or none.
+ *
+ * @param {any} body Parsed JSON body of the request
+ * @param {Iterable<string>} aliases Aliases of the indexes that can have events
+ * @returns {import("./index.d.ts").SearchEventRecord[]}
+ * @throws {TypeError} If an event is not valid. The message tells which one, and why.
+ */
+export function parseInsightsEvents(body, aliases) {
+  const knownAliases = new Set(aliases);
+  const events = body?.events;
+  if (!Array.isArray(events) || events.length < 1 || events.length > MAX_EVENTS) {
+    throw new TypeError(`\`events\` must be a list of 1 to ${MAX_EVENTS} events`);
+  }
+  const time = new Date().toISOString();
+  /** @type {any[]} */
+  const records = [];
+  events.forEach((event, position) => {
+    // InstantSearch tells Algolia which widgets a page has. That is no event of a user.
+    if (event?.eventType === "instantsearch") return;
+    const refuse = (/** @type {string} */ reason) => {
+      throw new TypeError(`events[${position}]: ${reason}`);
+    };
+    records.push({ time, severity: "INFO", ...eventRecord(event ?? {}, knownAliases, refuse) });
+  });
+  return records;
+}
+
+/**
+ * @param {Record<string, any>} event
+ * @param {Set<string>} knownAliases
+ * @param {(reason: string) => never} refuse
+ */
+function eventRecord(event, knownAliases, refuse) {
+  const chars = (/** @type {unknown} */ text) => (typeof text === "string" ? [...text].length : 0);
+  const texts = (/** @type {string} */ key) => {
+    const list = event[key];
+    if (list === undefined) return [];
+    const isValid =
+      Array.isArray(list) &&
+      list.length >= 1 &&
+      list.length <= MAX_EVENT_TEXTS &&
+      list.every((text) => chars(text) >= 1 && chars(text) <= MAX_EVENT_TEXT_CHARS);
+    if (isValid) return list;
+    return refuse(
+      `\`${key}\` must be a list of 1 to ${MAX_EVENT_TEXTS} texts with up to ${MAX_EVENT_TEXT_CHARS} characters`,
+    );
+  };
+
+  const { eventType, eventSubtype, eventName, index, positions, value, currency, timestamp } = event;
+  if (!["click", "conversion", "view"].includes(eventType)) {
+    refuse("`eventType` must be click, conversion, or view");
+  }
+  if (eventSubtype !== undefined && !["addToCart", "purchase"].includes(eventSubtype)) {
+    refuse("`eventSubtype` must be addToCart or purchase");
+  }
+  const nameChars = chars(eventName);
+  if (nameChars < 1 || nameChars > MAX_EVENT_NAME_CHARS || /\p{Cc}/u.test(eventName)) {
+    refuse(
+      `\`eventName\` must have 1 to ${MAX_EVENT_NAME_CHARS} characters without control characters`,
+    );
+  }
+  if (typeof index !== "string" || !index) refuse("`index` must be the name of an index");
+  const objectIds = texts("objectIDs");
+  const filters = texts("filters");
+  if ((objectIds.length === 0) === (filters.length === 0)) {
+    refuse("either `objectIDs` or `filters` is needed");
+  }
+  const { alias } = parseIndexNameAndSort(index, knownAliases);
+  if (!knownAliases.has(alias)) refuse(`index alias \`${logText(alias)}\` not found`);
+
+  // A purchase has the IDs in `objectData`, because every object can come from another search.
+  const objects = Array.isArray(event.objectData) ? event.objectData : [];
+  const givenIds = [event, ...objects].map((it) => it?.queryID).filter((id) => id !== undefined);
+  if (!givenIds.every((id) => typeof id === "string" && /^[0-9a-f]{32}$/i.test(id))) {
+    refuse("`queryID` must have 32 hexadecimal digits");
+  }
+  const queryIds = [...new Set(givenIds)];
+
+  const hasPositions =
+    Array.isArray(positions) &&
+    positions.length === objectIds.length &&
+    positions.every((position) => Number.isSafeInteger(position) && position >= 1);
+  if (positions !== undefined && !hasPositions) {
+    refuse("`positions` must have a number from 1 on for every object");
+  }
+  const isNumericText = new RegExp(`^${NUMBER}$`, "i").test(String(value).trim());
+  if (value !== undefined && !(isNumericText && Number.isFinite(Number(value)))) {
+    refuse("`value` must be a number");
+  }
+  if (currency !== undefined && !(typeof currency === "string" && /^[a-z]{3}$/i.test(currency))) {
+    refuse("`currency` must have 3 letters");
+  }
+  const hasTime = Number.isSafeInteger(timestamp) && timestamp >= 0 && timestamp <= MAX_TIMESTAMP;
+  if (timestamp !== undefined && !hasTime) {
+    refuse("`timestamp` must be in milliseconds since 1970");
+  }
+
+  const userToken = validUserToken(event.userToken);
+  // Keys without a value are left out, because not every log takes `undefined`.
+  return {
+    event: eventType,
+    event_name: eventName,
+    ...(eventSubtype && { event_subtype: eventSubtype }),
+    index: alias,
+    ...(queryIds.length > 0 && { query_id: queryIds[0] }),
+    ...(queryIds.length > 1 && { query_ids: queryIds }),
+    ...(objectIds.length > 0 && { object_ids: objectIds }),
+    ...(hasPositions && positions.length > 0 && { positions }),
+    ...(filters.length > 0 && { filters: filters.map(decodeFilter).join(" AND ") }),
+    ...(value !== undefined && { value: Number(value) }),
+    ...(currency && { currency: currency.toUpperCase() }),
+    ...(hasTime && { client_time: new Date(timestamp).toISOString() }),
+    ...(userToken && { user_token: userToken }),
+  };
+}
+
+/**
+ * Decodes a filter such as `brand%3AApple`, as `search-insights` sends it.
+ * @param {string} filter
+ * @returns {string}
+ */
+function decodeFilter(filter) {
+  try {
+    return decodeURIComponent(filter);
+  } catch {
+    return filter;
+  }
+}
+
+/**
+ * Returns a function that passes the record of a search to `onSearch`, or `null` if the search must not be
+ * in a log.
+ *
+ * @param {import("./index.d.ts").SiltInProcessSearchClientOptions["onSearch"]} onSearch
+ * @param {string} alias
+ * @param {Record<string, any>} params
+ * @returns {((severity: string, fields: Record<string, any>) => void) | null}
+ */
+function searchReporter(onSearch, alias, params) {
+  // InstantSearch switches `analytics` off in the additional searches for the counts of a facet, so that
+  // only what the user searched for is logged.
+  if (!onSearch || params.analytics === false || params.analytics === "false") return null;
+  const userToken = validUserToken(params.userToken);
+  const tags = (parseStringListParam(params.analyticsTags) ?? [])
+    .filter((tag) => tag.length > 0 && [...tag].length <= MAX_LOG_TAG_CHARS)
+    .slice(0, MAX_LOG_TAGS);
+  // `async` makes a rejected promise of every error, because a search must not fail with its log.
+  const report = async (/** @type {any} */ record) => onSearch(record);
+  return (severity, fields) => {
+    const record = {
+      time: new Date().toISOString(),
+      severity,
+      event: "search",
+      ...fields,
+      index: logText(alias),
+      ...(userToken && { user_token: userToken }),
+      ...(tags.length > 0 && { tags }),
+    };
+    report(record).catch((err) => console.error("`onSearch` failed:", err));
+  };
+}
+
 /**
  * Shared local/in-memory InstantSearch client implementation used by both `silt-wasm` and
  * native `@shiroemons/silt` (`SiltClient`).
@@ -1827,7 +2027,7 @@ export function createSiltHttpSearchClient(options) {
  */
 function createInProcessSearchClient(driver, options = {}) {
   const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
-  // `assertPolicyOption` has checked it. Without a policy, this is `undefined`.
+  // `assertOptions` has checked it. Without a policy, this is `undefined`.
   const clientPolicy = options.policy;
 
   /**
@@ -1962,18 +2162,31 @@ function createInProcessSearchClient(driver, options = {}) {
           ? parsedAlias
           : (options.defaultAlias ?? parsedAlias);
 
-        const { indexInfo, policy } = readInfo(alias);
-        const maxTotalWindow = paginationWindow(options.maxTotalWindow, policy);
-        const translated = translateAlgoliaRequestToSiltQuery(req, {
-          indexInfo,
-          sort,
-          maxTotalWindow,
-          policy,
-        });
+        const params = parseAlgoliaParams(req);
+        const report = searchReporter(options.onSearch, alias, params);
+        let indexInfo, maxTotalWindow, translated, siltResp, elapsedMs;
+        try {
+          const info = readInfo(alias);
+          indexInfo = info.indexInfo;
+          maxTotalWindow = paginationWindow(options.maxTotalWindow, info.policy);
+          translated = translateAlgoliaRequestToSiltQuery(req, {
+            indexInfo,
+            sort,
+            maxTotalWindow,
+            policy: info.policy,
+          });
+          const { siltQuery } = translated;
 
-        const t0 = now();
-        const siltResp = runSearch(alias, translated.siltQuery);
-        const elapsedMs = now() - t0;
+          const t0 = now();
+          siltResp = runSearch(alias, report ? { ...siltQuery, log_record: true } : siltQuery);
+          elapsedMs = now() - t0;
+        } catch (err) {
+          const error = logText(/** @type {any} */ (err)?.message ?? err);
+          report?.("WARNING", { query: logText(params.query ?? ""), error });
+          throw err;
+        }
+        const durationMs = Math.round(elapsedMs * 1000) / 1000;
+        report?.("INFO", { ...siltResp?.log_record, duration_ms: durationMs });
 
         let fastFieldBounds;
         // Reading the bounds can scan whole columns, and only an answer without its own statistics needs
@@ -2019,13 +2232,16 @@ function createInProcessSearchClient(driver, options = {}) {
 }
 
 /**
- * Checks the `policy` of a client when it is created. One that got lost on the way would let every
+ * Checks the options of a client when it is created. A `policy` that got lost on the way would let every
  * search through.
  * @param {string} creator
  * @param {any} engine
  * @param {import("./index.d.ts").SiltInProcessSearchClientOptions} options
  */
-function assertPolicyOption(creator, engine, options) {
+function assertOptions(creator, engine, options) {
+  if (options.onSearch !== undefined && typeof options.onSearch !== "function") {
+    throw new TypeError(`${creator}: \`onSearch\` must be a function`);
+  }
   if (!("policy" in options)) return;
   if (Object.prototype.toString.call(options.policy) !== "[object Object]") {
     throw new TypeError(`${creator}: \`policy\` must be a search policy`);
@@ -2053,7 +2269,7 @@ export function createSiltWasmSearchClient(siltWasmOrSingleIndex, options = {}) 
     );
   }
 
-  assertPolicyOption("createSiltWasmSearchClient", siltWasmOrSingleIndex, options);
+  assertOptions("createSiltWasmSearchClient", siltWasmOrSingleIndex, options);
   const isRegistry = typeof siltWasmOrSingleIndex.aliases === "function";
   if (isRegistry) {
     return createInProcessSearchClient(
@@ -2103,7 +2319,7 @@ export function createSiltLocalSearchClient(siltClient, options = {}) {
   if (!siltClient || typeof siltClient.search !== "function") {
     throw new TypeError("createSiltLocalSearchClient requires a `SiltClient` instance");
   }
-  assertPolicyOption("createSiltLocalSearchClient", siltClient, options);
+  assertOptions("createSiltLocalSearchClient", siltClient, options);
   const aliasList = options.aliases ?? (options.defaultAlias ? [options.defaultAlias] : []);
   return createInProcessSearchClient(
     {

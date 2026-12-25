@@ -18,6 +18,7 @@ import {
   getHierarchicalBreadcrumb,
   getHierarchicalFacets,
   parseAlgoliaParams,
+  parseInsightsEvents,
   parseIndexNameAndSort,
   translateAlgoliaRequestToSiltQuery,
 } from "../src/index.mjs";
@@ -2603,4 +2604,191 @@ test("a client never ignores its policy", () => {
     const options = { url: "http://127.0.0.1:7700", policy: given };
     assert.throws(() => createSiltHttpSearchClient(options), /takes no `policy`/);
   }
+});
+
+const EVENT_CASES = JSON.parse(
+  fs.readFileSync(path.join(repoRoot, "sdks", "testdata", "events.json"), "utf8"),
+);
+
+test("the records of `onSearch` are the lines of `silt serve --search-log`", async () => {
+  const siltBin = findSiltCli();
+  assert.ok(siltBin, "expected compiled silt CLI in target/{release,debug}/silt");
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "silt-is-log-")));
+  const rows = [
+    { id: 1, title: "マグカップ", brand: "Kinto", price: 1200 },
+    { id: 2, title: "マグカップ 大", brand: "Hario", price: 1800 },
+    { id: 3, title: "陶器の皿", brand: "Hario", price: 900 },
+  ];
+  const jsonlPath = path.join(tmpDir, "rows.jsonl");
+  fs.writeFileSync(jsonlPath, rows.map((row) => JSON.stringify(row)).join("\n"), "utf8");
+  const schemaPath = path.join(tmpDir, "schema.toml");
+  const schema = `
+[source]
+id_column = "id"
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 1.0
+store = true
+
+[[fields.facet]]
+name = "brand"
+type = "string"
+
+[[fields.fast]]
+name = "price"
+type = "i64"
+`;
+  fs.writeFileSync(schemaPath, schema, "utf8");
+  const indexPath = path.join(tmpDir, "shop.silt");
+  const buildArgs = ["--config", schemaPath, "--source", jsonlPath, "--out", indexPath];
+  execFileSync(siltBin, ["build", "--no-encrypt", ...buildArgs], { stdio: "pipe" });
+
+  const logPath = path.join(tmpDir, "search.jsonl");
+  const port = await getFreePort();
+  const url = `http://127.0.0.1:${port}`;
+  const policy = { max_limit: 50 };
+  const serveArgs = ["serve", indexPath, "--alias", "shop", "--port", String(port)];
+  const logArgs = ["--max-limit", "50", "--search-log", logPath];
+  const child = spawn(siltBin, [...serveArgs, ...logArgs], { stdio: "ignore" });
+  const db = new DatabaseSync(":memory:", { allowExtension: true });
+  let wasmRegistry = null;
+  try {
+    await waitForHealth(url);
+    const silt = loadSilt(db, { libraryPath: findNewestSiltLib() });
+    silt.open("shop", indexPath);
+    const records = { local: [] };
+    const keep = (mode) => ({ policy, onSearch: (record) => void records[mode].push(record) });
+    const clients = {
+      http: createSiltHttpSearchClient({ url }),
+      local: createSiltLocalSearchClient(silt, { aliases: ["shop"], ...keep("local") }),
+    };
+    const wasmFilePath = path.resolve(repoRoot, "sdks", "wasm", "pkg", "silt_wasm_bg.wasm");
+    if (process.env.SILT_REQUIRE_WASM === "1" || fs.existsSync(wasmFilePath)) {
+      const wasmMod = await import("../../wasm/src/index.mjs");
+      await wasmMod.initSiltWasm(fs.readFileSync(wasmFilePath));
+      wasmRegistry = new wasmMod.SiltWasm();
+      wasmRegistry.openBytes("shop", fs.readFileSync(indexPath));
+      records.wasm = [];
+      clients.wasm = createSiltWasmSearchClient(wasmRegistry, keep("wasm"));
+    }
+
+    const search = (params, indexName = "shop") => ({ indexName, params });
+    const user = { userToken: "anonymous-1", clickAnalytics: true };
+    const requests = [
+      search({ query: "ﾏｸﾞｶｯﾌﾟ", hitsPerPage: 1, ...user, analyticsTags: ["app", "x".repeat(101)] }),
+      search({ query: "マグ", page: 1, hitsPerPage: 1, userToken: "taro@example.com" }),
+      search(
+        { query: "", facetFilters: [["brand:Hario", "brand:Kinto"]], numericFilters: ["price>=1000"] },
+        "shop:price:asc",
+      ),
+      search("query=%E7%84%A1%E3%81%84&analyticsTags=a,b&clickAnalytics=true"),
+      search({ query: "マグ", analytics: false }),
+      search("query=x&analytics=false"),
+      { type: "facet", indexName: "shop", facet: "brand", params: { facetQuery: "ki" } },
+    ];
+    const refused = search({ query: "マグ", hitsPerPage: 51, ...user });
+    for (const client of Object.values(clients)) {
+      await client.search(requests);
+      await assert.rejects(client.search([refused]), /max_limit/);
+    }
+
+    const readLog = () => {
+      const lines = fs.readFileSync(logPath, "utf8").trim().split("\n");
+      return lines.map((line) => JSON.parse(line));
+    };
+    // What differs between any two searches, and what only a server knows.
+    const comparable = ({ time, duration_ms, query_id, status, ...record }) => {
+      assert.match(time, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+      return { ...record, isTimed: typeof duration_ms, hasId: /^[0-9a-f]{32}$/.test(query_id) };
+    };
+    const logged = readLog();
+    assert.equal(logged.length, 5);
+    const expected = logged.slice(0, 4).map(comparable);
+    assert.deepEqual(
+      expected.map(({ hasId, tags, user_token }) => [hasId, tags, user_token]),
+      [
+        [true, ["app"], "anonymous-1"],
+        [false, undefined, undefined],
+        [false, undefined, undefined],
+        [true, ["a", "b"], undefined],
+      ],
+    );
+    for (const [mode, all] of Object.entries(records)) {
+      assert.deepEqual(all.slice(0, 4).map(comparable), expected, mode);
+      const { time, ...failed } = all[4];
+      assert.ok(logged[4].error && failed.error.includes(logged[4].error), `${mode}: ${failed.error}`);
+      const { event, index, query, severity, user_token } = logged[4];
+      assert.deepEqual(failed, { event, index, query, severity, user_token, error: failed.error });
+      assert.equal(all.length, 5);
+    }
+
+    // The report reads both, although a record of a client has no status.
+    const recordsPath = path.join(tmpDir, "records.jsonl");
+    fs.writeFileSync(recordsPath, records.local.map((record) => JSON.stringify(record)).join("\n"));
+    const report = (file) => {
+      const text = execFileSync(siltBin, ["report", "--json", file], { encoding: "utf8" });
+      const { from, to, duration_ms, errors, ...counts } = JSON.parse(text);
+      return counts;
+    };
+    assert.deepEqual(report(recordsPath), report(logPath));
+
+    const post = (body) => fetch(`${url}/1/events`, { method: "POST", body: JSON.stringify(body) });
+    for (const { events } of EVENT_CASES.accepted) {
+      const before = readLog().length;
+      assert.equal((await post({ events })).status, 200);
+      const lines = readLog().slice(before);
+      const parsed = parseInsightsEvents({ events }, ["shop"]);
+      const withoutTime = ({ time, ...record }) => record;
+      assert.deepEqual(parsed.map(withoutTime), lines.map(withoutTime));
+    }
+    const unknown = { eventType: "view", eventName: "a", index: "other:price:asc", objectIDs: ["1"] };
+    const { message } = await (await post({ events: [unknown] })).json();
+    assert.throws(() => parseInsightsEvents({ events: [unknown] }, ["shop"]), { message });
+  } finally {
+    wasmRegistry?.free();
+    db.close();
+    child.kill("SIGTERM");
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("parseInsightsEvents reads the events that all implementations share", () => {
+  for (const { events, records } of EVENT_CASES.accepted) {
+    const parsed = parseInsightsEvents({ events }, new Set(["shop"]));
+    const withoutEnvelope = parsed.map(({ time, severity, ...record }) => record);
+    assert.deepEqual(withoutEnvelope, records);
+  }
+  for (const { body, reason } of EVENT_CASES.refused) {
+    assert.throws(() => parseInsightsEvents(body, ["shop"]), { name: "TypeError", message: reason });
+  }
+  for (const body of [undefined, null, "", { events: [null] }, { events: Array(1001).fill({}) }]) {
+    assert.throws(() => parseInsightsEvents(body, ["shop"]), TypeError);
+  }
+});
+
+test("a search goes on if its log fails", async (t) => {
+  const engine = {
+    aliases: () => ["shop"],
+    info: () => ({ facet_fields: [], fast_fields: [] }),
+    search: () => ({ total_hits: 0, hits: [], facets: {} }),
+  };
+  const { mock } = t.mock.method(console, "error", () => {});
+  const failures = [
+    () => {
+      throw new Error("disk full");
+    },
+    () => Promise.reject(new Error("offline")),
+  ];
+  for (const onSearch of failures) {
+    const client = createSiltWasmSearchClient(engine, { onSearch });
+    const { results } = await client.search([{ indexName: "shop", params: { query: "a" } }]);
+    assert.equal(results[0].nbHits, 0);
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(mock.callCount(), failures.length);
+  assert.throws(() => createSiltWasmSearchClient(engine, { onSearch: "log" }), /`onSearch` must be/);
 });
