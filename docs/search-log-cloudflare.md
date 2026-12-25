@@ -122,7 +122,7 @@ document.addEventListener("visibilitychange", () => {
 
 Search-as-you-type searches for every key. The page drops what was typed on the way, so that the numbers in the dashboard are those of real searches. Leave out these lines if you count with [`silt report`](search-log.md#reading-the-log), which does this itself.
 
-**The Worker** takes the records at `/search-log`. Cloudflare serves the files without it, so it only runs for paths that are not a file:
+**The Worker** takes the records at `/search-log`. Cloudflare serves the files without it, so it only runs for paths that are not a file. The [live demo](../examples/sqlite-silt-demo/README.md#search-log) of Silt works like this, too:
 
 ```js
 // src/index.mjs
@@ -215,9 +215,28 @@ Open your Worker in the [Cloudflare dashboard](https://dash.cloudflare.com/?to=/
 
 Order by the count, from the highest on, and save the query for the next time. `offset` equals `0` leaves out further pages of the same search.
 
-If a Worker searches, these numbers include what users typed on the way, because it answers every key and does not know what comes next. They show which queries are frequent, but not how many searches there were. For that, keep the log in R2 and use [`silt report`](search-log.md#reading-the-log).
+If a Worker searches, these numbers include what users typed on the way, because it answers every key and does not know what comes next. They show which queries are frequent, but not how many searches there were. `silt report` below does.
 
 To watch searches live, run `npx wrangler tail`.
+
+### With `silt report`
+
+[`silt report`](search-log.md#reading-the-log) shows more than the dashboard, such as the share of searches without results, and what users searched for next. Get the stored lines with the [Cloudflare CLI](https://developers.cloudflare.com/cf/) and [`jq`](https://jqlang.org/), here for the Worker `shop`:
+
+```bash
+jq -n --arg worker shop '(now * 1000 | floor) as $to | {
+  queryId: "silt-report", view: "events", limit: 2000,
+  timeframe: { from: ($to - 7 * 86400000), to: $to },
+  parameters: { filters: [{ key: "$metadata.service", operation: "eq", type: "string", value: $worker }] }
+}' > query.json
+
+cf o11y telemetry query --body "$(cat query.json)" \
+  | jq -c '.events.events[].source | select(.event)' > search.jsonl
+
+silt report --utc-offset +09:00 search.jsonl
+```
+
+One request returns [up to 2,000 lines](https://developers.cloudflare.com/workers/observability/query-builder/#limits), the latest first. If you get as many, ask for shorter periods and give all files to `silt report`, or keep the log [in R2](#longer-than-seven-days).
 
 ## Privacy
 
@@ -236,7 +255,7 @@ Start with Workers Logs alone. Add one of the others when seven days are not eno
 | Product | Good for | Keeps data for | Cost |
 | :--- | :--- | :--- | :--- |
 | [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) | Looking at single searches, and simple counts in the dashboard | 7 days | [0.5 GB per day free, or 50 GB per month in the paid plan](https://developers.cloudflare.com/observability/pricing/) |
-| [Basin Pipelines](https://developers.cloudflare.com/basin-pipelines/) (formerly Cloudflare Pipelines) into R2 | The complete log, SQL, and `silt report` | As long as you want | Paid plan with [50 GB per month](https://developers.cloudflare.com/basin-pipelines/platform/pricing/), and storage in R2 |
+| [Basin Pipelines](https://developers.cloudflare.com/basin-pipelines/) (formerly Cloudflare Pipelines) into R2 | The complete log, SQL, and `silt report` over months | As long as you want | Paid plan with [50 GB per month](https://developers.cloudflare.com/basin-pipelines/platform/pricing/), and storage in R2 |
 | [Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/) | Dashboards of large sites | 3 months | [100,000 data points per day free, or 10M per month in the paid plan](https://developers.cloudflare.com/analytics/analytics-engine/pricing/) |
 
 ### Basin Pipelines
