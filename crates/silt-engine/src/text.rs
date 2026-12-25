@@ -6,7 +6,7 @@ use unicode_normalization::char::canonical_combining_class;
 
 /// Character class used by the `ja_en_default` tokenizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CharClass {
+pub(crate) enum CharClass {
     AsciiAlnum,
     Hiragana,
     Kanji,
@@ -116,7 +116,13 @@ fn classify_char(ch: char) -> CharClass {
     }
 }
 
-const fn is_ascii_connector(ch: char) -> bool {
+/// Returns the character class of a normalized term, whose characters are all of the same one.
+pub(crate) fn class_of_run(term: &str) -> Option<CharClass> {
+    let class = term.chars().next().map(classify_char);
+    class.filter(|&class| class != CharClass::Delimiter)
+}
+
+pub(crate) const fn is_ascii_connector(ch: char) -> bool {
     matches!(ch, '-' | '_')
 }
 

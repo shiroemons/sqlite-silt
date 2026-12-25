@@ -17,6 +17,7 @@
 //!       position is absolute `pos[0]`, subsequent are `pos[j] - pos[j - 1] - 1`).
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use roaring::RoaringBitmap;
 
@@ -661,22 +662,193 @@ fn are_consecutive(terms: &mut [TermEntries<'_>]) -> Result<bool> {
     for term in &mut *terms {
         term.open_positions();
     }
-    let mut start = 0_u32;
+    Ok(next_start(terms, 0)?.is_some())
+}
+
+/// Returns the first position from `start` on at which `terms` follow each other in the current entry,
+/// whose positions are open. `start` must not decrease between calls.
+fn next_start(terms: &mut [TermEntries<'_>], mut start: u32) -> Result<Option<u32>> {
     loop {
         let sought = start;
         for (offset, term) in (0_u32..).zip(&mut *terms) {
             let Some(wanted) = start.checked_add(offset) else {
-                return Ok(false);
+                return Ok(None);
             };
             match term.positions.seek(wanted)? {
                 Some(position) => start = position.saturating_sub(offset),
-                None => return Ok(false),
+                None => return Ok(None),
             }
         }
         if start == sought {
-            return Ok(true);
+            return Ok(Some(start));
         }
     }
+}
+
+/// Most times that a phrase counts in one field. More hardly change the score, and nothing in a corrupted
+/// file limits how many positions it claims to have.
+pub(crate) const MAX_PHRASE_COUNT: u32 = 1_000;
+
+/// Calls `visit` with every document and field that contain the phrase `term_ids`, in ascending order, and
+/// with how often they do.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] on corrupt positional data, and the errors of `visit`.
+pub(crate) fn visit_phrase(
+    sec: &[u8],
+    term_count: u32,
+    term_ids: &[TermId],
+    mut visit: impl FnMut(DocId, FieldId, u32) -> Result<()>,
+) -> Result<()> {
+    let Some(mut terms) = open_terms(sec, term_count, term_ids)? else {
+        return Ok(());
+    };
+    let mut key = EntryKey::default();
+    while let Some(common) = advance_to_common(&mut terms, key)? {
+        let mut count = 0_u32;
+        visit_starts(&mut terms, |_| count = count.saturating_add(1))?;
+        if count > 0 {
+            visit(common.doc_id(), common.field_id(), count)?;
+        }
+        key = common.next();
+    }
+    Ok(())
+}
+
+/// A place where a phrase goes on if one of several terms is there.
+struct OpenPhrase {
+    key: EntryKey,
+    /// Position behind the known part of the phrase.
+    position: u32,
+    goes_on: bool,
+}
+
+/// Same as [`visit_phrase`] for the phrases that start with `head` and end with any of the `last` terms.
+/// `last_docs` are the documents of these.
+///
+/// # Errors
+/// Returns [`SiltError::InvalidFormat`] on corrupt positional data, and the errors of `visit`.
+pub(crate) fn visit_open_phrase(
+    sec: &[u8],
+    term_count: u32,
+    head: &[TermId],
+    last: Range<u32>,
+    last_docs: &RoaringBitmap,
+    mut visit: impl FnMut(DocId, FieldId, u32) -> Result<()>,
+) -> Result<()> {
+    let Some(mut terms) = open_terms(sec, term_count, head)? else {
+        return Ok(());
+    };
+    let head_len = u32::try_from(head.len()).unwrap_or(u32::MAX);
+    let mut phrases: Vec<OpenPhrase> = Vec::new();
+    let mut key = EntryKey::default();
+    while let Some(common) = advance_to_common(&mut terms, key)? {
+        let Some(doc_id) = last_docs.range(common.doc_id().as_u32()..).next() else {
+            break;
+        };
+        if doc_id != common.doc_id().as_u32() {
+            key = EntryKey::new(DocId(doc_id), FieldId(0));
+            continue;
+        }
+        visit_starts(&mut terms, |start| {
+            phrases.extend(start.checked_add(head_len).map(|position| OpenPhrase {
+                key: common,
+                position,
+                goes_on: false,
+            }));
+        })?;
+        key = common.next();
+    }
+
+    for term_id in last {
+        if phrases.is_empty() {
+            return Ok(());
+        }
+        let Some(slice) = term_positions_slice(sec, term_count, TermId(term_id))? else {
+            continue;
+        };
+        find_continuations(&mut TermEntries::parse(slice)?, &mut phrases)?;
+    }
+
+    phrases.retain(|phrase| phrase.goes_on);
+    for in_field in phrases.chunk_by(|phrase, next| phrase.key == next.key) {
+        if let Some(phrase) = in_field.first() {
+            let count = u32::try_from(in_field.len()).unwrap_or(u32::MAX);
+            visit(phrase.key.doc_id(), phrase.key.field_id(), count)?;
+        }
+    }
+    Ok(())
+}
+
+/// Marks the `phrases` that go on with `term`.
+fn find_continuations(term: &mut TermEntries<'_>, phrases: &mut [OpenPhrase]) -> Result<()> {
+    let mut rest = phrases;
+    while let Some(key) = rest.first().map(|phrase| phrase.key) {
+        let Some(found) = term.advance_to(key)? else {
+            return Ok(());
+        };
+        if found == key {
+            term.open_positions();
+            for phrase in rest.iter_mut().take_while(|phrase| phrase.key == key) {
+                phrase.goes_on |= term.positions.seek(phrase.position)? == Some(phrase.position);
+            }
+        }
+        let passed = rest.partition_point(|phrase| phrase.key < found.max(key.next()));
+        rest = rest.get_mut(passed..).unwrap_or_default();
+    }
+    Ok(())
+}
+
+/// Returns the entries of `term_ids`, or `None` if one of the terms has none.
+fn open_terms<'a>(
+    sec: &'a [u8],
+    term_count: u32,
+    term_ids: &[TermId],
+) -> Result<Option<Vec<TermEntries<'a>>>> {
+    let mut terms = Vec::with_capacity(term_ids.len());
+    for &term_id in term_ids {
+        let Some(slice) = term_positions_slice(sec, term_count, term_id)? else {
+            return Ok(None);
+        };
+        terms.push(TermEntries::parse(slice)?);
+    }
+    Ok((!terms.is_empty()).then_some(terms))
+}
+
+/// Moves all `terms` to the first entry that they have in common and that is not before `key`.
+fn advance_to_common(terms: &mut [TermEntries<'_>], mut key: EntryKey) -> Result<Option<EntryKey>> {
+    loop {
+        let sought = key;
+        for term in &mut *terms {
+            match term.advance_to(key)? {
+                Some(found) => key = found,
+                None => return Ok(None),
+            }
+        }
+        if key == sought {
+            return Ok(Some(key));
+        }
+    }
+}
+
+/// Calls `visit` with the first [`MAX_PHRASE_COUNT`] positions at which `terms` follow each other in the
+/// current entry.
+fn visit_starts(terms: &mut [TermEntries<'_>], mut visit: impl FnMut(u32)) -> Result<()> {
+    for term in &mut *terms {
+        term.open_positions();
+    }
+    let mut from = 0_u32;
+    for _ in 0..MAX_PHRASE_COUNT {
+        let Some(start) = next_start(terms, from)? else {
+            return Ok(());
+        };
+        visit(start);
+        let Some(next) = start.checked_add(1) else {
+            return Ok(());
+        };
+        from = next;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

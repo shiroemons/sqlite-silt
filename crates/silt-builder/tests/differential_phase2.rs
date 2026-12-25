@@ -440,6 +440,7 @@ fn phase2_reference_schema() -> ReferenceSchema {
         kana_infix: true,
         ascii_infix: true,
         kanji_infix: true,
+        store_positions: false,
     }
 }
 

@@ -312,6 +312,7 @@ fn build_fixture() -> silt_builder::Result<(Index, ReferenceEngine)> {
         kana_infix: true,
         ascii_infix: true,
         kanji_infix: true,
+        store_positions: true,
     };
     let reference = ReferenceEngine::new(ref_schema, ref_docs);
 

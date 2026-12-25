@@ -22,12 +22,16 @@ pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, Ru
 use crate::merchandising::{
     EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options, parse_affinity_entries,
 };
-use crate::positions::has_consecutive_phrase;
+use crate::positions::{MAX_PHRASE_COUNT, has_consecutive_phrase};
 use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, Query, QueryType,
     RankingInfo, RatingFacetSpec, RemoveWordsIfNoResults, ScoreExplain, SearchHit, SearchResponse,
     SortOrder, SortSpec, TermExplain, TypoToleranceMode, attach_geo_ranking_info,
     build_ranking_info, generate_query_id, relevancy_score_threshold,
+};
+use crate::spacing::{
+    MAX_OPEN_PART_POSTINGS, MAX_OPEN_PART_TERMS, MIN_OPEN_PART_CHARS, cuts, is_long_enough,
+    joined_words,
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
@@ -56,6 +60,10 @@ pub struct ReferenceTextField {
 
 /// Schema and ranking parameters for [`ReferenceEngine`].
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag mirrors one independent optional part of an index"
+)]
 pub struct ReferenceSchema {
     /// Searchable text fields with BM25F weights.
     pub text_fields: Vec<ReferenceTextField>,
@@ -79,6 +87,9 @@ pub struct ReferenceSchema {
     pub ascii_infix: bool,
     /// Enable matching inside kanji compounds (`MatchKind::Infix`).
     pub kanji_infix: bool,
+    /// Find words that documents have as several words (`MatchKind::Spacing`), as an index with positions
+    /// does.
+    pub store_positions: bool,
 }
 
 impl ReferenceSchema {
@@ -123,6 +134,7 @@ impl ReferenceSchema {
             kana_infix: true,
             ascii_infix: true,
             kanji_infix: true,
+            store_positions: false,
         }
     }
 }
@@ -201,6 +213,9 @@ struct ExpandedTerm {
     /// Document frequency that counts for the score.
     counted_df: u32,
     field_mask: u16,
+    /// Frequencies per document and field of a token that documents have as several words, which is not
+    /// a term of the vocabulary.
+    split_tfs: Option<HashMap<(DocId, FieldId), u32>>,
 }
 
 /// Expanded token group with required/optional status.
@@ -1052,22 +1067,34 @@ impl ReferenceEngine {
             .min_word_size_for_2_typos
             .unwrap_or(DEFAULT_MIN_WORD_SIZE_2_TYPOS);
         let plural_langs = query.ignore_plurals.resolve(&query.query_languages);
+        let ignores_spacing =
+            options.enable_typo && query.typo_tolerance != TypoToleranceMode::False;
+        let matches_start_at = |position: usize, token: &str| {
+            let is_trailing = position.saturating_add(1) == query_tokens.len();
+            let inside_kanji = self.schema.kanji_infix && is_kanji_infix_token(token);
+            let inside_kana = self.schema.kana_infix && is_kana_infix_token(token);
+            options.enable_prefix
+                && match query.query_type {
+                    QueryType::PrefixLast => is_trailing || inside_kana || inside_kanji,
+                    QueryType::PrefixAll => true,
+                    QueryType::PrefixNone => inside_kanji,
+                }
+        };
 
         query_tokens
             .iter()
             .enumerate()
             .map(|(idx, token_spec)| {
                 let token = &token_spec.text;
-                let is_trailing = idx.saturating_add(1) == query_tokens.len();
-                let inside_kanji = self.schema.kanji_infix && is_kanji_infix_token(token);
-                let inside_kana = self.schema.kana_infix && is_kana_infix_token(token);
-                let allow_prefix = !token_spec.exact_only
-                    && options.enable_prefix
-                    && match query.query_type {
-                        QueryType::PrefixLast => is_trailing || inside_kana || inside_kanji,
-                        QueryType::PrefixAll => true,
-                        QueryType::PrefixNone => inside_kanji,
-                    };
+                let allow_prefix = !token_spec.exact_only && matches_start_at(idx, token);
+                let mut joined = Vec::new();
+                if ignores_spacing {
+                    for word in joined_words(query_tokens, idx) {
+                        let allow_prefix =
+                            is_long_enough(&word.text) && matches_start_at(word.last, &word.text);
+                        joined.push((word.text, allow_prefix));
+                    }
+                }
                 let base_typo = if token_spec.exact_only
                     || !options.enable_typo
                     || query.typo_tolerance == TypoToleranceMode::False
@@ -1097,6 +1124,8 @@ impl ReferenceEngine {
                         kanji: self.schema.kanji_infix && !token_spec.exact_only,
                     },
                     &extra_variants,
+                    &joined,
+                    ignores_spacing && !token_spec.exact_only && self.schema.store_positions,
                     allowed_field_mask,
                     disable_typo_field_mask,
                 );
@@ -1121,6 +1150,8 @@ impl ReferenceEngine {
         enable_synonyms: bool,
         infix_scripts: InfixScripts,
         extra_exact_variants: &[String],
+        joined: &[(String, bool)],
+        may_be_split: bool,
         allowed_field_mask: u16,
         disable_typo_field_mask: u16,
     ) -> Vec<ExpandedTerm> {
@@ -1164,6 +1195,10 @@ impl ReferenceEngine {
             self.expand_infix(&mut best_by_term, token, allow_prefix, max_dist);
         }
 
+        for (word, allow_prefix) in joined {
+            self.expand_joined(&mut best_by_term, word, *allow_prefix, infix_scripts);
+        }
+
         let mut expanded: Vec<ExpandedTerm> = best_by_term
             .into_iter()
             .filter_map(|(term, kind)| {
@@ -1172,6 +1207,7 @@ impl ReferenceEngine {
                         allowed_field_mask & !disable_typo_field_mask
                     }
                     MatchKind::Exact
+                    | MatchKind::Spacing
                     | MatchKind::Prefix
                     | MatchKind::Synonym
                     | MatchKind::Infix => allowed_field_mask,
@@ -1182,9 +1218,14 @@ impl ReferenceEngine {
                     kind,
                     counted_df,
                     field_mask,
+                    split_tfs: None,
                 })
             })
             .collect();
+
+        if may_be_split {
+            expanded.extend(self.expand_split(token, allow_prefix, allowed_field_mask));
+        }
 
         // No term counts as rarer than a closer match. Synonyms are neither closer nor further.
         let own: Vec<(MatchKind, u32)> = expanded.iter().map(|t| (t.kind, t.counted_df)).collect();
@@ -1197,6 +1238,103 @@ impl ReferenceEngine {
             }
         }
         expanded
+    }
+
+    /// Adds the terms that `word`, a token joined with its neighbors, matches.
+    fn expand_joined(
+        &self,
+        best_by_term: &mut BTreeMap<String, MatchKind>,
+        word: &str,
+        allow_prefix: bool,
+        infix_scripts: InfixScripts,
+    ) {
+        for vocab_term in self.doc_freqs.keys() {
+            if vocab_term == word {
+                update_best_match(best_by_term, vocab_term, MatchKind::Spacing);
+            } else if allow_prefix && vocab_term.starts_with(word) {
+                update_best_match(best_by_term, vocab_term, MatchKind::Prefix);
+            }
+        }
+        if infix_scripts.match_token(word) {
+            self.expand_infix(best_by_term, word, allow_prefix, 0);
+        }
+    }
+
+    /// Tries every way to split `token` into two or three parts and looks for documents that have these
+    /// at consecutive positions.
+    fn expand_split(
+        &self,
+        token: &str,
+        allow_prefix: bool,
+        allowed_field_mask: u16,
+    ) -> Vec<ExpandedTerm> {
+        let cuts = cuts(token);
+        let mut ways: Vec<Vec<&str>> = Vec::new();
+        for (idx, first) in cuts.iter().enumerate() {
+            let head = token.get(..first.end).unwrap_or_default();
+            ways.push(vec![head, token.get(first.start..).unwrap_or_default()]);
+            for second in cuts.iter().skip(idx.saturating_add(1)) {
+                ways.push(vec![
+                    head,
+                    token.get(first.start..second.end).unwrap_or_default(),
+                    token.get(second.start..).unwrap_or_default(),
+                ]);
+            }
+        }
+
+        let mut expanded = Vec::new();
+        for parts in ways {
+            for is_open in [false, true] {
+                if is_open && !(allow_prefix && self.can_be_open(&parts)) {
+                    continue;
+                }
+                let mut tfs = HashMap::new();
+                let mut docs = HashSet::new();
+                for doc in &self.docs {
+                    for (&field_id, positions) in &doc.field_term_positions {
+                        let count = count_split_word(positions, &parts, is_open);
+                        if count > 0 {
+                            tfs.insert((doc.doc_id, field_id), count);
+                            docs.insert(doc.doc_id);
+                        }
+                    }
+                }
+                if docs.is_empty() || allowed_field_mask == 0 {
+                    continue;
+                }
+                expanded.push(ExpandedTerm {
+                    term: parts.join(" "),
+                    kind: if is_open {
+                        MatchKind::Prefix
+                    } else {
+                        MatchKind::Spacing
+                    },
+                    counted_df: u32::try_from(docs.len()).unwrap_or(u32::MAX),
+                    field_mask: allowed_field_mask,
+                    split_tfs: Some(tfs),
+                });
+            }
+        }
+        expanded
+    }
+
+    /// Returns whether few enough terms start with the last of `parts` to look for all of them.
+    fn can_be_open(&self, parts: &[&str]) -> bool {
+        let Some(last) = parts
+            .last()
+            .filter(|last| last.chars().count() >= MIN_OPEN_PART_CHARS)
+        else {
+            return false;
+        };
+        let longer = (self.doc_freqs.iter())
+            .filter(|(term, _)| term.starts_with(last) && term.len() > last.len());
+        let (terms, postings) = longer.fold((0_usize, 0_u64), |(terms, postings), (_, &df)| {
+            (
+                terms.saturating_add(1),
+                postings.saturating_add(u64::from(df)),
+            )
+        });
+        terms <= MAX_OPEN_PART_TERMS && postings <= MAX_OPEN_PART_POSTINGS
     }
 
     /// Scans every suffix of every vocabulary term for an eligible `token`, mirroring
@@ -1299,12 +1437,12 @@ impl ReferenceEngine {
             if (allowed_field_mask & (1_u16 << field.id.as_u16())) == 0 {
                 continue;
             }
-            let tf = doc
-                .field_term_freqs
-                .get(&field.id)
-                .and_then(|map| map.get(term))
-                .copied()
-                .unwrap_or(0);
+            let freqs = doc.field_term_freqs.get(&field.id);
+            let tf = expanded.split_tfs.as_ref().map_or_else(
+                || freqs.and_then(|map| map.get(term)).copied(),
+                |tfs| tfs.get(&(doc.doc_id, field.id)).copied(),
+            );
+            let tf = tf.unwrap_or(0);
             if tf == 0 {
                 continue;
             }
@@ -1662,6 +1800,42 @@ fn doc_matches_phrase(doc: &IndexedDoc, phrase: &[String], allowed_field_mask: u
         }
     }
     false
+}
+
+/// Counts the positions of a field at which `parts` follow each other. The last one only has to be the
+/// start of a longer term if `is_open`.
+fn count_split_word(positions: &HashMap<String, Vec<u32>>, parts: &[&str], is_open: bool) -> u32 {
+    let Some((last, head)) = parts.split_last() else {
+        return 0;
+    };
+    let mut ends: BTreeSet<u32> = BTreeSet::new();
+    for (idx, part) in head.iter().enumerate() {
+        let Some(found) = positions.get(*part) else {
+            return 0;
+        };
+        let next = found.iter().map(|position| position.saturating_add(1));
+        ends = if idx == 0 {
+            next.collect()
+        } else {
+            next.filter(|next| ends.contains(&next.saturating_sub(1)))
+                .collect()
+        };
+    }
+    let goes_on = |term: &str| {
+        if is_open {
+            term.len() > last.len() && term.starts_with(last)
+        } else {
+            term == *last
+        }
+    };
+    let continued: BTreeSet<u32> = (positions.iter())
+        .filter(|(term, _)| goes_on(term))
+        .flat_map(|(_, found)| found.iter().copied())
+        .filter(|position| ends.contains(position))
+        .collect();
+    u32::try_from(continued.len())
+        .unwrap_or(u32::MAX)
+        .min(MAX_PHRASE_COUNT)
 }
 
 fn retain_strict_min_typos(candidates: &mut Vec<TextCandidate>, keep_explain: bool) {

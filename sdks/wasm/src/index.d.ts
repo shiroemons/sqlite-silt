@@ -195,7 +195,7 @@ export interface SearchPolicy extends Partial<SearchPolicyLimits>, SearchPolicyA
 /** A search policy with a value for every limit, as `infoWithPolicy` returns it. */
 export interface ResolvedSearchPolicy extends SearchPolicyLimits, SearchPolicyAttributes {}
 
-export type MatchKind = "exact" | "prefix" | "infix" | "typo1" | "typo2" | "synonym";
+export type MatchKind = "exact" | "spacing" | "prefix" | "infix" | "typo1" | "typo2" | "synonym";
 
 export interface TermExplain {
   query_term: string;

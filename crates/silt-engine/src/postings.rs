@@ -123,29 +123,44 @@ impl DecodedBlock {
 /// Returns [`SiltError::InvalidFormat`] if `doc_id`s are not strictly increasing,
 /// `field_mask` is zero, or `field_tfs.len()` does not match `field_mask.count_ones()`.
 pub fn encode_posting_list(postings: &[PostingInput]) -> Result<(Vec<u8>, u32, f64)> {
-    let mut out = Vec::new();
-    let mut block_count = 0_u32;
-    let mut max_term_score = 0.0_f64;
-    let mut prev_doc_id: Option<u32> = None;
+    let mut encoder = PostingListEncoder::default();
+    for block in postings.chunks(BLOCK_DOCS) {
+        encoder.push_block(block)?;
+    }
+    Ok((encoder.out, encoder.block_count, encoder.max_term_score))
+}
 
-    let mut deltas = Vec::with_capacity(BLOCK_DOCS);
-    let mut masks = Vec::with_capacity(BLOCK_DOCS);
-    let mut tfs_minus_one = Vec::with_capacity(BLOCK_DOCS);
-    let mut payload = Vec::new();
+/// Encodes a posting list block by block, so that its postings do not have to be in memory at once.
+#[derive(Debug, Default)]
+pub(crate) struct PostingListEncoder {
+    pub(crate) out: Vec<u8>,
+    pub(crate) block_count: u32,
+    pub(crate) max_term_score: f64,
+    prev_doc_id: Option<u32>,
+    deltas: Vec<u32>,
+    masks: Vec<u32>,
+    tfs_minus_one: Vec<u32>,
+    payload: Vec<u8>,
+}
 
-    for chunk in postings.chunks(BLOCK_DOCS) {
-        deltas.clear();
-        masks.clear();
-        tfs_minus_one.clear();
-        payload.clear();
+impl PostingListEncoder {
+    /// Appends a `block` of [`BLOCK_DOCS`] postings, or fewer if it is the last one.
+    ///
+    /// # Errors
+    /// See [`encode_posting_list`].
+    pub(crate) fn push_block(&mut self, block: &[PostingInput]) -> Result<()> {
+        self.deltas.clear();
+        self.masks.clear();
+        self.tfs_minus_one.clear();
+        self.payload.clear();
 
         let mut max_tf_u32 = 0_u32;
         let mut max_block_score = 0.0_f64;
         let mut last_doc_id = DocId(0);
 
-        for entry in chunk {
+        for entry in block {
             let cur = entry.doc_id.as_u32();
-            let delta = match prev_doc_id {
+            let delta = match self.prev_doc_id {
                 None => cur,
                 Some(prev) => {
                     if cur <= prev {
@@ -156,7 +171,7 @@ pub fn encode_posting_list(postings: &[PostingInput]) -> Result<(Vec<u8>, u32, f
                     cur.saturating_sub(prev).saturating_sub(1)
                 }
             };
-            prev_doc_id = Some(cur);
+            self.prev_doc_id = Some(cur);
             last_doc_id = entry.doc_id;
 
             let expected_fields = usize::try_from(entry.field_mask.count_ones()).unwrap_or(0);
@@ -166,8 +181,8 @@ pub fn encode_posting_list(postings: &[PostingInput]) -> Result<(Vec<u8>, u32, f
                 ));
             }
 
-            deltas.push(delta);
-            masks.push(u32::from(entry.field_mask));
+            self.deltas.push(delta);
+            self.masks.push(u32::from(entry.field_mask));
 
             let mut total_tf = 0_u32;
             for &tf in &entry.field_tfs {
@@ -177,23 +192,23 @@ pub fn encode_posting_list(postings: &[PostingInput]) -> Result<(Vec<u8>, u32, f
                     ));
                 }
                 total_tf = total_tf.saturating_add(tf);
-                tfs_minus_one.push(tf.saturating_sub(1));
+                self.tfs_minus_one.push(tf.saturating_sub(1));
             }
             max_tf_u32 = max_tf_u32.max(total_tf);
             max_block_score = max_block_score.max(entry.score);
         }
 
-        max_term_score = max_term_score.max(max_block_score);
+        self.max_term_score = self.max_term_score.max(max_block_score);
 
-        pack_u32_stream(&deltas, &mut payload);
-        pack_u32_stream(&masks, &mut payload);
-        pack_u32_stream(&tfs_minus_one, &mut payload);
+        pack_u32_stream(&self.deltas, &mut self.payload);
+        pack_u32_stream(&self.masks, &mut self.payload);
+        pack_u32_stream(&self.tfs_minus_one, &mut self.payload);
 
-        let doc_count = u16::try_from(chunk.len()).map_err(|_| {
+        let doc_count = u16::try_from(block.len()).map_err(|_| {
             SiltError::InvalidFormat("posting block chunk exceeds u16::MAX".to_owned())
         })?;
         let max_tf = u16::try_from(max_tf_u32).unwrap_or(u16::MAX);
-        let byte_len = u32::try_from(payload.len()).map_err(|_| {
+        let byte_len = u32::try_from(self.payload.len()).map_err(|_| {
             SiltError::InvalidFormat("posting block payload exceeds u32::MAX".to_owned())
         })?;
 
@@ -204,12 +219,11 @@ pub fn encode_posting_list(postings: &[PostingInput]) -> Result<(Vec<u8>, u32, f
             max_block_score: ceil_f64_to_f32(max_block_score),
             byte_len,
         };
-        out.extend_from_slice(&header.encode());
-        out.extend_from_slice(&payload);
-        block_count = block_count.saturating_add(1);
+        self.out.extend_from_slice(&header.encode());
+        self.out.extend_from_slice(&self.payload);
+        self.block_count = self.block_count.saturating_add(1);
+        Ok(())
     }
-
-    Ok((out, block_count, max_term_score))
 }
 
 /// Decodes a single compressed block payload into `out`, validating all invariants.

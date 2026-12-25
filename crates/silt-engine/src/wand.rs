@@ -287,6 +287,15 @@ impl Rarity {
             share: idf / own,
         }
     }
+
+    /// Same rarity for a posting list whose maximum scores are based on an inverse document frequency
+    /// of 1.
+    pub(crate) const fn for_unit_scores(self) -> Self {
+        Self {
+            idf: self.idf,
+            share: self.idf,
+        }
+    }
 }
 
 impl<'a> TermCursor<'a> {

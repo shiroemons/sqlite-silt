@@ -25,6 +25,7 @@ pub mod postings;
 pub mod query;
 pub mod reference;
 pub mod search_log;
+pub mod spacing;
 pub mod stored;
 pub mod synth;
 pub mod text;

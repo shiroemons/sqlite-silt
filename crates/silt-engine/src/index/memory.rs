@@ -10,8 +10,8 @@ use std::iter;
 use fst::Map;
 
 use super::{
-    CountedFacetValue, EarlierAttempts, ExpandedGroup, ExpandedTermItem, Index, ResolvedTextPlan,
-    SearchPlan, SearchScratch, TextRequest, typo_caps,
+    Attempt, CountedFacetValue, EarlierAttempts, ExpandedGroup, ExpandedTermItem, Index,
+    ResolvedTextPlan, SearchPlan, SearchScratch, TermSource, TextRequest, typo_caps,
 };
 use crate::automaton::prefix_term_ids;
 use crate::error::{Result, SiltError};
@@ -70,6 +70,7 @@ impl Index {
                 largest_last = largest_last.max(bytes);
             }
         }
+        always = always.saturating_add(self.spacing_bytes(request, first_prefix)?);
         let terms = always.saturating_add(largest_last);
         if !has_retries {
             return Ok(terms);
@@ -81,14 +82,43 @@ impl Index {
         Ok(terms.saturating_add(docs.min(EarlierAttempts::MAX_TOKEN_DOCS_BYTES)))
     }
 
+    /// Returns the bytes that it takes to look up the tokens of `request` joined with their neighbors and
+    /// split into several words. Those from `first_prefix` on can match as the start of longer words.
+    fn spacing_bytes(&self, request: &TextRequest<'_>, first_prefix: usize) -> Result<usize> {
+        let attempt = Attempt {
+            tokens: &request.parsed.positive_tokens,
+            typo_cap: None,
+            any_token: true,
+        };
+        let mut bytes = 0_usize;
+        for (position, token) in attempt.tokens.iter().enumerate() {
+            let mut options = request.expand_options(attempt, position, token);
+            options.allow_prefix |= position >= first_prefix;
+            bytes = bytes.saturating_add(self.split_bytes(request, token, options)?);
+            for joined in request.joined_tokens(attempt, position) {
+                if joined.options.allow_prefix {
+                    bytes = bytes.saturating_add(self.prefix_bytes(&joined.text)?);
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
     /// Returns the bytes of the terms of `groups`, and of scoring documents by them.
     pub(super) fn group_bytes(&self, groups: &[ExpandedGroup]) -> usize {
         let terms = groups.iter().map(|group| group.terms.len()).sum::<usize>();
+        let split = (groups.iter().flat_map(|group| &group.terms))
+            .map(|term| match &term.source {
+                TermSource::Split(word) => word.postings.len(),
+                TermSource::Token | TermSource::Joined => 0,
+            })
+            .sum::<usize>();
         let frequencies = groups
             .iter()
             .map(|group| group.terms.iter().map(|term| term.entry.df));
         terms
             .saturating_mul(size_of::<ExpandedTermItem>())
+            .saturating_add(split)
             .saturating_add(max_scoring_bytes(self.header.doc_count, frequencies))
     }
 

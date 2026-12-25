@@ -558,7 +558,7 @@
     },
     "store_positions": {
       "default": false,
-      "description": "Whether to store the positions of words, which makes searches for an exact `\"phrase\"` fast.",
+      "description": "Whether to store the positions of words, so that a word also finds its parts next to each other\n(`macbook` finds `Mac Book`), and searches for an exact `\"phrase\"` are fast. The file is larger with\nthis.",
       "type": "boolean"
     },
     "synonyms": {

@@ -148,6 +148,73 @@ pub(crate) struct PartialMatches {
     pub(crate) infix_prefix: Option<bool>,
     /// Matched characters per compound that matched with typos.
     pub(crate) typo_terms: HashMap<String, CharSpan>,
+    /// The token joined with its neighbors.
+    pub(crate) joined: Vec<JoinedMatch>,
+    /// The token as several words.
+    pub(crate) split: Vec<SplitMatch>,
+}
+
+/// A query token joined with its neighbors.
+#[derive(Debug, Clone)]
+pub(crate) struct JoinedMatch {
+    pub(crate) text: String,
+    pub(crate) allow_prefix: bool,
+    /// Whether it also matches inside of longer terms.
+    pub(crate) is_inside: bool,
+}
+
+impl JoinedMatch {
+    /// Returns the original byte span of the part of `run` that matches.
+    fn span(&self, run: &TokenRun) -> Option<(usize, usize)> {
+        let at_start = run.text == self.text
+            || (self.allow_prefix && run.text.starts_with(self.text.as_str()));
+        if at_start {
+            return byte_span(run, 0, self.text.chars().count());
+        }
+        let inside = (self.is_inside)
+            .then(|| infix_span(&run.text, &self.text, self.allow_prefix))
+            .flatten()?;
+        byte_span(run, inside.start, inside.len)
+    }
+}
+
+/// A query token that documents have as several words.
+#[derive(Debug, Clone)]
+pub(crate) struct SplitMatch {
+    pub(crate) parts: Vec<String>,
+    /// Whether the last part is only the start of a word.
+    pub(crate) is_open: bool,
+}
+
+impl SplitMatch {
+    /// Returns the original byte spans of the parts if `runs` start with them.
+    fn spans(&self, runs: &[TokenRun]) -> Option<Vec<(usize, usize)>> {
+        let mut spans = Vec::with_capacity(self.parts.len());
+        for (idx, part) in self.parts.iter().enumerate() {
+            let run = runs.get(idx)?;
+            let part_chars = part.chars().count();
+            let is_last = idx.saturating_add(1) == self.parts.len();
+            let is_start = self.is_open && is_last && run.text.starts_with(part.as_str());
+            if run.text == *part || is_start {
+                spans.push(byte_span(run, 0, part_chars)?);
+                continue;
+            }
+            // Two kanji also are a term of their own inside of a longer run.
+            let is_pair = run.is_kanji && part_chars == 2;
+            let head = run.text.split(part.as_str()).next();
+            let head = head.filter(|head| is_pair && head.len() < run.text.len())?;
+            spans.push(byte_span(run, head.chars().count(), part_chars)?);
+        }
+        Some(spans)
+    }
+}
+
+/// Returns the original byte span of `len` characters of `run` from `start` on.
+fn byte_span(run: &TokenRun, start: usize, len: usize) -> Option<(usize, usize)> {
+    let last = start.saturating_add(len).checked_sub(1)?;
+    let &(orig_start, _) = run.char_spans.get(start)?;
+    let &(_, orig_end) = run.char_spans.get(last)?;
+    (orig_start < orig_end).then_some((orig_start, orig_end))
 }
 
 #[derive(Debug, Clone)]
@@ -167,10 +234,21 @@ impl HighlightGroup {
         let typo_span = self.partial.typo_terms.get(run.text.as_str()).copied();
         let span = typo_span
             .or_else(|| infix_span(&run.text, &self.query_token, self.partial.infix_prefix?))?;
-        let last = span.start.saturating_add(span.len).checked_sub(1)?;
-        let &(orig_start, _) = run.char_spans.get(span.start)?;
-        let &(_, orig_end) = run.char_spans.get(last)?;
-        (orig_start < orig_end).then_some((orig_start, orig_end))
+        byte_span(run, span.start, span.len)
+    }
+
+    /// Collects the spans of all places in `runs` where the token stands as several words. Returns
+    /// whether there is one.
+    fn collect_split_spans(&self, runs: &[TokenRun], spans: &mut Vec<(usize, usize)>) -> bool {
+        let before = spans.len();
+        for word in &self.partial.split {
+            for start in 0..runs.len() {
+                if let Some(found) = runs.get(start..).and_then(|runs| word.spans(runs)) {
+                    spans.extend(found);
+                }
+            }
+        }
+        spans.len() > before
     }
 
     /// Collects all matched original byte spans within `run` for this query group.
@@ -207,7 +285,12 @@ impl HighlightGroup {
             spans.push(span);
         }
 
-        // 4. Indexed Kanji 2-gram matches for Kanji runs of 3+ characters.
+        // 4. The token joined with its neighbors, which matches like a single one.
+        for joined in &self.partial.joined {
+            spans.extend(joined.span(run));
+        }
+
+        // 5. Indexed Kanji 2-gram matches for Kanji runs of 3+ characters.
         if run.is_kanji && run.char_spans.len() >= 3 {
             let char_byte_starts: Vec<usize> =
                 run.text.char_indices().map(|(idx, _)| idx).collect();
@@ -251,7 +334,7 @@ impl HighlightGroup {
             }
         }
 
-        // 5. Single-character Kanji matches at any position inside Kanji runs
+        // 6. Single-character Kanji matches at any position inside Kanji runs
         //    (e.g., `"駅"` highlights `"東京<em>駅</em>"`, `"御茶ノ水<em>駅</em>"`, `"渋谷<em>駅</em>"`).
         if run.is_kanji && !self.single_kanji_chars.is_empty() {
             for (ch_idx, ch) in run.text.chars().enumerate() {
@@ -337,7 +420,10 @@ impl HighlightPlan {
                 })
             }
         });
-        let has_partial = partial.infix_prefix.is_some() || !partial.typo_terms.is_empty();
+        let has_partial = partial.infix_prefix.is_some()
+            || !partial.typo_terms.is_empty()
+            || !partial.joined.is_empty()
+            || !partial.split.is_empty();
         if exact_set.is_empty() && prefix_entry.is_none() && !has_partial {
             return;
         }
@@ -648,6 +734,10 @@ impl HighlightPlan {
                     *slot = true;
                 }
             }
+        }
+
+        for (group, matched) in self.groups.iter().zip(&mut matched_groups) {
+            *matched |= group.collect_split_spans(runs, &mut spans);
         }
 
         let merged = merge_spans(spans);

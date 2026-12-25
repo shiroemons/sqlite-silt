@@ -8,6 +8,7 @@
 mod candidates;
 mod memory;
 mod once;
+mod spacing;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -45,7 +46,8 @@ use crate::geo::{
 };
 use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
-    HighlightNode, HighlightPlan, PartialMatches, SnippetNode, parse_snippet_attribute_spec,
+    HighlightNode, HighlightPlan, JoinedMatch, PartialMatches, SnippetNode, SplitMatch,
+    parse_snippet_attribute_spec,
 };
 use crate::infix::{InfixScripts, KanaInfixDictionary, is_kana_infix_token, is_kanji_infix_token};
 use crate::language::expand_plural_and_variant_forms;
@@ -81,6 +83,7 @@ use candidates::{
 };
 use memory::relevancy_bytes;
 use once::TryOnceLock;
+use spacing::{JoinedToken, SplitWord};
 
 /// Backing byte storage for an immutable `.silt` snapshot.
 #[derive(Debug)]
@@ -410,11 +413,38 @@ impl MatchSummary {
     }
 }
 
+/// How a term matches a query token.
+#[derive(Debug, Clone)]
+enum TermSource {
+    /// The token matches the term itself.
+    Token,
+    /// The token matches it together with its neighbors, see [`JoinedToken`].
+    Joined,
+    /// Documents have the token as several words. This is not a term of the index.
+    Split(Box<SplitWord>),
+}
+
 #[derive(Debug, Clone)]
 struct ExpandedTermItem {
     matched: VocabMatch,
     entry: TermTableEntry,
     field_mask: u16,
+    source: TermSource,
+}
+
+impl ExpandedTermItem {
+    /// Returns the posting list, which only words that documents have split bring along.
+    fn posting_bytes<'a>(&'a self, postings_section: &'a [u8]) -> Result<&'a [u8]> {
+        if let TermSource::Split(word) = &self.source {
+            return Ok(&word.postings);
+        }
+        let range = ByteRange::from_offset_len(
+            self.entry.posting_offset,
+            u64::from(self.entry.posting_len),
+            postings_section.len(),
+        )?;
+        range.slice(postings_section)
+    }
 }
 
 /// Vocabulary terms matched by one query token.
@@ -423,6 +453,8 @@ struct ExpandedGroup {
     query_term: String,
     /// Whether the token also matches the start of longer terms ([`TextRequest::expand_options`]).
     allow_prefix: bool,
+    /// The token joined with its neighbors.
+    joined: Vec<JoinedToken>,
     terms: Vec<ExpandedTermItem>,
 }
 
@@ -433,6 +465,7 @@ struct ExpandedGroup {
 /// `ohar` is typed.
 #[derive(Debug, Default)]
 struct MinFrequencies {
+    spacing: u32,
     prefix: u32,
     infix: u32,
     typo1: u32,
@@ -441,10 +474,11 @@ struct MinFrequencies {
 
 impl MinFrequencies {
     fn new(terms: &[ExpandedTermItem]) -> Self {
-        let (mut exact, mut prefix, mut infix, mut typo1) = (0, 0, 0, 0);
+        let (mut exact, mut spacing, mut prefix, mut infix, mut typo1) = (0, 0, 0, 0, 0);
         for item in terms {
             let highest = match item.matched.kind {
                 MatchKind::Exact => &mut exact,
+                MatchKind::Spacing => &mut spacing,
                 MatchKind::Prefix => &mut prefix,
                 MatchKind::Infix => &mut infix,
                 MatchKind::Typo1 => &mut typo1,
@@ -452,10 +486,12 @@ impl MinFrequencies {
             };
             *highest = item.entry.df.max(*highest);
         }
-        let up_to_prefix = prefix.max(exact);
+        let up_to_spacing = spacing.max(exact);
+        let up_to_prefix = prefix.max(up_to_spacing);
         let up_to_infix = infix.max(up_to_prefix);
         Self {
-            prefix: exact,
+            spacing: exact,
+            prefix: up_to_spacing,
             infix: up_to_prefix,
             typo1: up_to_infix,
             typo2: typo1.max(up_to_infix),
@@ -466,6 +502,7 @@ impl MinFrequencies {
     const fn of(&self, kind: MatchKind) -> u32 {
         match kind {
             MatchKind::Exact | MatchKind::Synonym => 0,
+            MatchKind::Spacing => self.spacing,
             MatchKind::Prefix => self.prefix,
             MatchKind::Infix => self.infix,
             MatchKind::Typo1 => self.typo1,
@@ -488,6 +525,8 @@ struct TextRequest<'q> {
     /// Text fields that only match without typos.
     disable_typo_field_mask: u16,
     uses_field_mask: bool,
+    /// Neighboring words that are one word in the index ([`Index::known_joined_words`]).
+    known_joined_words: HashSet<String>,
     /// Scripts in which the index matches inside compounds.
     infix_scripts: InfixScripts,
 }
@@ -581,6 +620,8 @@ struct TokenKey<'q> {
     /// Whether only `text` itself counts, and no other form of the word.
     exact_only: bool,
     options: TokenExpandOptions,
+    /// The token joined with its neighbors, which depend on the attempt.
+    joined: Vec<JoinedToken>,
     /// Text fields that count.
     field_mask: u16,
 }
@@ -1573,7 +1614,7 @@ impl Index {
         let resolved_sorts = self.resolve_sort_specs(query)?;
         let prepared = self.prepare_filters(query, parsed.filters)?;
 
-        let request = self.text_request(query, &parsed.text, parsed.max_phrase_docs);
+        let request = self.text_request(query, &parsed.text, parsed.max_phrase_docs)?;
         self.extend_excluded_with_query_exclusions(
             &mut excluded_bm,
             &request,
@@ -1920,7 +1961,7 @@ impl Index {
         query: &'q Query,
         parsed: &'q ParsedAdvancedQuery,
         max_phrase_docs: u64,
-    ) -> TextRequest<'q> {
+    ) -> Result<TextRequest<'q>> {
         let allowed = match &query.restrict_searchable_attributes {
             None => u16::MAX,
             Some(attrs) if attrs.iter().any(|a| a == "*") => u16::MAX,
@@ -1947,7 +1988,7 @@ impl Index {
             }
         }
         let scoring_field_mask = allowed & self.scoring_field_mask();
-        TextRequest {
+        Ok(TextRequest {
             query,
             parsed,
             max_phrase_docs,
@@ -1956,9 +1997,10 @@ impl Index {
             scoring_field_mask,
             disable_typo_field_mask: disable_typo,
             uses_field_mask: scoring_field_mask != u16::MAX || disable_typo != 0,
+            known_joined_words: self.known_joined_words(query, &parsed.positive_tokens)?,
             infix_scripts: (self.kana_infix.as_ref())
                 .map_or(InfixScripts::NONE, |section| section.scripts),
-        }
+        })
     }
 
     /// Returns the fields in which a match counts. Fields without weight add nothing to the score, so
@@ -2001,7 +2043,7 @@ impl Index {
                 typo_cap: None,
                 any_token: true,
             };
-            let expanded = self.expand_query_groups(request, attempt, Vec::new())?;
+            let expanded = self.expand_query_groups(request, attempt, Vec::new(), scratch)?;
             let mut plan = ResolvedTextPlan {
                 expanded_groups: expanded.groups,
                 total_expanded_terms: expanded.total_terms,
@@ -2096,7 +2138,7 @@ impl Index {
                 }
                 continue;
             }
-            let expanded = self.expand_query_groups(request, attempt, terms)?;
+            let expanded = self.expand_query_groups(request, attempt, terms, scratch)?;
             if typo_tolerance == TypoToleranceMode::Strict && typo_cap != Some(0) {
                 // This most likely is the last attempt, and it needs the memory for something else.
                 if let Some(earlier) = earlier.as_deref_mut() {
@@ -2137,16 +2179,18 @@ impl Index {
             let mut terms = None;
             if !requires_some || request.requires(attempt, token) {
                 let options = request.expand_options(attempt, position, token);
+                let joined = request.joined_tokens(attempt, position);
                 let key = TokenKey {
                     text: &token.text,
                     exact_only: token.exact_only,
                     options,
+                    joined: joined.clone(),
                     field_mask: request.scoring_field_mask,
                 };
                 let docs = token_docs(earlier.as_deref_mut(), key, || {
                     stats.tokens_looked_up = stats.tokens_looked_up.saturating_add(1);
-                    let found = terms.insert(self.expand_token(request, token, options)?);
-                    self.collect_group_doc_ids(found, scratch)
+                    let found = self.expand_token(request, token, options, &joined, scratch)?;
+                    self.collect_group_doc_ids(terms.insert(found), scratch)
                 })?;
                 let docs = match matched {
                     Some(mut matched) if requires_some => {
@@ -2276,6 +2320,7 @@ impl Index {
                 text: token,
                 exact_only: true,
                 options: NO_EXPANSION,
+                joined: Vec::new(),
                 field_mask: allowed_field_mask,
             };
             let docs = token_docs(earlier.as_deref_mut(), key, || {
@@ -2353,6 +2398,7 @@ impl Index {
                 },
                 entry,
                 field_mask,
+                source: TermSource::Token,
             }))
     }
 
@@ -2382,20 +2428,23 @@ impl Index {
         request: &TextRequest<'_>,
         attempt: Attempt<'_>,
         mut known_terms: Vec<Option<Vec<ExpandedTermItem>>>,
+        scratch: &mut SearchScratch,
     ) -> Result<ExpandedTokens> {
         let mut groups = Vec::with_capacity(attempt.tokens.len());
         let mut total_terms = 0_usize;
         for (position, token) in attempt.tokens.iter().enumerate() {
             let options = request.expand_options(attempt, position, token);
+            let joined = request.joined_tokens(attempt, position);
             let terms = match known_terms.get_mut(position).and_then(Option::take) {
                 Some(terms) => terms,
-                None => self.expand_token(request, token, options)?,
+                None => self.expand_token(request, token, options, &joined, scratch)?,
             };
             total_terms = total_terms.saturating_add(terms.len());
             if !terms.is_empty() || request.requires(attempt, token) {
                 groups.push(ExpandedGroup {
                     query_term: token.text.clone(),
                     allow_prefix: options.allow_prefix,
+                    joined,
                     terms,
                 });
             }
@@ -2406,44 +2455,86 @@ impl Index {
         })
     }
 
-    /// Looks up the terms that `token` matches.
+    /// Looks up the terms that `token` matches on its own, `joined` with its neighbors, and split into
+    /// several words.
     fn expand_token(
         &self,
         request: &TextRequest<'_>,
         token: &QueryTokenSpec,
         options: TokenExpandOptions,
+        joined: &[JoinedToken],
+        scratch: &mut SearchScratch,
     ) -> Result<Vec<ExpandedTermItem>> {
         let query = request.query;
-        let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
-        let fst_map = Map::new(vocab_bytes)
-            .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
         let plural_langs = query.ignore_plurals.resolve(&query.query_languages);
         let extra_variants = if !token.exact_only && plural_langs.any() {
             expand_plural_and_variant_forms(&token.text, plural_langs)
         } else {
             Vec::new()
         };
-        let mut matches = expand_vocabulary(
-            &fst_map,
+        let matches = self.match_vocabulary(
             &token.text,
             options,
-            &self.metadata.synonyms,
             &extra_variants,
-            self.header.term_count,
+            !token.exact_only,
             query.explain,
         )?;
-        if !token.exact_only
-            && let Some(dictionary) = self.infix_dictionary_for_token(&token.text)?
-        {
+        let mut terms = self.scorable_terms(request, matches, &TermSource::Token)?;
+
+        for word in joined {
+            let mut matches =
+                self.match_vocabulary(&word.text, word.options, &[], true, query.explain)?;
+            for matched in &mut matches {
+                if matched.kind == MatchKind::Exact {
+                    matched.kind = MatchKind::Spacing;
+                }
+            }
+            terms.extend(self.scorable_terms(request, matches, &TermSource::Joined)?);
+        }
+        if !joined.is_empty() {
+            // The closest match of each term counts, and the token itself if there are several.
+            terms.sort_by(|a, b| {
+                let by_decay = b.matched.kind.decay().total_cmp(&a.matched.kind.decay());
+                (a.matched.term_id.cmp(&b.matched.term_id)).then(by_decay)
+            });
+            terms.dedup_by_key(|item| item.matched.term_id);
+        }
+
+        terms.extend(self.split_token(request, token, options, scratch)?);
+        Ok(terms)
+    }
+
+    /// Looks up the terms that `word` matches, also inside of them if `may_be_inside`.
+    fn match_vocabulary(
+        &self,
+        word: &str,
+        options: TokenExpandOptions,
+        extra_variants: &[String],
+        may_be_inside: bool,
+        resolve_terms: bool,
+    ) -> Result<Vec<VocabMatch>> {
+        let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
+        let fst_map = Map::new(vocab_bytes)
+            .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
+        let mut matches = expand_vocabulary(
+            &fst_map,
+            word,
+            options,
+            &self.metadata.synonyms,
+            extra_variants,
+            self.header.term_count,
+            resolve_terms,
+        )?;
+        if may_be_inside && let Some(dictionary) = self.infix_dictionary_for_token(word)? {
             dictionary.extend_vocab_matches(
                 &fst_map,
-                &token.text,
+                word,
                 options,
-                query.explain,
+                resolve_terms,
                 &mut matches,
             )?;
         }
-        self.scorable_terms(request, matches)
+        Ok(matches)
     }
 
     /// Keeps the `matches` that occur in a text field where a match of their kind counts.
@@ -2451,6 +2542,7 @@ impl Index {
         &self,
         request: &TextRequest<'_>,
         matches: Vec<VocabMatch>,
+        source: &TermSource,
     ) -> Result<Vec<ExpandedTermItem>> {
         let mut terms = Vec::with_capacity(matches.len());
         for matched in matches {
@@ -2468,6 +2560,7 @@ impl Index {
                     matched,
                     entry,
                     field_mask,
+                    source: source.clone(),
                 });
             }
         }
@@ -2893,12 +2986,7 @@ impl Index {
             let mut last_df = (0_u32, 0_u32);
             let mut last_rarity = Rarity::new(0, 0, doc_count);
             for item in &group.terms {
-                let rel = ByteRange::from_offset_len(
-                    item.entry.posting_offset,
-                    u64::from(item.entry.posting_len),
-                    postings_sec.len(),
-                )?;
-                let pbytes = rel.slice(postings_sec)?;
+                let pbytes = item.posting_bytes(postings_sec)?;
                 let min_df = min_frequencies.of(item.matched.kind);
                 if last_df != (item.entry.df, min_df) {
                     last_df = (item.entry.df, min_df);
@@ -2909,7 +2997,11 @@ impl Index {
                     item.matched.kind,
                     item.entry,
                     pbytes,
-                    last_rarity,
+                    if matches!(item.source, TermSource::Split(_)) {
+                        last_rarity.for_unit_scores()
+                    } else {
+                        last_rarity
+                    },
                 )?
                 .with_allowed_field_mask(item.field_mask);
                 term_cursors.push(tc);
@@ -3445,12 +3537,7 @@ impl Index {
         let mut group_bm = RoaringBitmap::new();
         let mut short_lists: Vec<u32> = Vec::new();
         for item in entries {
-            let rel = ByteRange::from_offset_len(
-                item.entry.posting_offset,
-                u64::from(item.entry.posting_len),
-                postings_sec.len(),
-            )?;
-            let posting_bytes = rel.slice(postings_sec)?;
+            let posting_bytes = item.posting_bytes(postings_sec)?;
             scratch.doc_ids.clear();
 
             let mut cursor = 0_usize;
@@ -4718,6 +4805,18 @@ fn build_highlight_plan(
         let mut has_prefix_match = false;
         let mut partial = PartialMatches::default();
         for item in &group.terms {
+            match &item.source {
+                TermSource::Token => {}
+                // The joined token itself tells what to highlight, like a prefix does.
+                TermSource::Joined => continue,
+                TermSource::Split(word) => {
+                    partial.split.push(SplitMatch {
+                        parts: word.parts.clone(),
+                        is_open: word.is_open,
+                    });
+                    continue;
+                }
+            }
             // Prefix and infix matches are highlighted through the query term itself, and usually
             // carry no term text.
             match item.matched.kind {
@@ -4729,7 +4828,11 @@ fn build_highlight_plan(
                     has_prefix_match = true;
                     continue;
                 }
-                MatchKind::Exact | MatchKind::Typo1 | MatchKind::Typo2 | MatchKind::Synonym => {}
+                MatchKind::Exact
+                | MatchKind::Spacing
+                | MatchKind::Typo1
+                | MatchKind::Typo2
+                | MatchKind::Synonym => {}
             }
             let Some(term) = &item.matched.term else {
                 continue;
@@ -4741,6 +4844,12 @@ fn build_highlight_plan(
             }
         }
         let prefix = (has_prefix_match && !query_term.is_empty()).then_some(query_term);
+        let joined = group.joined.iter().map(|word| JoinedMatch {
+            text: word.text.clone(),
+            allow_prefix: word.options.allow_prefix,
+            is_inside: word.is_inside,
+        });
+        partial.joined = joined.collect();
         plan.add_group(query_term, exact_terms, prefix, partial);
     }
     plan
@@ -4753,9 +4862,11 @@ const fn effective_term_field_mask(
 ) -> u16 {
     match kind {
         MatchKind::Typo1 | MatchKind::Typo2 => allowed_field_mask & !disable_typo_field_mask,
-        MatchKind::Exact | MatchKind::Prefix | MatchKind::Synonym | MatchKind::Infix => {
-            allowed_field_mask
-        }
+        MatchKind::Exact
+        | MatchKind::Spacing
+        | MatchKind::Prefix
+        | MatchKind::Synonym
+        | MatchKind::Infix => allowed_field_mask,
     }
 }
 
@@ -5513,6 +5624,7 @@ mod tests {
                 text,
                 exact_only: true,
                 options: NO_EXPANSION,
+                joined: Vec::new(),
                 field_mask: u16::MAX,
             };
             let found = attempts.docs_of(token, || {

@@ -131,7 +131,9 @@ pub struct SchemaConfig {
     )]
     #[cfg_attr(feature = "json-schema", schemars(with = "strict::SearchDefaultsDef"))]
     pub search: SearchDefaults,
-    /// Whether to store the positions of words, which makes searches for an exact `"phrase"` fast.
+    /// Whether to store the positions of words, so that a word also finds its parts next to each other
+    /// (`macbook` finds `Mac Book`), and searches for an exact `"phrase"` are fast. The file is larger with
+    /// this.
     #[serde(default)]
     pub store_positions: bool,
     /// Whether words also match inside kana compounds (`カップ` finds `マグカップ`). The file is smaller

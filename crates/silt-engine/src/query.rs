@@ -102,6 +102,9 @@ pub(crate) const GEO_ATTRIBUTE: &str = "_geoloc";
 pub enum MatchKind {
     /// Exact normalized token match (`decay = 1.00`).
     Exact,
+    /// Same characters, but separated in another way: `macbookpro` and `Mac Book Pro`
+    /// (`decay = 0.90`).
+    Spacing,
     /// Trailing-token prefix match (`decay = 0.85`).
     Prefix,
     /// Damerau-Levenshtein edit distance 1 (`decay = 0.70`).
@@ -121,6 +124,7 @@ impl MatchKind {
     pub const fn decay(self) -> f64 {
         match self {
             Self::Exact => 1.00,
+            Self::Spacing => 0.90,
             Self::Prefix => 0.85,
             Self::Typo1 => 0.70,
             Self::Typo2 => 0.50,
@@ -133,7 +137,7 @@ impl MatchKind {
     #[must_use]
     pub const fn typo_distance(self) -> u32 {
         match self {
-            Self::Exact | Self::Prefix | Self::Synonym | Self::Infix => 0,
+            Self::Exact | Self::Spacing | Self::Prefix | Self::Synonym | Self::Infix => 0,
             Self::Typo1 => 1,
             Self::Typo2 => 2,
         }

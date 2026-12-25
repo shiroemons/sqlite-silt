@@ -336,7 +336,8 @@ struct BuildArgs {
     /// When `--config` is omitted, embed stored display fields (`store = true` / `fields.stored`).
     #[arg(long)]
     store: bool,
-    /// Emit optional positional postings (`SectionKind::Positions = 8`) for exact `"phrase"` search.
+    /// Emit optional positional postings (`SectionKind::Positions = 8`), so that `macbook` finds `Mac Book`,
+    /// and for exact `"phrase"` search.
     #[arg(long)]
     positions: bool,
     /// Kana infix dictionary override.
