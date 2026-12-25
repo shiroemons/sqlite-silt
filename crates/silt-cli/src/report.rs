@@ -744,10 +744,13 @@ struct Percentiles {
 
 impl Percentiles {
     /// Returns the smallest of the `sorted` values that is not exceeded by 50, 95, and 99 percent.
+    ///
+    /// They are in whole microseconds, because clocks of browsers give values such as `2.400000035762787`.
     fn of(sorted: &[f64]) -> Option<Self> {
         let percentile = |percent: usize| {
             let rank = sorted.len().saturating_mul(percent).div_ceil(100);
-            sorted.get(rank.saturating_sub(1)).copied()
+            let value = sorted.get(rank.saturating_sub(1))?;
+            Some((value * 1000.0).round() / 1000.0)
         };
         Some(Self {
             p50: percentile(50)?,
@@ -1352,5 +1355,8 @@ mod tests {
             p99: 198.0,
         };
         assert_eq!(Percentiles::of(&values), Some(expected));
+
+        let rounded = Percentiles::of(&[2.400_000_035_762_787]).map(|it| it.p50);
+        assert_eq!(rounded, Some(2.4));
     }
 }
