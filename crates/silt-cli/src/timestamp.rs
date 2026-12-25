@@ -28,6 +28,11 @@ impl Timestamp {
             .unwrap_or_default();
         Self(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
     }
+
+    /// Returns the milliseconds from `earlier` to this, or `0` if it was later.
+    pub(crate) const fn ms_since(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
 }
 
 impl fmt::Display for Timestamp {

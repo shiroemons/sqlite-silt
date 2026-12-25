@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Silt standalone CLI (`build`, `query`, `inspect`, `bench`).
+//! Silt standalone CLI (`build`, `query`, `inspect`, `serve`, `report`, `bench`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,6 +16,7 @@ use clap::{Parser, Subcommand};
 mod defaults;
 mod events;
 mod instantsearch;
+mod report;
 mod search_log;
 mod serve;
 mod timestamp;
@@ -158,6 +159,8 @@ enum Command {
     },
     /// Start a lightweight HTTP search server & embedded playground UI (Meilisearch/Algolia-style).
     Serve(Box<ServeArgs>),
+    /// Report what users searched for, found, and clicked, according to search logs (`silt serve --search-log`).
+    Report(report::ReportArgs),
     /// Run latency, build-time, file-size, and RSS benchmarks.
     Bench(Box<BenchArgs>),
 }
@@ -222,6 +225,7 @@ fn main() -> Result<()> {
             drop(out);
             cmd_serve(*args)?;
         }
+        Command::Report(args) => report::cmd_report(&args, &mut out)?,
         Command::Bench(args) => cmd_bench(*args, &mut out)?,
     }
 

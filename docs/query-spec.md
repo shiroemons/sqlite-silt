@@ -284,6 +284,17 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
   - Searches with `analytics: false` are not logged. InstantSearch sets it for the additional searches with which it counts facet values. Searches in facet values, requests without a valid API key, and requests that the server was too busy to read are not logged either
 - Security & anti-scraping flags: `--key-file`, `--key-hex` (`SILT_KEY`), `--passphrase` (`SILT_PASSPHRASE`), `--strict-public`, `--api-key` (`SILT_API_KEY`), `--admin-key` (`SILT_ADMIN_KEY`), `--max-limit`, `--max-offset`, `--memory-budget`, `--allowed-attributes`, `--allowed-query-attributes`, `--disable-explain`, `--disable-empty-query`, `--allow-empty-query`, `--disable-playground`, `--disable-introspection`, `--cors-origin` (see [`docs/security.md`](security.md))
 
+### Search Log Report (`silt report`)
+`silt report <LOG>...` reads the logs of `silt serve --search-log` (`-` for standard input) and prints what users searched for, found, and clicked. `--index <ALIAS>` keeps to one index, `--top <N>` sets the length of the lists (default `20`), and `--json` prints JSON.
+
+- **Searches**: All requests that a user sends while typing are one search, with the text and the hits of the last one. The user is still typing if the next request comes within 4 seconds. The same text with another page, filter, or order within 30 minutes also belongs to the same search. This needs the `user_token`; without one, every request for a first page is a search
+- **Queries** are counted by `query_normalized`, so `ﾏｸﾞｶｯﾌﾟ` and `マグカップ` are the same one, and are shown in their most frequent spelling
+- **No-results rate**: Share of the searches with a text that found nothing
+- **Click-through rate** and **conversion rate**: Share of the searches with a `query_id` that led to at least one `click` or `conversion`. Searches without `click_analytics` have no ID and are left out
+- **Average click position**: Mean of all `positions` in the clicks, from 1 on
+- **Queries without clicks**: Queries that found something, but where nobody clicked
+- Lines that are not from a search log are skipped and counted. Failed requests are only counted as errors
+
 ## Staged Typo Tolerance Defaults (Damerau-Levenshtein)
 | Token Char Length | Max Edit Distance | Prefix Match |
 | :--- | :--- | :--- |
