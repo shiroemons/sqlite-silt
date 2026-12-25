@@ -3,3 +3,6 @@ README.md
 catalog.schema.toml
 prepare.mjs
 server.mjs
+worker.mjs
+wrangler.jsonc
+.wrangler

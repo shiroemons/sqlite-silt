@@ -1,0 +1,8 @@
+{
+  "name": "sqlite-silt",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-16",
+  "assets": { "directory": "." },
+  // Logs of invocations have the headers of a request, and with them the IP address of the visitor
+  "observability": { "logs": { "enabled": true, "invocation_logs": false } }
+}

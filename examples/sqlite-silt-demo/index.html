@@ -21,7 +21,7 @@
       property="og:description"
       content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン。約10万件の日本地名 InstantSearch UI（GeoSearch・フレーズ/除外検索・RelevantSort）と SQLite Wasm ライブ在庫 JOIN を体験できます。"
     />
-    <meta property="og:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.15.0-1" />
+    <meta property="og:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.17.0-1" />
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
@@ -38,7 +38,7 @@
       name="twitter:description"
       content="バックエンド不要・ブラウザ内 WebAssembly (silt-wasm) で動く日本語全文検索エンジン。約10万件の InstantSearch UI と SQLite Wasm ライブ在庫 JOIN を体験。"
     />
-    <meta name="twitter:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.15.0-1" />
+    <meta name="twitter:image" content="https://sqlite-silt.shiroemons.workers.dev/ogp.png?v=0.17.0-1" />
     <meta
       name="twitter:image:alt"
       content="sqlite-silt — Sub-10ms Japanese & English Search in Browser Wasm"
@@ -46,8 +46,8 @@
     <meta name="theme-color" content="#2563eb" />
     <link rel="icon" href="./favicon.ico" sizes="16x16 32x32 48x48" />
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.15.0-1" as="fetch" crossorigin />
-    <link rel="preload" href="./data/places_jp.silt.gz?v=0.15.0-1" as="fetch" crossorigin />
+    <link rel="preload" href="./sdk/wasm/pkg/silt_wasm_bg.wasm?v=0.17.0-1" as="fetch" crossorigin />
+    <link rel="preload" href="./data/places_jp.silt.gz?v=0.17.0-1" as="fetch" crossorigin />
     <link
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/instantsearch.css@8.5.1/themes/satellite-min.css"
@@ -1007,6 +1007,28 @@
         color: var(--muted);
       }
 
+      .log-notice {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.4rem 1.1rem;
+        margin-bottom: 1rem;
+        font-size: 0.8rem;
+        color: var(--muted);
+      }
+
+      .log-notice p {
+        margin: 0;
+      }
+
+      .log-notice label {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+        cursor: pointer;
+      }
+
       footer {
         max-width: 1180px;
         margin: 0 auto;
@@ -1075,6 +1097,23 @@
 
     <main class="container">
       <div id="error-banner" class="error-banner" role="alert"></div>
+
+      <div class="log-notice">
+        <p id="search-log-text">
+          検索した言葉と件数を、改善のために記録しています。IP アドレスは記録せず、7 日で消えます。
+        </p>
+        <label>
+          <input
+            id="search-log-switch"
+            class="switch"
+            type="checkbox"
+            role="switch"
+            aria-describedby="search-log-text"
+            checked
+          />
+          記録を許可
+        </label>
+      </div>
 
       <!-- =================================================================== -->
       <!-- TAB 1: Algolia InstantSearch.js x Browser Wasm (~104,000 Japan Places) -->
@@ -1374,19 +1413,19 @@
       defer
     ></script>
     <script type="module">
-      import * as wasmBindings from "./sdk/wasm/pkg/silt_wasm.js?v=0.15.0-1";
+      import * as wasmBindings from "./sdk/wasm/pkg/silt_wasm.js?v=0.17.0-1";
       import {
         SiltWasm,
         extensionVersion,
         initSiltWasm,
         registerWithSqlJs,
-      } from "./sdk/wasm/src/index.mjs?v=0.15.0-1";
+      } from "./sdk/wasm/src/index.mjs?v=0.17.0-1";
       import {
         createSiltWasmSearchClient,
         getHierarchicalFacets,
-      } from "./sdk/instantsearch/src/index.mjs?v=0.15.0-1";
+      } from "./sdk/instantsearch/src/index.mjs?v=0.17.0-1";
 
-      const ASSET_VERSION = "0.15.0-1";
+      const ASSET_VERSION = "0.17.0-1";
 
       const errorBanner = document.getElementById("error-banner");
       const globalWasmBadge = document.getElementById("global-wasm-badge");
@@ -1451,6 +1490,54 @@
       }
 
       // =====================================================================
+      // SEARCH LOG
+      // =====================================================================
+      // 検索はブラウザ内で終わるため、記録は worker.mjs へ送らないと Cloudflare のログに残らない。
+      const SEARCH_LOG_KEY = "search-log";
+      const searchLogSwitch = document.getElementById("search-log-switch");
+      // ページを開くたびに変わる ID。両方のタブで同じ値を使い、一連の検索だと分かるようにする。
+      const userToken = `anonymous-${crypto.randomUUID()}`;
+      const searchRecords = [];
+
+      try {
+        searchLogSwitch.checked = localStorage.getItem(SEARCH_LOG_KEY) !== "off";
+      } catch {
+        // 保存を禁じたブラウザでは選択を覚えられないだけで、切り替えはこのページの間は効く。
+      }
+
+      searchLogSwitch.addEventListener("change", () => {
+        if (!searchLogSwitch.checked) searchRecords.length = 0;
+        try {
+          localStorage.setItem(SEARCH_LOG_KEY, searchLogSwitch.checked ? "on" : "off");
+        } catch {
+          // 上と同じ
+        }
+      });
+
+      function keepSearch(record) {
+        if (!searchLogSwitch.checked || !record.query) return;
+        const last = searchRecords.at(-1);
+        if (last?.index === record.index) {
+          // 在庫の切り替えや表示の変更でも同じ検索が走る。
+          if (["query", "filters", "sort", "offset"].every((key) => last[key] === record[key])) return;
+          const isTyping =
+            last.query !== record.query && Date.parse(record.time) - Date.parse(last.time) <= 4000;
+          if (isTyping) searchRecords.pop();
+        }
+        searchRecords.push(record);
+        if (searchRecords.length >= 50) sendSearches();
+      }
+
+      function sendSearches() {
+        if (searchRecords.length === 0) return;
+        navigator.sendBeacon("/search-log", JSON.stringify(searchRecords.splice(0)));
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") sendSearches();
+      });
+
+      // =====================================================================
       // TAB SWITCHING
       // =====================================================================
       const tabButtons = {
@@ -1507,7 +1594,7 @@
 
           const search = window.instantsearch({
             indexName: "places",
-            searchClient: createSiltWasmSearchClient(silt),
+            searchClient: createSiltWasmSearchClient(silt, { onSearch: keepSearch, userToken }),
           });
 
           const hierDefs = getHierarchicalFacets(silt.info("places"));
@@ -1898,8 +1985,18 @@
         const inStockOnly = sqEl.inStock.checked;
 
         const t0 = performance.now();
-        const searchRes = sharedSilt.search("catalog", query);
+        const { log_record: logRecord, ...searchRes } = sharedSilt.search("catalog", {
+          ...query,
+          log_record: true,
+        });
         const siltMs = performance.now() - t0;
+        keepSearch({
+          ...logRecord,
+          time: new Date().toISOString(),
+          index: "catalog",
+          duration_ms: siltMs,
+          user_token: userToken,
+        });
 
         sqEl.jsonBox.hidden = !sqEl.rawJson.checked;
         if (sqEl.rawJson.checked) {
