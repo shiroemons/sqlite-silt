@@ -13,7 +13,7 @@ Limits and prices of other products are those of December 2026.
 
 ## What a Log Looks Like
 
-There is no log unless you switch it on. Every search is then one line of JSON, and so is every click, conversion, and view:
+There is no log unless you switch it on, for `silt serve` with the option `--search-log` or the environment variable `SILT_SEARCH_LOG`. Every search is then one line of JSON, and so is every click, conversion, and view:
 
 ```json
 {"time":"2026-12-25T03:55:40.811Z","severity":"INFO","event":"search","query":"ﾏｸﾞｶｯﾌﾟ","query_normalized":"まぐかっぷ","query_id":"b583ea3ea16bd78b9832b4166837e163","total_hits":7,"hit_ids":["100007","100000"],"offset":0,"limit":2,"index":"shop","status":200,"duration_ms":1.097,"user_token":"anonymous-1"}
@@ -22,7 +22,7 @@ There is no log unless you switch it on. Every search is then one line of JSON, 
 
 - `query_normalized` is the same for spellings that find the same, so count by it and show `query`
 - `query_id` connects a click with its search. Only searches with `click_analytics` have one
-- `user_token` is a random ID of a browser or an app. It shows which requests belong together while someone types
+- `user_token` is a random ID of a browser or an app. It shows which requests belong together while someone types, so [without it, the numbers are wrong](#user-tokens)
 - A key always has the same type and is left out if there is no value, so the lines fit into the columns of a database
 
 The [query specification](query-spec.md#embedded-http-api-silt-serve) describes all keys.
@@ -47,10 +47,11 @@ ENTRYPOINT ["/silt", "serve", "/data/shop.silt", "--host", "0.0.0.0", "--port", 
 ```
 
 - [Cloud Logging](https://docs.cloud.google.com/run/docs/logging) reads every line as `jsonPayload` and takes `severity` and `time` out of it. It keeps logs for 30 days. The first 50 GiB per project and month are free, and [each further GiB costs $0.50](https://cloud.google.com/stackdriver/pricing)
+- To switch the log on or off without a new image, leave out `--search-log` and set the environment variable `SILT_SEARCH_LOG=-` of the service instead
 - `silt serve` writes the line before it answers, so nothing is lost when Cloud Run takes the CPU away after a request
 - `trace_id` is the last part of `trace` in the request log of Cloud Run, which has the status, the user agent, and the IP address
 
-To read the log with SQL, upgrade the log bucket to [Observability Analytics](https://docs.cloud.google.com/logging/docs/analyze/query-and-view) (formerly Log Analytics), which costs nothing more. This lists the most frequent queries of a week, and how often they found nothing:
+To read the log with SQL, upgrade the log bucket to [Observability Analytics](https://docs.cloud.google.com/logging/docs/analyze/query-and-view) (formerly Log Analytics), which costs nothing more. This lists the queries with the most requests of a week, and how often they found nothing. It also counts half-typed texts, which [this SQL](#with-sql) leaves out:
 
 ```sql
 SELECT
@@ -74,7 +75,7 @@ For [`silt report`](#reading-the-log), put the time back into the lines:
 ```bash
 gcloud logging read 'resource.type="cloud_run_revision" AND jsonPayload.event:*' --freshness=7d --format=json \
   | jq -c '.[] | .jsonPayload + {time: .timestamp}' \
-  | silt report -
+  | silt report --utc-offset +09:00 -
 ```
 
 ### VPS, Docker, Fly.io
@@ -295,7 +296,7 @@ instantsearch({
 });
 ```
 
-**Do not leave out `host`.** Without it, InstantSearch sends the clicks of your users to Algolia. It also makes a random `user_token`. This lasts until the page is loaded again, or for months with `useCookie: true`, for which you may need the consent of the user.
+**Do not leave out `host`.** Without it, InstantSearch sends the clicks of your users to Algolia.
 
 InstantSearch reports views and clicks on hits if the template calls [`sendEvent`](https://www.algolia.com/doc/guides/building-search-ui/events/js/). For a purchase, send an event of your own with the `query_id` of the search:
 
@@ -307,47 +308,120 @@ curl https://search.example.com/1/events -H "X-Algolia-API-Key: $SEARCH_KEY" -d 
 }]}'
 ```
 
+### User Tokens
+
+Search-as-you-type sends a request for every key, and only the `user_token` tells which of them are one search. Without it, there seem to be several times as many searches, and the shares of those without results or with a click are far too low:
+
+| Client | Where the token comes from |
+| :--- | :--- |
+| InstantSearch with a client of `@shiroemons/silt-instantsearch` | A random token of the page, made by the client. `userToken: false` switches it off |
+| InstantSearch with `insights` | A random token, made by InstantSearch. It lasts until the page is loaded again, or for months with `useCookie: true`, for which you may need the consent of the user |
+| Everything else | You send it in the header `X-User-Token`, or as `user_token` in a log of your own |
+
+The token of the page is only in the memory of the browser. It is there for one visit to one page, so `silt report` counts user tokens, and not people.
+
 ## Reading the Log
 
-`silt report` reads one or more logs:
+`silt report` reads one or more logs. Set `--utc-offset` to your time, because the log is in UTC, and a day would otherwise start at 9:00 in Japan. `--since 7d` keeps to the last week:
 
 ```console
-$ silt report search.jsonl
-Period           2026-12-25T03:00:00.000Z to 2026-12-25T03:04:00.000Z
-Requests         6: shop (6)
-Users            3
-Searches         4
-  no results     1 (25.0%)
-  clicked        1 of 4 with an ID (25.0%)
-                 at position 2.0 on average
+$ silt report --utc-offset +09:00 search.jsonl
+Period           2026-12-18 09:00 to 2026-12-25 08:53 (UTC+09:00)
+Requests         218591: shop (218591)
+User tokens      60000
+Searches         60000
+  no results     15006 (25.0%)
+  clicked        22924 (38.2%), at position 3.2 on average
+  converted      4549 (7.6%)
 ...
-Queries without results
-  searches  no results  clicked  query
-         1           1     0.0%  電気ケトル
+By day
+  day         searches  no results  clicked  position  converted
+  2026-12-21      8539       25.5%    35.1%       2.8       7.4%
+  2026-12-22      8603       25.1%    39.6%       3.3       7.9%
+...
+Queries without results: add a synonym, or what is missing
+  searches  no results  clicked  position  converted  query
+      8988      100.0%     0.0%         -       0.0%  電気ケトル
 ```
 
 What to do about it:
 
 | The report shows | Try this |
 | :--- | :--- |
-| Queries without results for things that you have | Add [synonyms or other spellings](schema-guide.md) |
+| Queries without results for things that you have | Add [synonyms or other spellings](schema-guide.md). The query after `->` is what the same users tried next |
 | Queries without results for things that you do not have | Add them to the catalog, or show something similar with a rule |
-| Queries with results but without clicks | Look at the first hits. Change the weights of the fields, or pin better ones with a rule |
+| Queries with results but few clicks | Look at the first hits. Change the weights of the fields, or pin better ones with a rule |
 | Clicks at high positions | Boost what users click |
 
-- **Search-as-you-type** sends a request for every key. `silt report` counts them as one search if they come from the same `user_token` within 4 seconds. SQL on the log counts requests, unless you do the same there. For Japanese, `searchBox({ ignoreCompositionEvents: true })` of InstantSearch also waits until the conversion to kanji is done
-- **Your own searches** and those of monitoring stay out of the log with `analytics: false`
+`--query` shows one query in detail: its days, which hits users clicked, and what those without a click searched for next. This tells which hits to pin, and later whether that helped:
+
+```console
+$ silt report --query 皿 --utc-offset +09:00 search.jsonl
+Query            皿
+Searches         6033
+  no results     0 (0.0%)
+  clicked        2185 (36.2%), at position 9.2 on average
+  converted      425 (7.0%)
+
+By day
+  day         searches  no results  clicked  position  converted
+  2026-12-21       852        0.0%    10.9%      10.2       2.1%
+  2026-12-22       845        0.0%    45.8%       8.9       9.5%
+  2026-12-23       883        0.0%    67.2%       9.0      11.8%
+...
+Clicked hits
+  clicks  position  object ID
+     140       4.0  504
+     138       1.0  501
+...
+```
+
+- **Requests while someone types** count as one search if they have the same `user_token` and at most 4 seconds between them. For Japanese, `searchBox({ ignoreCompositionEvents: true })` of InstantSearch sends fewer of them, because it waits until the conversion to kanji is done
+- **Your own searches** and those of monitoring stay out of the log with `analytics: false` in InstantSearch, or `?analytics=false` in the URL of other searches. The playground of `silt serve` does that itself
 - **Several sites in one log** can be told apart by `analyticsTags`, which are the `tags` of a line
 - Other programs can read the numbers from `silt report --json`
 
-The [query specification](query-spec.md#search-log-report-silt-report) says how everything is counted. Because the log is lines of JSON, DuckDB, BigQuery, and `jq` read it, too.
+The [query specification](query-spec.md#search-log-report-silt-report) says how everything is counted.
+
+### With SQL
+
+Because the log is lines of JSON, databases read it, too. A plain `COUNT(*)` counts requests, so leave out those after which the same user went on typing. This is for SQLite. BigQuery and DuckDB have `LEAD`, too, but other functions for JSON and times:
+
+```sql
+-- sqlite3 log.db
+CREATE TABLE lines(line TEXT);
+.mode ascii
+.separator "\x01" "\n"
+.import search.jsonl lines
+
+CREATE VIEW log AS
+SELECT line->>'time' AS time, line->>'event' AS event, line->>'index' AS index_name,
+       line->>'user_token' AS user_token, line->>'query_id' AS query_id,
+       line->>'query_normalized' AS query, line->>'total_hits' AS total_hits, line->>'offset' AS first_hit
+FROM lines;
+
+.mode box
+WITH requests AS (
+  SELECT *, LEAD(time) OVER (PARTITION BY index_name, user_token ORDER BY time) AS next_time
+  FROM log WHERE event = 'search' AND first_hit = 0
+), searches AS (
+  SELECT * FROM requests
+  WHERE user_token IS NULL OR next_time IS NULL OR (julianday(next_time) - julianday(time)) * 86400 > 4
+)
+SELECT query, COUNT(*) AS searches, AVG(total_hits = 0) AS no_results_rate,
+       AVG(query_id IN (SELECT query_id FROM log WHERE event = 'click')) AS click_through_rate
+FROM searches
+GROUP BY query
+ORDER BY searches DESC
+LIMIT 20;
+```
 
 ## Privacy
 
 People type names, addresses, and illnesses into search boxes. In 2006, AOL published searches under random numbers instead of names, and [journalists still found a user](https://en.wikipedia.org/wiki/AOL_search_log_release).
 
 - Silt never logs IP addresses, and it leaves out user tokens that could be an e-mail address. It cannot know what a query means
-- Use a random `user_token`, and never the ID of an account
+- Use a random `user_token`, and never the ID of an account. In browsers, the clients of `@shiroemons/silt-instantsearch` send one by default, which is not stored and changes with every page load
 - Limit who can read the log, and delete it when you do not need it any more, such as after 30 days. Keep the numbers of `silt report --json` for longer comparisons
 - Tell users what you collect, for what, and who gets it. The GDPR and the Japanese [rules for sending user data to third parties](https://www.soumu.go.jp/main_sosiki/joho_tsusin/d_syohi/gaibusoushin_kiritsu.html) can apply. This guide is no legal advice
 
