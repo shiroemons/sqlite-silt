@@ -24,6 +24,7 @@ pub mod positions;
 pub mod postings;
 pub mod query;
 pub mod reference;
+pub mod search_log;
 pub mod stored;
 pub mod synth;
 pub mod text;
@@ -79,6 +80,7 @@ pub use reference::{
     ReferenceDocument, ReferenceEngine, ReferenceRule, ReferenceSchema, ReferenceSearchOptions,
     ReferenceTextField,
 };
+pub use search_log::{MAX_LOG_HIT_IDS, MAX_LOG_TEXT_BYTES, SearchLogRecord};
 pub use synth::{CatalogPreset, SyntheticCatalogIter, SyntheticItem};
 pub use types::{ByteOffset, CharSpan, DocId, FieldId, Number, TermId};
 pub use wand::WandStats;

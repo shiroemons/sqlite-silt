@@ -88,6 +88,7 @@ LIMIT 20;
   "rule_contexts": ["homepage"],
   "get_ranking_info": false,
   "click_analytics": false,
+  "log_record": false,
   "around_lat_lng": "35.6812, 139.7671",
   "around_radius": 10000,
   "around_precision": 500,
@@ -165,11 +166,18 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
   - `optional_words`: Query tokens treated as optional even when `match_all_terms: true`.
   - `enable_synonyms`: Set to `false` to disable index synonym expansion for a query (default `true`).
 
-### Rules Response, Ranking Diagnostics & Click Analytics
+### Rules Response, Ranking Diagnostics, Click Analytics & Log Records
 - **`enable_rules` & `rule_contexts`**: Index rules (`[[rules]]` in `schema.toml`) support optional `id`, `contexts`, `action` (`boost` / `demote` / `exclude` / `none`), and arbitrary JSON `user_data`. Rules declaring `contexts` fire only when at least one context matches `query.rule_contexts`. Setting `enable_rules: false` skips all index rules (still respecting `query.exclude`).
 - **Response `user_data` & `applied_rules`**: Matching rules return their `user_data` payloads in `response.user_data` (Algolia `userData` for `queryRuleCustomData`) and rule identifiers in `response.applied_rules` (Algolia `appliedRules: [{ objectID }]`).
 - **`get_ranking_info` (`_rankingInfo`)**: When `true` (requires `SearchPolicy::allow_explain`), populates `hit.ranking_info` (`nbTypos`, `firstMatchedWord`, `nbExactWords`, `words`, `filters`, `promoted`, `score`, plus `geoDistance`, `geoPrecision`, and `matchedGeoLocation` when geographic query parameters are active).
 - **`click_analytics` (`query_id` / `queryID`)**: When `true`, generates a unique 32-character lowercase hexadecimal CSPRNG `query_id` on `SearchResponse`.
+- **`log_record`**: When `true`, adds `log_record` to `SearchResponse`: one flat JSON object that describes the search for a search log, so that every way to run Silt writes the same log. The engine does not write it anywhere.
+  - `event` is always `"search"`.
+  - `query` is `q` as typed. `query_normalized` is the form that the index compares, so `マグカップ`, `ﾏｸﾞｶｯﾌﾟ`, and `まぐかっぷ` count as one text.
+  - `query_id` is there with `click_analytics: true`.
+  - `total_hits`, `offset`, `limit`, and `applied_rules` are as in the query and the response. `hit_ids` has the external IDs of up to 100 returned hits as strings.
+  - `filters` has `filter`, `filter_expr`, and `filters` of the query as one text in the syntax of `filters`. `sort` has the sort clauses, separated by commas.
+  - Texts end after 1,024 bytes, and empty values are left out. Locations and `affinity` are never in it.
 
 ### Geographic Search (`geoSearch`), Spatial Filtering & Distance Sorting
 - **Schema configuration**: Add `[fields.geo]` (`source = "_geoloc"` or `lat` / `lng` columns, optional `store = true`) in `schema.toml` to persist coordinates in `__geo_lat` / `__geo_lng` `F64` Fast Fields.

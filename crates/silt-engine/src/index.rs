@@ -1665,7 +1665,9 @@ impl Index {
             applied_rules: rules.applied_rules,
             query_id,
             applied_relevancy_strictness,
-        })
+            log_record: None,
+        }
+        .with_log_record(query))
     }
 
     /// Returns the organic candidates in order, as far as the response can depend on them.

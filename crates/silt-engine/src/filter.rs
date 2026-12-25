@@ -6,6 +6,7 @@
 //! [`crate::ReferenceEngine`] for differential testing.
 
 use std::cmp::Ordering;
+use std::fmt::{self, Write as _};
 
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -100,6 +101,20 @@ impl NumericOp {
             Self::Lt => order.is_some_and(Ordering::is_lt),
             Self::Lte => order.is_some_and(Ordering::is_le),
         }
+    }
+}
+
+/// Writes the operator as in the Algolia `filters` syntax.
+impl fmt::Display for NumericOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Eq => "=",
+            Self::Ne => "!=",
+            Self::Gt => ">",
+            Self::Gte => ">=",
+            Self::Lt => "<",
+            Self::Lte => "<=",
+        })
     }
 }
 
@@ -292,6 +307,90 @@ impl FilterExpr {
             | Self::NumericRange { field, .. } => visit(field),
         }
     }
+}
+
+/// Writes the expression in the syntax of [`parse_algolia_filters`], which reads the same one back. Only
+/// an `AND` or `OR` without any child has no text there.
+impl fmt::Display for FilterExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::And { filters } => write_joined(f, filters, " AND "),
+            Self::Or { filters } => write_joined(f, filters, " OR "),
+            Self::Not { filter } => {
+                f.write_str("NOT ")?;
+                write_operand(f, filter)
+            }
+            Self::Facet { field, value } => {
+                write_name(f, field)?;
+                f.write_str(":")?;
+                match value {
+                    FilterValue::Int(key) => write!(f, "{key}"),
+                    // Without quotes, digits would be read back as an integer.
+                    FilterValue::Str(label)
+                        if is_bare_word(label) && label.parse::<i64>().is_err() =>
+                    {
+                        f.write_str(label)
+                    }
+                    FilterValue::Str(label) => write_quoted(f, label),
+                }
+            }
+            Self::Numeric { field, cmp, value } => {
+                write_name(f, field)?;
+                write!(f, " {cmp} {value}")
+            }
+            Self::NumericRange { field, gte, lte } => {
+                write_name(f, field)?;
+                write!(f, ":{gte} TO {lte}")
+            }
+        }
+    }
+}
+
+fn write_joined(f: &mut fmt::Formatter<'_>, filters: &[FilterExpr], operator: &str) -> fmt::Result {
+    for (position, filter) in filters.iter().enumerate() {
+        if position > 0 {
+            f.write_str(operator)?;
+        }
+        write_operand(f, filter)?;
+    }
+    Ok(())
+}
+
+/// Writes `filter` such that an operator around it applies to all of it.
+fn write_operand(f: &mut fmt::Formatter<'_>, filter: &FilterExpr) -> fmt::Result {
+    match filter {
+        FilterExpr::And { .. } | FilterExpr::Or { .. } => write!(f, "({filter})"),
+        _ => write!(f, "{filter}"),
+    }
+}
+
+/// Writes the name of a field, which must not look like an operator.
+fn write_name(f: &mut fmt::Formatter<'_>, name: &str) -> fmt::Result {
+    if is_bare_word(name) && !matches!(name, "AND" | "OR" | "NOT") {
+        f.write_str(name)
+    } else {
+        write_quoted(f, name)
+    }
+}
+
+/// Tells if `text` means the same with and without quotes.
+fn is_bare_word(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with('-')
+        && text
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+}
+
+fn write_quoted(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+    f.write_char('"')?;
+    for ch in text.chars() {
+        if matches!(ch, '"' | '\\') {
+            f.write_char('\\')?;
+        }
+        f.write_char(ch)?;
+    }
+    f.write_char('"')
 }
 
 /// Number of nodes in filter trees by what evaluating them costs, which `SearchPolicy` limits.
@@ -1420,6 +1519,36 @@ mod tests {
             parse_numeric_filter_atom(&format!("id:-{ID} to {ID}"))?,
             range
         );
+        Ok(())
+    }
+
+    #[test]
+    fn writes_what_it_parses() -> Result<()> {
+        for (input, expected) in [
+            ("brand:Apple", "brand:Apple"),
+            ("  category_id:10 ", "category_id:10"),
+            (r#"code:"10""#, r#"code:"10""#),
+            ("area:'関東 > 東京都'", r#"area:"関東 > 東京都""#),
+            ("産地:京都", "産地:京都"),
+            (r"tag:\-new", r#"tag:"-new""#),
+            (r#"title:"a \"b\" \\ c""#, r#"title:"a \"b\" \\ c""#),
+            (r#""my field":x"#, r#""my field":x"#),
+            (r#""NOT":x"#, r#""NOT":x"#),
+            ("sale AND NOT archived", "_tags:sale AND NOT _tags:archived"),
+            ("price >= 1.5", "price >= 1.5"),
+            ("price!=250", "price != 250"),
+            ("price:100 TO 500", "price:100 TO 500"),
+            (
+                "a:1 OR b:2 AND NOT (c:3 OR d < -4)",
+                "a:1 OR (b:2 AND NOT (c:3 OR d < -4))",
+            ),
+            ("NOT NOT a:1", "NOT NOT a:1"),
+        ] {
+            let parsed = parse_algolia_filters(input)?;
+            let written = parsed.as_ref().map(ToString::to_string);
+            assert_eq!(written.as_deref(), Some(expected));
+            assert_eq!(parse_algolia_filters(expected)?, parsed, "{input}");
+        }
         Ok(())
     }
 

@@ -143,6 +143,23 @@ func TestQueryWireEncoding(t *testing.T) {
 	}
 }
 
+func TestLogRecordsKeepTheirJSON(t *testing.T) {
+	const record = `{"event":"search","query":"マグ","query_normalized":"まぐ","query_id":"0123456789abcdef0123456789abcdef","total_hits":0,"hit_ids":["102"],"offset":0,"limit":10,"filters":"category_id:10","sort":"price_yen:asc","applied_rules":["r1"]}`
+	var res SearchResponse
+	if err := json.Unmarshal([]byte(`{"hits":[],"total_hits":0,"facets":{},"log_record":`+record+`}`), &res); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	line, err := json.Marshal(res.LogRecord)
+	if err != nil || string(line) != record {
+		t.Fatalf("expected %s, got: %s, err=%v", record, line, err)
+	}
+
+	query, err := json.Marshal(Query{Q: "マグ", LogRecord: true})
+	if err != nil || !strings.Contains(string(query), `"log_record":true`) {
+		t.Fatalf("expected the query to ask for a record, got: %s, err=%v", query, err)
+	}
+}
+
 func TestClientLifecycleAndSearch(t *testing.T) {
 	db, err := sql.Open("silt_stub", ":memory:")
 	if err != nil {

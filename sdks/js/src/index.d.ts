@@ -112,6 +112,8 @@ export interface SiltQuery {
   rule_contexts?: string[];
   get_ranking_info?: boolean;
   click_analytics?: boolean;
+  /** Adds `log_record` to the response. */
+  log_record?: boolean;
   around_lat_lng?: GeoPointInput;
   around_radius?: AroundRadiusInput;
   around_precision?: AroundPrecisionInput;
@@ -240,6 +242,27 @@ export interface FacetBucket {
   label?: string;
 }
 
+/** Description of one search for a search log. Every key always has the same type. */
+export interface SearchLogRecord {
+  event: "search";
+  /** Searched text as typed, up to 1,024 bytes. */
+  query: string;
+  /** `query` in the form the index compares, so that spellings that find the same can be counted together. */
+  query_normalized: string;
+  query_id?: string;
+  /** Left out if the search failed. */
+  total_hits?: number;
+  /** External IDs of the first 100 returned hits. */
+  hit_ids?: string[];
+  offset: number;
+  limit: number;
+  /** All filters of the query in the syntax of `filters`. */
+  filters?: string;
+  /** `<field>:asc` or `<field>:desc`, separated by commas. */
+  sort?: string;
+  applied_rules?: string[];
+}
+
 export interface SearchResponse {
   hits: SearchHit[];
   total_hits: number;
@@ -251,6 +274,7 @@ export interface SearchResponse {
   applied_rules?: string[];
   query_id?: string;
   applied_relevancy_strictness?: number;
+  log_record?: SearchLogRecord;
 }
 
 export interface OpenResponse {

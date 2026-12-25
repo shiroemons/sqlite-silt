@@ -252,6 +252,7 @@ type Query struct {
 	RuleContexts                     []string                   `json:"rule_contexts,omitempty"`
 	GetRankingInfo                   bool                       `json:"get_ranking_info,omitempty"`
 	ClickAnalytics                   bool                       `json:"click_analytics,omitempty"`
+	LogRecord                        bool                       `json:"log_record,omitempty"`
 	AroundLatLng                     any                        `json:"around_lat_lng,omitempty"`
 	AroundRadius                     any                        `json:"around_radius,omitempty"`
 	AroundPrecision                  any                        `json:"around_precision,omitempty"`
@@ -368,6 +369,28 @@ type FacetBucket struct {
 	Label string `json:"label,omitempty"`
 }
 
+// SearchLogRecord describes one search for a search log. Every key always has the same type.
+type SearchLogRecord struct {
+	// Event is always "search".
+	Event string `json:"event"`
+	// Query is the searched text as typed, up to 1,024 bytes.
+	Query string `json:"query"`
+	// QueryNormalized is Query in the form the index compares, so that spellings that find the
+	// same can be counted together.
+	QueryNormalized string `json:"query_normalized"`
+	QueryID         string `json:"query_id,omitempty"`
+	TotalHits       uint64 `json:"total_hits"`
+	// HitIDs has the external IDs of the first 100 returned hits.
+	HitIDs []string `json:"hit_ids,omitempty"`
+	Offset int      `json:"offset"`
+	Limit  int      `json:"limit"`
+	// Filters has all filters of the query in the syntax of [Query.Filters].
+	Filters string `json:"filters,omitempty"`
+	// Sort has `<field>:asc` or `<field>:desc`, separated by commas.
+	Sort         string   `json:"sort,omitempty"`
+	AppliedRules []string `json:"applied_rules,omitempty"`
+}
+
 // SearchResponse is returned by `silt_search`.
 type SearchResponse struct {
 	Hits                       []SearchHit              `json:"hits"`
@@ -380,6 +403,7 @@ type SearchResponse struct {
 	AppliedRules               []string                 `json:"applied_rules,omitempty"`
 	QueryID                    string                   `json:"query_id,omitempty"`
 	AppliedRelevancyStrictness *uint32                  `json:"applied_relevancy_strictness,omitempty"`
+	LogRecord                  *SearchLogRecord         `json:"log_record,omitempty"`
 }
 
 // OpenResponse is returned by `silt_open` and `silt_reload`.

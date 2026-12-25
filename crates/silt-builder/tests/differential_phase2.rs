@@ -15,8 +15,8 @@ use silt_engine::{
     FacetStats, FieldId, FilterValue, HighlightMatchLevel, Index, MerchandisingRule,
     OptionalFilter, OptionalFilterGroup, Query, QueryType, RankingInfo, RatingFacetSpec,
     ReferenceDocument, ReferenceEngine, ReferenceSchema, ReferenceTextField,
-    RemoveWordsIfNoResults, RenderingContent, RuleAction, SearchPolicy, SearchResponse,
-    SearchScratch, SnippetNode, SortSpec, TypoToleranceMode, text::normalize_text,
+    RemoveWordsIfNoResults, RenderingContent, RuleAction, SearchLogRecord, SearchPolicy,
+    SearchResponse, SearchScratch, SnippetNode, SortSpec, TypoToleranceMode, text::normalize_text,
 };
 
 const PHASE2_SCHEMA_TOML: &str = r#"
@@ -849,6 +849,7 @@ fn rules_contexts_ranking_info_click_analytics_and_policy_match_reference()
         pin: vec![301], // unranked pinned doc
         get_ranking_info: true,
         click_analytics: true,
+        log_record: true,
         explain: true,
         limit: 10,
         ..Query::default()
@@ -885,6 +886,36 @@ fn rules_contexts_ranking_info_click_analytics_and_policy_match_reference()
     assert!(qid1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     let a_rules_2 = index.search_with_scratch(&q_rules_on, &mut scratch)?;
     assert_ne!(a_rules_2.query_id.as_deref(), Some(qid1));
+
+    // `log_record` describes the search the same way in both, apart from the random `query_id`.
+    let log_of = |response: &SearchResponse| {
+        let record = response.log_record.clone();
+        assert_eq!(
+            record.as_ref().map(|record| record.query_id.clone()),
+            Some(response.query_id.clone())
+        );
+        record.map(|record| SearchLogRecord {
+            query_id: None,
+            ..record
+        })
+    };
+    let hit_ids: Vec<String> = (a_rules.hits.iter())
+        .map(|hit| hit.external_id.to_string())
+        .collect();
+    let expected_log = SearchLogRecord {
+        query: "coffee mug".to_owned(),
+        query_normalized: "coffee mug".to_owned(),
+        query_id: None,
+        total_hits: Some(a_rules.total_hits),
+        hit_ids,
+        offset: 0,
+        limit: 10,
+        filters: String::new(),
+        sort: String::new(),
+        applied_rules: a_rules.applied_rules.clone(),
+    };
+    assert_eq!(log_of(&a_rules).as_ref(), Some(&expected_log));
+    assert_eq!(log_of(&e_rules).as_ref(), Some(&expected_log));
 
     // 3. `enable_rules: false` suppresses rules, `user_data`, and `applied_rules`.
     let q_rules_off = Query {

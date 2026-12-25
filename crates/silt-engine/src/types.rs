@@ -2,6 +2,7 @@
 //! Strongly typed identifiers preventing raw integer mix-ups across modules.
 
 use std::cmp::Ordering;
+use std::fmt;
 use std::num::ParseFloatError;
 use std::str::FromStr;
 
@@ -158,6 +159,16 @@ impl FromStr for Number {
         text.parse()
             .map(Self::Int)
             .or_else(|_| text.parse().map(Self::Float))
+    }
+}
+
+/// Writes digits that [`Number::from_str`] reads as the same value.
+impl fmt::Display for Number {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(value) => value.fmt(f),
+            Self::Float(value) => value.fmt(f),
+        }
     }
 }
 

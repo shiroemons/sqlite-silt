@@ -216,6 +216,19 @@ test("silt-wasm E2E: SiltSingleIndex, SiltWasm registry, and SQLite hybrid JOIN 
       assert.ok(res.hits[0].explain);
       assert.ok(Array.isArray(res.facets.category_id));
 
+      const logged = single.search({ q: "ﾏｸﾞｶｯﾌﾟ", limit: 10, click_analytics: true, log_record: true });
+      assert.deepEqual(logged.log_record, {
+        event: "search",
+        query: "ﾏｸﾞｶｯﾌﾟ",
+        query_normalized: "まぐかっぷ",
+        query_id: logged.query_id,
+        total_hits: 2,
+        hit_ids: logged.hits.map((hit) => String(hit.external_id)),
+        offset: 0,
+        limit: 10,
+      });
+      assert.equal("log_record" in res, false);
+
       const hitRows = single.hits({ q: "WH-1000XM5", limit: 5 });
       assert.equal(hitRows.length, 1);
       assert.equal(hitRows[0].rank, 1);

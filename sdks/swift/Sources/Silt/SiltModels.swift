@@ -214,6 +214,8 @@ public struct SiltQuery: Codable, Sendable, Equatable {
     public var ruleContexts: [String]?
     public var getRankingInfo: Bool?
     public var clickAnalytics: Bool?
+    /// Adds `logRecord` to the response.
+    public var logRecord: Bool?
     public var aroundLatLng: SiltGeoPoint?
     public var aroundRadius: SiltJSONValue?
     public var aroundPrecision: SiltJSONValue?
@@ -251,6 +253,7 @@ public struct SiltQuery: Codable, Sendable, Equatable {
         case ruleContexts = "rule_contexts"
         case getRankingInfo = "get_ranking_info"
         case clickAnalytics = "click_analytics"
+        case logRecord = "log_record"
         case aroundLatLng = "around_lat_lng"
         case aroundRadius = "around_radius"
         case aroundPrecision = "around_precision"
@@ -303,6 +306,7 @@ public struct SiltQuery: Codable, Sendable, Equatable {
         ruleContexts: [String]? = nil,
         getRankingInfo: Bool? = nil,
         clickAnalytics: Bool? = nil,
+        logRecord: Bool? = nil,
         aroundLatLng: SiltGeoPoint? = nil,
         aroundRadius: SiltJSONValue? = nil,
         aroundPrecision: SiltJSONValue? = nil,
@@ -353,6 +357,7 @@ public struct SiltQuery: Codable, Sendable, Equatable {
         self.ruleContexts = ruleContexts
         self.getRankingInfo = getRankingInfo
         self.clickAnalytics = clickAnalytics
+        self.logRecord = logRecord
         self.aroundLatLng = aroundLatLng
         self.aroundRadius = aroundRadius
         self.aroundPrecision = aroundPrecision
@@ -547,6 +552,38 @@ public struct SiltHierarchicalFacetMeta: Codable, Sendable, Equatable {
     }
 }
 
+/// Description of one search for a search log. Every key always has the same type.
+///
+/// Encoded as JSON, it is one line of a search log. The caller adds the time and the duration.
+public struct SiltSearchLogRecord: Codable, Sendable, Equatable {
+    /// Always `"search"`.
+    public let event: String
+    /// Searched text as typed, up to 1,024 bytes.
+    public let query: String
+    /// `query` in the form the index compares, so that spellings that find the same can be counted together.
+    public let queryNormalized: String
+    public let queryId: String?
+    public let totalHits: UInt64?
+    /// External IDs of the first 100 returned hits.
+    public let hitIds: [String]?
+    public let offset: Int
+    public let limit: Int
+    /// All filters of the query in the syntax of `SiltQuery.filters`.
+    public let filters: String?
+    /// `<field>:asc` or `<field>:desc`, separated by commas.
+    public let sort: String?
+    public let appliedRules: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case event, query, offset, limit, filters, sort
+        case queryNormalized = "query_normalized"
+        case queryId = "query_id"
+        case totalHits = "total_hits"
+        case hitIds = "hit_ids"
+        case appliedRules = "applied_rules"
+    }
+}
+
 /// Full search response returned by `SiltIndex.search(_:policy:)`.
 public struct SiltSearchResponse: Codable, Sendable, Equatable {
     public let hits: [SiltSearchHit]
@@ -558,6 +595,7 @@ public struct SiltSearchResponse: Codable, Sendable, Equatable {
     public let appliedRules: [String]?
     public let queryId: String?
     public let appliedRelevancyStrictness: UInt32?
+    public let logRecord: SiltSearchLogRecord?
 
     enum CodingKeys: String, CodingKey {
         case hits
@@ -569,5 +607,6 @@ public struct SiltSearchResponse: Codable, Sendable, Equatable {
         case appliedRules = "applied_rules"
         case queryId = "query_id"
         case appliedRelevancyStrictness = "applied_relevancy_strictness"
+        case logRecord = "log_record"
     }
 }

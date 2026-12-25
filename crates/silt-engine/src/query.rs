@@ -15,6 +15,7 @@ use crate::geo::{
 };
 use crate::highlight::{HighlightNode, SnippetNode, parse_snippet_attribute_spec};
 use crate::language::{LanguageOption, apply_stop_word_removal};
+use crate::search_log::SearchLogRecord;
 use crate::text::{ParsedAdvancedQuery, QueryTokenSpec, parse_advanced_query, tokenize_query};
 use crate::types::{DocId, Number};
 
@@ -1476,6 +1477,9 @@ pub struct Query {
     /// When `true`, generate a 32-character hexadecimal `query_id` (`queryID`) on the response.
     #[serde(default)]
     pub click_analytics: bool,
+    /// When `true`, describe the search in [`SearchResponse::log_record`] for a search log.
+    #[serde(default)]
+    pub log_record: bool,
     /// Optional center coordinates for geographic distance ranking & radius filtering
     /// (Algolia `aroundLatLng` parity).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1583,6 +1587,7 @@ impl Default for Query {
             rule_contexts: Vec::new(),
             get_ranking_info: false,
             click_analytics: false,
+            log_record: false,
             around_lat_lng: None,
             around_radius: None,
             around_precision: None,
@@ -1721,6 +1726,7 @@ impl Query {
             rule_contexts: _,
             get_ranking_info: _,
             click_analytics: _,
+            log_record: _,
             advanced_syntax: _,
             relevancy_strictness: _,
             remove_stop_words: _,
@@ -2348,6 +2354,9 @@ pub struct SearchResponse {
     /// (`appliedRelevancyStrictness`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_relevancy_strictness: Option<u32>,
+    /// Description of this search for a search log, populated when [`Query::log_record`] is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_record: Option<SearchLogRecord>,
 }
 
 /// Computes the minimum BM25F text score threshold for `relevancy_strictness` (`0..=100`).

@@ -64,6 +64,17 @@ struct SiltSmokeTest {
         let typoResp = try index.search(SiltQuery(q: "mabcook", limit: 5))
         assertTrue(typoResp.totalHits > 0, "expected typo hits for mabcook")
 
+        // 3b. A record of the search for a log, one line of JSON each
+        let logged = try index.search(SiltQuery(q: "ﾏｸﾞｶｯﾌﾟ", limit: 5, clickAnalytics: true, logRecord: true))
+        assertTrue(logged.logRecord?.event == "search", "expected a log record")
+        assertTrue(logged.logRecord?.queryNormalized == "まぐかっぷ", "expected the normalized query")
+        assertTrue(logged.logRecord?.totalHits == logged.totalHits, "expected the hits of the search")
+        assertTrue(logged.logRecord?.hitIds == logged.hits.map { String($0.externalId) }, "expected the IDs of the hits")
+        assertTrue(logged.queryId != nil && logged.logRecord?.queryId == logged.queryId, "expected the ID for clicks")
+        let line = String(decoding: try JSONEncoder().encode(logged.logRecord), as: UTF8.self)
+        assertTrue(line.contains("\"event\":\"search\"") && !line.contains("\n"), "expected one line of JSON")
+        assertTrue(resp.logRecord == nil, "records are only for queries that ask for them")
+
         // 4. SearchPolicy strictPublic blocks bulk dump
         var blocked = false
         do {
