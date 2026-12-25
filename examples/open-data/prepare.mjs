@@ -26,6 +26,9 @@ export const workDir = path.join(repoRoot, "target", "open-data");
 const GEONAMES_JP_URL = "https://download.geonames.org/export/dump/JP.zip";
 const JAPAN_POST_URL = "https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip";
 
+/** What the elevation model of GeoNames has for places without data, most of them on or near the sea. */
+const NO_ELEVATION = "-9999";
+
 /** GeoNames Japan admin1 code -> Japanese prefecture name */
 const JP_ADMIN1_PREFECTURES = {
   "01": "愛知県",
@@ -409,7 +412,7 @@ export async function prepareGeoNamesJapan(opts = {}) {
       const region = JP_PREFECTURE_REGIONS[prefecture] ?? "その他";
       const category = FEATURE_CLASS_LABELS[featureClass] ?? "その他";
       const population = cols[14] || "0";
-      const elevation = cols[15] || cols[16] || "0";
+      const elevation = [cols[15], cols[16]].find((metres) => metres && metres !== NO_ELEVATION) ?? "";
       outLines.push(
         [
           geonameid,
