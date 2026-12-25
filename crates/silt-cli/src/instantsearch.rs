@@ -496,7 +496,11 @@ fn prepare_algolia_search(
 ///
 /// Supports virtual replica syntax `<alias>:<field>:asc` / `<alias>:<field>:desc` (e.g.
 /// `"places:population:desc"`) when `index_name` is not registered verbatim as an alias.
-fn resolve_index_name_and_sort(
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) fn resolve_index_name_and_sort(
     index_name: &str,
     registry: &ServeRegistry,
 ) -> (String, Option<SortSpec>) {

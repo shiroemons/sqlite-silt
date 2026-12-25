@@ -22,6 +22,7 @@ use silt_engine::{
 };
 
 use crate::defaults::warn_about_defaults;
+use crate::events::handle_events;
 use crate::instantsearch::{
     handle_algolia_facet_values_query, handle_algolia_multi_queries, handle_algolia_single_query,
 };
@@ -155,11 +156,11 @@ impl ServeConfig {
         self.api_key.is_some()
     }
 
-    fn is_search_authorized(&self, req: &HttpRequest) -> bool {
+    fn is_search_authorized(&self, token: Option<&str>) -> bool {
         let Some(expected) = &self.api_key else {
             return true;
         };
-        if let Some(provided) = req.extract_token() {
+        if let Some(provided) = token {
             if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
                 return true;
             }
@@ -493,6 +494,18 @@ impl HttpRequest {
         !authority
             .zip(self.host.as_deref())
             .is_some_and(|(authority, host)| authority.eq_ignore_ascii_case(host))
+    }
+
+    /// Returns the API key in the query string, where `search-insights` puts it, because browsers send
+    /// events with `sendBeacon`, which has no headers.
+    fn events_token(&self) -> Option<String> {
+        let mut pairs = self.query_string.split('&');
+        let key = pairs.find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            name.eq_ignore_ascii_case("x-algolia-api-key")
+                .then_some(value)
+        })?;
+        Some(percent_decode_component(key))
     }
 
     fn extract_token(&self) -> Option<&str> {
@@ -1237,7 +1250,11 @@ fn dispatch_request(
     }
 
     // All remaining API endpoints require search API key when configured.
-    if !config.is_search_authorized(req) {
+    let token = match (req.extract_token(), segments.as_slice()) {
+        (None, ["1", "events"]) => req.events_token(),
+        (token, _) => token.map(str::to_owned),
+    };
+    if !config.is_search_authorized(token.as_deref()) {
         return HttpResponse::error(401, "Unauthorized", "invalid or missing API key");
     }
 
@@ -1296,6 +1313,7 @@ fn dispatch_search(
         ("POST", ["1", "indexes", index_name, "facets", facet_name, "query"]) => {
             handle_algolia_facet_values_query(index_name, facet_name, &req.body, registry, policy)
         }
+        ("POST", ["1", "events"]) => handle_events(&req.body, registry, &log),
         (_, ["indexes", _, _]) => {
             HttpResponse::error(404, "Not Found", "unsupported endpoint or HTTP method")
         }
@@ -1508,6 +1526,15 @@ pub(crate) fn percent_decode(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Like [`percent_decode`], but a `+` stands for itself, as in JavaScript.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) fn percent_decode_component(input: &str) -> String {
+    percent_decode(&input.replace('+', "%2B"))
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {
@@ -2552,10 +2579,10 @@ separator = " > "
         }
         .validate()?;
         let mut req = test_req("GET", "/indexes", "", Vec::new());
-        assert!(!cfg.is_search_authorized(&req));
+        assert!(!cfg.is_search_authorized(req.extract_token()));
         assert!(!cfg.is_admin_authorized(&req));
         req.api_key_header = Some("search-key".to_owned());
-        assert!(cfg.is_search_authorized(&req));
+        assert!(cfg.is_search_authorized(req.extract_token()));
         // A blank admin key locks the endpoint instead of opening it.
         assert!(!cfg.is_admin_authorized(&req));
         Ok(())

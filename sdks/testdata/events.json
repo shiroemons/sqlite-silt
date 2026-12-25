@@ -1,0 +1,201 @@
+{
+  "accepted": [
+    {
+      "events": [
+        {
+          "eventType": "click",
+          "eventName": "Hit Clicked",
+          "index": "shop",
+          "queryID": "0123456789abcdef0123456789abcdef",
+          "objectIDs": ["101", "102"],
+          "positions": [1, 4],
+          "userToken": "anonymous-1b4e28ba",
+          "timestamp": 1798156799123,
+          "algoliaSource": ["instantsearch"]
+        }
+      ],
+      "records": [
+        {
+          "event": "click",
+          "event_name": "Hit Clicked",
+          "index": "shop",
+          "query_id": "0123456789abcdef0123456789abcdef",
+          "object_ids": ["101", "102"],
+          "positions": [1, 4],
+          "client_time": "2026-12-24T23:59:59.123Z",
+          "user_token": "anonymous-1b4e28ba"
+        }
+      ]
+    },
+    {
+      "about": "InstantSearch reports its own start, which says nothing about searches",
+      "events": [
+        { "eventType": "instantsearch", "eventName": "__start__", "sessionID": "x" },
+        { "eventType": "view", "eventName": "表示", "index": "shop", "objectIDs": ["101"], "userToken": 42 }
+      ],
+      "records": [
+        {
+          "event": "view",
+          "event_name": "表示",
+          "index": "shop",
+          "object_ids": ["101"],
+          "user_token": "42"
+        }
+      ]
+    },
+    {
+      "about": "search-insights encodes filters, and an e-mail address is no user token",
+      "events": [
+        {
+          "eventType": "click",
+          "eventName": "Filter Applied",
+          "index": "shop",
+          "filters": ["brand%3AA%20%2B%20B", "price>=100"],
+          "userToken": "taro@example.com"
+        }
+      ],
+      "records": [
+        {
+          "event": "click",
+          "event_name": "Filter Applied",
+          "index": "shop",
+          "filters": "brand:A + B AND price>=100"
+        }
+      ]
+    },
+    {
+      "about": "A purchase can come from several searches",
+      "events": [
+        {
+          "eventType": "conversion",
+          "eventSubtype": "purchase",
+          "eventName": "Order",
+          "index": "shop",
+          "objectIDs": ["101", "102", "103"],
+          "objectData": [
+            { "queryID": "0123456789abcdef0123456789abcdef", "price": 1000 },
+            { "queryID": "fedcba9876543210fedcba9876543210" },
+            { "queryID": "0123456789abcdef0123456789abcdef" }
+          ],
+          "value": "2980.5",
+          "currency": "JPY"
+        }
+      ],
+      "records": [
+        {
+          "event": "conversion",
+          "event_name": "Order",
+          "event_subtype": "purchase",
+          "index": "shop",
+          "query_id": "0123456789abcdef0123456789abcdef",
+          "query_ids": ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"],
+          "object_ids": ["101", "102", "103"],
+          "value": 2980.5,
+          "currency": "JPY"
+        }
+      ]
+    }
+  ],
+  "refused": [
+    { "body": [], "reason": "`events` must be a list of 1 to 1000 events" },
+    { "body": { "events": [] }, "reason": "`events` must be a list of 1 to 1000 events" },
+    { "body": { "events": ["click"] }, "reason": "events[0]: `eventType` must be click, conversion, or view" },
+    {
+      "body": { "events": [{ "eventType": "hover", "eventName": "a", "index": "shop", "objectIDs": ["1"] }] },
+      "reason": "events[0]: `eventType` must be click, conversion, or view"
+    },
+    {
+      "body": {
+        "events": [
+          { "eventType": "view", "eventName": "a", "index": "shop", "objectIDs": ["1"] },
+          { "eventType": "view", "eventName": "", "index": "shop", "objectIDs": ["1"] }
+        ]
+      },
+      "reason": "events[1]: `eventName` must have 1 to 64 characters without control characters"
+    },
+    {
+      "body": { "events": [{ "eventType": "view", "eventName": "a\nb", "index": "shop", "objectIDs": ["1"] }] },
+      "reason": "events[0]: `eventName` must have 1 to 64 characters without control characters"
+    },
+    {
+      "body": {
+        "events": [
+          { "eventType": "conversion", "eventSubtype": "gift", "eventName": "a", "index": "shop", "objectIDs": ["1"] }
+        ]
+      },
+      "reason": "events[0]: `eventSubtype` must be addToCart or purchase"
+    },
+    {
+      "body": { "events": [{ "eventType": "view", "eventName": "a", "objectIDs": ["1"] }] },
+      "reason": "events[0]: `index` must be the name of an index"
+    },
+    {
+      "body": { "events": [{ "eventType": "view", "eventName": "a", "index": "shop" }] },
+      "reason": "events[0]: either `objectIDs` or `filters` is needed"
+    },
+    {
+      "body": {
+        "events": [{ "eventType": "view", "eventName": "a", "index": "shop", "objectIDs": ["1"], "filters": ["a:1"] }]
+      },
+      "reason": "events[0]: either `objectIDs` or `filters` is needed"
+    },
+    {
+      "body": { "events": [{ "eventType": "view", "eventName": "a", "index": "shop", "objectIDs": [1] }] },
+      "reason": "events[0]: `objectIDs` must be a list of 1 to 20 texts with up to 512 characters"
+    },
+    {
+      "body": { "events": [{ "eventType": "view", "eventName": "a", "index": "shop", "filters": [] }] },
+      "reason": "events[0]: `filters` must be a list of 1 to 20 texts with up to 512 characters"
+    },
+    {
+      "body": {
+        "events": [{ "eventType": "click", "eventName": "a", "index": "shop", "objectIDs": ["1", "2"], "positions": [1] }]
+      },
+      "reason": "events[0]: `positions` must have a number from 1 on for every object"
+    },
+    {
+      "body": {
+        "events": [{ "eventType": "click", "eventName": "a", "index": "shop", "objectIDs": ["1"], "positions": [0] }]
+      },
+      "reason": "events[0]: `positions` must have a number from 1 on for every object"
+    },
+    {
+      "body": {
+        "events": [{ "eventType": "click", "eventName": "a", "index": "shop", "objectIDs": ["1"], "queryID": "abc" }]
+      },
+      "reason": "events[0]: `queryID` must have 32 hexadecimal digits"
+    },
+    {
+      "body": {
+        "events": [
+          {
+            "eventType": "conversion",
+            "eventName": "a",
+            "index": "shop",
+            "objectIDs": ["1"],
+            "objectData": [{ "queryID": 5 }]
+          }
+        ]
+      },
+      "reason": "events[0]: `queryID` must have 32 hexadecimal digits"
+    },
+    {
+      "body": {
+        "events": [{ "eventType": "conversion", "eventName": "a", "index": "shop", "objectIDs": ["1"], "value": "free" }]
+      },
+      "reason": "events[0]: `value` must be a number"
+    },
+    {
+      "body": {
+        "events": [{ "eventType": "conversion", "eventName": "a", "index": "shop", "objectIDs": ["1"], "currency": "yen!" }]
+      },
+      "reason": "events[0]: `currency` must have 3 letters"
+    },
+    {
+      "body": {
+        "events": [{ "eventType": "view", "eventName": "a", "index": "shop", "objectIDs": ["1"], "timestamp": "now" }]
+      },
+      "reason": "events[0]: `timestamp` must be in milliseconds since 1970"
+    }
+  ]
+}

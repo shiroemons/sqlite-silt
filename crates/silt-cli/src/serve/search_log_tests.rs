@@ -213,3 +213,56 @@ fn requests_that_are_no_searches_are_not_logged() -> Result<()> {
     assert_eq!((status, lines), (401, Vec::new()));
     Ok(())
 }
+
+#[test]
+fn events_are_logged_under_the_alias_of_the_index() -> Result<()> {
+    let mut server = LoggedServer::start("log_events")?;
+    let query_id = "0123456789abcdef0123456789abcdef";
+    let click = |index: &str| {
+        json!({
+            "eventType": "click", "eventName": "Hit Clicked", "index": index, "queryID": query_id,
+            "objectIDs": ["100007"], "positions": [2], "userToken": "anonymous-1",
+        })
+    };
+    // `search-insights` sends a beacon without headers, so the API key is in the URL.
+    server.config.api_key = Some("a+b".to_owned());
+    let mut request = post(
+        "/1/events",
+        &json!({ "events": [click("shop:price_yen:asc")] }),
+    );
+    let (status, _, lines) = server.send(&request)?;
+    assert_eq!((status, lines), (401, Vec::new()));
+    let application = "X-Algolia-Application-Id=silt";
+    request.query_string = format!("{application}&X-Algolia-API-Key=a+b&X-Algolia-Agent=x");
+    let (status, body, lines) = server.send(&request)?;
+    assert_eq!(
+        (status, body),
+        (200, json!({ "status": 200, "message": "OK" }))
+    );
+    let expected = json!({
+        "severity": "INFO", "event": "click", "event_name": "Hit Clicked", "index": "shop",
+        "query_id": query_id, "object_ids": ["100007"], "positions": [2],
+        "user_token": "anonymous-1",
+    });
+    assert_eq!(lines, [expected]);
+    // Everywhere else, a key in the URL would end up in the logs of proxies for no reason.
+    let mut search = post("/indexes/shop/search", &json!({ "q": "a" }));
+    search.query_string.clone_from(&request.query_string);
+    assert_eq!(server.send(&search)?.0, 401);
+    server.config.api_key = None;
+
+    // One wrong event keeps the others out, so that a client can send all of them again.
+    let mixed = json!({ "events": [click("shop"), click("other")] });
+    let (status, body, lines) = server.send(&post("/1/events", &mixed))?;
+    assert_eq!((status, lines), (422, Vec::new()));
+    let message = body["message"].as_str().unwrap_or("");
+    assert!(
+        message.starts_with("events[1]: ") && message.contains("other"),
+        "{message}"
+    );
+
+    server.config.search_log = None;
+    let events = json!({ "events": [click("shop")] });
+    assert_eq!(server.send(&post("/1/events", &events))?.0, 404);
+    Ok(())
+}

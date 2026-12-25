@@ -14,6 +14,7 @@ use anyhow::{Context as _, Result};
 use clap::{Parser, Subcommand};
 
 mod defaults;
+mod events;
 mod instantsearch;
 mod search_log;
 mod serve;

@@ -15,6 +15,7 @@ use anyhow::{Context as _, Result};
 use serde::Serialize;
 use silt_engine::{MAX_LOG_TEXT_BYTES, Query, SearchLogRecord, SearchResponse};
 
+use crate::events::EventRecord;
 use crate::serve::RequestError;
 use crate::timestamp::Timestamp;
 
@@ -100,17 +101,15 @@ impl SearchLog {
         }
     }
 
-    /// Writes `line`. Searches go on without a log if that fails, for example because the disk is full.
-    pub(crate) fn write(&self, line: &impl Serialize) {
-        let written = serde_json::to_vec(line)
-            .map_err(io::Error::from)
-            .and_then(|mut line| {
-                line.push(b'\n');
-                let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
-                // One write for the whole line, so that lines of several processes do not mix.
-                out.write_all(&line)?;
-                out.flush()
-            });
+    /// Writes a line for each of `lines`. Searches go on without a log if that fails, for example because
+    /// the disk is full.
+    fn write(&self, lines: impl IntoIterator<Item: Serialize>) {
+        let written = to_json_lines(lines).and_then(|lines| {
+            let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
+            // One write for all lines, so that those of several processes do not mix.
+            out.write_all(&lines)?;
+            out.flush()
+        });
         match written {
             Ok(()) => self.has_failed.store(false, Ordering::Relaxed),
             Err(err) => {
@@ -159,6 +158,25 @@ struct SearchLine<'a> {
     trace_id: Option<&'a str>,
 }
 
+#[derive(Serialize)]
+struct EventLine<'a> {
+    time: Timestamp,
+    severity: &'static str,
+    #[serde(flatten)]
+    record: EventRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_id: Option<&'a str>,
+}
+
+fn to_json_lines(lines: impl IntoIterator<Item: Serialize>) -> io::Result<Vec<u8>> {
+    let mut json = Vec::new();
+    for line in lines {
+        serde_json::to_writer(&mut json, &line)?;
+        json.push(b'\n');
+    }
+    Ok(json)
+}
+
 impl<'a> RequestLog<'a> {
     pub(crate) fn new(
         log: Option<&'a SearchLog>,
@@ -202,10 +220,10 @@ impl<'a> RequestLog<'a> {
     ) {
         if let Some(log) = self.log {
             let line = self.line(index, SearchLogRecord::new(query, Some(response)));
-            log.write(&SearchLine {
+            log.write([SearchLine {
                 duration_ms: Some(rounded_ms(elapsed)),
                 ..line
-            });
+            }]);
         }
     }
 
@@ -215,12 +233,35 @@ impl<'a> RequestLog<'a> {
             let (status, _, message) = error;
             let unread = Query::default();
             let record = SearchLogRecord::new(query.unwrap_or(&unread), None);
-            log.write(&SearchLine {
+            log.write([SearchLine {
                 severity: if *status >= 500 { "ERROR" } else { "WARNING" },
                 status: *status,
                 error: Some(prefix(message)),
                 ..self.line(index, record)
-            });
+            }]);
+        }
+    }
+
+    /// Tells if anything is logged.
+    pub(crate) const fn is_open(&self) -> bool {
+        self.log.is_some()
+    }
+
+    /// Logs what users did after their searches.
+    pub(crate) fn events(&self, events: impl IntoIterator<Item = EventRecord>) {
+        if let Some(log) = self.log {
+            let time = Timestamp::now();
+            log.write(events.into_iter().map(|mut record| {
+                if record.user_token.is_none() {
+                    record.user_token = self.user_token.map(str::to_owned);
+                }
+                EventLine {
+                    time,
+                    severity: "INFO",
+                    record,
+                    trace_id: self.trace_id,
+                }
+            }));
         }
     }
 
@@ -368,7 +409,7 @@ pub(crate) mod tests {
             }
         }
         let log = SearchLog::new(Full);
-        log.write(&json!({}));
+        log.write([json!({})]);
         assert!(log.has_failed.load(Ordering::Relaxed));
     }
 
