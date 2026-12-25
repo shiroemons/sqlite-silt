@@ -74,6 +74,10 @@ let response = try index.search(query, policy: policy)
 
 A search without a policy has no limits. The [configuration guide](../../docs/configuration.md) explains policies.
 
+## Search Log
+
+With `SiltQuery(q: text, logRecord: true)`, the response has a `logRecord` that describes the search. The app decides whether to keep or send it. The [search log guide](../../docs/search-log.md#ios-and-android-apps) shows how, and what to declare in the App Store.
+
 ## Running Local macOS Tests
 
 ```bash

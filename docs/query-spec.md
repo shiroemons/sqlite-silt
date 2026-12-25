@@ -171,7 +171,7 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
 - **Response `user_data` & `applied_rules`**: Matching rules return their `user_data` payloads in `response.user_data` (Algolia `userData` for `queryRuleCustomData`) and rule identifiers in `response.applied_rules` (Algolia `appliedRules: [{ objectID }]`).
 - **`get_ranking_info` (`_rankingInfo`)**: When `true` (requires `SearchPolicy::allow_explain`), populates `hit.ranking_info` (`nbTypos`, `firstMatchedWord`, `nbExactWords`, `words`, `filters`, `promoted`, `score`, plus `geoDistance`, `geoPrecision`, and `matchedGeoLocation` when geographic query parameters are active).
 - **`click_analytics` (`query_id` / `queryID`)**: When `true`, generates a unique 32-character lowercase hexadecimal CSPRNG `query_id` on `SearchResponse`.
-- **`log_record`**: When `true`, adds `log_record` to `SearchResponse`: one flat JSON object that describes the search for a search log, so that every way to run Silt writes the same log. The engine does not write it anywhere.
+- **`log_record`**: When `true`, adds `log_record` to `SearchResponse`: one flat JSON object that describes the search for a [search log](search-log.md), so that every way to run Silt writes the same log. The engine does not write it anywhere.
   - `event` is always `"search"`.
   - `query` is `q` as typed. `query_normalized` is the form that the index compares, so `マグカップ`, `ﾏｸﾞｶｯﾌﾟ`, and `まぐかっぷ` count as one text.
   - `query_id` is there with `click_analytics: true`.
@@ -285,7 +285,7 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
 - Security & anti-scraping flags: `--key-file`, `--key-hex` (`SILT_KEY`), `--passphrase` (`SILT_PASSPHRASE`), `--strict-public`, `--api-key` (`SILT_API_KEY`), `--admin-key` (`SILT_ADMIN_KEY`), `--max-limit`, `--max-offset`, `--memory-budget`, `--allowed-attributes`, `--allowed-query-attributes`, `--disable-explain`, `--disable-empty-query`, `--allow-empty-query`, `--disable-playground`, `--disable-introspection`, `--cors-origin` (see [`docs/security.md`](security.md))
 
 ### Search Log Report (`silt report`)
-`silt report <LOG>...` reads the logs of `silt serve --search-log` (`-` for standard input) and prints what users searched for, found, and clicked. `--index <ALIAS>` keeps to one index, `--top <N>` sets the length of the lists (default `20`), and `--json` prints JSON.
+The [search log guide](search-log.md) shows how to get a log in every environment, and what to do about the results. `silt report <LOG>...` reads the logs of `silt serve --search-log` (`-` for standard input) and prints what users searched for, found, and clicked. `--index <ALIAS>` keeps to one index, `--top <N>` sets the length of the lists (default `20`), and `--json` prints JSON.
 
 - **Searches**: All requests that a user sends while typing are one search, with the text and the hits of the last one. The user is still typing if the next request comes within 4 seconds. The same text with another page, filter, or order within 30 minutes also belongs to the same search. This needs the `user_token`; without one, every request for a first page is a search
 - **Queries** are counted by `query_normalized`, so `ﾏｸﾞｶｯﾌﾟ` and `マグカップ` are the same one, and are shown in their most frequent spelling

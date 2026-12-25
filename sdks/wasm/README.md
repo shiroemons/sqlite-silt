@@ -208,6 +208,10 @@ const res = silt.searchWithPolicy("catalog", queryFromClient, policy);
 
 `hitsWithPolicy`, `infoWithPolicy`, `queryJoinWithPolicy` of the SQLite adapters, and `searchAndJoinWithPolicyAsync` take a policy, too. In a browser a policy protects nothing, because users have the whole file. The [configuration guide](../../docs/configuration.md) explains policies.
 
+## Search Log
+
+With `log_record: true` in the query, the response has a `log_record` that describes the search. The search log guide shows how to keep it in a [Cloudflare Worker](../../docs/search-log.md#cloudflare-workers) or send it from a [browser](../../docs/search-log.md#browser).
+
 ## API Summary
 
 - `initSiltWasm(moduleOrPath?, options?)` / `initSiltWasmSync(wasmModule, pkg)`

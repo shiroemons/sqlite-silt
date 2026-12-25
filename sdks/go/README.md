@@ -116,6 +116,10 @@ res, err := client.SearchJSONWithPolicy(ctx, "catalog", queryFromClient, policy)
 
 `SearchWithPolicy`, `HitsWithPolicy`, `HitsJSONWithPolicy`, `QueryJoinWithPolicy`, and `InfoWithPolicy` take a policy, too. The SQL of `QueryJoinWithPolicy` has to use `silt_hits(?, ?, ?)`. An empty `SearchPolicy{}` is the default policy, under which every attribute is public. The [configuration guide](../../docs/configuration.md) explains policies.
 
+## Search Log
+
+With `Query.LogRecord`, the response has a `LogRecord` that describes the search for your logger. The [search log guide](../../docs/search-log.md#your-own-backend) shows how to use it.
+
 ## Running Tests
 
 ```bash

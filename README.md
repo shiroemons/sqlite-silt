@@ -52,6 +52,7 @@ flowchart LR
 - **Ranking you can control and explain**: field weights, boosts, pinning, exclusion, diversity, query rules, and a score breakdown per hit.
 - **Algolia InstantSearch compatible**: use the existing `instantsearch.js`, React, and Vue widgets against your own index, over HTTP or entirely in the browser.
 - **No SQL required**: queries are JSON. SQL is there when you want to `JOIN` hits with live rows.
+- **Search logs**: `silt serve --search-log` writes every search and click as a line of JSON, and `silt report` shows the queries without results or clicks. There is no log unless you ask for it.
 - **Encrypted by default**: `silt build` writes XChaCha20-Poly1305 files. Opening a corrupted file returns an error instead of crashing your process.
 
 These queries run against the 12 sample products used in the quick start:
@@ -336,6 +337,7 @@ Clone the repository and run any of these with [`just`](https://github.com/casey
 | [Schema guide][schema-guide] | Turn your columns into searchable fields, facets, and sort keys |
 | [Query specification][query-spec] | Look up query options, scoring, rules, and HTTP endpoints |
 | [Configuration][configuration] | Choose where each setting belongs, and limit the queries of clients |
+| [Search log][search-log] | See what users search for, on servers, Cloudflare Workers, and in apps |
 | [Deployment][deployment] | Use the SQL API and ship Silt in containers |
 | [Security][security] | Understand the threat model, encryption, and server hardening |
 | [Architecture][architecture] | Learn how indexing, querying, and hot reload work |
@@ -398,5 +400,6 @@ Licensed under either [MIT][license-mit] or [Apache-2.0][license-apache], at you
 [sdk-rust]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/rust/README.md
 [sdk-swift]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/swift/README.md
 [sdk-wasm]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/wasm/README.md
+[search-log]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/search-log.md
 [security]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/security.md
 [sql-api]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/deployment.md#direct-sqlite-sql-api

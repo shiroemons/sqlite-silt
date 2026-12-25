@@ -120,6 +120,10 @@ const res = silt.searchWithPolicy("catalog", queryFromClient, policy);
 
 `hitsWithPolicy`, `queryJoinWithPolicy`, and `infoWithPolicy` take a policy, too. The SQL of `queryJoinWithPolicy` has to use `silt_hits(?, ?, ?)`. The [configuration guide](../../docs/configuration.md) explains policies.
 
+## Search Log
+
+With `log_record: true` in the query, the response has a `log_record` that describes the search for your logger. The [search log guide](../../docs/search-log.md#your-own-backend) shows how to use it.
+
 ## Running Tests
 
 ```bash

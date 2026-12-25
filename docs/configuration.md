@@ -152,3 +152,5 @@ let res = index.search_with_policy(&query, &policy)?;
 | Cloudflare Worker | The same. The `.silt` file has to stay where clients cannot download it |
 | Search in the browser or in an app | `[search]` only. Users have the file, so no policy can hide anything in it |
 | Internal tools | `[search]`. The default policy of `silt serve` is enough |
+
+To see what users search for in each of these setups, read the [search log guide](search-log.md).

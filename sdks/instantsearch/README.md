@@ -260,14 +260,14 @@ import { createSiltWasmSearchClient, parseInsightsEvents } from "@shiroemons/sil
 
 // Search on a server, such as in a Cloudflare Worker:
 const searchClient = createSiltWasmSearchClient(silt, {
-  onSearch: (record) => console.log(JSON.stringify(record)),
+  onSearch: (record) => console.log(record), // JSON.stringify(record) in Node.js
 });
 
 // `POST /1/events` of the same server:
 async function handleEvents(request) {
   try {
     for (const record of parseInsightsEvents(await request.json(), silt.aliases())) {
-      console.log(JSON.stringify(record));
+      console.log(record);
     }
     return Response.json({ status: 200, message: "OK" });
   } catch (err) {
@@ -289,7 +289,7 @@ insights: {
 },
 ```
 
-Searches have a `query_id` only with `clickAnalytics`, which `insights` switches on. Searches with `analytics: false` have no record. InstantSearch sets it for the additional searches with which it counts facet values.
+The [search log guide](../../docs/search-log.md) shows where to keep the records. Searches have a `query_id` only with `clickAnalytics`, which `insights` switches on. Searches with `analytics: false` have no record. InstantSearch sets it for the additional searches with which it counts facet values.
 
 ---
 

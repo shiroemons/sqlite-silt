@@ -87,6 +87,10 @@ res = silt.search_with_policy("catalog", query_from_client, policy)
 
 `hits_with_policy`, `query_join_with_policy`, and `info_with_policy` take a policy, too. The SQL of `query_join_with_policy` has to use `silt_hits(?, ?, ?)`. The [configuration guide](../../docs/configuration.md) explains policies.
 
+## Search Log
+
+With `log_record: true` in the query, the response has a `log_record` that describes the search for your logger. The [search log guide](../../docs/search-log.md#your-own-backend) shows how to use it.
+
 ## Running Tests
 
 ```bash

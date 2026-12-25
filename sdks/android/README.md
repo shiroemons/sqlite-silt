@@ -62,3 +62,7 @@ index.close()
 2. **Encrypted-at-Rest Pattern**: Encrypt `.silt` snapshots with Android Keystore (`AES/GCM/NoPadding`), decrypt in memory into a `ByteArray`, open with `SiltIndex.openBytes(bytes, verify = true)`, and zero the temporary `ByteArray` (`bytes.fill(0)`) immediately afterward.
 3. **Never Bundle Proprietary Secrets in APK/AAB**: Any file inside `assets/` can be extracted from an APK. Keep confidential catalogs on a backend running `silt serve --strict-public --allowed-attributes ... --api-key ...`.
 4. **R8 / ProGuard**: `consumer-rules.pro` automatically preserves `io.siltsearch.SiltNative` JNI methods.
+
+## Search Log
+
+With `"log_record":true` in the query, the response has a `log_record` that describes the search. The app decides whether to keep or send it. The [search log guide](../../docs/search-log.md#ios-and-android-apps) shows how, and what to declare on Google Play.

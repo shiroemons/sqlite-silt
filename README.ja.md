@@ -54,6 +54,7 @@ flowchart LR
 - **調整と説明ができる順位付け**: フィールドの重み、ブースト、固定表示、除外、多様化、クエリルールを使えます。スコアの内訳も結果ごとに確認できます。
 - **Algolia InstantSearch 互換**: `instantsearch.js`、React、Vue の既存ウィジェットを自分のインデックスで使えます。HTTP 経由でも、ブラウザだけでも動きます。
 - **SQL は必須ではない**: クエリは JSON で書きます。検索結果を最新の行と `JOIN` したいときは SQL も使えます。
+- **検索ログ**: `silt serve --search-log` は、検索とクリックを 1 件 1 行の JSON で記録します。`silt report` で、結果が 0 件のクエリやクリックされないクエリを確認できます。指定しない限り、ログは残りません。
 - **標準で暗号化**: `silt build` は XChaCha20-Poly1305 で暗号化したファイルを書き出します。破損したファイルを開いた場合は、プロセスを落とさずにエラーを返します。
 
 次の表は、クイックスタートで使うサンプル商品 12 件に対する検索例です。
@@ -338,6 +339,7 @@ CLI、Rust、Bun、Go、Ruby、Node.js 上の WebAssembly の例は[サンプル
 | [スキーマガイド][schema-guide] | 列を検索フィールド、ファセット、並び替えキーにする方法 |
 | [クエリ仕様][query-spec] | クエリのオプション、スコア計算、ルール、HTTP エンドポイント |
 | [設定][configuration] | 設定をどこに書くかの選び方と、クライアントからのクエリを制限する方法 |
+| [検索ログ][search-log] | サーバー、Cloudflare Workers、アプリでの検索ログの取り方と読み方 |
 | [デプロイ][deployment] | SQL API の使い方と、コンテナでの配布方法 |
 | [セキュリティ][security] | 脅威モデル、暗号化、サーバーの堅牢化 |
 | [アーキテクチャ][architecture] | インデックス作成、クエリ、ホットリロードの仕組み |
@@ -400,5 +402,6 @@ flowchart TD
 [sdk-rust]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/rust/README.md
 [sdk-swift]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/swift/README.md
 [sdk-wasm]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/wasm/README.md
+[search-log]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/search-log.md
 [security]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/security.md
 [sql-api]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/deployment.md#direct-sqlite-sql-api

@@ -89,3 +89,7 @@ COPY                      --chown=0:0 --chmod=0555 ./my-app                  /us
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/my-app"]
 ```
+
+## Search Logs
+
+The [search log guide](search-log.md) shows how to log what users search for and click with `silt serve --search-log`, for Cloud Run, a VPS, and containers in general, and for Cloudflare Workers and apps.
