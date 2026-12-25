@@ -29,7 +29,7 @@ typedef struct SiltIndexHandle SiltIndexHandle;
 typedef struct SiltRegistryHandle SiltRegistryHandle;
 
 /**
- * Returns a static NUL-terminated UTF-8 version string (e.g. "0.16.0").
+ * Returns a static NUL-terminated UTF-8 version string (e.g. "0.17.0").
  * Do NOT pass the returned pointer to `silt_string_free`.
  */
 const char *silt_version(void);
