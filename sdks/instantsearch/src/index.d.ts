@@ -179,6 +179,14 @@ export interface SiltHttpSearchClientOptions {
   apiKey?: string;
   /** Optional custom HTTP headers sent with every request. */
   headers?: Record<string, string>;
+  /**
+   * Tells in a search log which requests belong together while someone types, if a request has no
+   * `userToken` of its own.
+   *
+   * By default, this is a random ID in browsers that lasts until the page is loaded again, and nothing on
+   * servers. It is not stored. `false` switches it off. Never use the ID of an account.
+   */
+  userToken?: string | false;
   /** Optional custom `fetch` implementation. */
   fetch?: typeof globalThis.fetch;
 }
@@ -210,6 +218,14 @@ export interface SiltInProcessSearchClientOptions {
    * the search goes on.
    */
   onSearch?: (record: SearchRecord) => void | Promise<void>;
+  /**
+   * Tells in a search log which requests belong together while someone types, if a request has no
+   * `userToken` of its own.
+   *
+   * By default, this is a random ID in browsers that lasts until the page is loaded again, and nothing on
+   * servers. It is not stored. `false` switches it off. Never use the ID of an account.
+   */
+  userToken?: string | false;
 }
 
 /** What is the same in all records of a search log. Keys without a value are left out. */

@@ -1739,6 +1739,7 @@ function normalizeJapaneseFacetText(input) {
  *   url: string;
  *   apiKey?: string;
  *   headers?: Record<string, string>;
+ *   userToken?: string | false;
  *   fetch?: typeof globalThis.fetch;
  * }} options
  * @returns {import("./index.d.ts").InstantSearchClient}
@@ -1758,6 +1759,8 @@ export function createSiltHttpSearchClient(options) {
   if (typeof fetchImpl !== "function") {
     throw new TypeError("No `fetch` implementation available; pass `{ fetch }` explicitly");
   }
+  assertUserToken("createSiltHttpSearchClient", options);
+  const userToken = defaultUserToken(options);
   const extraHeaders = {
     ...(options.apiKey ? { "x-algolia-api-key": options.apiKey } : {}),
     ...(options.headers ?? {}),
@@ -1772,7 +1775,8 @@ export function createSiltHttpSearchClient(options) {
           "Content-Type": "application/json",
           ...extraHeaders,
         },
-        body: JSON.stringify({ requests }),
+        // What a request says itself, such as with `insights`, replaces the default.
+        body: JSON.stringify({ requests: requests.map((req) => ({ userToken, ...req })) }),
       });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
@@ -1844,6 +1848,41 @@ function logText(text) {
 function validUserToken(token) {
   const text = typeof token === "number" ? String(token) : token;
   return typeof text === "string" && /^[A-Za-z0-9_=/+-]{1,128}$/.test(text) ? text : undefined;
+}
+
+/** @type {string | undefined} */
+let pageToken;
+
+/**
+ * Returns the user token for the requests of a client that have none, or `undefined`.
+ *
+ * Search-as-you-type sends a request for every key, and only a token tells which of them belong together.
+ * On a server, one client can search for many users, so there is no token by default.
+ *
+ * @param {{ userToken?: string | false }} options
+ * @returns {string | undefined}
+ */
+function defaultUserToken({ userToken }) {
+  if (userToken !== undefined) return userToken || undefined;
+  if (typeof document === "undefined") return undefined;
+  // Not `randomUUID`, which pages without HTTPS do not have.
+  const random = crypto.getRandomValues(new Uint32Array(4));
+  pageToken ??= `anonymous-${Array.from(random, (part) => part.toString(16).padStart(8, "0")).join("")}`;
+  return pageToken;
+}
+
+/**
+ * Checks the `userToken` of a client when it is created, because logs leave out one that is not valid.
+ * @param {string} creator
+ * @param {{ userToken?: unknown }} options
+ */
+function assertUserToken(creator, { userToken }) {
+  const isValid = userToken === undefined || userToken === false || validUserToken(userToken);
+  if (!isValid) {
+    throw new TypeError(
+      `${creator}: \`userToken\` must have 1 to 128 of the characters A-Z, a-z, 0-9, and _=/+-`,
+    );
+  }
 }
 
 /**
@@ -1985,13 +2024,14 @@ function decodeFilter(filter) {
  * @param {import("./index.d.ts").SiltInProcessSearchClientOptions["onSearch"]} onSearch
  * @param {string} alias
  * @param {Record<string, any>} params
+ * @param {string | undefined} defaultToken
  * @returns {((severity: string, fields: Record<string, any>) => void) | null}
  */
-function searchReporter(onSearch, alias, params) {
+function searchReporter(onSearch, alias, params, defaultToken) {
   // InstantSearch switches `analytics` off in the additional searches for the counts of a facet, so that
   // only what the user searched for is logged.
   if (!onSearch || params.analytics === false || params.analytics === "false") return null;
-  const userToken = validUserToken(params.userToken);
+  const userToken = validUserToken(params.userToken) ?? defaultToken;
   const tags = (parseStringListParam(params.analyticsTags) ?? [])
     .filter((tag) => tag.length > 0 && [...tag].length <= MAX_LOG_TAG_CHARS)
     .slice(0, MAX_LOG_TAGS);
@@ -2027,6 +2067,7 @@ function searchReporter(onSearch, alias, params) {
  * @returns {import("./index.d.ts").InstantSearchClient}
  */
 function createInProcessSearchClient(driver, options = {}) {
+  const userToken = defaultUserToken(options);
   const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
   // `assertOptions` has checked it. Without a policy, this is `undefined`.
   const clientPolicy = options.policy;
@@ -2164,7 +2205,7 @@ function createInProcessSearchClient(driver, options = {}) {
           : (options.defaultAlias ?? parsedAlias);
 
         const params = parseAlgoliaParams(req);
-        const report = searchReporter(options.onSearch, alias, params);
+        const report = searchReporter(options.onSearch, alias, params, userToken);
         let indexInfo, maxTotalWindow, translated, siltResp, elapsedMs;
         try {
           const info = readInfo(alias);
@@ -2240,6 +2281,7 @@ function createInProcessSearchClient(driver, options = {}) {
  * @param {import("./index.d.ts").SiltInProcessSearchClientOptions} options
  */
 function assertOptions(creator, engine, options) {
+  assertUserToken(creator, options);
   if (options.onSearch !== undefined && typeof options.onSearch !== "function") {
     throw new TypeError(`${creator}: \`onSearch\` must be a function`);
   }

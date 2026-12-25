@@ -253,6 +253,8 @@ const search = instantsearch({
 
 If the page has another origin than the server, start it with `--cors-origin`.
 
+In browsers, the client also sends a random `userToken` with searches that have none, such as without `insights`. Only with it can the log tell that `m`, `mu`, and `mug` were one search. The token is not stored, and changes with every page load. `userToken: false` switches it off, and `userToken: "<ID>"` sets one of your own, which must not be the ID of an account. On a server, there is no token by default, because one client searches for many users.
+
 The other two clients pass a record of every search to `onSearch`, with the same keys as a line in the log of the server. `parseInsightsEvents` does the same for events. What happens with the records is up to you, because this package sends nothing anywhere:
 
 ```js

@@ -2802,3 +2802,47 @@ test("a search goes on if its log fails", async (t) => {
   assert.equal(mock.callCount(), failures.length);
   assert.throws(() => createSiltWasmSearchClient(engine, { onSearch: "log" }), /`onSearch` must be/);
 });
+
+test("browsers send a token by which a log can tell what belongs to one search", async (t) => {
+  const bodies = [];
+  const fetchMock = async (_url, { body }) => {
+    bodies.push(JSON.parse(body));
+    return Response.json({ results: [] });
+  };
+  const tokens = async (options, requests) => {
+    const client = createSiltHttpSearchClient({ url: "http://127.0.0.1:1", fetch: fetchMock, ...options });
+    await client.search(requests);
+    return bodies.pop().requests.map((request) => parseAlgoliaParams(request).userToken);
+  };
+  const records = [];
+  const engine = {
+    aliases: () => ["shop"],
+    info: () => ({ facet_fields: [], fast_fields: [] }),
+    search: () => ({ total_hits: 0, hits: [], facets: {} }),
+  };
+  const search = [{ indexName: "shop", params: { query: "a" } }];
+  // One client of a server searches for many users.
+  assert.deepEqual(await tokens({}, search), [undefined]);
+
+  globalThis.document = {};
+  t.after(() => delete globalThis.document);
+  const [token] = await tokens({}, search);
+  assert.match(token, /^anonymous-[0-9a-f]{32}$/);
+  const own = [
+    { indexName: "shop", params: { query: "a", userToken: "u1" } },
+    { indexName: "shop", params: "query=a&userToken=u2" },
+    { indexName: "shop", query: "a", userToken: "u3" },
+  ];
+  assert.deepEqual(await tokens({}, [...search, ...own]), [token, "u1", "u2", "u3"]);
+  assert.deepEqual(await tokens({ userToken: "session-1" }, search), ["session-1"]);
+  assert.deepEqual(await tokens({ userToken: false }, search), [undefined]);
+
+  const onSearch = (record) => void records.push(record.user_token);
+  await createSiltWasmSearchClient(engine, { onSearch }).search([...search, ...own]);
+  await createSiltWasmSearchClient(engine, { onSearch, userToken: false }).search(search);
+  assert.deepEqual(records, [token, "u1", "u2", "u3", undefined]);
+  for (const userToken of ["", "taro@example.com", null]) {
+    assert.throws(() => createSiltHttpSearchClient({ url: "http://127.0.0.1:1", userToken }), /`userToken` must/);
+    assert.throws(() => createSiltWasmSearchClient(engine, { userToken }), /`userToken` must/);
+  }
+});
