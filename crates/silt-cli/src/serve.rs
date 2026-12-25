@@ -26,6 +26,8 @@ use crate::instantsearch::{
     handle_algolia_facet_values_query, handle_algolia_multi_queries, handle_algolia_single_query,
 };
 
+use crate::search_log::{RequestLog, SearchLog, parse_trace_id, rounded_ms};
+
 const PLAYGROUND_HTML: &str = include_str!("playground.html");
 const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
 /// Most memory that a byte of JSON takes once it is parsed. Something like `[{"":0},{"":0}]` needs it.
@@ -87,6 +89,8 @@ pub(crate) struct ServeConfig {
     pub(crate) max_search_delay: Duration,
     /// Optional decryption key for encrypted (`SILTENC\0`) `.silt` snapshots.
     pub(crate) decryption_key: Option<Arc<SiltKey>>,
+    /// Optional log with one line for every search.
+    pub(crate) search_log: Option<Arc<SearchLog>>,
 }
 
 impl Default for ServeConfig {
@@ -106,6 +110,7 @@ impl Default for ServeConfig {
             memory_budget: cpus.saturating_mul(DEFAULT_MEMORY_BUDGET_PER_CPU),
             max_search_delay: DEFAULT_MAX_SEARCH_DELAY,
             decryption_key: None,
+            search_log: None,
         }
     }
 }
@@ -446,7 +451,7 @@ impl ServeRegistry {
 }
 
 /// Parsed HTTP/1.1 request envelope.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct HttpRequest {
     /// HTTP method (`GET`, `POST`, `OPTIONS`, ...).
     method: String,
@@ -462,6 +467,10 @@ struct HttpRequest {
     host: Option<String>,
     /// Optional `Origin` header value, which browsers add to every `POST`.
     origin: Option<String>,
+    /// Pseudonymous user in the `X-User-Token` or `X-Algolia-UserToken` header, for the search log.
+    user_token: Option<String>,
+    /// Trace ID in the `traceparent` or `X-Cloud-Trace-Context` header, for the search log.
+    trace_id: Option<String>,
     /// Whether the client leaves the connection open for another request.
     keep_alive: bool,
     /// Raw request body bytes.
@@ -908,7 +917,11 @@ fn handle_connection(
 }
 
 /// Status, reason phrase, and message of a request that cannot be answered normally.
-type RequestError = (u16, &'static str, String);
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) type RequestError = (u16, &'static str, String);
 
 fn bad_request(message: impl Into<String>) -> RequestError {
     (400, "Bad Request", message.into())
@@ -962,6 +975,9 @@ struct RequestHeaders {
     api_key: Option<String>,
     host: Option<String>,
     origin: Option<String>,
+    user_token: Option<String>,
+    trace_id: Option<String>,
+
     wants_close: bool,
     wants_keep_alive: bool,
 }
@@ -1024,6 +1040,14 @@ impl RequestHeaders {
             self.host = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("origin") {
             self.origin = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("x-user-token")
+            || name.eq_ignore_ascii_case("x-algolia-usertoken")
+        {
+            self.user_token = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("traceparent")
+            || (name.eq_ignore_ascii_case("x-cloud-trace-context") && self.trace_id.is_none())
+        {
+            self.trace_id = parse_trace_id(value).map(str::to_owned);
         }
         Ok(())
     }
@@ -1087,6 +1111,8 @@ fn read_http_request(
         api_key_header: headers.api_key,
         host: headers.host,
         origin: headers.origin,
+        user_token: headers.user_token,
+        trace_id: headers.trace_id,
         body,
     }))
 }
@@ -1133,7 +1159,7 @@ fn write_http_response(
     if let Some(origin) = cors_origin {
         write!(
             message,
-            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, x-algolia-api-key, x-algolia-application-id, x-algolia-agent\r\n"
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, X-User-Token, traceparent, x-algolia-api-key, x-algolia-application-id, x-algolia-agent, x-algolia-usertoken\r\n"
         )?;
     }
     let connection = if framing.keep_alive {
@@ -1249,18 +1275,23 @@ fn dispatch_search(
     memory: &mut MessageMemory,
 ) -> HttpResponse {
     let policy = &config.search_policy;
+    let log = RequestLog::new(
+        config.search_log.as_deref(),
+        req.user_token.as_deref(),
+        req.trace_id.as_deref(),
+    );
     match (req.method.as_str(), segments) {
         ("POST", ["indexes", alias, "search"]) => {
-            handle_post_search(alias, &req.body, registry, policy)
+            handle_post_search(alias, &req.body, registry, policy, &log)
         }
         ("GET", ["indexes", alias, "search"]) => {
-            handle_get_search(alias, &req.query_string, registry, policy)
+            handle_get_search(alias, &req.query_string, registry, policy, &log)
         }
         ("POST", ["indexes", _, "queries"] | ["1", "indexes", "*", "queries"]) => {
-            handle_algolia_multi_queries(&req.body, registry, config, start, memory)
+            handle_algolia_multi_queries(&req.body, registry, config, &log, start, memory)
         }
         ("POST", ["1", "indexes", index_name, "query"]) => {
-            handle_algolia_single_query(index_name, &req.body, registry, policy)
+            handle_algolia_single_query(index_name, &req.body, registry, policy, &log)
         }
         ("POST", ["1", "indexes", index_name, "facets", facet_name, "query"]) => {
             handle_algolia_facet_values_query(index_name, facet_name, &req.body, registry, policy)
@@ -1285,6 +1316,7 @@ fn handle_post_search(
     body: &[u8],
     registry: &ServeRegistry,
     policy: &SearchPolicy,
+    log: &RequestLog<'_>,
 ) -> HttpResponse {
     let body_str = match std::str::from_utf8(body) {
         Ok(s) if s.trim().is_empty() => "{}",
@@ -1293,7 +1325,7 @@ fn handle_post_search(
             return HttpResponse::error(400, "Bad Request", &format!("invalid UTF-8: {err}"));
         }
     };
-    execute_search(alias, registry, policy, |index| {
+    execute_search(alias, registry, policy, log, |index| {
         index.query_from_json_with_policy(body_str, policy)
     })
 }
@@ -1303,8 +1335,9 @@ fn handle_get_search(
     query_string: &str,
     registry: &ServeRegistry,
     policy: &SearchPolicy,
+    log: &RequestLog<'_>,
 ) -> HttpResponse {
-    execute_search(alias, registry, policy, |index| {
+    execute_search(alias, registry, policy, log, |index| {
         parse_get_query_params(query_string, index, policy)
     })
 }
@@ -1322,30 +1355,36 @@ fn execute_search(
     alias: &str,
     registry: &ServeRegistry,
     policy: &SearchPolicy,
+    log: &RequestLog<'_>,
     parse_query: impl FnOnce(&Index) -> silt_engine::Result<Query>,
 ) -> HttpResponse {
+    let fail = |query: Option<&Query>, error: RequestError| {
+        log.failure(alias, query, &error);
+        error.into()
+    };
     let idx = match registry.get(alias) {
         Ok(i) => i,
-        Err(msg) => return HttpResponse::error(404, "Not Found", &msg),
+        Err(msg) => return fail(None, (404, "Not Found", msg)),
     };
     let query = match parse_query(&idx) {
         Ok(query) => query,
-        Err(err) => return search_error(&err).into(),
+        Err(err) => return fail(None, search_error(&err)),
     };
     let start = Instant::now();
     match idx.search_with_policy_and_scratch(&query, policy, &mut registry.scratch()) {
         Ok(response) => {
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            let elapsed = start.elapsed();
+            log.success(alias, &query, &response, elapsed);
             HttpResponse::json_serializable(
                 200,
                 "OK",
                 &TimedSearchResponse {
                     response,
-                    processing_time_ms: (elapsed_ms * 1000.0).round() / 1000.0,
+                    processing_time_ms: rounded_ms(elapsed),
                 },
             )
         }
-        Err(err) => search_error(&err).into(),
+        Err(err) => fail(Some(&query), search_error(&err)),
     }
 }
 
@@ -1484,6 +1523,9 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 mod defaults_tests;
 
 #[cfg(test)]
+mod search_log_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use silt_builder::{SchemaConfig, build_from_jsonl, export_synthetic_dataset_with_options};
@@ -1494,12 +1536,8 @@ mod tests {
             method: method.to_owned(),
             path: path.to_owned(),
             query_string: query_string.to_owned(),
-            authorization: None,
-            api_key_header: None,
-            host: None,
-            origin: None,
-            keep_alive: false,
             body,
+            ..HttpRequest::default()
         }
     }
 

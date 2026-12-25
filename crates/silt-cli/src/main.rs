@@ -15,7 +15,10 @@ use clap::{Parser, Subcommand};
 
 mod defaults;
 mod instantsearch;
+mod search_log;
 mod serve;
+mod timestamp;
+use search_log::{LogTarget, SearchLog};
 use serde_json::json;
 use silt_builder::{
     BuildDocument, BuildSchema, CompiledIndex, ImportOptions, SchemaConfig, SchemaTemplate,
@@ -213,7 +216,11 @@ fn main() -> Result<()> {
             &key,
             &mut out,
         )?,
-        Command::Serve(args) => cmd_serve(*args, &mut out)?,
+        Command::Serve(args) => {
+            // The threads of the server could not write the search log to a locked standard output.
+            drop(out);
+            cmd_serve(*args)?;
+        }
         Command::Bench(args) => cmd_bench(*args, &mut out)?,
     }
 
@@ -396,9 +403,12 @@ struct ServeArgs {
     /// Disable metadata introspection (`GET /indexes` and `GET /indexes/:alias/info`).
     #[arg(long)]
     disable_introspection: bool,
+    /// Append one line of JSON for every search to this file, or write it to standard output with `-` (default: no log). The lines have what users searched for, so treat them as personal data.
+    #[arg(long, value_name = "FILE")]
+    search_log: Option<PathBuf>,
 }
 
-fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
+fn cmd_serve(args: ServeArgs) -> Result<()> {
     let base_policy = if args.strict_public {
         SearchPolicy::strict_public()
     } else {
@@ -447,10 +457,28 @@ fn cmd_serve(args: ServeArgs, out: &mut impl Write) -> Result<()> {
         decryption_key,
         ..serve::ServeConfig::default()
     };
+    let search_log = args.search_log.map(LogTarget::from);
     if let Some(megabytes) = args.memory_budget {
         config.memory_budget = megabytes.get().saturating_mul(1024 * 1024);
     }
-    serve::run_server(&args.index, &args.alias, &args.host, args.port, config, out)
+    // Whoever reads the log from the standard output gets nothing else there.
+    let mut out: Box<dyn Write> = if search_log == Some(LogTarget::Stdout) {
+        Box::new(io::stderr())
+    } else {
+        Box::new(io::stdout())
+    };
+    if let Some(target) = &search_log {
+        config.search_log = Some(Arc::new(SearchLog::open(target)?));
+        writeln!(out, "Writing the search log to {target}")?;
+    }
+    serve::run_server(
+        &args.index,
+        &args.alias,
+        &args.host,
+        args.port,
+        config,
+        &mut out,
+    )
 }
 
 fn build_import_options(

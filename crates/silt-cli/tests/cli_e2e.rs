@@ -836,11 +836,20 @@ struct Server {
 
 impl Server {
     fn start(bin: &str, index: &str, args: &[&str]) -> anyhow::Result<Self> {
+        Self::start_with_stdout(bin, index, args, Stdio::null())
+    }
+
+    fn start_with_stdout(
+        bin: &str,
+        index: &str,
+        args: &[&str],
+        stdout: Stdio,
+    ) -> anyhow::Result<Self> {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let process = Command::new(bin)
             .args(["serve", index, "--port", &port.to_string()])
             .args(args)
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .spawn()?;
         let mut server = Self { process, port };
         let start = Instant::now();
@@ -915,5 +924,35 @@ fn cli_serve_can_fill_the_first_page_of_instantsearch_with_a_strict_policy() -> 
     ];
     assert!(!Command::new(bin).args(both).output()?.status.success());
     fs::remove_file(&index_path)?;
+    Ok(())
+}
+
+#[test]
+fn cli_serve_writes_only_the_search_log_to_standard_output() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let index_path = temp_path("search_log", "silt");
+    let log_path = temp_path("search_log", "jsonl");
+    let index = index_path.to_str().unwrap_or("");
+    run_silt_json(
+        bin,
+        &["sample", "--preset", "50", "--store", "--out", index],
+    )?;
+
+    let stdout = Stdio::from(fs::File::create(&log_path)?);
+    let server = Server::start_with_stdout(bin, index, &["--search-log", "-"], stdout)?;
+    for q in ["マグ", "kinto"] {
+        let query = serde_json::json!({ "q": q });
+        let response = server.post("/indexes/default/search", &query.to_string())?;
+        assert!(response.contains("total_hits"), "{response}");
+    }
+    drop(server);
+    let log = fs::read_to_string(&log_path)?;
+    let lines = log.lines().map(serde_json::from_str::<Value>);
+    let lines = lines.collect::<Result<Vec<_>, _>>()?;
+    let queries: Vec<_> = lines.iter().map(|line| &line["query"]).collect();
+    assert_eq!(queries, ["マグ", "kinto"]);
+
+    fs::remove_file(&index_path)?;
+    fs::remove_file(&log_path)?;
     Ok(())
 }

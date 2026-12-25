@@ -8,6 +8,7 @@
 //! - `POST /1/indexes/:indexName/facets/:facetName/query` (`searchForFacetValues`)
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::ser::SerializeMap;
@@ -23,8 +24,10 @@ use silt_engine::{
     parse_optional_filter_atom, parse_tag_filter_atom,
 };
 
+use crate::search_log::RequestLog;
 use crate::serve::{
-    HttpResponse, MessageMemory, ServeConfig, ServeRegistry, percent_decode, search_error,
+    HttpResponse, MessageMemory, RequestError, ServeConfig, ServeRegistry, percent_decode,
+    search_error,
 };
 
 const MAX_ALGOLIA_BATCH_REQUESTS: usize = 32;
@@ -99,6 +102,7 @@ pub(crate) fn handle_algolia_multi_queries(
     body: &[u8],
     registry: &ServeRegistry,
     config: &ServeConfig,
+    log: &RequestLog<'_>,
     start: Instant,
     memory: &mut MessageMemory,
 ) -> HttpResponse {
@@ -143,13 +147,18 @@ pub(crate) fn handle_algolia_multi_queries(
             }
             results.push(b',');
         }
-        let result =
-            execute_single_algolia_request(request, registry, &config.search_policy, &mut scratch)
-                .and_then(|item| {
-                    serde_json::to_writer(&mut results, &item)
-                        .map_err(|err| (500, "Internal Server Error", err.to_string()))?;
-                    memory.reserve_response(results.capacity())
-                });
+        let result = execute_single_algolia_request(
+            request,
+            registry,
+            &config.search_policy,
+            log,
+            &mut scratch,
+        )
+        .and_then(|item| {
+            serde_json::to_writer(&mut results, &item)
+                .map_err(|err| (500, "Internal Server Error", err.to_string()))?;
+            memory.reserve_response(results.capacity())
+        });
         if let Err(err) = result {
             return err.into();
         }
@@ -170,6 +179,7 @@ pub(crate) fn handle_algolia_single_query(
     body: &[u8],
     registry: &ServeRegistry,
     policy: &silt_engine::SearchPolicy,
+    log: &RequestLog<'_>,
 ) -> HttpResponse {
     let mut body_val: Value = if body.is_empty() {
         Value::Object(Map::new())
@@ -191,7 +201,7 @@ pub(crate) fn handle_algolia_single_query(
     obj.insert("indexName".to_owned(), Value::String(index_name.to_owned()));
 
     let mut scratch = registry.scratch();
-    match execute_single_algolia_request(body_val, registry, policy, &mut scratch) {
+    match execute_single_algolia_request(body_val, registry, policy, log, &mut scratch) {
         Ok(AlgoliaBatchItem::Search(payload)) => {
             HttpResponse::json_serializable(200, "OK", &payload)
         }
@@ -250,7 +260,7 @@ fn execute_algolia_facet_request(
     registry: &ServeRegistry,
     policy: &silt_engine::SearchPolicy,
     scratch: &mut SearchScratch,
-) -> Result<Value, (u16, &'static str, String)> {
+) -> Result<Value, RequestError> {
     if facet_name.trim().is_empty() {
         return Err((
             400,
@@ -330,12 +340,22 @@ fn execute_algolia_facet_request(
     }))
 }
 
+/// A search that is ready to run, and how `InstantSearch` asked for its page.
+struct AlgoliaSearch {
+    index: Arc<Index>,
+    query: Query,
+    page: usize,
+    hits_per_page: usize,
+    uses_offset_and_length: bool,
+}
+
 fn execute_single_algolia_request(
     request: Value,
     registry: &ServeRegistry,
     policy: &silt_engine::SearchPolicy,
+    log: &RequestLog<'_>,
     scratch: &mut SearchScratch,
-) -> Result<AlgoliaBatchItem, (u16, &'static str, String)> {
+) -> Result<AlgoliaBatchItem, RequestError> {
     let field = |name| request.get(name).and_then(Value::as_str);
     let raw_index_name = field("indexName")
         .ok_or_else(|| (400, "Bad Request", "request missing `indexName`".to_owned()))?
@@ -359,18 +379,64 @@ fn execute_single_algolia_request(
         .map(AlgoliaBatchItem::Facet);
     }
 
+    // `InstantSearch` switches `analytics` off in the additional searches for the counts of a facet, so
+    // that only what the user searched for is logged.
+    let user_token = get_str_param(&params, "userToken");
+    let log = log.for_search(
+        get_bool_param(&params, "analytics").unwrap_or(true),
+        user_token.as_deref(),
+        parse_string_list_param(params.get("analyticsTags")).unwrap_or_default(),
+    );
     let (alias, replica_sort) = resolve_index_name_and_sort(&raw_index_name, registry);
-    let idx = registry
-        .get(&alias)
-        .map_err(|msg| (404, "Not Found", msg))?;
+    let search = prepare_algolia_search(&alias, replica_sort, &params, registry, policy)
+        .inspect_err(|err| log.failure(&alias, None, err))?;
+    let query = &search.query;
 
-    let page = get_usize_param(&params, "page").unwrap_or(0);
-    let mut silt_query = build_silt_query(&params, &idx, policy, replica_sort)
+    let start = Instant::now();
+    let search_resp = search
+        .index
+        .search_with_policy_and_scratch(query, policy, scratch)
+        .map_err(|err| search_error(&err))
+        .inspect_err(|err| log.failure(&alias, Some(query), err))?;
+    let elapsed = start.elapsed();
+    log.success(&alias, query, &search_resp, elapsed);
+
+    let explicit_sort_facets = params.contains_key("sortFacetValuesBy");
+    let algolia_resp = format_algolia_response(
+        &raw_index_name,
+        &query.q,
+        &raw_params_str,
+        search.page,
+        search.hits_per_page,
+        search
+            .uses_offset_and_length
+            .then_some((query.offset, query.limit)),
+        policy,
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        &search.index,
+        explicit_sort_facets.then_some(query.sort_facet_values_by),
+        search_resp,
+    );
+
+    Ok(AlgoliaBatchItem::Search(Box::new(algolia_resp)))
+}
+
+fn prepare_algolia_search(
+    alias: &str,
+    replica_sort: Option<SortSpec>,
+    params: &Map<String, Value>,
+    registry: &ServeRegistry,
+    policy: &silt_engine::SearchPolicy,
+) -> Result<AlgoliaSearch, RequestError> {
+    let idx = registry.get(alias).map_err(|msg| (404, "Not Found", msg))?;
+
+    let page = get_usize_param(params, "page").unwrap_or(0);
+    let mut silt_query = build_silt_query(params, &idx, policy, replica_sort)
         .map_err(|msg| (400, "Bad Request", msg))?;
-    let requested_hpp = get_usize_param(&params, "hitsPerPage");
+    let requested_hpp = get_usize_param(params, "hitsPerPage");
     let hits_per_page = requested_hpp.unwrap_or(silt_query.limit);
-    let explicit_offset = get_usize_param(&params, "offset");
-    let explicit_length = get_usize_param(&params, "length");
+    let explicit_offset = get_usize_param(params, "offset");
+    let explicit_length = get_usize_param(params, "length");
     let use_offset_length = explicit_offset.is_some() || explicit_length.is_some();
     if explicit_offset.is_some_and(|offset| offset > 0)
         && explicit_length.or(requested_hpp).is_none()
@@ -417,29 +483,13 @@ fn execute_single_algolia_request(
         silt_query.highlight_post_tag = None;
     }
 
-    let start = Instant::now();
-    let search_resp = idx
-        .search_with_policy_and_scratch(&silt_query, policy, scratch)
-        .map_err(|err| search_error(&err))?;
-    let processing_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-    let explicit_sort_facets = params.contains_key("sortFacetValuesBy");
-    let offset_length = use_offset_length.then_some((query_offset, query_limit));
-    let algolia_resp = format_algolia_response(
-        &raw_index_name,
-        &silt_query.q,
-        &raw_params_str,
-        reported_page,
-        effective_hpp,
-        offset_length,
-        policy,
-        processing_ms,
-        &idx,
-        explicit_sort_facets.then_some(silt_query.sort_facet_values_by),
-        search_resp,
-    );
-
-    Ok(AlgoliaBatchItem::Search(Box::new(algolia_resp)))
+    Ok(AlgoliaSearch {
+        index: idx,
+        query: silt_query,
+        page: reported_page,
+        hits_per_page: effective_hpp,
+        uses_offset_and_length: use_offset_length,
+    })
 }
 
 /// Resolves an `InstantSearch` `indexName` into `(alias, optional SortSpec)`.

@@ -44,12 +44,8 @@ fn send(
         method: method.to_owned(),
         path: url_path.to_owned(),
         query_string: query_string.to_owned(),
-        authorization: None,
-        api_key_header: None,
-        host: None,
-        origin: None,
-        keep_alive: false,
         body: body.as_bytes().to_vec(),
+        ..HttpRequest::default()
     };
     let response = dispatch_request(&request, &registry, &config);
     let mut body: serde_json::Value = serde_json::from_slice(&response.body)?;
