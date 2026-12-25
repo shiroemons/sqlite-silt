@@ -340,6 +340,7 @@ CLI、Rust、Bun、Go、Ruby、Node.js 上の WebAssembly の例は[サンプル
 | [クエリ仕様][query-spec] | クエリのオプション、スコア計算、ルール、HTTP エンドポイント |
 | [設定][configuration] | 設定をどこに書くかの選び方と、クライアントからのクエリを制限する方法 |
 | [検索ログ][search-log] | サーバー、Cloudflare Workers、アプリでの検索ログの取り方と読み方 |
+| [Cloudflare での検索ログ][search-log-cloudflare] | 検索とクリックを Workers Logs に残す手順（静的サイトにも対応） |
 | [デプロイ][deployment] | SQL API の使い方と、コンテナでの配布方法 |
 | [セキュリティ][security] | 脅威モデル、暗号化、サーバーの堅牢化 |
 | [アーキテクチャ][architecture] | インデックス作成、クエリ、ホットリロードの仕組み |
@@ -403,5 +404,6 @@ flowchart TD
 [sdk-swift]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/swift/README.md
 [sdk-wasm]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/wasm/README.md
 [search-log]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/search-log.md
+[search-log-cloudflare]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/search-log-cloudflare.md
 [security]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/security.md
 [sql-api]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/deployment.md#direct-sqlite-sql-api

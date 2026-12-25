@@ -291,7 +291,7 @@ insights: {
 },
 ```
 
-The [search log guide](../../docs/search-log.md) shows where to keep the records. Searches have a `query_id` only with `clickAnalytics`, which `insights` switches on. Searches with `analytics: false` have no record. InstantSearch sets it for the additional searches with which it counts facet values.
+The [search log guide](../../docs/search-log.md) shows where to keep the records, and [another one](../../docs/search-log-cloudflare.md) has complete Workers for Cloudflare. Searches have a `query_id` only with `clickAnalytics`, which `insights` switches on. Searches with `analytics: false` have no record. InstantSearch sets it for the additional searches with which it counts facet values.
 
 ---
 

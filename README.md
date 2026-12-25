@@ -338,6 +338,7 @@ Clone the repository and run any of these with [`just`](https://github.com/casey
 | [Query specification][query-spec] | Look up query options, scoring, rules, and HTTP endpoints |
 | [Configuration][configuration] | Choose where each setting belongs, and limit the queries of clients |
 | [Search log][search-log] | See what users search for, on servers, Cloudflare Workers, and in apps |
+| [Search log on Cloudflare][search-log-cloudflare] | Put searches and clicks into Workers Logs, also from a static site |
 | [Deployment][deployment] | Use the SQL API and ship Silt in containers |
 | [Security][security] | Understand the threat model, encryption, and server hardening |
 | [Architecture][architecture] | Learn how indexing, querying, and hot reload work |
@@ -401,5 +402,6 @@ Licensed under either [MIT][license-mit] or [Apache-2.0][license-apache], at you
 [sdk-swift]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/swift/README.md
 [sdk-wasm]: https://github.com/shiroemons/sqlite-silt/blob/main/sdks/wasm/README.md
 [search-log]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/search-log.md
+[search-log-cloudflare]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/search-log-cloudflare.md
 [security]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/security.md
 [sql-api]: https://github.com/shiroemons/sqlite-silt/blob/main/docs/deployment.md#direct-sqlite-sql-api

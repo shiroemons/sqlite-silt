@@ -92,4 +92,4 @@ ENTRYPOINT ["/usr/local/bin/my-app"]
 
 ## Search Logs
 
-The [search log guide](search-log.md) shows how to log what users search for and click with `silt serve --search-log`, for Cloud Run, a VPS, and containers in general, and for Cloudflare Workers and apps.
+The [search log guide](search-log.md) shows how to log what users search for and click with `silt serve --search-log`, for Cloud Run, a VPS, and containers in general, and for Cloudflare Workers and apps. For Workers Logs, there is [a guide of its own](search-log-cloudflare.md).

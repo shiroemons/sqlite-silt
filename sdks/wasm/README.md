@@ -210,7 +210,7 @@ const res = silt.searchWithPolicy("catalog", queryFromClient, policy);
 
 ## Search Log
 
-With `log_record: true` in the query, the response has a `log_record` that describes the search. The search log guide shows how to keep it in a [Cloudflare Worker](../../docs/search-log.md#cloudflare-workers) or send it from a [browser](../../docs/search-log.md#browser).
+With `log_record: true` in the query, the response has a `log_record` that describes the search. The search log guide shows how to keep it in a [Cloudflare Worker](../../docs/search-log-cloudflare.md) or send it from a [browser](../../docs/search-log.md#browser).
 
 ## API Summary
 

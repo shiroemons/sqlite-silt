@@ -33,7 +33,7 @@ The [query specification](query-spec.md#embedded-http-api-silt-serve) describes 
 | :--- | :--- | :--- |
 | [Cloud Run](#cloud-run) and other platforms that collect standard output | `silt serve --search-log -` | Cloud Logging |
 | [VPS, Docker, Fly.io](#vps-docker-flyio) | `silt serve --search-log <FILE>` | File on a volume |
-| [Cloudflare Workers](#cloudflare-workers) | `onSearch` of `@shiroemons/silt-instantsearch` | Workers Logs, and R2 for longer |
+| [Cloudflare Workers](#cloudflare-workers), also for static sites | `onSearch` of `@shiroemons/silt-instantsearch` | Workers Logs, and R2 for longer |
 | [Your own backend](#your-own-backend) in Go, Ruby, Node.js, Rust, or SQL | `log_record` in the query | Your logger |
 | [iOS and Android apps](#ios-and-android-apps) | `log_record` in the query | On the device, until the app sends it |
 | [Browser](#browser) with WebAssembly | `onSearch` of `@shiroemons/silt-instantsearch` | Memory, until the page sends it |
@@ -103,93 +103,15 @@ If something collects the standard output of your containers already, use `--sea
 
 ### Cloudflare Workers
 
-A Worker searches with `@shiroemons/silt-wasm`. [`@shiroemons/silt-instantsearch`](../sdks/instantsearch/README.md#search-log--click-analytics) makes the records, and this Worker answers InstantSearch in the browser:
+`onSearch` of [`@shiroemons/silt-instantsearch`](../sdks/instantsearch/README.md#search-log--click-analytics) gets a record of every search, and `console.log` in a Worker writes it to Workers Logs, which only people with access to your Cloudflare account can read:
 
 ```js
-import wasmModule from "@shiroemons/silt-wasm/pkg/silt_wasm_bg.wasm";
-import * as pkg from "@shiroemons/silt-wasm/pkg";
-import { initSiltWasmSync, SiltWasm } from "@shiroemons/silt-wasm";
-import { createSiltWasmSearchClient, parseInsightsEvents } from "@shiroemons/silt-instantsearch";
-import shop from "./shop.silt";
-
-initSiltWasmSync(wasmModule, pkg);
-const silt = new SiltWasm();
-silt.openBytes("shop", shop);
-const policy = { preset: "strict-public", allow_empty_query: true, allowed_attributes: ["title", "price_yen"] };
-
-export default {
-  async fetch(request, env, ctx) {
-    const { pathname } = new URL(request.url);
-    const records = [];
-    let response;
-    try {
-      const body = await request.json();
-      if (pathname === "/1/events") {
-        records.push(...parseInsightsEvents(body, silt.aliases()));
-        response = Response.json({ status: 200, message: "OK" });
-      } else {
-        const onSearch = (record) => void records.push(record);
-        const client = createSiltWasmSearchClient(silt, { policy, onSearch });
-        response = Response.json(await client.search(body));
-      }
-    } catch (err) {
-      const message = String(err?.message ?? err);
-      response = Response.json({ status: 400, message }, { status: 400 });
-    }
-    writeLog(records, env, ctx);
-    return response;
-  },
-};
-
-function writeLog(records, env, ctx) {
-  // Workers Logs makes a field of every key. It needs the object for that, and not a text.
-  for (const record of records) console.log(record);
-  // Only with Basin Pipelines. The answer does not wait for it.
-  if (records.length > 0) ctx.waitUntil(env.STREAM.send(records));
-}
+const searchClient = createSiltWasmSearchClient(silt, {
+  onSearch: (record) => console.log(record),
+});
 ```
 
-```jsonc
-{
-  "main": "src/index.mjs",
-  "compatibility_date": "2026-12-01",
-  "rules": [{ "type": "Data", "globs": ["**/*.silt"], "fallthrough": true }],
-  "observability": { "enabled": true, "head_sampling_rate": 1 },
-  "pipelines": [{ "binding": "STREAM", "stream": "<STREAM_ID>" }]
-}
-```
-
-This is enough if the page comes from the same Worker, such as from its static assets. Pages from another origin need CORS headers, too.
-
-Start with Workers Logs alone. Add one of the others when seven days are not enough:
-
-| Product | Good for | Keeps data for | Cost |
-| :--- | :--- | :--- | :--- |
-| [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) | Looking at single searches, and simple counts in the dashboard | 7 days | [0.5 GB per day free, or 50 GB per month in the paid plan](https://developers.cloudflare.com/observability/pricing/) |
-| [Basin Pipelines](https://developers.cloudflare.com/basin-pipelines/) (formerly Cloudflare Pipelines) into R2 | The complete log, SQL, and `silt report` | As long as you want | Paid plan with [50 GB per month](https://developers.cloudflare.com/basin-pipelines/platform/pricing/), and storage in R2 |
-| [Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/) | Dashboards of large sites | 3 months | [100,000 data points per day free, or 10M per month in the paid plan](https://developers.cloudflare.com/analytics/analytics-engine/pricing/) |
-
-- **Basin Pipelines**: Create the stream with a [schema](https://developers.cloudflare.com/basin-pipelines/streams/manage-streams/) that has the keys you want as columns, and none of them as required, because searches and clicks have different keys. A schema cannot be changed later. Without one, each record is in a single column `value`. The [R2 sink](https://developers.cloudflare.com/basin-pipelines/sinks/available-sinks/r2/) with JSON writes files that `silt report` reads, after `jq -c .value` if there is no schema
-- **Analytics Engine** takes texts and numbers by position and samples them at high rates, so it cannot replace a log:
-
-  ```js
-  env.SEARCHES.writeDataPoint({
-    indexes: [record.index],
-    blobs: [record.query_normalized, record.query],
-    doubles: [record.total_hits, record.offset],
-  });
-  ```
-
-  ```sql
-  SELECT blob1 AS query, sum(_sample_interval) AS requests, sumIf(_sample_interval, double1 = 0) AS without_results
-  FROM searches
-  WHERE double2 = 0 AND timestamp > NOW() - INTERVAL '7' DAY
-  GROUP BY query
-  ORDER BY requests DESC
-  LIMIT 100
-  ```
-
-- The clocks of Workers [stand still while code runs](https://developers.cloudflare.com/workers/runtime-apis/performance/), so `duration_ms` is `0` there. Workers Logs has the CPU time of each request instead
+If the search runs in the browser, such as on a static site, the page has to send its records to a small Worker first. The guide to [search logs on Cloudflare](search-log-cloudflare.md) has the complete code for both, shows how to count queries in the dashboard, and how to keep the log for more than seven days.
 
 ### Your Own Backend
 
@@ -274,7 +196,7 @@ document.addEventListener("visibilitychange", () => {
 });
 ```
 
-A beacon can have about 64 KB. `/search-log` is yours, and anybody can send anything to it, so check the size and the keys before you write a line. [`fetchLater()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetchLater) also covers a browser that crashes, but not all browsers have it.
+A beacon can have about 64 KB. `/search-log` is yours, and anybody can send anything to it, so check the size and the keys before you write a line. The guide for Cloudflare has [such a Worker](search-log-cloudflare.md#if-the-browser-searches). [`fetchLater()`](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetchLater) also covers a browser that crashes, but not all browsers have it.
 
 ## Clicks and Conversions
 
