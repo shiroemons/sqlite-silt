@@ -204,10 +204,25 @@ fn requests_that_are_no_searches_are_not_logged() -> Result<()> {
         path: "/health".to_owned(),
         ..HttpRequest::default()
     };
-    for request in [&facet_values, &health] {
-        let (status, _, lines) = server.send(request)?;
-        assert_eq!((status, lines), (200, Vec::new()));
+    // Tests, monitoring, and the playground switch the log off.
+    let mut unlogged_post = post("/indexes/shop/search", &json!({ "q": "a" }));
+    unlogged_post.query_string = "analytics=false".to_owned();
+    let unlogged_get = HttpRequest {
+        method: "GET".to_owned(),
+        path: "/indexes/shop/search".to_owned(),
+        query_string: "q=a&analytics=0".to_owned(),
+        ..HttpRequest::default()
+    };
+    for request in [&facet_values, &health, &unlogged_post, &unlogged_get] {
+        let (status, body, lines) = server.send(request)?;
+        assert_eq!((status, lines), (200, Vec::new()), "{body}");
     }
+    let logged_get = HttpRequest {
+        query_string: "q=a&analytics=true".to_owned(),
+        ..unlogged_get
+    };
+    let (status, _, lines) = server.send(&logged_get)?;
+    assert_eq!((status, lines.len()), (200, 1));
     server.config.api_key = Some("secret".to_owned());
     let (status, _, lines) = server.send(&post("/indexes/shop/search", &json!({ "q": "a" })))?;
     assert_eq!((status, lines), (401, Vec::new()));

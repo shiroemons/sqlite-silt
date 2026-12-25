@@ -408,7 +408,7 @@ struct ServeArgs {
     /// Disable metadata introspection (`GET /indexes` and `GET /indexes/:alias/info`).
     #[arg(long)]
     disable_introspection: bool,
-    /// Append one line of JSON for every search to this file, or write it to standard output with `-` (default: no log). The lines have what users searched for, so treat them as personal data.
+    /// Append one line of JSON for every search to this file, or write it to standard output with `-` (falls back to `SILT_SEARCH_LOG`; default: no log). The lines have what users searched for, so treat them as personal data.
     #[arg(long, value_name = "FILE")]
     search_log: Option<PathBuf>,
 }
@@ -462,7 +462,12 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         decryption_key,
         ..serve::ServeConfig::default()
     };
-    let search_log = args.search_log.map(LogTarget::from);
+    let search_log = args.search_log.or_else(|| {
+        std::env::var_os("SILT_SEARCH_LOG")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    });
+    let search_log = search_log.map(LogTarget::from);
     if let Some(megabytes) = args.memory_budget {
         config.memory_budget = megabytes.get().saturating_mul(1024 * 1024);
     }

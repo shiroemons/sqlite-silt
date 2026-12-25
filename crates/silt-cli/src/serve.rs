@@ -1297,12 +1297,18 @@ fn dispatch_search(
         req.user_token.as_deref(),
         req.trace_id.as_deref(),
     );
+    // Algolia requests say in their body whether they want to be in the log.
+    let native_log = if wants_log(&req.query_string) {
+        &log
+    } else {
+        &RequestLog::default()
+    };
     match (req.method.as_str(), segments) {
         ("POST", ["indexes", alias, "search"]) => {
-            handle_post_search(alias, &req.body, registry, policy, &log)
+            handle_post_search(alias, &req.body, registry, policy, native_log)
         }
         ("GET", ["indexes", alias, "search"]) => {
-            handle_get_search(alias, &req.query_string, registry, policy, &log)
+            handle_get_search(alias, &req.query_string, registry, policy, native_log)
         }
         ("POST", ["indexes", _, "queries"] | ["1", "indexes", "*", "queries"]) => {
             handle_algolia_multi_queries(&req.body, registry, config, &log, start, memory)
@@ -1319,6 +1325,14 @@ fn dispatch_search(
         }
         _ => HttpResponse::error(404, "Not Found", "endpoint not found"),
     }
+}
+
+/// Returns whether a search with `query_string` in its URL is for the search log. Tests and monitoring
+/// switch that off with `analytics=false`, which has the name that it has at Algolia.
+fn wants_log(query_string: &str) -> bool {
+    !query_string
+        .split('&')
+        .any(|pair| matches!(pair, "analytics=false" | "analytics=0"))
 }
 
 /// Describes the index `alias`, or all indexes without one.
@@ -1482,6 +1496,8 @@ fn parse_get_query_params(
             }
             "highlight" => query.highlight = val == "true" || val == "1",
             "explain" => query.explain = val == "true" || val == "1",
+            // Not for the search itself, see `wants_log`.
+            "analytics" => {}
             // Dropping an unknown key such as `filter` would return unfiltered hits that look
             // like a successful filtered search.
             _ => {

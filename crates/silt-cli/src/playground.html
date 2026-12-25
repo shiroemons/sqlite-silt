@@ -883,7 +883,8 @@
         const facetNames = (state.activeMeta?.info?.facet_fields || []).map((f) => f.name);
         const hierDefs = getHierarchicalDefs();
         const filter = buildBaseFilter(null);
-        const searchUrl = `/indexes/${encodeURIComponent(state.activeAlias)}/search`;
+        // Who tries the index out here is not a user whose searches the search log is for.
+        const searchUrl = `/indexes/${encodeURIComponent(state.activeAlias)}/search?analytics=false`;
         const body = {
           q: el.q.value.trim(),
           filter,

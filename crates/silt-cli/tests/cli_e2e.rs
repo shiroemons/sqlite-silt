@@ -836,20 +836,14 @@ struct Server {
 
 impl Server {
     fn start(bin: &str, index: &str, args: &[&str]) -> anyhow::Result<Self> {
-        Self::start_with_stdout(bin, index, args, Stdio::null())
+        Self::spawn(Command::new(bin).stdout(Stdio::null()), index, args)
     }
 
-    fn start_with_stdout(
-        bin: &str,
-        index: &str,
-        args: &[&str],
-        stdout: Stdio,
-    ) -> anyhow::Result<Self> {
+    fn spawn(command: &mut Command, index: &str, args: &[&str]) -> anyhow::Result<Self> {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
-        let process = Command::new(bin)
+        let process = command
             .args(["serve", index, "--port", &port.to_string()])
             .args(args)
-            .stdout(stdout)
             .spawn()?;
         let mut server = Self { process, port };
         let start = Instant::now();
@@ -938,19 +932,37 @@ fn cli_serve_writes_only_the_search_log_to_standard_output() -> anyhow::Result<(
         &["sample", "--preset", "50", "--store", "--out", index],
     )?;
 
-    let stdout = Stdio::from(fs::File::create(&log_path)?);
-    let server = Server::start_with_stdout(bin, index, &["--search-log", "-"], stdout)?;
-    for q in ["マグ", "kinto"] {
-        let query = serde_json::json!({ "q": q });
-        let response = server.post("/indexes/default/search", &query.to_string())?;
-        assert!(response.contains("total_hits"), "{response}");
+    // The option goes before the variable, which containers can set without another command.
+    let file = log_path.to_str().unwrap_or("");
+    for (variable, args) in [("", vec!["--search-log", "-"]), ("-", vec![])] {
+        let stdout = Stdio::from(fs::File::create(&log_path)?);
+        let mut command = Command::new(bin);
+        command.env("SILT_SEARCH_LOG", variable).stdout(stdout);
+        let server = Server::spawn(&mut command, index, &args)?;
+        for q in ["マグ", "kinto"] {
+            let query = serde_json::json!({ "q": q });
+            let response = server.post("/indexes/default/search", &query.to_string())?;
+            assert!(response.contains("total_hits"), "{response}");
+        }
+        drop(server);
+        let log = fs::read_to_string(&log_path)?;
+        let lines = log.lines().map(serde_json::from_str::<Value>);
+        let lines = lines.collect::<Result<Vec<_>, _>>()?;
+        let queries: Vec<_> = lines.iter().map(|line| &line["query"]).collect();
+        assert_eq!(queries, ["マグ", "kinto"]);
     }
-    drop(server);
-    let log = fs::read_to_string(&log_path)?;
-    let lines = log.lines().map(serde_json::from_str::<Value>);
-    let lines = lines.collect::<Result<Vec<_>, _>>()?;
-    let queries: Vec<_> = lines.iter().map(|line| &line["query"]).collect();
-    assert_eq!(queries, ["マグ", "kinto"]);
+
+    // The searches were just now, and none of them has a user or a click.
+    let report = run_silt_json(bin, &["report", "--json", "--since", "1h", file])?;
+    assert_eq!(report["searches"], 2);
+    assert_eq!(report["requests_without_user_token"], 2);
+    let details = run_silt_json(bin, &["report", "--json", "--query", "ﾏｸﾞ", file])?;
+    assert_eq!(
+        (&details["query"], &details["searches"]),
+        (&"マグ".into(), &1.into())
+    );
+    let old = run_silt_json(bin, &["report", "--json", "--until", "1h", file])?;
+    assert_eq!(old["requests"], 0);
 
     fs::remove_file(&index_path)?;
     fs::remove_file(&log_path)?;
