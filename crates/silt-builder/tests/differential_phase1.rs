@@ -328,6 +328,7 @@ fn build_rich_string_facet_pair() -> silt_builder::Result<(Index, ReferenceEngin
         rendering_content: None,
         kana_infix: false,
         ascii_infix: true,
+        kanji_infix: true,
     };
 
     let mut build_docs = Vec::with_capacity(160);

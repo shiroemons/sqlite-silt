@@ -239,7 +239,7 @@ struct KanaInfixArgs {
     #[arg(long, conflicts_with = "no_kana_infix")]
     kana_infix: bool,
     /// Leave kana compounds out of the infix dictionary (`SectionKind::KanaInfix = 9`) for a smaller
-    /// file. Readers up to v0.6.0 also need `--no-ascii-infix`.
+    /// file. Readers up to v0.6.0 also need `--no-ascii-infix` and `--no-kanji-infix`.
     #[arg(long)]
     no_kana_infix: bool,
 }
@@ -264,6 +264,25 @@ struct AsciiInfixArgs {
 impl AsciiInfixArgs {
     const fn resolve(&self, configured: bool) -> bool {
         (configured || self.ascii_infix) && !self.no_ascii_infix
+    }
+}
+
+/// Command-line override for the `kanji_infix` schema setting (enabled by default).
+#[derive(Debug, clap::Args)]
+struct KanjiInfixArgs {
+    /// Match three or more kanji inside kanji compounds (`美術館` -> `国立美術館`) even when the schema
+    /// sets `kanji_infix = false`.
+    #[arg(long, conflicts_with = "no_kanji_infix")]
+    kanji_infix: bool,
+    /// Leave kanji compounds out of the infix dictionary (`SectionKind::KanaInfix = 9`) for a smaller
+    /// file.
+    #[arg(long)]
+    no_kanji_infix: bool,
+}
+
+impl KanjiInfixArgs {
+    const fn resolve(&self, configured: bool) -> bool {
+        (configured || self.kanji_infix) && !self.no_kanji_infix
     }
 }
 
@@ -326,6 +345,9 @@ struct BuildArgs {
     /// ASCII infix dictionary override.
     #[command(flatten)]
     ascii_infix: AsciiInfixArgs,
+    /// Kanji infix dictionary override.
+    #[command(flatten)]
+    kanji_infix: KanjiInfixArgs,
     /// Stored field compression override.
     #[command(flatten)]
     compress_stored: CompressStoredArgs,
@@ -578,6 +600,7 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
     }
     config.kana_infix = args.kana_infix.resolve(config.kana_infix);
     config.ascii_infix = args.ascii_infix.resolve(config.ascii_infix);
+    config.kanji_infix = args.kanji_infix.resolve(config.kanji_infix);
     config.compress_stored = args.compress_stored.resolve(config.compress_stored);
 
     // `--out` can only be missing with `--check`, which writes nothing.
@@ -840,6 +863,9 @@ struct BenchArgs {
     /// ASCII infix dictionary override for the generated benchmark index.
     #[command(flatten)]
     ascii_infix: AsciiInfixArgs,
+    /// Kanji infix dictionary override for the generated benchmark index.
+    #[command(flatten)]
+    kanji_infix: KanjiInfixArgs,
     /// Encrypt the generated benchmark index with XChaCha20-Poly1305 before benchmarking.
     #[arg(long)]
     encrypt: bool,
@@ -877,6 +903,7 @@ fn cmd_bench(args: BenchArgs, out: &mut impl Write) -> Result<()> {
         let mut schema = BuildSchema::default_ec_catalog();
         schema.kana_infix = args.kana_infix.resolve(schema.kana_infix);
         schema.ascii_infix = args.ascii_infix.resolve(schema.ascii_infix);
+        schema.kanji_infix = args.kanji_infix.resolve(schema.kanji_infix);
         let stats = build_iter_to_file(&schema, docs_iter, &dest)?;
         let build_ms = duration_ms(build_start.elapsed());
         let size_ratio = if raw_bytes > 0 {

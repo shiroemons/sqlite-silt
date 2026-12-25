@@ -47,7 +47,7 @@ use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
     HighlightNode, HighlightPlan, PartialMatches, SnippetNode, parse_snippet_attribute_spec,
 };
-use crate::infix::{InfixScripts, KanaInfixDictionary};
+use crate::infix::{InfixScripts, KanaInfixDictionary, is_kanji_infix_token};
 use crate::language::expand_plural_and_variant_forms;
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, RuleTriggers, apply_organic_diversity, evaluate_rules_with_triggers,
@@ -421,7 +421,7 @@ struct ExpandedTermItem {
 #[derive(Debug, Clone)]
 struct ExpandedGroup {
     query_term: String,
-    /// Whether the token also matches the start of longer terms (`query_type`).
+    /// Whether the token also matches the start of longer terms ([`TextRequest::expand_options`]).
     allow_prefix: bool,
     terms: Vec<ExpandedTermItem>,
 }
@@ -488,6 +488,8 @@ struct TextRequest<'q> {
     /// Text fields that only match without typos.
     disable_typo_field_mask: u16,
     uses_field_mask: bool,
+    /// Whether the index matches inside kanji compounds.
+    kanji_infix: bool,
 }
 
 impl TextRequest<'_> {
@@ -508,6 +510,12 @@ impl TextRequest<'_> {
             && (token.from_phrase || !self.optional_words.contains(token.text.as_str()))
     }
 
+    /// Returns whether `token` matches anywhere in a longer kanji run, whatever `query_type` says. Two
+    /// kanji do so through the 2-grams of the run.
+    fn matches_inside_kanji(&self, token: &QueryTokenSpec) -> bool {
+        self.kanji_infix && !token.exact_only && is_kanji_infix_token(&token.text)
+    }
+
     /// Returns what the `token` at `position` of `attempt` may match besides itself.
     fn expand_options(
         &self,
@@ -523,7 +531,7 @@ impl TextRequest<'_> {
             QueryType::PrefixLast => position.saturating_add(1) == attempt.tokens.len(),
             QueryType::PrefixAll => true,
             QueryType::PrefixNone => false,
-        };
+        } || self.matches_inside_kanji(token);
         let max_typo_dist = match query.typo_tolerance {
             TypoToleranceMode::False => 0,
             TypoToleranceMode::True | TypoToleranceMode::Min | TypoToleranceMode::Strict => {
@@ -736,6 +744,9 @@ pub struct IndexInfo {
     /// `true` when this index matches inside ASCII words (`SectionKind::KanaInfix = 9`).
     #[serde(default)]
     pub has_ascii_infix: bool,
+    /// `true` when this index matches inside kanji compounds (`SectionKind::KanaInfix = 9`).
+    #[serde(default)]
+    pub has_kanji_infix: bool,
     /// `true` when this index was decrypted from a `SILTENC\0` encrypted envelope.
     #[serde(default)]
     pub encrypted: bool,
@@ -1083,6 +1094,7 @@ impl Index {
             has_positions: self.has_positions(),
             has_kana_infix: self.has_kana_infix(),
             has_ascii_infix: self.has_ascii_infix(),
+            has_kanji_infix: self.has_kanji_infix(),
             encrypted: self.backing.is_decrypted(),
         }
     }
@@ -1164,6 +1176,16 @@ impl Index {
     pub const fn has_ascii_infix(&self) -> bool {
         match &self.kana_infix {
             Some(section) => section.scripts.ascii,
+            None => false,
+        }
+    }
+
+    /// Returns `true` when this index contains the kanji suffixes of the optional infix dictionary
+    /// (`SectionKind::KanaInfix = 9`).
+    #[must_use]
+    pub const fn has_kanji_infix(&self) -> bool {
+        match &self.kana_infix {
+            Some(section) => section.scripts.kanji,
             None => false,
         }
     }
@@ -1927,6 +1949,7 @@ impl Index {
             scoring_field_mask,
             disable_typo_field_mask: disable_typo,
             uses_field_mask: scoring_field_mask != u16::MAX || disable_typo != 0,
+            kanji_infix: self.has_kanji_infix(),
         }
     }
 

@@ -327,6 +327,101 @@ fn cli_ascii_infix_matches_inside_words_unless_disabled() -> anyhow::Result<()> 
 }
 
 #[test]
+fn cli_kanji_infix_matches_inside_compounds_unless_disabled() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let jsonl_path = temp_path("kanji_items", "jsonl");
+    let schema_default_path = temp_path("kanji_default", "toml");
+    let schema_off_path = temp_path("kanji_off", "toml");
+    let default_path = temp_path("kanji_default", "silt");
+    let forced_on_path = temp_path("kanji_forced_on", "silt");
+    let flag_off_path = temp_path("kanji_flag_off", "silt");
+    let toml_off_path = temp_path("kanji_toml_off", "silt");
+
+    fs::write(
+        &jsonl_path,
+        concat!(
+            r#"{"id":101,"title":"イタリアンレザー 本革長財布 二つ折り"}"#,
+            "\n",
+            r#"{"id":102,"title":"長財布専用 ケース"}"#,
+            "\n",
+            r#"{"id":103,"title":"財布 マグカップ"}"#,
+            "\n"
+        ),
+    )?;
+    let schema = concat!(
+        "[source]\nid_column = \"id\"\n",
+        "[tokenizer]\npreset = \"ja_en_default\"\n",
+        "[[fields.text]]\nname = \"title\"\nweight = 1.0\nstore = true\n",
+    );
+    fs::write(&schema_default_path, schema)?;
+    fs::write(&schema_off_path, format!("kanji_infix = false\n{schema}"))?;
+
+    let jsonl_s = jsonl_path.to_str().unwrap_or("");
+    let build = |schema_path: &PathBuf, out: &PathBuf, extra: &[&str]| {
+        let mut args = vec!["build", "--no-encrypt", "--source", jsonl_s];
+        args.extend(["--config", schema_path.to_str().unwrap_or("")]);
+        args.extend(["--out", out.to_str().unwrap_or("")]);
+        args.extend(extra);
+        run_silt_json(bin, &args)
+    };
+    build(&schema_default_path, &default_path, &[])?;
+    build(&schema_off_path, &forced_on_path, &["--kanji-infix"])?;
+    build(&schema_default_path, &flag_off_path, &["--no-kanji-infix"])?;
+    build(&schema_off_path, &toml_off_path, &[])?;
+
+    for (index_path, enabled) in [
+        (&default_path, true),
+        (&forced_on_path, true),
+        (&flag_off_path, false),
+        (&toml_off_path, false),
+    ] {
+        let idx_s = index_path.to_str().unwrap_or("");
+        let inspected = run_silt_json(bin, &["inspect", idx_s, "--verify"])?;
+        assert_eq!(inspected["verified"], true);
+        assert_eq!(inspected["info"]["has_kanji_infix"], enabled);
+        // The kana setting is independent.
+        assert_eq!(inspected["info"]["has_kana_infix"], true);
+        assert_eq!(query_ids(bin, idx_s, r#"{"q":"カップ"}"#)?, [103]);
+
+        let or_none = |found: &[i64]| if enabled { found.to_vec() } else { vec![] };
+        for (query, expected) in [
+            (r#"{"q":"革長財"}"#, or_none(&[101])),
+            // Before the last word of the query, even the start of a run counts as inside.
+            (
+                r#"{"q":"長財布 zzzz","optional_words":["zzzz"],"match_all_terms":true}"#,
+                or_none(&[101, 102]),
+            ),
+            (r#"{"q":"財布"}"#, vec![101, 102, 103]),
+        ] {
+            assert_eq!(query_ids(bin, idx_s, query)?, expected, "{query}");
+        }
+    }
+
+    let default_s = default_path.to_str().unwrap_or("");
+    let highlighted = run_silt_json(
+        bin,
+        &["query", default_s, r#"{"q":"革長財","highlight":true}"#],
+    )?;
+    assert_eq!(
+        highlighted["hits"][0]["highlights"]["title"],
+        "イタリアンレザー 本<em>革長財</em>布 二つ折り"
+    );
+
+    for path in [
+        &jsonl_path,
+        &schema_default_path,
+        &schema_off_path,
+        &default_path,
+        &forced_on_path,
+        &flag_off_path,
+        &toml_off_path,
+    ] {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_stored_fields_are_compressed_unless_disabled() -> anyhow::Result<()> {
     let bin = env!("CARGO_BIN_EXE_silt");
     let jsonl_path = temp_path("compress_items", "jsonl");

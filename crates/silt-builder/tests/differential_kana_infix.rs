@@ -298,8 +298,8 @@ fn ranking_of_unrelated_queries_is_unchanged() {
 }
 
 /// The dictionary is on by default, so data that cannot use it must not pay for it: the file stays
-/// identical to one built without the option and, with ASCII matching off as well, opens in readers
-/// that reject the section.
+/// identical to one built without the option and, with ASCII and kanji matching off as well, opens in
+/// readers that reject the section.
 #[test]
 fn vocabulary_without_kana_compounds_omits_the_section() {
     let build = |kana_infix: bool, title: &str| {
@@ -310,6 +310,7 @@ fn vocabulary_without_kana_compounds_omits_the_section() {
         let schema = BuildSchema {
             kana_infix,
             ascii_infix: false,
+            kanji_infix: false,
             ..BuildSchema::default_ec_catalog()
         };
         build_to_bytes(&schema, &[BuildDocument::from_synthetic(&item)])

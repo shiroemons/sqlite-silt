@@ -227,6 +227,11 @@
       "description": "Whether words also match inside kana compounds (`カップ` finds `マグカップ`). The file is smaller\nwithout this.",
       "type": "boolean"
     },
+    "kanji_infix": {
+      "default": true,
+      "description": "Whether three or more kanji also match inside kanji compounds (`美術館` finds `国立美術館`). The\nfile is smaller without this.",
+      "type": "boolean"
+    },
     "ranking": {
       "additionalProperties": false,
       "default": {

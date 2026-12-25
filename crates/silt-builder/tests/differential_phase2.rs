@@ -439,6 +439,7 @@ fn phase2_reference_schema() -> ReferenceSchema {
         rendering_content: Some(rendering_content),
         kana_infix: true,
         ascii_infix: true,
+        kanji_infix: true,
     }
 }
 

@@ -326,6 +326,7 @@ export interface InfoResponse {
     has_positions?: boolean;
     has_kana_infix?: boolean;
     has_ascii_infix?: boolean;
+    has_kanji_infix?: boolean;
   };
 }
 

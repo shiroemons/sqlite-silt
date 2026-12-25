@@ -110,7 +110,8 @@ pub enum MatchKind {
     Typo2,
     /// Configured synonym expansion (`decay = 0.60`).
     Synonym,
-    /// Match inside a kana compound or ASCII word via the optional infix dictionary (`decay = 0.75`).
+    /// Match inside a kana or kanji compound or an ASCII word via the optional infix dictionary
+    /// (`decay = 0.75`).
     Infix,
 }
 
@@ -196,6 +197,9 @@ impl<'de> Deserialize<'de> for TypoToleranceMode {
 }
 
 /// Prefix matching behavior across query tokens (Algolia `queryType` parity).
+///
+/// Two kanji match anywhere inside a longer run of kanji with every setting, and so do three and more
+/// if the index [matches inside kanji compounds](crate::Index::has_kanji_infix).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum QueryType {

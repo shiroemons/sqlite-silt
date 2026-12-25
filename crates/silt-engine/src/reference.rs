@@ -16,7 +16,7 @@ use crate::geo::{
     AroundPrecision, AroundRadius, GeoPoint, compute_minimum_around_radius_cutoff,
     haversine_distance_u64,
 };
-use crate::infix::{InfixScripts, is_kana_infix_token};
+use crate::infix::{InfixScripts, is_kana_infix_token, is_kanji_infix_token};
 use crate::language::{apply_stop_word_removal, expand_plural_and_variant_forms};
 pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, RuleAction};
 use crate::merchandising::{
@@ -77,6 +77,8 @@ pub struct ReferenceSchema {
     pub kana_infix: bool,
     /// Enable matching inside ASCII words (`MatchKind::Infix`).
     pub ascii_infix: bool,
+    /// Enable matching inside kanji compounds (`MatchKind::Infix`).
+    pub kanji_infix: bool,
 }
 
 impl ReferenceSchema {
@@ -120,6 +122,7 @@ impl ReferenceSchema {
             rendering_content: None,
             kana_infix: true,
             ascii_infix: true,
+            kanji_infix: true,
         }
     }
 }
@@ -1058,11 +1061,11 @@ impl ReferenceEngine {
                 let is_trailing = idx.saturating_add(1) == query_tokens.len();
                 let allow_prefix = !token_spec.exact_only
                     && options.enable_prefix
-                    && match query.query_type {
+                    && (match query.query_type {
                         QueryType::PrefixLast => is_trailing,
                         QueryType::PrefixAll => true,
                         QueryType::PrefixNone => false,
-                    };
+                    } || (self.schema.kanji_infix && is_kanji_infix_token(token)));
                 let base_typo = if token_spec.exact_only
                     || !options.enable_typo
                     || query.typo_tolerance == TypoToleranceMode::False
@@ -1089,6 +1092,7 @@ impl ReferenceEngine {
                     InfixScripts {
                         kana: self.schema.kana_infix && !token_spec.exact_only,
                         ascii: self.schema.ascii_infix && !token_spec.exact_only,
+                        kanji: self.schema.kanji_infix && !token_spec.exact_only,
                     },
                     &extra_variants,
                     allowed_field_mask,

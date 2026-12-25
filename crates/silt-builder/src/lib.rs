@@ -142,6 +142,10 @@ pub struct SchemaConfig {
     /// this.
     #[serde(default = "enabled_by_default")]
     pub ascii_infix: bool,
+    /// Whether three or more kanji also match inside kanji compounds (`美術館` finds `国立美術館`). The
+    /// file is smaller without this.
+    #[serde(default = "enabled_by_default")]
+    pub kanji_infix: bool,
     /// Whether to compress stored fields. Set this to `false` if Silt v0.7.1 or older has to open the
     /// file.
     #[serde(default = "enabled_by_default")]

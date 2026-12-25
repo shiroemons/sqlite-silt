@@ -56,19 +56,21 @@ impl Index {
             QueryType::PrefixLast if !has_retries => tokens.len().saturating_sub(1),
             QueryType::PrefixLast | QueryType::PrefixAll => 0,
         };
-        let (mut all, mut largest) = (0_usize, 0_usize);
-        for token in tokens.iter().skip(first_prefix) {
-            if !token.exact_only {
-                let bytes = self.prefix_bytes(&token.text)?;
-                all = all.saturating_add(bytes);
-                largest = largest.max(bytes);
+        // Tokens that are looked up as a prefix at the same time, and those that take turns as the last.
+        let (mut always, mut largest_last) = (0_usize, 0_usize);
+        for (position, token) in tokens.iter().enumerate() {
+            let inside_kanji = request.matches_inside_kanji(token);
+            if token.exact_only || (position < first_prefix && !inside_kanji) {
+                continue;
+            }
+            let bytes = self.prefix_bytes(&token.text)?;
+            if inside_kanji || query.query_type == QueryType::PrefixAll {
+                always = always.saturating_add(bytes);
+            } else {
+                largest_last = largest_last.max(bytes);
             }
         }
-        let terms = if query.query_type == QueryType::PrefixAll {
-            all
-        } else {
-            largest
-        };
+        let terms = always.saturating_add(largest_last);
         if !has_retries {
             return Ok(terms);
         }

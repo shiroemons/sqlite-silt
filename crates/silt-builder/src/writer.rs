@@ -391,6 +391,9 @@ pub struct BuildSchema {
     pub kana_infix: bool,
     /// When `true`, the same section also matches inside ASCII words (`book` -> `macbook`).
     pub ascii_infix: bool,
+    /// When `true`, the same section also matches three or more kanji inside kanji compounds
+    /// (`美術館` -> `国立美術館`).
+    pub kanji_infix: bool,
     /// When `true`, write stored fields in LZ4 blocks (`SectionKind::CompressedStoredDocs = 10`)
     /// instead of the plain `SectionKind::StoredDocs = 7` that readers up to v0.7.1 need.
     pub compress_stored: bool,
@@ -524,6 +527,7 @@ impl BuildSchema {
             store_positions: config.store_positions,
             kana_infix: config.kana_infix,
             ascii_infix: config.ascii_infix,
+            kanji_infix: config.kanji_infix,
             compress_stored: config.compress_stored,
         };
         check_names(config, &schema)?;
@@ -619,6 +623,7 @@ impl BuildSchema {
             store_positions: false,
             kana_infix: true,
             ascii_infix: true,
+            kanji_infix: true,
             compress_stored: true,
         }
     }
@@ -1076,7 +1081,7 @@ pub(crate) fn compile_documents(
         stored_fields: schema.stored_fields.clone(),
         attribute_for_distinct: schema.attribute_for_distinct.clone(),
         rendering_content: schema.rendering_content.clone(),
-        // Kana is implied, so indexes without ASCII suffixes keep the metadata of older versions.
+        // Kana is implied, so indexes with only kana suffixes keep the metadata of older versions.
         infix_scripts: infix
             .as_ref()
             .map(|(scripts, _)| *scripts)
@@ -1844,12 +1849,13 @@ fn encode_vocab_and_postings_parallel(
     let infix_scripts = InfixScripts {
         kana: schema.kana_infix && has_suffixes(InfixScripts::KANA),
         ascii: schema.ascii_infix && has_suffixes(InfixScripts::ASCII),
+        kanji: schema.kanji_infix && has_suffixes(InfixScripts::KANJI),
     };
-    let infix = if infix_scripts.kana || infix_scripts.ascii {
+    let infix = if infix_scripts == InfixScripts::NONE {
+        None
+    } else {
         let terms = encoded_terms.iter().map(|t| t.term.as_str());
         Some((infix_scripts, encode_infix_section(terms, infix_scripts)?))
-    } else {
-        None
     };
 
     let mut fst_builder = MapBuilder::memory();

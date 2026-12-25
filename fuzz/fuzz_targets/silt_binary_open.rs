@@ -16,9 +16,9 @@ fuzz_target!(|data: &[u8]| {
         .check_with_policy(&SearchPolicy::strict_public());
 
     let mut scratch = SearchScratch::new();
-    // Kana and ASCII tokens read the infix dictionary in different ways.
+    // Kana, ASCII, and kanji tokens read the infix dictionary in different ways.
     // The quoted phrase reads the positions.
-    for q in ["まぐかっぷ", "book", "\"まぐかっぷ\""] {
+    for q in ["まぐかっぷ", "book", "長財布", "\"まぐかっぷ\""] {
         let probe = Query {
             q: q.to_owned(),
             facets: vec!["category_id".to_owned()],
