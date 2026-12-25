@@ -328,8 +328,10 @@ function parseTagFiltersExpr(raw) {
   return null;
 }
 
-// The same spellings of a number that `silt serve` accepts, such as `.5` and `1e3`.
-const NUMBER = String.raw`([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)`;
+// The same spellings of a number that `silt serve` accepts, such as `.5` and `1e3`. Digits can only match
+// in one way, because a long text of them would otherwise take quadratic time.
+const NUMBER = String.raw`([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)`;
+const NUMERIC_TEXT = new RegExp(`^${NUMBER}$`, "i");
 const RANGE_FILTER = new RegExp(String.raw`^([^:]+):\s*${NUMBER}\s+to\s+${NUMBER}$`, "i");
 const COMPARISON_FILTER = new RegExp(String.raw`^([^<>!=]+)(>=|<=|!=|=|>|<)\s*${NUMBER}$`, "i");
 
@@ -1933,10 +1935,9 @@ function eventRecord(event, knownAliases, refuse) {
   if (positions !== undefined && !hasPositions) {
     refuse("`positions` must have a number from 1 on for every object");
   }
-  const isNumericText = new RegExp(`^${NUMBER}$`, "i").test(String(value).trim());
-  if (value !== undefined && !(isNumericText && Number.isFinite(Number(value)))) {
-    refuse("`value` must be a number");
-  }
+  const numericText = typeof value === "string" ? value.trim() : JSON.stringify(value);
+  const isNumber = NUMERIC_TEXT.test(numericText) && Number.isFinite(Number(value));
+  if (value !== undefined && !isNumber) refuse("`value` must be a number");
   if (currency !== undefined && !(typeof currency === "string" && /^[a-z]{3}$/i.test(currency))) {
     refuse("`currency` must have 3 letters");
   }

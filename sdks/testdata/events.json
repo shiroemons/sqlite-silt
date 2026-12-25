@@ -187,6 +187,12 @@
     },
     {
       "body": {
+        "events": [{ "eventType": "conversion", "eventName": "a", "index": "shop", "objectIDs": ["1"], "value": [5] }]
+      },
+      "reason": "events[0]: `value` must be a number"
+    },
+    {
+      "body": {
         "events": [{ "eventType": "conversion", "eventName": "a", "index": "shop", "objectIDs": ["1"], "currency": "yen!" }]
       },
       "reason": "events[0]: `currency` must have 3 letters"

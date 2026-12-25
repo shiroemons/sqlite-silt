@@ -105,6 +105,16 @@ test("numeric filters accept the same numbers as the server", () => {
   assert.equal(filterOf("price>=abc"), undefined);
 });
 
+test("long texts of digits take no quadratic time", () => {
+  const digits = `${"1".repeat(1_000_000)}x`;
+  const event = { eventType: "conversion", eventName: "a", index: "shop", objectIDs: ["1"], value: digits };
+  assert.throws(() => parseInsightsEvents({ events: [event] }, ["shop"]), /`value` must be a number/);
+  for (const atom of [`price>=${digits}`, `price:${digits} to 5`, `price:5 to ${digits}`]) {
+    const { siltQuery } = translateAlgoliaRequestToSiltQuery({ params: { numericFilters: [atom] } });
+    assert.equal(siltQuery.filter, undefined);
+  }
+});
+
 test("numeric filters keep integers that JavaScript would round", () => {
   const queryOf = (numericFilters) =>
     translateAlgoliaRequestToSiltQuery({ params: { numericFilters } }).siltQuery;
