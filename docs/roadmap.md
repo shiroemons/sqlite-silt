@@ -95,6 +95,8 @@ Backward-compatible `.silt` v1 format additions (optional sections and reserved 
   - Add a kana infix dictionary (`SectionKind::KanaInfix = 9`, on by default; disabled via `kana_infix = false` or `silt build --no-kana-infix`) so `カップ` matches `マグカップ`, with partial highlighting and unchanged ranking and latency for queries without infix matches.
 - [x] **Matching inside ASCII words**
   - Extend the infix dictionary to ASCII words (on by default; disabled via `ascii_infix = false` or `silt build --no-ascii-infix`) so `book` matches `MacBook`. Suffixes share short keys, which adds 3% to an index of 100K romanized place names. Readers from v0.7.0 on open the file and ignore the new entries.
+- [x] **Matching inside kanji compounds**
+  - Extend the infix dictionary to kanji (on by default; disabled via `kanji_infix = false` or `silt build --no-kanji-infix`) so that three or more kanji match anywhere inside a longer run, as two do through 2-grams: `美術館` matches `国立美術館`. This adds 2% to an index of 124K Japanese addresses. Readers from v0.7.0 on open the file and ignore the new entries.
 - [x] **Compressed stored fields**
   - Store display fields in small LZ4 blocks with a shared dictionary (`SectionKind::CompressedStoredDocs = 10`, on by default; disabled via `compress_stored = false` or `silt build --no-compress-stored`). Indexes with the plain `StoredDocs` section still open and answer identically.
 

@@ -160,7 +160,7 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
   - `min_word_size_for_1_typo` (default `4`) and `min_word_size_for_2_typos` (default `8`).
   - `disable_typo_tolerance_on_attributes`: Indexed text fields where `Typo1`/`Typo2` matches are suppressed (e.g. SKU / code columns).
 - **Prefix, multi-token `AND`, fallback & synonyms**:
-  - `query_type`: `"prefixLast"` (default), `"prefixAll"`, or `"prefixNone"`.
+  - `query_type`: `"prefixLast"` (default), `"prefixAll"`, or `"prefixNone"`. Two or more kanji match [inside kanji compounds](#matching-inside-kanji-compounds-infix) with every setting.
   - `match_all_terms`: When `true` (enabled by default in the InstantSearch adapters; `false` by default on direct Silt `Query` for v1 compatibility), all non-optional query tokens must match (`AND`).
   - `remove_words_if_no_results`: Fallback strategy when an `AND` query matches zero documents (`"none"`, `"lastWords"`, `"firstWords"`, `"allOptional"`).
   - `optional_words`: Query tokens treated as optional even when `match_all_terms: true`.
@@ -314,7 +314,7 @@ The report counts like this:
 Match kind decay multipliers:
 - Exact: `1.00`
 - Prefix: `0.85`
-- Infix (inside a kana compound or an ASCII word): `0.75`
+- Infix (inside a kana or kanji compound or an ASCII word): `0.75`
 - Typo (dist 1): `0.70`
 - Typo (dist 2): `0.50`
 - Synonym: `0.60`
@@ -342,7 +342,17 @@ Closed and hyphenated compounds such as `MacBook` and `T-shirt` are one term as 
 - As with kana, any token matches the end of a word (`book air` finds `macbook`), and tokens with prefix matching enabled by `query_type` also match in the middle (`book` finds `notebooks`).
 - Typos are not looked up inside words (`bokk` does not find `macbook`). Whole words keep their usual typo tolerance.
 - Quoted tokens and `-term` exclusions stay exact, `highlight` marks only the matched part (`Mac<em>Book</em>`), and scores of documents matched in other ways do not change.
-- The two settings are independent. Indexes built with v0.8.0 or older need to be rebuilt to match inside ASCII words.
+- The settings for kana, ASCII, and kanji are independent. Indexes built with v0.8.0 or older need to be rebuilt to match inside ASCII words.
+
+### Matching Inside Kanji Compounds (`Infix`)
+Kanji runs have no word boundaries either. A run of 3 or more kanji is indexed as a whole and as 2-grams, so two kanji match anywhere inside it (`財布` -> `本革長財布`). Indexes match longer tokens inside a run as well (`美術館` -> `国立美術館`, `長財布` -> `本革長財布`) unless they are built with `kanji_infix = false` (or `silt build --no-kanji-infix`):
+- Applies to query tokens of 3 or more characters that are all kanji. In runs longer than 64 characters, they match only at the start. Suffixes starting with `々` are not covered.
+- A token matches anywhere in a run, wherever it stands in the query and whatever `query_type` says (`美術館 前売券` finds `国立美術館別館`), because two kanji do so too. At the start of a run it is a prefix match, and an infix match everywhere else.
+- The characters can belong to different words: `京都市` also matches inside `東京都市大学`. Documents with the word itself rank first when they are otherwise alike.
+- Typos are not looked up inside a run. Whole runs keep their usual typo tolerance.
+- Quoted tokens and `-term` exclusions stay exact: `"美術館"` does not find `国立美術館`, and `-美術館` does not exclude it. For two kanji, the 2-grams count as exact.
+- `highlight` marks only the matched part (`国立<em>美術館</em>`), and scores of documents matched in other ways do not change.
+- Indexes built with v0.17.0 or older need to be rebuilt to match three or more kanji inside a run. Until then, they find them only at the start, with prefix matching enabled by `query_type`.
 
 ## Scoring & Merchandising Order
 1. **Text Relevance**: `text_score = sum(BM25F(term) * match_decay)` (configurable per-field weights, and `k1` and `b` from `[ranking]` in `schema.toml`, which are `1.2` and `0.75` by default). A field with weight `0` adds no score, so a document whose query terms match only there is not a hit. Quoted phrases and exclusions still look at it.

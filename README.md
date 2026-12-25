@@ -47,7 +47,7 @@ flowchart LR
 
 ## Highlights
 
-- **Japanese and English matching**: kana and width folding, matches inside kana compounds and English words, typo tolerance, and model numbers that stay intact.
+- **Japanese and English matching**: kana and width folding, matches inside kana compounds, kanji compounds, and English words, typo tolerance, and model numbers that stay intact.
 - **Filters and facets**: boolean filters, numeric ranges, hierarchical facets, geo search, variant grouping, and sorting.
 - **Ranking you can control and explain**: field weights, boosts, pinning, exclusion, diversity, query rules, and a score breakdown per hit.
 - **Algolia InstantSearch compatible**: use the existing `instantsearch.js`, React, and Vue widgets against your own index, over HTTP or entirely in the browser.
@@ -294,10 +294,13 @@ New versions open indexes built by older ones. An older version rejects a file t
 | Compressed stored fields | ✅ | v0.8.0 | `--no-compress-stored` |
 | Matching inside kana compounds | ✅ | v0.7.0 | `--no-kana-infix` |
 | Matching inside English words | ✅ | v0.7.0 ⁸ | `--no-ascii-infix` |
+| Matching inside kanji compounds | ✅ | v0.7.0 ⁹ | `--no-kanji-infix` |
 | Exact phrase positions | – | v0.5.0 | Leave out `--positions` |
 | Encryption | ✅ | v0.3.0 | `--no-encrypt` |
 
 ⁸ Versions up to v0.8.0 open the file but match only from the start of a word.
+
+⁹ Versions up to v0.17.0 open the file but match three or more kanji only from the start of a compound.
 
 ## Deploy in a container
 

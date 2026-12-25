@@ -115,6 +115,7 @@ Map every column in your source table to one of five roles:
 | `store_positions = true` (or `silt build --positions`) | `{"q": "\"coffee mug\" -budget", "advanced_syntax": true}` (exact phrase matching) |
 | `kana_infix` (default `true`; `false` or `silt build --no-kana-infix` disables it) | `{"q": "カップ"}` (also finds `マグカップ` and `コーヒーカップ`) |
 | `ascii_infix` (default `true`; `false` or `silt build --no-ascii-infix` disables it) | `{"q": "book"}` (also finds `MacBook` and `Notebook`) |
+| `kanji_infix` (default `true`; `false` or `silt build --no-kanji-infix` disables it) | `{"q": "美術館"}` (also finds `国立美術館`) |
 | `attribute_for_distinct = "product_group"` | `{"q": "coffee", "distinct": true}` (variant deduplication with consistent `facets`) |
 | `[search] limit = 24, highlight = true` | `{"q": "coffee"}` (same as `{"q": "coffee", "limit": 24, "highlight": true}`). See [all keys that can have a default](query-spec.md#defaults-of-the-index-search) |
 | `[source] id_column = "id"` | Returned as `external_id` / `silt_hits.doc_id`, and used in `pin` / `exclude` |
@@ -145,8 +146,11 @@ silt build --config schema.toml --source catalog.jsonl --out catalog.silt --deny
 # kana_infix = false
 # [Optional] Match inside ASCII words (`book` finds `MacBook`) via the same section. Default: true.
 # Set to false for a smaller file. It adds the most to data with many different English or romanized words.
-# Silt v0.6.0 and older only open files with both kana_infix and ascii_infix set to false.
 # ascii_infix = false
+# [Optional] Match three or more kanji inside kanji compounds (`美術館` finds `国立美術館`) via the same section.
+# Default: true. Set to false for a smaller file. Two kanji match inside compounds in any case.
+# Silt v0.6.0 and older only open files with kana_infix, ascii_infix, and kanji_infix set to false.
+# kanji_infix = false
 # [Optional] Compress stored display fields via SectionKind::CompressedStoredDocs (10). Default: true.
 # Set to false when Silt v0.7.1 or older must open the file.
 # compress_stored = false
