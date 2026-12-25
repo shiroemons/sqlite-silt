@@ -225,7 +225,7 @@ fn main() -> Result<()> {
             drop(out);
             cmd_serve(*args)?;
         }
-        Command::Report(args) => report::cmd_report(&args, &mut out)?,
+        Command::Report(args) => report::cmd_report(args, &mut out)?,
         Command::Bench(args) => cmd_bench(*args, &mut out)?,
     }
 

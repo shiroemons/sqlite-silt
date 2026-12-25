@@ -2,13 +2,17 @@
 //! Points in time as search logs have them: RFC 3339 in UTC with milliseconds.
 
 use std::fmt;
-use std::ops::{Range, RangeInclusive};
+use std::ops::{Range, RangeInclusive, RangeTo};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Serialize, Serializer};
 
-const MS_PER_DAY: u64 = 86_400_000;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) const MS_PER_DAY: u64 = 86_400_000;
 /// Days from the start of March of the year 0, where the calendar repeats every 400 years, to 1970.
 const DAYS_BEFORE_1970: u64 = 719_468;
 const DAYS_PER_400_YEARS: u64 = 146_097;
@@ -111,23 +115,79 @@ fn parse(text: &str) -> Option<Timestamp> {
         .checked_mul(MS_PER_DAY)?
         .checked_add(seconds.checked_mul(1_000)?)?
         .checked_add(ms)?;
-    let offset = |zone: &str| -> Option<u64> {
-        let (hours, minutes) = zone.split_once(':')?;
-        let hours = hours.parse::<u64>().ok().filter(|hours| *hours < 24)?;
-        let minutes = minutes.parse::<u64>().ok().filter(|min| *min < 60)?;
-        hours
-            .checked_mul(60)?
-            .checked_add(minutes)?
-            .checked_mul(60_000)
-    };
     // Local time is ahead of UTC with `+`.
-    match zone.split_at_checked(1)? {
-        ("Z" | "z", "") => Some(local),
-        ("+", ahead) => local.checked_sub(offset(ahead)?),
-        ("-", behind) => local.checked_add(offset(behind)?),
-        _ => None,
+    let offset_ms = parse_offset(zone)?.checked_neg()?;
+    local.checked_add_signed(offset_ms).map(Timestamp)
+}
+
+/// Returns the milliseconds by which `zone`, such as `Z` or `+09:00`, is ahead of UTC.
+fn parse_offset(zone: &str) -> Option<i64> {
+    let (sign, zone) = match zone.split_at_checked(1)? {
+        ("Z" | "z", "") => return Some(0),
+        ("+", zone) => (1, zone),
+        ("-", zone) => (-1, zone),
+        _ => return None,
+    };
+    let (hours, minutes) = zone.split_once(':')?;
+    let hours = hours.parse::<u32>().ok().filter(|hours| *hours < 24)?;
+    let minutes = minutes.parse::<u32>().ok().filter(|min| *min < 60)?;
+    let minutes = hours.checked_mul(60)?.checked_add(minutes)?;
+    i64::from(minutes).checked_mul(60_000)?.checked_mul(sign)
+}
+
+/// Difference between the time that people use and UTC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "pub(crate) satisfies rustc unreachable_pub inside private binary module"
+)]
+pub(crate) struct UtcOffset {
+    ms: i64,
+}
+
+impl FromStr for UtcOffset {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        parse_offset(text)
+            .map(|ms| Self { ms })
+            .ok_or("not an offset like +09:00, -05:00, or Z")
     }
-    .map(Timestamp)
+}
+
+impl fmt::Display for UtcOffset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let minutes = self.ms.unsigned_abs() / 60_000;
+        match self.ms {
+            0 => write!(f, "UTC"),
+            ms => {
+                let sign = if ms < 0 { '-' } else { '+' };
+                write!(f, "UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+            }
+        }
+    }
+}
+
+impl UtcOffset {
+    /// Returns the time at which clocks with this offset show `local`.
+    pub(crate) const fn to_utc(self, local: Timestamp) -> Timestamp {
+        Timestamp(local.0.saturating_add_signed(self.ms.saturating_neg()))
+    }
+
+    /// Returns the date of `time`, such as `2026-12-25`.
+    pub(crate) fn day(self, time: Timestamp) -> String {
+        self.text(time, ..10)
+    }
+
+    /// Returns the date and the time of day, such as `2026-12-25 12:55`.
+    pub(crate) fn minute(self, time: Timestamp) -> String {
+        self.text(time, ..16).replace('T', " ")
+    }
+
+    fn text(self, time: Timestamp, part: RangeTo<usize>) -> String {
+        let local = Timestamp(time.0.saturating_add_signed(self.ms)).to_string();
+        local.get(part).unwrap_or(&local).to_owned()
+    }
 }
 
 /// Returns the year, the month, and the day that is `days` after the first one of 1970.
