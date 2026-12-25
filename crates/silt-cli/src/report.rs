@@ -915,13 +915,10 @@ impl Report {
                 writeln!(out, "  {requests:>8}  {}", printable(error))?;
             }
         }
-        if let Some(query) = self.queries_without_results.first() {
-            // Quotes would need to be escaped in some way for each shell.
-            let query = printable(&query.query).replace(['\'', '\\'], "");
-            writeln!(
-                out,
-                "\nMore about one query: silt report --query '{query}' ..."
-            )?;
+        if !self.top_queries.is_empty() {
+            // Never a query of the log: anybody can search for something that a shell would run, and every
+            // shell has other rules for quotes.
+            writeln!(out, "\nMore about one query: silt report --query TEXT ...")?;
         }
         Ok(())
     }
@@ -1331,6 +1328,19 @@ mod tests {
             (None, None)
         );
         assert!(text_of(&empty).starts_with("There are no searches"));
+    }
+
+    #[test]
+    fn the_suggested_command_has_no_text_of_the_log() {
+        // PowerShell takes the typographic quote for a plain one, and `cmd.exe` knows only double quotes.
+        for query in ["\u{2019}; calc; \u{2019}", "a & calc", "$(calc)"] {
+            let text = text_of(&report_of(&[search(0, None, query, 0, None)]));
+            let command = text.lines().find(|line| line.contains("--query"));
+            assert_eq!(
+                command,
+                Some("More about one query: silt report --query TEXT ...")
+            );
+        }
     }
 
     #[test]
