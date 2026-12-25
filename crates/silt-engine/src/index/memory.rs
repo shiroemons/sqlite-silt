@@ -59,12 +59,12 @@ impl Index {
         // Tokens that are looked up as a prefix at the same time, and those that take turns as the last.
         let (mut always, mut largest_last) = (0_usize, 0_usize);
         for (position, token) in tokens.iter().enumerate() {
-            let inside_kanji = request.matches_inside_kanji(token);
-            if token.exact_only || (position < first_prefix && !inside_kanji) {
+            let inside_runs = request.matches_inside_runs(token);
+            if token.exact_only || (position < first_prefix && !inside_runs) {
                 continue;
             }
             let bytes = self.prefix_bytes(&token.text)?;
-            if inside_kanji || query.query_type == QueryType::PrefixAll {
+            if inside_runs || query.query_type == QueryType::PrefixAll {
                 always = always.saturating_add(bytes);
             } else {
                 largest_last = largest_last.max(bytes);

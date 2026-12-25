@@ -1059,13 +1059,15 @@ impl ReferenceEngine {
             .map(|(idx, token_spec)| {
                 let token = &token_spec.text;
                 let is_trailing = idx.saturating_add(1) == query_tokens.len();
+                let inside_kanji = self.schema.kanji_infix && is_kanji_infix_token(token);
+                let inside_kana = self.schema.kana_infix && is_kana_infix_token(token);
                 let allow_prefix = !token_spec.exact_only
                     && options.enable_prefix
-                    && (match query.query_type {
-                        QueryType::PrefixLast => is_trailing,
+                    && match query.query_type {
+                        QueryType::PrefixLast => is_trailing || inside_kana || inside_kanji,
                         QueryType::PrefixAll => true,
-                        QueryType::PrefixNone => false,
-                    } || (self.schema.kanji_infix && is_kanji_infix_token(token)));
+                        QueryType::PrefixNone => inside_kanji,
+                    };
                 let base_typo = if token_spec.exact_only
                     || !options.enable_typo
                     || query.typo_tolerance == TypoToleranceMode::False

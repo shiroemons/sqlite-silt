@@ -7,14 +7,14 @@
 //!   statistics, and indexes built without it unchanged.
 //! - Verifies highlighting of the matched part and safe rejection of corrupted sections.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 use silt_builder::{BuildDocument, BuildSchema, Result, SchemaConfig, build_to_bytes};
 use silt_engine::{
     CatalogPreset, FilterPredicate, Index, MatchKind, Query, QueryType, ReferenceDocument,
-    ReferenceEngine, ReferenceSchema, SearchHit, SearchResponse, SectionKind, SiltError, SortSpec,
-    SyntheticCatalogIter, SyntheticItem, TypoToleranceMode,
+    ReferenceEngine, ReferenceSchema, RemoveWordsIfNoResults, SearchHit, SearchResponse,
+    SectionKind, SiltError, SortSpec, SyntheticCatalogIter, SyntheticItem, TypoToleranceMode,
 };
 
 const HEADS: [&str; 6] = [
@@ -231,6 +231,40 @@ fn matching_control_cases() -> Result<Vec<(&'static str, Query)>> {
     ])
 }
 
+/// Kana words that are not the last one of the query.
+fn earlier_word_cases() -> Vec<(&'static str, Query)> {
+    vec![
+        (
+            "start_and_middle_before_the_last_word",
+            Query {
+                match_all_terms: true,
+                ..query("ステンレス ケトル 陶器")
+            },
+        ),
+        (
+            "last_words_left_out",
+            Query {
+                remove_words_if_no_results: Some(RemoveWordsIfNoResults::LastWords),
+                ..query("ケトル 陶器 zzzz")
+            },
+        ),
+        (
+            "typo_before_the_last_word",
+            Query {
+                match_all_terms: true,
+                ..query("フライバン 陶器")
+            },
+        ),
+        (
+            "prefix_none_before_the_last_word",
+            Query {
+                query_type: QueryType::PrefixNone,
+                ..query("カップ 陶器")
+            },
+        ),
+    ]
+}
+
 /// Runs the selected cases; they are split across tests so the brute-force scans run in parallel.
 fn assert_cases_match_reference(selected: impl Fn(usize) -> bool) -> Result<()> {
     let items = compound_catalog();
@@ -241,7 +275,10 @@ fn assert_cases_match_reference(selected: impl Fn(usize) -> bool) -> Result<()> 
     };
     let reference =
         ReferenceEngine::new(schema, items.iter().map(ReferenceDocument::from_synthetic));
-    for (idx, (label, q)) in matching_control_cases()?.into_iter().enumerate() {
+    let cases = matching_control_cases()?
+        .into_iter()
+        .chain(earlier_word_cases());
+    for (idx, (label, q)) in cases.enumerate() {
         if selected(idx) {
             let actual = index.search(&q)?;
             assert_agreement(label, &actual, &reference.search(&q)?);
@@ -327,6 +364,68 @@ fn vocabulary_without_kana_compounds_omits_the_section() {
     assert!(compound.has_kana_infix());
 }
 
+/// A user cannot tell that `カップ` is only a part of `マグカップホルダー`, so it has to be found
+/// wherever the word stands in the query.
+#[test]
+fn word_order_does_not_change_what_is_found() {
+    let items = compound_catalog();
+    let with_infix = build_index(&items, true).unwrap();
+    let without_infix = build_index(&items, false).unwrap();
+    let find = |index: &Index, q: &str, query_type: QueryType| -> BTreeSet<i64> {
+        let response = index
+            .search(&Query {
+                match_all_terms: true,
+                query_type,
+                limit: items.len(),
+                candidate_limit: items.len(),
+                explain: false,
+                ..query(q)
+            })
+            .unwrap();
+        response.hits.iter().map(|hit| hit.external_id).collect()
+    };
+    let has_part = |item: &SyntheticItem, part: &str| {
+        [&item.title, &item.brand_name, &item.description]
+            .iter()
+            .any(|text| text.contains(part))
+    };
+
+    // Parts at the start, in the middle, and at the end of the compounds.
+    for (part, material) in [
+        ("ワイヤレス", "陶器"),
+        ("ケトル", "陶器"),
+        ("ホルダー", "財布"),
+    ] {
+        let expected: BTreeSet<i64> = (items.iter())
+            .filter(|item| has_part(item, part) && has_part(item, material))
+            .map(|item| item.external_id)
+            .collect();
+        assert!(!expected.is_empty(), "{part} {material}");
+
+        let part_first = format!("{part} {material}");
+        let part_last = format!("{material} {part}");
+        for q in [&part_first, &part_last] {
+            let found = find(&with_infix, q, QueryType::PrefixLast);
+            assert!(found.is_superset(&expected), "{q}");
+        }
+        assert_eq!(
+            find(&with_infix, &part_first, QueryType::PrefixLast),
+            find(&with_infix, &part_last, QueryType::PrefixLast),
+            "{part_first}"
+        );
+    }
+
+    // Both ways to turn this off keep the start and the middle of compounds out.
+    let all = find(&with_infix, "ケトル 陶器", QueryType::PrefixLast);
+    for (index, query_type) in [
+        (&with_infix, QueryType::PrefixNone),
+        (&without_infix, QueryType::PrefixLast),
+    ] {
+        let found = find(index, "ケトル 陶器", query_type);
+        assert!(found.len() < all.len() && found.is_subset(&all));
+    }
+}
+
 const STORED_SCHEMA_TOML: &str = r#"
 [source]
 id_column = "id"
@@ -401,10 +500,13 @@ fn highlights_only_the_matched_part_of_the_compound() {
     assert_eq!(cups[&7], "<em>カップ</em>カップ");
     assert_eq!(cups.len(), 6);
 
-    // Tokens before the last one match only the end of a compound.
+    // Tokens before the last one match the same parts.
     let with_material = highlighted("カップ 陶器");
-    assert_eq!(with_material[&6], "マグカップホルダー <em>陶器</em>");
-    assert_eq!(with_material[&7], "カップ<em>カップ</em>");
+    assert_eq!(
+        with_material[&6],
+        "マグ<em>カップ</em>ホルダー <em>陶器</em>"
+    );
+    assert_eq!(with_material[&7], "<em>カップ</em>カップ");
 
     assert_eq!(
         highlighted("ヘッドポン")[&5],

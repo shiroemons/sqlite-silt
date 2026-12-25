@@ -47,7 +47,7 @@ use crate::highlight::{
     DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG, DEFAULT_SNIPPET_ELLIPSIS_TEXT,
     HighlightNode, HighlightPlan, PartialMatches, SnippetNode, parse_snippet_attribute_spec,
 };
-use crate::infix::{InfixScripts, KanaInfixDictionary, is_kanji_infix_token};
+use crate::infix::{InfixScripts, KanaInfixDictionary, is_kana_infix_token, is_kanji_infix_token};
 use crate::language::expand_plural_and_variant_forms;
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, RuleTriggers, apply_organic_diversity, evaluate_rules_with_triggers,
@@ -488,8 +488,8 @@ struct TextRequest<'q> {
     /// Text fields that only match without typos.
     disable_typo_field_mask: u16,
     uses_field_mask: bool,
-    /// Whether the index matches inside kanji compounds.
-    kanji_infix: bool,
+    /// Scripts in which the index matches inside compounds.
+    infix_scripts: InfixScripts,
 }
 
 impl TextRequest<'_> {
@@ -510,10 +510,17 @@ impl TextRequest<'_> {
             && (token.from_phrase || !self.optional_words.contains(token.text.as_str()))
     }
 
-    /// Returns whether `token` matches anywhere in a longer kanji run, whatever `query_type` says. Two
-    /// kanji do so through the 2-grams of the run.
-    fn matches_inside_kanji(&self, token: &QueryTokenSpec) -> bool {
-        self.kanji_infix && !token.exact_only && is_kanji_infix_token(&token.text)
+    /// Returns whether `token` matches anywhere in a longer run of its script, wherever it stands in
+    /// the query. Runs of kana and kanji have no word boundaries, so a user cannot tell a word at the
+    /// start of a run from a whole one.
+    fn matches_inside_runs(&self, token: &QueryTokenSpec) -> bool {
+        if token.exact_only {
+            return false;
+        }
+        // Two kanji match through the 2-grams of a run whatever `query_type` says, and so do more.
+        let kanji = self.infix_scripts.kanji && is_kanji_infix_token(&token.text);
+        let kana = self.infix_scripts.kana && self.query.query_type != QueryType::PrefixNone;
+        kanji || (kana && is_kana_infix_token(&token.text))
     }
 
     /// Returns what the `token` at `position` of `attempt` may match besides itself.
@@ -531,7 +538,7 @@ impl TextRequest<'_> {
             QueryType::PrefixLast => position.saturating_add(1) == attempt.tokens.len(),
             QueryType::PrefixAll => true,
             QueryType::PrefixNone => false,
-        } || self.matches_inside_kanji(token);
+        } || self.matches_inside_runs(token);
         let max_typo_dist = match query.typo_tolerance {
             TypoToleranceMode::False => 0,
             TypoToleranceMode::True | TypoToleranceMode::Min | TypoToleranceMode::Strict => {
@@ -1949,7 +1956,8 @@ impl Index {
             scoring_field_mask,
             disable_typo_field_mask: disable_typo,
             uses_field_mask: scoring_field_mask != u16::MAX || disable_typo != 0,
-            kanji_infix: self.has_kanji_infix(),
+            infix_scripts: (self.kana_infix.as_ref())
+                .map_or(InfixScripts::NONE, |section| section.scripts),
         }
     }
 

@@ -204,6 +204,9 @@ impl<'de> Deserialize<'de> for TypoToleranceMode {
 #[serde(rename_all = "camelCase")]
 pub enum QueryType {
     /// Only the trailing (last) query token performs prefix matching (default).
+    ///
+    /// Three or more kana match anywhere inside a longer run of kana also as an earlier token, if the
+    /// index [matches inside kana compounds](crate::Index::has_kana_infix).
     #[default]
     #[serde(alias = "prefix_last")]
     PrefixLast,
