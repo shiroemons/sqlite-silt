@@ -18,7 +18,7 @@ use super::{
 use crate::automaton::{TokenExpandOptions, VocabMatch, prefix_term_ids};
 use crate::error::{Result, SiltError};
 use crate::format::{TermTableEntry, quantize_max_score_q16};
-use crate::positions::{visit_open_phrase, visit_phrase};
+use crate::positions::{open_phrase_batch, open_phrase_bytes, visit_open_phrase, visit_phrase};
 use crate::postings::{BLOCK_DOCS, PostingInput, PostingListEncoder};
 use crate::query::{MatchKind, Query, TypoToleranceMode};
 use crate::spacing::{
@@ -73,6 +73,16 @@ struct LastPart<'w> {
 struct Split<'w> {
     head: Vec<KnownTerm<'w>>,
     last: LastPart<'w>,
+}
+
+impl Split<'_> {
+    /// Returns the most documents that can have the word as it is, and with a longer last part.
+    fn max_docs(&self) -> (u32, u32) {
+        let head = self.head.iter().map(|term| term.df).min().unwrap_or(0);
+        let whole = self.last.whole.map_or(0, |term| term.df);
+        let longer = u32::try_from(self.last.longer_postings.unwrap_or(0)).unwrap_or(u32::MAX);
+        (whole.min(head), longer.min(head))
+    }
 }
 
 impl TextRequest<'_> {
@@ -204,6 +214,7 @@ impl Index {
                     &head,
                     split.last.longer.clone(),
                     last_docs,
+                    open_phrase_batch(split.max_docs().1),
                     |doc_id, field_id, count| postings.push(doc_id, field_id, count),
                 )?;
                 found.extend(postings.finish(request, &split, true)?);
@@ -219,23 +230,33 @@ impl Index {
         token: &QueryTokenSpec,
         options: TokenExpandOptions,
     ) -> Result<usize> {
-        /// Document, field, and frequency.
+        /// Document, fields, and size of the block, for each document.
         const POSTING: usize = 8;
-        /// A place where a word goes on, see [`visit_open_phrase`].
-        const PLACE: usize = 16;
-
+        /// Frequency in a field, which is at most 1,000.
+        const FREQUENCY: usize = 2;
+        let per_doc = (self.metadata.text_fields.len())
+            .saturating_mul(FREQUENCY)
+            .saturating_add(POSTING);
+        let bitmap = to_index(self.header.doc_count).div_ceil(8);
         let mut bytes = 0_usize;
+        let mut last_parts = HashSet::new();
+        let mut largest_batch = 0_usize;
         for split in self.splits(request, token, options)? {
-            let head = split.head.iter().map(|term| term.df).min().unwrap_or(0);
-            let whole = split.last.whole.map_or(0, |term| term.df.min(head));
-            let longer = split.last.longer_postings.unwrap_or(0).min(u64::from(head));
-            bytes = bytes
-                .saturating_add(to_index(whole).saturating_mul(POSTING))
-                .saturating_add(
-                    usize::try_from(longer)
-                        .unwrap_or(usize::MAX)
-                        .saturating_mul(POSTING.saturating_add(PLACE)),
-                );
+            let (whole, longer) = split.max_docs();
+            let postings = split.last.longer_postings.unwrap_or(0);
+            if longer > 0 {
+                largest_batch = largest_batch.max(open_phrase_batch(longer));
+                if last_parts.insert(split.last.text) {
+                    // Documents of this part, which are 2 bytes each in a sparse bitmap.
+                    let sparse = usize::try_from(postings.saturating_mul(2)).unwrap_or(usize::MAX);
+                    bytes = bytes.saturating_add(sparse.min(bitmap));
+                }
+            }
+            let docs = to_index(whole).saturating_add(to_index(longer));
+            bytes = bytes.saturating_add(docs.saturating_mul(per_doc));
+        }
+        if largest_batch > 0 {
+            bytes = bytes.saturating_add(open_phrase_bytes(largest_batch));
         }
         Ok(bytes)
     }

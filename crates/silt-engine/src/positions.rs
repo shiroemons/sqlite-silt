@@ -723,8 +723,28 @@ struct OpenPhrase {
     goes_on: bool,
 }
 
+/// Returns how many places [`visit_open_phrase`] should look at together if at most `docs` documents have
+/// the phrase.
+///
+/// Every batch reads the last terms again, so documents that have the phrase about once fit into a single
+/// one. How often documents repeat a word is not known before. Without a limit, a search could need far
+/// more memory for these places than for the documents that it finds.
+pub(crate) fn open_phrase_batch(docs: u32) -> usize {
+    to_index(docs).max(16 * 1024)
+}
+
+/// Returns the most bytes that [`visit_open_phrase`] needs for a `batch` of places.
+pub(crate) fn open_phrase_bytes(batch: usize) -> usize {
+    // The last field can go beyond the batch, and a list that grows has up to twice the room.
+    batch
+        .saturating_add(to_index(MAX_PHRASE_COUNT))
+        .saturating_mul(size_of::<OpenPhrase>())
+        .saturating_mul(2)
+}
+
 /// Same as [`visit_phrase`] for the phrases that start with `head` and end with any of the `last` terms.
-/// `last_docs` are the documents of these.
+/// `last_docs` are the documents of these. Looks at a `batch` of places together, see
+/// [`open_phrase_batch`].
 ///
 /// # Errors
 /// Returns [`SiltError::InvalidFormat`] on corrupt positional data, and the errors of `visit`.
@@ -734,6 +754,7 @@ pub(crate) fn visit_open_phrase(
     head: &[TermId],
     last: Range<u32>,
     last_docs: &RoaringBitmap,
+    batch: usize,
     mut visit: impl FnMut(DocId, FieldId, u32) -> Result<()>,
 ) -> Result<()> {
     let Some(mut terms) = open_terms(sec, term_count, head)? else {
@@ -758,8 +779,22 @@ pub(crate) fn visit_open_phrase(
             }));
         })?;
         key = common.next();
+        if phrases.len() >= batch {
+            finish_open_phrases(sec, term_count, last.clone(), &mut phrases, &mut visit)?;
+        }
     }
 
+    finish_open_phrases(sec, term_count, last, &mut phrases, &mut visit)
+}
+
+/// Calls `visit` for the `phrases` that go on with any of the `last` terms, and takes all of them out.
+fn finish_open_phrases(
+    sec: &[u8],
+    term_count: u32,
+    last: Range<u32>,
+    phrases: &mut Vec<OpenPhrase>,
+    visit: &mut impl FnMut(DocId, FieldId, u32) -> Result<()>,
+) -> Result<()> {
     for term_id in last {
         if phrases.is_empty() {
             return Ok(());
@@ -767,7 +802,7 @@ pub(crate) fn visit_open_phrase(
         let Some(slice) = term_positions_slice(sec, term_count, TermId(term_id))? else {
             continue;
         };
-        find_continuations(&mut TermEntries::parse(slice)?, &mut phrases)?;
+        find_continuations(&mut TermEntries::parse(slice)?, phrases)?;
     }
 
     phrases.retain(|phrase| phrase.goes_on);
@@ -777,6 +812,7 @@ pub(crate) fn visit_open_phrase(
             visit(phrase.key.doc_id(), phrase.key.field_id(), count)?;
         }
     }
+    phrases.clear();
     Ok(())
 }
 
@@ -1052,5 +1088,63 @@ mod tests {
         let sec = encode_positions_section(&[term]).unwrap();
         let found = filter_bitmap_by_phrase(&sec, 1, &phrase, &docs, u16::MAX).unwrap();
         assert_eq!(found, RoaringBitmap::from_iter([0]));
+    }
+
+    #[test]
+    fn open_phrases_do_not_depend_on_the_batch() {
+        // Term 0 is at the even positions of every field. One of the terms 1 to 3 follows, or none.
+        let follows = |doc: u32, place: u32| 1 + (doc + place) % 4;
+        let mut entries: [Vec<PositionEntryInput>; 4] = std::array::from_fn(|_| Vec::new());
+        let mut expected = Vec::new();
+        let mut last_docs = RoaringBitmap::new();
+        for doc in 0..60 {
+            for field in 0..3 {
+                let places = (doc * 7 + u32::from(field) * 5) % 23;
+                let mut add = |term: usize, positions: Vec<u32>| {
+                    if !positions.is_empty() {
+                        entries[term].push(PositionEntryInput {
+                            doc_id: DocId(doc),
+                            field_id: FieldId(field),
+                            positions,
+                        });
+                    }
+                };
+                add(0, (0..places).map(|place| place * 2).collect());
+                for term in 1..4 {
+                    let found = (0..places).filter(|&place| follows(doc, place) == term);
+                    add(
+                        usize::try_from(term).unwrap(),
+                        found.map(|place| place * 2 + 1).collect(),
+                    );
+                }
+                // The phrase goes on with term 2 or 3.
+                let found = (0..places).filter(|&place| matches!(follows(doc, place), 2 | 3));
+                let count = u32::try_from(found.count()).unwrap();
+                if count > 0 {
+                    expected.push((doc, field, count));
+                    last_docs.insert(doc);
+                }
+            }
+        }
+        let terms = entries.map(|entries| encode_term_positions(&entries).unwrap());
+        let sec = encode_positions_section(&terms).unwrap();
+        assert!(expected.len() > 100);
+        for batch in [1, 2, 7, 64, 1_000, usize::MAX] {
+            let mut found = Vec::new();
+            visit_open_phrase(
+                &sec,
+                4,
+                &[TermId(0)],
+                2..4,
+                &last_docs,
+                batch,
+                |doc, field, count| {
+                    found.push((doc.as_u32(), field.as_u16(), count));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(found, expected, "batch {batch}");
+        }
     }
 }
