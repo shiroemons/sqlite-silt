@@ -156,7 +156,7 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
 - **`distinct` & `attribute_for_distinct`**: Attribute-based deduplication / variant grouping (`distinct: true | false | 1 | N` or `{ "field": "...", "max_per_group": N }`), separate from top-window `diversity`. Uses `attribute_for_distinct` (query override or top-level `schema.toml` default) over a Roaring facet or Fast Field, keeping up to `N` highest-ranked hits per group and computing `total_hits`, `facets`, `facets_stats`, and `rating_facets` strictly over the deduplicated document set.
 - **`restrict_searchable_attributes`**: Restricts BM25F matching and scoring to a subset of indexed `[[fields.text]]` per query (pass `["*"]` or omit for all text fields).
 - **Typo controls**:
-  - `typo_tolerance`: `true` (default), `false` (exact/prefix/synonym only), `"min"` (keep lowest typo-distance tier that yields hits), or `"strict"` (keep only hits with the minimum total typo distance).
+  - `typo_tolerance`: `true` (default), `false` (exact/prefix/synonym only, and words only with [the same separators](#words-that-are-separated-differently-spacing)), `"min"` (keep lowest typo-distance tier that yields hits), or `"strict"` (keep only hits with the minimum total typo distance).
   - `min_word_size_for_1_typo` (default `4`) and `min_word_size_for_2_typos` (default `8`).
   - `disable_typo_tolerance_on_attributes`: Indexed text fields where `Typo1`/`Typo2` matches are suppressed (e.g. SKU / code columns).
 - **Prefix, multi-token `AND`, fallback & synonyms**:
@@ -210,7 +210,7 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
 ### Stored Attributes, Match Highlighting & Snippets
 - `attributes_to_retrieve`: Optional list of stored field names (`["*"]` for all stored fields; prefix entries with `"-field"` to exclude specific attributes, e.g. `["*", "-secret"]`) returned in `hit.fields` when the `.silt` index was built with `store = true` or `fields.stored`.
 - `attributes_to_highlight`: Optional list of stored field names or dot paths (e.g. `["title", "tags", "author.bio"]`, `["*"]`, `[]`, or `"-field"` exclusions) controlling which fields are highlighted.
-- `highlight`: When `true`, highlights matched query terms (exact, prefix, infix, typo, synonym, and Japanese kana/width-folded matches) in `hit.highlights` (flat top-level strings) and `hit.highlight_result` (structured Algolia-compatible `_highlightResult` tree supporting strings, `string[]`, and nested objects with per-field `matchedWords`, `matchLevel` (`"full"` / `"partial"` / `"none"`), `fullyHighlighted`, and HTML escaping safety), wrapped with `highlight_pre_tag` (default `"<em>"`) and `highlight_post_tag` (default `"</em>"`).
+- `highlight`: When `true`, highlights matched query terms (exact, spacing, prefix, infix, typo, synonym, and Japanese kana/width-folded matches) in `hit.highlights` (flat top-level strings) and `hit.highlight_result` (structured Algolia-compatible `_highlightResult` tree supporting strings, `string[]`, and nested objects with per-field `matchedWords`, `matchLevel` (`"full"` / `"partial"` / `"none"`), `fullyHighlighted`, and HTML escaping safety), wrapped with `highlight_pre_tag` (default `"<em>"`) and `highlight_post_tag` (default `"</em>"`).
 - `attributes_to_snippet` & `snippet_ellipsis_text`: Extracts match-centered token windows (e.g. `["description:20", "author.bio:12"]`, default 10 words when `:N` is omitted) from short-to-medium stored fields into `hit.snippet_result` (Algolia `_snippetResult`) with HTML-escaped text and ellipsis (default `"…"`) and `SearchPolicy::allowed_attributes` enforcement.
 - Searches that go through a `SearchPolicy`, such as those of `silt serve`, accept at most 64 bytes each for `highlight_pre_tag`, `highlight_post_tag`, and `snippet_ellipsis_text`.
 
@@ -315,6 +315,7 @@ Three or more kana or kanji also match as a prefix before the trailing token, be
 
 Match kind decay multipliers:
 - Exact: `1.00`
+- Spacing (same word with [other separators](#words-that-are-separated-differently-spacing)): `0.90`
 - Prefix: `0.85`
 - Infix (inside a kana or kanji compound or an ASCII word): `0.75`
 - Typo (dist 1): `0.70`
@@ -323,7 +324,7 @@ Match kind decay multipliers:
 
 ### Rarity of Partial Matches
 BM25F gives rare terms a higher score. A longer word or a typo is often rarer than the word that was searched, so on their own the multipliers above would not keep `saori-machi` below `machi`:
-- A term counts as at least as common as every closer match of the same query token: `df = max(df(term), df(closer matches))`. From closest to furthest, matches are exact (including the forms added by `ignore_plurals`), prefix, infix, and typos of distance 1 and 2.
+- A term counts as at least as common as every closer match of the same query token: `df = max(df(term), df(closer matches))`. From closest to furthest, matches are exact (including the forms added by `ignore_plurals`), spacing, prefix, infix, and typos of distance 1 and 2.
 - Documents with the word itself therefore rank first when they are otherwise alike, followed by longer words that start with it. While `ohar` is typed, `ohara` stays ahead of `koharu`. Field weights, term frequency, and field length still apply, so a short title with `macbook` can outrank a long one with `book`.
 - Terms that match equally closely are compared by their own rarity, and synonyms always keep theirs.
 - `relevancy_strictness` measures the distance to the best score, so sorted searches keep more documents than in v0.8.0 and older. There, a few rare lookalikes could set the best score so high that documents with the word itself were left out.
@@ -356,6 +357,23 @@ Kanji runs have no word boundaries either. A run of 3 or more kanji is indexed a
 - Quoted tokens and `-term` exclusions stay exact: `"美術館"` does not find `国立美術館`, and `-美術館` does not exclude it. For two kanji, the 2-grams count as exact.
 - `highlight` marks only the matched part (`国立<em>美術館</em>`), and scores of documents matched in other ways do not change.
 - Indexes built with v0.17.0 or older need to be rebuilt to match three or more kanji inside a run. Until then, they find them only at the start, with prefix matching enabled by `query_type`.
+
+### Words That Are Separated Differently (`Spacing`)
+Whether a compound is one word, several, or has a hyphen differs from one title to the next. A query also finds the other spellings (`macbook` -> `Mac Book`, `wi fi` -> `Wi-Fi`, `山田太郎` -> `山田 太郎`):
+
+| | Query | Finds | Needs positions |
+| :--- | :--- | :--- | :--- |
+| **Split**: one word of the query is two or three in the document | `macbookpro`, `ワイヤレスヘッドホン` | `Mac Book Pro`, `ワイヤレス・ヘッドホン` | Yes |
+| **Join**: two or three neighboring words of the query are one in the document | `mac book`, `wi fi` | `MacBook`, `wifi`, `Wi-Fi` | No |
+
+- Splitting needs an index that is built with `store_positions = true` (or `silt build --positions`), because the parts have to follow each other in the same text field. Without positions, all documents with the parts anywhere would match, so no word is split. Existing indexes with positions do not need to be rebuilt.
+- Words of 4 or more characters are split, or of 2 or more if they are all kanji. All words that are joined have to be of the same script: ASCII letters and digits, kana, or kanji. Other text is separated between scripts anyway.
+- Two digits are never split or joined, because `xc90 2020` and `xc902020` are different numbers. Numbers with a hyphen in the query or the document still match (`03-1234` finds `03 1234`).
+- While a word is typed, its last part matches the start of longer words from 2 characters on (`macbo` finds `Mac Book`), wherever `query_type` allows prefix matches. This is left out for a part that more than 4,096 terms, or terms with more than 262,144 documents in total, start with. A longer part brings it back.
+- Joined words also match as a prefix from 4 characters on (2 for kanji) and inside of compounds, like a single word does.
+- A word that differs in nothing but its separators counts as `Spacing`, which ranks below the same spelling and above longer words. If the last part or the joined word is only the start of a word, it counts as `Prefix`. `explain` shows the parts with spaces (`"matched_term": "mac book"`), and `highlight` marks each of them (`<em>Mac</em> <em>Book</em>`).
+- Neither counts as a typo, so `"typo_tolerance": "min"` and `"strict"` treat them like the same spelling, and `disable_typo_tolerance_on_attributes` does not apply. `"typo_tolerance": false` turns both off.
+- Quoted tokens and `-term` exclusions stay exact. Split and joined words match without typos, synonyms, and `ignore_plurals`.
 
 ## Scoring & Merchandising Order
 1. **Text Relevance**: `text_score = sum(BM25F(term) * match_decay)` (configurable per-field weights, and `k1` and `b` from `[ranking]` in `schema.toml`, which are `1.2` and `0.75` by default). A field with weight `0` adds no score, so a document whose query terms match only there is not a hit. Quoted phrases and exclusions still look at it.
