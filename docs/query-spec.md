@@ -160,7 +160,7 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
   - `min_word_size_for_1_typo` (default `4`) and `min_word_size_for_2_typos` (default `8`).
   - `disable_typo_tolerance_on_attributes`: Indexed text fields where `Typo1`/`Typo2` matches are suppressed (e.g. SKU / code columns).
 - **Prefix, multi-token `AND`, fallback & synonyms**:
-  - `query_type`: `"prefixLast"` (default), `"prefixAll"`, or `"prefixNone"`. Two or more kanji match [inside kanji compounds](#matching-inside-kanji-compounds-infix) with every setting.
+  - `query_type`: `"prefixLast"` (default), `"prefixAll"`, or `"prefixNone"`. Two or more kanji match [inside kanji compounds](#matching-inside-kanji-compounds-infix) with every setting. Three or more kana match [inside kana compounds](#matching-inside-kana-compounds-infix) at every position of the query, but only at the end of a compound with `"prefixNone"`.
   - `match_all_terms`: When `true` (enabled by default in the InstantSearch adapters; `false` by default on direct Silt `Query` for v1 compatibility), all non-optional query tokens must match (`AND`).
   - `remove_words_if_no_results`: Fallback strategy when an `AND` query matches zero documents (`"none"`, `"lastWords"`, `"firstWords"`, `"allOptional"`).
   - `optional_words`: Query tokens treated as optional even when `match_all_terms: true`.
@@ -311,6 +311,8 @@ The report counts like this:
 | 4–7 chars | `1` | Trailing query token only |
 | 8+ chars | `2` | Trailing query token only |
 
+Three or more kana or kanji also match as a prefix before the trailing token, because their runs have no word boundaries ([kana](#matching-inside-kana-compounds-infix), [kanji](#matching-inside-kanji-compounds-infix)).
+
 Match kind decay multipliers:
 - Exact: `1.00`
 - Prefix: `0.85`
@@ -330,7 +332,8 @@ BM25F gives rare terms a higher score. A longer word or a typo is often rarer th
 ### Matching Inside Kana Compounds (`Infix`)
 Kana runs have no word boundaries, so `マグカップ` is one term. Indexes match it from the middle as well as from its first character (`カップ` -> `マグカップ`, `ヘッドホン` -> `ワイヤレスヘッドホン`) unless they are built with `kana_infix = false` (or `silt build --no-kana-infix`):
 - Applies to all-kana query tokens of 3 or more characters. Suffixes starting with small kana, `ー`, or `ん` and terms longer than 64 characters are not covered.
-- Any token matches the end of a compound (`カップ 陶器` finds `マグカップ`). Tokens with prefix matching enabled by `query_type` also match in the middle (`カップ` finds `マグカップホルダー`).
+- A token matches at the start, in the middle, and at the end of a compound, wherever it stands in the query: `カップ 陶器` and `陶器 カップ` both find `マグカップホルダー 陶器`. With `"query_type": "prefixNone"`, it matches only the end.
+- This rule applies at query time, so existing indexes do not need to be rebuilt. In v0.18.0 and older, tokens before the last one match only the end unless `query_type` is `"prefixAll"`.
 - Typos inside a compound (`ヘッドポン`) are tried only when the token has no other match, and are reported as `Typo1` / `Typo2`.
 - Quoted tokens and `-term` exclusions stay exact. `highlight` marks only the matched part (`マグ<em>カップ</em>`).
 - Scores of documents matched in other ways do not change, because suffixes are kept outside the vocabulary and postings.
@@ -339,7 +342,7 @@ Kana runs have no word boundaries, so `マグカップ` is one term. Indexes mat
 Closed and hyphenated compounds such as `MacBook` and `T-shirt` are one term as well. Indexes match them from the middle (`book` -> `macbook`, `shirt` -> `t-shirt`) unless they are built with `ascii_infix = false` (or `silt build --no-ascii-infix`):
 - Applies to query tokens that start with 4 or more letters `a`–`z`; digits, `-`, and `_` may follow (`book4-pro` finds `galaxybook4-pro`). Shorter fragments are mostly accidental (`red` in `wired`), and tokens that start with a digit stay exact so that numbers do not match inside longer ones.
 - Terms longer than 31 characters are not covered, which leaves out UUIDs and hex digests.
-- As with kana, any token matches the end of a word (`book air` finds `macbook`), and tokens with prefix matching enabled by `query_type` also match in the middle (`book` finds `notebooks`).
+- Any token matches the end of a word (`book air` finds `macbook`). Tokens with prefix matching enabled by `query_type` also match in the middle (`book` finds `notebooks`). By default this is only the last one, because spaces show where English words end.
 - Typos are not looked up inside words (`bokk` does not find `macbook`). Whole words keep their usual typo tolerance.
 - Quoted tokens and `-term` exclusions stay exact, `highlight` marks only the matched part (`Mac<em>Book</em>`), and scores of documents matched in other ways do not change.
 - The settings for kana, ASCII, and kanji are independent. Indexes built with v0.8.0 or older need to be rebuilt to match inside ASCII words.
