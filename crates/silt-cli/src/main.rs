@@ -83,9 +83,9 @@ impl KeyArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Generate an annotated starter `schema.toml` from SQLite, JSONL, CSV, TSV, Excel, or a template.
+    /// Generate an annotated starter `schema.toml` from SQLite, JSON, JSONL, CSV, TSV, Excel, or a template.
     Init {
-        /// Optional source file (`.sqlite`, `.db`, `.jsonl`, `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`).
+        /// Optional source file (`.sqlite`, `.db`, `.json`, `.jsonl`, `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`).
         #[arg(long)]
         source: Option<PathBuf>,
         /// SQLite table name to inspect when `--source` is a SQLite database with multiple tables.
@@ -110,7 +110,7 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Compile SQLite, JSONL, CSV, TSV, or Excel (`.xlsx`/`.xls`/`.ods`) into an immutable `.silt` snapshot (encrypted by default).
+    /// Compile SQLite, JSON, JSONL, CSV, TSV, or Excel (`.xlsx`/`.xls`/`.ods`) into an immutable `.silt` snapshot (encrypted by default).
     Build(Box<BuildArgs>),
     /// Execute a JSON query directly against a `.silt` snapshot.
     Query {
@@ -312,7 +312,7 @@ struct BuildArgs {
     /// Path to `schema.toml` (optional: when omitted, schema is auto-inferred from `--source`).
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Path to source file (`.sqlite`, `.db`, `.jsonl`, `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`).
+    /// Path to source file (`.sqlite`, `.db`, `.json`, `.jsonl`, `.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`).
     #[arg(long)]
     source: PathBuf,
     /// Destination `.silt` output path (not needed with `--check`).

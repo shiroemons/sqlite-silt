@@ -3,12 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
+use crate::json::{ObjectResult, read_lines};
 use crate::tabular::{AUTO_ROW_ID_COLUMN, CellValue};
 use crate::{BuildError, Result};
 
@@ -366,32 +365,21 @@ pub fn infer_schema_from_sqlite(
 /// # Errors
 /// Returns [`BuildError`] on I/O, JSON syntax, or missing integer ID / text columns.
 pub fn infer_schema_from_jsonl(jsonl_path: impl AsRef<Path>) -> Result<InferredSchema> {
-    let file = File::open(jsonl_path)?;
-    let reader = BufReader::new(file);
+    infer_schema_from_objects(read_lines(jsonl_path.as_ref())?)
+}
 
+/// Infers a schema from the first 200 `objects` of a source.
+pub(crate) fn infer_schema_from_objects(
+    objects: impl Iterator<Item = ObjectResult>,
+) -> Result<InferredSchema> {
     let mut key_order: Vec<String> = Vec::new();
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     let mut observed: BTreeMap<String, JsonKindTracker> = BTreeMap::new();
     let mut sample_count = 0_usize;
 
-    for (line_idx, line_res) in reader.lines().enumerate() {
-        let raw_line = line_res?;
-        let line = if line_idx == 0 {
-            raw_line.strip_prefix('\u{feff}').unwrap_or(&raw_line)
-        } else {
-            &raw_line
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let val: serde_json::Value = serde_json::from_str(line)?;
-        let obj = val.as_object().ok_or_else(|| {
-            BuildError::InvalidSchema(format!(
-                "JSONL line {} is not a JSON object",
-                line_idx.saturating_add(1)
-            ))
-        })?;
-        for (k, v) in obj {
+    for object in objects.take(200) {
+        let (_, object) = object?;
+        for (k, v) in &object {
             // Flatten Algolia-style nested hierarchical objects (`categories: { lvl0, lvl1, ... }`)
             if let serde_json::Value::Object(nested) = v
                 && nested.keys().any(|nk| is_hierarchical_level_suffix(nk))
@@ -413,14 +401,11 @@ pub fn infer_schema_from_jsonl(jsonl_path: impl AsRef<Path>) -> Result<InferredS
             observed.entry(k.clone()).or_default().observe(v);
         }
         sample_count = sample_count.saturating_add(1);
-        if sample_count >= 200 {
-            break;
-        }
     }
 
     if sample_count == 0 {
         return Err(BuildError::InvalidSchema(
-            "JSONL file contains no JSON objects".to_owned(),
+            "the source contains no JSON objects".to_owned(),
         ));
     }
 

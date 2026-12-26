@@ -295,6 +295,15 @@ pub(crate) fn parse_stored_fields(
     Ok(fields)
 }
 
+/// Returns `true` if `accepts` holds for `value` or, if that is a list, for one of its texts.
+fn any_text(value: &Value, accepts: &impl Fn(&str) -> bool) -> bool {
+    match value {
+        Value::String(text) => accepts(text),
+        Value::Array(items) => items.iter().any(|item| any_text(item, accepts)),
+        _ => false,
+    }
+}
+
 /// Returns `true` if `accepts` holds for one of the texts in the top-level fields of a stored JSON
 /// object for which `wanted` returns `true`.
 pub(crate) fn any_stored_text(
@@ -306,7 +315,7 @@ pub(crate) fn any_stored_text(
     visit_stored_fields(
         json,
         |name| wanted(name).then_some(()),
-        |(), value| found = found || value.as_str().is_some_and(&accepts),
+        |(), value| found = found || any_text(&value, &accepts),
     )?;
     Ok(found)
 }

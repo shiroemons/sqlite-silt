@@ -14,13 +14,14 @@ use silt_engine::{FastFieldKind, GeoPoint};
 
 use crate::checks::SourceCheck;
 use crate::init::{
-    InferredSchema, infer_schema_from_jsonl, infer_schema_from_sqlite,
+    InferredSchema, infer_schema_from_jsonl, infer_schema_from_objects, infer_schema_from_sqlite,
     infer_schema_from_tabular_sample,
 };
+use crate::json::read_array;
 use crate::{
     BuildDocument, BuildError, BuildHierarchicalField, BuildSchema, BuildStats, CompiledIndex,
     FacetFieldKind, FacetInput, FastFieldValue, GeoSource, HierarchicalSource, Result,
-    SchemaConfig, compile_jsonl, compile_sqlite, parse_geo_point_from_str,
+    SchemaConfig, compile_json_array, compile_jsonl, compile_sqlite, parse_geo_point_from_str,
     parse_hierarchical_path_list, parse_int_list_str, parse_string_list_str,
 };
 
@@ -38,6 +39,8 @@ pub enum SourceFormat {
     Sqlite,
     /// Newline-delimited JSON (`.jsonl`, `.ndjson`).
     Jsonl,
+    /// JSON array of objects (`.json`).
+    Json,
     /// Comma-separated values (`.csv`).
     Csv,
     /// Tab-separated values (`.tsv`, `.tab`).
@@ -55,6 +58,7 @@ impl SourceFormat {
         };
         match ext.to_ascii_lowercase().as_str() {
             "jsonl" | "ndjson" => Self::Jsonl,
+            "json" => Self::Json,
             "csv" => Self::Csv,
             "tsv" | "tab" => Self::Tsv,
             "xlsx" | "xls" | "xlsb" | "ods" => Self::Spreadsheet,
@@ -68,6 +72,7 @@ impl SourceFormat {
         match self {
             Self::Sqlite => "sqlite",
             Self::Jsonl => "jsonl",
+            Self::Json => "json",
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Spreadsheet => "spreadsheet",
@@ -425,7 +430,7 @@ fn compile_xlsx(
 
 /// Auto-detects the source format from `source_path` and compiles a `.silt` snapshot atomically.
 ///
-/// Supports SQLite (`.sqlite`, `.db`), JSONL (`.jsonl`, `.ndjson`), CSV (`.csv`), TSV
+/// Supports SQLite (`.sqlite`, `.db`), JSONL (`.jsonl`, `.ndjson`), JSON arrays (`.json`), CSV (`.csv`), TSV
 /// (`.tsv`, `.tab`), and spreadsheets (`.xlsx`, `.xls`, `.xlsb`, `.ods`).
 ///
 /// # Errors
@@ -469,6 +474,7 @@ pub(crate) fn compile_path(
     match format {
         SourceFormat::Sqlite => compile_sqlite(config, path),
         SourceFormat::Jsonl => compile_jsonl(config, path),
+        SourceFormat::Json => compile_json_array(config, path),
         SourceFormat::Csv | SourceFormat::Tsv => {
             let delimiter = resolve_delimiter(format, options, config)?;
             compile_delimited(config, path, delimiter)
@@ -558,7 +564,7 @@ pub fn infer_schema_from_xlsx(
 
 /// Auto-detects the format of `source_path` and infers a starter [`InferredSchema`].
 ///
-/// Supports SQLite, JSONL, CSV, TSV, and spreadsheets (`.xlsx`, `.xls`, `.xlsb`, `.ods`).
+/// Supports SQLite, JSONL, JSON arrays, CSV, TSV, and spreadsheets (`.xlsx`, `.xls`, `.xlsb`, `.ods`).
 ///
 /// # Errors
 /// Returns [`BuildError`] if the source cannot be inspected or yields no valid schema.
@@ -571,6 +577,7 @@ pub fn infer_schema_from_path(
     let inferred = match format {
         SourceFormat::Sqlite => infer_schema_from_sqlite(path, options.table.as_deref())?,
         SourceFormat::Jsonl => infer_schema_from_jsonl(path)?,
+        SourceFormat::Json => infer_schema_from_objects(read_array(path)?)?,
         SourceFormat::Csv => {
             let delim = options.delimiter.unwrap_or(b',');
             infer_schema_from_delimited(path, delim)?

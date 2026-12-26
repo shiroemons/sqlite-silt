@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
-//! Offline `.silt` index builder, TOML schema definitions, and SQLite/JSONL/CSV/TSV/Excel extractors.
+//! Offline `.silt` index builder, TOML schema definitions, and SQLite/JSON/JSONL/CSV/TSV/Excel extractors.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, params};
@@ -18,6 +16,7 @@ use thiserror::Error;
 mod checks;
 mod compiled;
 pub mod init;
+mod json;
 #[cfg(feature = "json-schema")]
 pub mod json_schema;
 mod strict;
@@ -688,97 +687,77 @@ pub fn build_from_jsonl(
     index.write(out_path)
 }
 
-pub(crate) fn compile_jsonl(config: &SchemaConfig, jsonl_path: &Path) -> Result<CompiledIndex> {
+pub(crate) fn compile_jsonl(config: &SchemaConfig, path: &Path) -> Result<CompiledIndex> {
+    compile_objects(config, json::read_lines(path)?)
+}
+
+/// Compiles a file that is a JSON array of objects.
+pub(crate) fn compile_json_array(config: &SchemaConfig, path: &Path) -> Result<CompiledIndex> {
+    compile_objects(config, json::read_array(path)?)
+}
+
+fn compile_objects(
+    config: &SchemaConfig,
+    mut objects: impl Iterator<Item = json::ObjectResult>,
+) -> Result<CompiledIndex> {
     let schema = BuildSchema::from_config(config)?;
     let id_column = &config.source.id_column;
-    let mut lines = BufReader::new(File::open(jsonl_path)?).lines().enumerate();
-
     let mut row_num = 0_usize;
     CompiledIndex::from_documents(&schema, SourceCheck::of_objects(&schema), |check| {
-        loop {
-            let (line_idx, line) = lines.next()?;
-            let raw_line = match line {
-                Ok(raw_line) => raw_line,
-                Err(err) => return Some(Err(err.into())),
-            };
-            let line = if line_idx == 0 {
-                raw_line.strip_prefix('\u{feff}').unwrap_or(&raw_line)
-            } else {
-                &raw_line
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            row_num = row_num.saturating_add(1);
-            return Some(parse_jsonl_document(
-                line, &schema, id_column, line_idx, row_num, check,
-            ));
-        }
+        let (place, object) = match objects.next()? {
+            Ok(found) => found,
+            Err(err) => return Some(Err(err)),
+        };
+        row_num = row_num.saturating_add(1);
+        check.see_object(&object);
+        Some(extract_json_document(
+            &object, &schema, id_column, place, row_num, check,
+        ))
     })
 }
 
-fn parse_jsonl_document(
-    line: &str,
-    schema: &BuildSchema,
-    id_column: &str,
-    line_idx: usize,
-    row_num: usize,
-    check: &mut SourceCheck<'_>,
-) -> Result<BuildDocument> {
-    let value: serde_json::Value = serde_json::from_str(line)?;
-    let obj = value.as_object().ok_or_else(|| {
-        BuildError::InvalidSchema(format!(
-            "JSONL line {} is not a JSON object",
-            line_idx.saturating_add(1)
-        ))
-    })?;
-    check.see_object(obj);
-    extract_jsonl_document(obj, schema, id_column, line_idx, row_num, check)
-}
-
-fn extract_jsonl_document(
+fn extract_json_document(
     obj: &serde_json::Map<String, serde_json::Value>,
     schema: &BuildSchema,
     id_column: &str,
-    line_idx: usize,
+    place: json::Place,
     row_num: usize,
     check: &mut SourceCheck<'_>,
 ) -> Result<BuildDocument> {
     let external_id = if id_column == AUTO_ROW_ID_COLUMN {
         i64::try_from(row_num)
-            .map_err(|_| BuildError::InvalidSchema("JSONL row count exceeds i64::MAX".to_owned()))?
+            .map_err(|_| BuildError::InvalidSchema("row count exceeds i64::MAX".to_owned()))?
     } else {
         obj.get(id_column)
             .and_then(serde_json::Value::as_i64)
             .ok_or_else(|| {
                 BuildError::InvalidSchema(format!(
-                    "JSONL line {} missing integer id_column `{id_column}`",
-                    line_idx.saturating_add(1),
+                    "{place} missing integer id_column `{id_column}`"
                 ))
             })?
     };
 
     let mut text_fields = Vec::with_capacity(schema.text_fields.len());
     for tf in &schema.text_fields {
-        let text = lookup_json_path(obj, &tf.name)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_owned();
+        let text =
+            json::look_up(obj, &tf.name).map_or_else(String::new, |value| json::text_of(&value));
         text_fields.push(text);
     }
 
     let mut facet_values = Vec::with_capacity(schema.facet_fields.len());
-    for ff in schema.explicit_facet_fields() {
-        facet_values.push(extract_json_facet_input(
-            lookup_json_path(obj, &ff.name),
-            ff.kind,
-        ));
+    for (idx, ff) in schema.explicit_facet_fields().iter().enumerate() {
+        let raw = json::look_up(obj, &ff.name);
+        let has_one_value = matches!(ff.kind, FacetFieldKind::Integer | FacetFieldKind::String);
+        if has_one_value && raw.as_deref().is_some_and(serde_json::Value::is_array) {
+            check.see_list(idx, row_num);
+        }
+        facet_values.push(extract_json_facet_input(raw.as_deref(), ff.kind));
     }
 
     let mut fast_values = Vec::with_capacity(schema.fast_fields.len());
     for (idx, col) in schema.fast_fields.iter().enumerate() {
-        let raw = lookup_json_path(obj, &col.name).filter(|raw| !raw.is_null());
-        let (val, fits) = extract_json_fast_value(raw, col.kind);
+        let raw = json::look_up(obj, &col.name).filter(|raw| !raw.is_null());
+        let (val, fits) = extract_json_fast_value(raw.as_deref(), col.kind);
         if raw.is_some() && !fits {
             check.see_misfit(idx, row_num);
         }
@@ -790,10 +769,10 @@ fn extract_jsonl_document(
         if schema.is_synthesized_stored_field(name) {
             continue;
         }
-        if let Some(val) = lookup_json_path(obj, name)
+        if let Some(val) = json::look_up(obj, name)
             && !val.is_null()
         {
-            stored_fields.insert(name.clone(), val.clone());
+            stored_fields.insert(name.clone(), val.into_owned());
         }
     }
 
@@ -803,8 +782,8 @@ fn extract_jsonl_document(
                 let owned: Vec<Option<String>> = cols
                     .iter()
                     .map(|c| {
-                        lookup_json_path(obj, c)
-                            .and_then(json_value_as_string)
+                        json::look_up(obj, c)
+                            .and_then(|value| json_value_as_string(&value))
                             .filter(|s| !s.trim().is_empty())
                     })
                     .collect();
@@ -815,7 +794,7 @@ fn extract_jsonl_document(
                 column,
                 source_separator,
             } => {
-                let paths = extract_json_path_list(lookup_json_path(obj, column));
+                let paths = extract_json_path_list(json::look_up(obj, column).as_deref());
                 hf.expand_path_strings(&paths, source_separator)
             }
         };
@@ -902,10 +881,12 @@ fn extract_jsonl_geo(
 ) -> Option<GeoPoint> {
     let gf = geo_field?;
     let pt = match &gf.source {
-        GeoSource::Object(col) => lookup_json_path(obj, col).and_then(parse_geo_point_from_json),
+        GeoSource::Object(col) => {
+            json::look_up(obj, col).and_then(|value| parse_geo_point_from_json(&value))
+        }
         GeoSource::Columns { lat, lng } => {
-            let la = lookup_json_path(obj, lat).and_then(serde_json::Value::as_f64)?;
-            let lo = lookup_json_path(obj, lng).and_then(serde_json::Value::as_f64)?;
+            let la = json::look_up(obj, lat).and_then(|value| value.as_f64())?;
+            let lo = json::look_up(obj, lng).and_then(|value| value.as_f64())?;
             let p = GeoPoint::new(la, lo);
             p.is_valid().then_some(p)
         }
@@ -948,25 +929,6 @@ pub(crate) fn parse_geo_point_from_str(raw: &str) -> Option<GeoPoint> {
         return parse_geo_point_from_json(&val);
     }
     GeoPoint::parse(trimmed).ok()
-}
-
-fn lookup_json_path<'a>(
-    obj: &'a serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Option<&'a serde_json::Value> {
-    if let Some(direct) = obj.get(key) {
-        return Some(direct);
-    }
-    if !key.contains('.') {
-        return None;
-    }
-    let mut parts = key.split('.');
-    let first = parts.next()?;
-    let mut current = obj.get(first)?;
-    for seg in parts {
-        current = current.as_object()?.get(seg)?;
-    }
-    Some(current)
 }
 
 fn json_value_as_string(val: &serde_json::Value) -> Option<String> {

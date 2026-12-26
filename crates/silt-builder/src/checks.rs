@@ -20,7 +20,7 @@ use silt_engine::{FastFieldKind, RenderingContent};
 
 use crate::strict::closest_name;
 use crate::writer::{BuildSchema, GeoSource, HierarchicalSource};
-use crate::{BuildError, Result, SchemaConfig, lookup_json_path};
+use crate::{BuildError, Result, SchemaConfig, json};
 
 /// Presets of `[tokenizer]`.
 pub(crate) const TOKENIZER_PRESETS: [&str; 1] = ["ja_en_default"];
@@ -45,6 +45,17 @@ pub enum BuildWarning {
         /// Type that the schema gives the column.
         kind: FastFieldKind,
         /// How many rows have such a value.
+        rows: u64,
+        /// The first of these rows, counted from 1.
+        first_row: usize,
+    },
+    /// Some rows have a list in a `[[fields.facet]]` column whose type has one value, which leaves it out.
+    ListInFacet {
+        /// Name of the column.
+        column: String,
+        /// The type for lists of such values.
+        list_type: &'static str,
+        /// How many rows have a list.
         rows: u64,
         /// The first of these rows, counted from 1.
         first_row: usize,
@@ -100,6 +111,18 @@ impl fmt::Display for BuildWarning {
                 write!(
                     f,
                     "`{column}` is not a number of type {kind} in {rows} row{plural}, first in row {first_row}"
+                )
+            }
+            Self::ListInFacet {
+                column,
+                list_type,
+                rows,
+                first_row,
+            } => {
+                let plural = if *rows == 1 { "" } else { "s" };
+                write!(
+                    f,
+                    "the facet `{column}` is a list in {rows} row{plural}, first in row {first_row}, which needs type = \"{list_type}\""
                 )
             }
             Self::NoTextWeight => {
@@ -181,6 +204,23 @@ fn unknown_name(key: &str, name: &str, known: &[&str]) -> BuildError {
     ))
 }
 
+/// How many rows have something in common.
+#[derive(Debug, Clone, Copy, Default)]
+struct RowCount {
+    rows: u64,
+    /// The first of the rows, counted from 1.
+    first_row: usize,
+}
+
+impl RowCount {
+    const fn add(&mut self, row: usize) {
+        if self.rows == 0 {
+            self.first_row = row;
+        }
+        self.rows = self.rows.saturating_add(1);
+    }
+}
+
 /// Collects what the rows of a source tell about the columns of a schema.
 #[derive(Debug)]
 pub(crate) struct SourceCheck<'a> {
@@ -189,8 +229,10 @@ pub(crate) struct SourceCheck<'a> {
     missing: Vec<(&'a str, &'static str)>,
     /// Columns of the first row.
     first_columns: Option<String>,
-    /// For every fast field how many values are not numbers of its type, and the first row with one.
-    misfits: Vec<(u64, usize)>,
+    /// For every fast field the rows whose value is not a number of its type.
+    misfits: Vec<RowCount>,
+    /// For every facet field with one value the rows that have a list instead.
+    lists: Vec<RowCount>,
 }
 
 impl<'a> SourceCheck<'a> {
@@ -200,7 +242,8 @@ impl<'a> SourceCheck<'a> {
             schema,
             missing: Vec::new(),
             first_columns: None,
-            misfits: vec![(0, 0); schema.fast_fields.len()],
+            misfits: vec![RowCount::default(); schema.fast_fields.len()],
+            lists: vec![RowCount::default(); schema.explicit_facet_fields().len()],
         }
     }
 
@@ -223,16 +266,20 @@ impl<'a> SourceCheck<'a> {
                 .collect::<Vec<_>>()
                 .join(", ")
         });
-        (self.missing).retain(|(column, _)| lookup_json_path(row, column).is_none());
+        (self.missing).retain(|(column, _)| json::look_up(row, column).is_none());
     }
 
     /// Notes that `row` has something else than a number of the right type in the fast field at `idx`.
     pub(crate) fn see_misfit(&mut self, idx: usize, row: usize) {
-        if let Some((rows, first_row)) = self.misfits.get_mut(idx) {
-            if *rows == 0 {
-                *first_row = row;
-            }
-            *rows = rows.saturating_add(1);
+        if let Some(misfits) = self.misfits.get_mut(idx) {
+            misfits.add(row);
+        }
+    }
+
+    /// Notes that `row` has a list in the facet field at `idx`, whose type has one value.
+    pub(crate) fn see_list(&mut self, idx: usize, row: usize) {
+        if let Some(lists) = self.lists.get_mut(idx) {
+            lists.add(row);
         }
     }
 
@@ -255,10 +302,23 @@ impl<'a> SourceCheck<'a> {
             );
         }
         let misfits = self.schema.fast_fields.iter().zip(&self.misfits);
-        warnings.extend(misfits.filter(|(_, (rows, _))| *rows > 0).map(
-            |(field, &(rows, first_row))| BuildWarning::NotANumber {
+        warnings.extend(misfits.filter(|(_, count)| count.rows > 0).map(
+            |(field, &RowCount { rows, first_row })| BuildWarning::NotANumber {
                 column: field.name.clone(),
                 kind: field.kind,
+                rows,
+                first_row,
+            },
+        ));
+        let lists = self.schema.explicit_facet_fields().iter().zip(&self.lists);
+        warnings.extend(lists.filter(|(_, count)| count.rows > 0).map(
+            |(field, &RowCount { rows, first_row })| BuildWarning::ListInFacet {
+                column: field.name.clone(),
+                list_type: if field.kind.is_string() {
+                    "string[]"
+                } else {
+                    "u32[]"
+                },
                 rows,
                 first_row,
             },

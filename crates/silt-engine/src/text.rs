@@ -233,21 +233,30 @@ pub(crate) fn tokenize_with_spans(input: &str) -> Vec<TokenRun> {
         .collect()
 }
 
+/// Separates the texts of a list that is one text field. No phrase goes on from one to the next.
+pub const LIST_SEPARATOR: char = '\u{1E}';
+
 /// Tokenizes document text for indexing together with zero-based token run positions.
 ///
 /// Each character-class run increments the position counter by `1`; Kanji 2-grams derived from
 /// 3+ character Kanji runs share their parent run's position so exact phrase search matches
-/// adjacent words seamlessly across both English and Japanese text.
+/// adjacent words seamlessly across both English and Japanese text. A [`LIST_SEPARATOR`] takes up a
+/// position of its own.
 #[must_use]
 pub fn tokenize_document_with_positions(input: &str) -> Vec<(String, u32)> {
     let chars: Vec<char> = normalize_text(input).chars().collect();
     let mut tokens = Vec::new();
-    for (position, (class, run)) in (0_u32..).zip(token_runs(&chars, |&ch| ch)) {
-        tokens.push((run.iter().collect(), position));
-        if class == CharClass::Kanji && run.len() >= 3 {
-            let bigrams = run.windows(2).map(|pair| (pair.iter().collect(), position));
-            tokens.extend(bigrams);
+    let mut position = 0_u32;
+    for text in chars.split(|&ch| ch == LIST_SEPARATOR) {
+        for (class, run) in token_runs(text, |&ch| ch) {
+            tokens.push((run.iter().collect(), position));
+            if class == CharClass::Kanji && run.len() >= 3 {
+                let bigrams = run.windows(2).map(|pair| (pair.iter().collect(), position));
+                tokens.extend(bigrams);
+            }
+            position = position.saturating_add(1);
         }
+        position = position.saturating_add(1);
     }
     tokens
 }
@@ -260,10 +269,13 @@ pub fn text_contains_exact_phrase(text: &str, phrase: &[String]) -> bool {
         return false;
     }
     let chars: Vec<char> = normalize_text(text).chars().collect();
-    let runs: Vec<_> = token_runs(&chars, |&ch| ch).collect();
-    runs.windows(phrase.len()).any(|runs| {
-        let mut pairs = runs.iter().zip(phrase);
-        pairs.all(|(&(class, run), token)| run_yields_token(class, run, token))
+    let mut texts = chars.split(|&ch| ch == LIST_SEPARATOR);
+    texts.any(|text| {
+        let runs: Vec<_> = token_runs(text, |&ch| ch).collect();
+        runs.windows(phrase.len()).any(|runs| {
+            let mut pairs = runs.iter().zip(phrase);
+            pairs.all(|(&(class, run), token)| run_yields_token(class, run, token))
+        })
     })
 }
 
@@ -670,6 +682,22 @@ mod tests {
     }
 
     #[test]
+    fn no_phrase_goes_on_from_one_text_of_a_list_to_the_next() {
+        let list = "Mac\u{1E}Book Pro\u{1E}\u{1E}長財布";
+        let positions = tokenize_document_with_positions(list);
+        let expected = [("mac", 0), ("book", 2), ("pro", 3), ("長財布", 6)];
+        let words = positions
+            .iter()
+            .filter(|(word, _)| word.chars().count() > 2);
+        assert!(words.map(|(word, at)| (word.as_str(), *at)).eq(expected));
+        let contains =
+            |words: [&str; 2]| text_contains_exact_phrase(list, &words.map(str::to_owned));
+        assert!(contains(["book", "pro"]));
+        assert!(!contains(["mac", "book"]));
+        assert!(!contains(["pro", "長財布"]));
+    }
+
+    #[test]
     fn phrase_matching_agrees_with_document_token_positions() {
         let words = [
             "革財布",
@@ -681,7 +709,7 @@ mod tests {
             "wh-1000",
             "7",
         ];
-        let separators = ["", " ", "、"];
+        let separators = ["", " ", "、", "\u{1E}"];
         let mut texts = vec![String::new()];
         for first in words {
             for second in words {
