@@ -131,6 +131,14 @@ fn combination_cases() -> Result<Vec<(&'static str, Query)>> {
             },
         ),
         (
+            "overlapping frequent and rare terms with filters and facets",
+            Query {
+                filter: in_categories(&[10, 20]),
+                facets: vec!["category_id".to_owned(), "brand_id".to_owned()],
+                ..query("half fifth rare edge")
+            },
+        ),
+        (
             "narrow filter",
             Query {
                 filter: in_categories(&[10]),

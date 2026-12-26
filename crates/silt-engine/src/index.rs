@@ -3715,10 +3715,28 @@ impl Index {
         entries: &[ExpandedTermItem],
         scratch: &mut SearchScratch,
     ) -> Result<RoaringBitmap> {
+        self.collect_posting_union(std::iter::once(entries), scratch)
+    }
+
+    fn collect_matched_doc_ids(
+        &self,
+        expanded_groups: &[ExpandedGroup],
+        scratch: &mut SearchScratch,
+    ) -> Result<RoaringBitmap> {
+        self.collect_posting_union(expanded_groups.iter().map(|g| g.terms.as_slice()), scratch)
+    }
+
+    /// An OR query can gather every group into the same buffer. A separate
+    /// bitmap per group would scan and compress the same document range repeatedly.
+    fn collect_posting_union<'a>(
+        &self,
+        groups: impl Iterator<Item = &'a [ExpandedTermItem]> + Clone,
+        scratch: &mut SearchScratch,
+    ) -> Result<RoaringBitmap> {
         let postings_sec = self.postings_range.slice(self.backing.as_bytes())?;
-        // Long lists are gathered in one flat bit array, because converting it once is cheaper than
-        // building and merging a compressed bitmap per term.
-        let postings: u64 = entries.iter().map(|item| u64::from(item.entry.df)).sum();
+        let postings = groups.clone().flatten().fold(0_u64, |sum, item| {
+            sum.saturating_add(u64::from(item.entry.df))
+        });
         let doc_count = self.header.doc_count;
         let dense = postings >= DENSE_COLLECT_MIN_POSTINGS
             && postings.saturating_mul(DENSE_COLLECT_DOCS_PER_POSTING) >= u64::from(doc_count);
@@ -3730,12 +3748,14 @@ impl Index {
 
         let mut group_bm = RoaringBitmap::new();
         let mut short_lists: Vec<u32> = Vec::new();
-        // 得点は一致種別ごとに異なるが、候補の収集では共通の転置リストを一度だけ読む。
-        // 分割語は同じ仮の ID を持っていても転置リストが異なる。
-        let lists = entries.chunk_by(|a, b| {
-            a.matched.term_id == b.matched.term_id
-                && !matches!(a.source, TermSource::Split(_))
-                && !matches!(b.source, TermSource::Split(_))
+        // Different match kinds can share a posting list within a group.
+        // Split words can have the same placeholder ID but different postings.
+        let lists = groups.flat_map(|entries| {
+            entries.chunk_by(|a, b| {
+                a.matched.term_id == b.matched.term_id
+                    && !matches!(a.source, TermSource::Split(_))
+                    && !matches!(b.source, TermSource::Split(_))
+            })
         });
         for list in lists {
             let Some((item, rest)) = list.split_first() else {
@@ -3811,18 +3831,6 @@ impl Index {
         }
         merge_doc_ids(&mut group_bm, &mut short_lists)?;
         Ok(group_bm)
-    }
-
-    fn collect_matched_doc_ids(
-        &self,
-        expanded_groups: &[ExpandedGroup],
-        scratch: &mut SearchScratch,
-    ) -> Result<RoaringBitmap> {
-        let mut union_bm = RoaringBitmap::new();
-        for group in expanded_groups {
-            union_bm |= self.collect_group_doc_ids(&group.terms, scratch)?;
-        }
-        Ok(union_bm)
     }
 
     /// Returns `true` when scanning a whole numeric column beats reading it for `docs` documents only.
