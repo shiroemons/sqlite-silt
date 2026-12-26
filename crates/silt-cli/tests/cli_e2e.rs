@@ -1063,3 +1063,70 @@ fn cli_serve_writes_only_the_search_log_to_standard_output() -> anyhow::Result<(
     fs::remove_file(&log_path)?;
     Ok(())
 }
+
+#[test]
+fn cli_serve_lists_as_many_facet_values_as_it_is_told_to() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let dir = temp_path("facet_limit", "dir");
+    fs::create_dir_all(&dir)?;
+    let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (schema, source, index) = (file("schema.toml"), file("items.jsonl"), file("items.silt"));
+    fs::write(
+        &schema,
+        r#"
+source.id_column = "id"
+tokenizer.preset = "ja_en_default"
+[[fields.text]]
+name = "title"
+weight = 1.0
+[[fields.facet]]
+name = "brand"
+type = "string"
+"#,
+    )?;
+    let rows = (1..=155).map(|id| {
+        serde_json::json!({ "id": id, "title": "mug", "brand": format!("brand {id}") }).to_string()
+    });
+    fs::write(&source, rows.collect::<Vec<_>>().join("\n"))?;
+    run_silt_json(
+        bin,
+        &[
+            "build",
+            "--no-encrypt",
+            "--config",
+            &schema,
+            "--source",
+            &source,
+            "--out",
+            &index,
+        ],
+    )?;
+
+    let request = |brands: u32| {
+        let params = serde_json::json!({ "facets": ["brand"], "maxValuesPerFacet": brands });
+        serde_json::json!({ "requests": [{ "indexName": "default", "params": params }] })
+    };
+    let values = |args: &[&str], brands: u32| -> anyhow::Result<Option<usize>> {
+        let server = Server::start(bin, &index, args)?;
+        let response = server.post("/1/indexes/*/queries", &request(brands).to_string())?;
+        let (_, body) = response.split_once("\r\n\r\n").unwrap_or_default();
+        let body: Value = serde_json::from_str(body)?;
+        let values = body.pointer("/results/0/facets/brand");
+        Ok(values.and_then(Value::as_object).map(serde_json::Map::len))
+    };
+    assert_eq!(values(&[], 1_000)?, Some(100));
+    let more = ["--max-facet-limit", "200"];
+    assert_eq!(values(&more, 1_000)?, Some(155));
+    assert_eq!(values(&more, 120)?, Some(120));
+    // The option goes before what a strict policy has.
+    let strict = [
+        "--strict-public",
+        "--allow-empty-query",
+        "--max-facet-limit",
+        "200",
+    ];
+    assert_eq!(values(&strict, 1_000)?, Some(155));
+
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}

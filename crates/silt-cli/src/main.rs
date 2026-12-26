@@ -407,6 +407,9 @@ struct ServeArgs {
     /// Maximum pagination offset / window (`SearchPolicy::max_offset` and `max_total_window`; raises `max_candidate_limit` when it is smaller).
     #[arg(long)]
     max_offset: Option<usize>,
+    /// Maximum values returned per facet (`SearchPolicy::max_facet_limit`, default: 100, or 50 with `--strict-public`). `InstantSearch` requests for more get this many, and all others are refused.
+    #[arg(long)]
+    max_facet_limit: Option<usize>,
     /// Memory in MB for everything that needs more than 1 MB: large searches, requests, and responses share it (default: 96 per CPU). Those that need more than is left wait, and get `503 Service Unavailable` after 5 seconds.
     #[arg(long, value_name = "MB")]
     memory_budget: Option<NonZeroUsize>,
@@ -447,6 +450,9 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         max_offset: args.max_offset,
         ..PageLimits::default()
     });
+    if let Some(max_facet_limit) = args.max_facet_limit {
+        search_policy.max_facet_limit = max_facet_limit;
+    }
     if args.disable_explain {
         search_policy.allow_explain = false;
     }

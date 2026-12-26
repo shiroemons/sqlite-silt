@@ -760,11 +760,8 @@ pub(crate) fn run_server(
     )?;
     writeln!(
         out,
-        "  Policy     : max_limit={}, max_offset={}, max_window={}, explain={}",
-        config.search_policy.max_limit,
-        config.search_policy.max_offset,
-        config.search_policy.max_total_window,
-        config.search_policy.allow_explain
+        "  Policy     : {}",
+        describe_limits(&config.search_policy)
     )?;
     writeln!(
         out,
@@ -826,6 +823,18 @@ pub(crate) fn run_server(
         });
     }
     Ok(())
+}
+
+/// Says at startup how much a client can ask for at a time.
+fn describe_limits(policy: &SearchPolicy) -> String {
+    format!(
+        "max_limit={}, max_offset={}, max_window={}, max_facet_limit={}, explain={}",
+        policy.max_limit,
+        policy.max_offset,
+        policy.max_total_window,
+        policy.max_facet_limit,
+        policy.allow_explain
+    )
 }
 
 /// Says at startup what clients can see, because by default that is everything in the index.

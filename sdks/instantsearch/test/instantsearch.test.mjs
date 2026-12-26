@@ -2448,6 +2448,7 @@ const POLICIES = [
     { preset: "strict-public", allow_all_attributes: true, allow_empty_query: true, max_offset: 5 },
   ],
   [["--max-limit", "3"], { max_limit: 3 }],
+  [["--max-facet-limit", "1"], { max_facet_limit: 1 }],
   [["--allowed-attributes", "price"], { allowed_attributes: ["price"] }],
 ];
 
