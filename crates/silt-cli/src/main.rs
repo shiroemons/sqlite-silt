@@ -879,11 +879,11 @@ struct BenchArgs {
     /// Synthetic dataset preset (e.g., `10k`, `100k`, `1m`, `5m`).
     #[arg(long, default_value = "10k")]
     preset: String,
-    /// Optional existing `.silt` file to benchmark query-only cold open, latency, and RSS.
+    /// 測定する既存索引。暗号化済みなら復号鍵を指定する。
     #[arg(long)]
     index: Option<PathBuf>,
-    /// Optional path to keep the generated `.silt` index file instead of deleting it.
-    #[arg(long)]
+    /// Optional path to keep the generated index. Encryption requires an explicit key.
+    #[arg(long, conflicts_with = "index")]
     save_index: Option<PathBuf>,
     /// Number of measured iterations per query class.
     #[arg(long, default_value_t = 100)]
@@ -898,7 +898,7 @@ struct BenchArgs {
     #[command(flatten)]
     kanji_infix: KanjiInfixArgs,
     /// Encrypt the generated benchmark index with XChaCha20-Poly1305 before benchmarking.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "index")]
     encrypt: bool,
     /// Benchmark plaintext `mmap` side-by-side with XChaCha20-Poly1305 (HKDF-SHA256 & Argon2id).
     #[arg(long)]
@@ -914,8 +914,17 @@ fn cmd_bench(args: BenchArgs, out: &mut impl Write) -> Result<()> {
     let has_existing_index = args.index.is_some();
     let keep_saved_index = args.save_index.is_some();
 
-    if args.compare_encrypted && has_existing_index {
-        anyhow::bail!("`--compare-encrypted` cannot be combined with `--index`");
+    if args.compare_encrypted && (has_existing_index || args.encrypt) {
+        anyhow::bail!("`--compare-encrypted` cannot be combined with `--index` or `--encrypt`");
+    }
+    if keep_saved_index && args.encrypt && provided_key.is_none() {
+        anyhow::bail!("provide a key or passphrase to keep an encrypted index with --save-index");
+    }
+    if let (Some(dest), Some(key)) = (&args.save_index, &args.key.key_file)
+        && dest.try_exists()?
+        && fs::canonicalize(dest)? == fs::canonicalize(key)?
+    {
+        anyhow::bail!("--save-index would replace the key file");
     }
 
     let (index_path, cleanup_temp, build_summary, plain_bytes) = if let Some(path) = args.index {
@@ -963,9 +972,9 @@ fn cmd_bench(args: BenchArgs, out: &mut impl Write) -> Result<()> {
             out,
         )
     } else {
-        let encrypt_generated = args.encrypt || (!has_existing_index && provided_key.is_some());
+        let encrypt_generated = !has_existing_index && (args.encrypt || provided_key.is_some());
         run_single_bench(
-            &args.preset,
+            (!has_existing_index).then_some(args.preset.as_str()),
             &index_path,
             plain_bytes,
             build_summary.as_ref(),
@@ -987,7 +996,7 @@ fn cmd_bench(args: BenchArgs, out: &mut impl Write) -> Result<()> {
     reason = "CLI benchmark dispatcher passes parsed options cleanly without extra wrapper boilerplate"
 )]
 fn run_single_bench(
-    preset_raw: &str,
+    preset_raw: Option<&str>,
     index_path: &Path,
     plain_bytes: u64,
     build_summary: Option<&serde_json::Value>,

@@ -26,6 +26,8 @@ cargo run --release -p silt-cli -- bench --index catalog.silt --key-file catalog
 just example-scale 100k
 ```
 
+`--index` opens an existing file read-only. It cannot be combined with `--encrypt`, `--save-index`, or `--compare-encrypted`. To keep a generated encrypted index, supply a key or passphrase with `--save-index`. An ephemeral key is only suitable for a temporary benchmark.
+
 To find out why something is slow, see the [Profiling Guide](../docs/profiling.md).
 
 ## Measured Encryption Overhead (Apple Silicon, `--release`)

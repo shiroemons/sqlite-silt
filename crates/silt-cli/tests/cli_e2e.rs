@@ -608,6 +608,40 @@ fn cli_zero_config_build_and_init_for_csv_and_tsv() {
 }
 
 #[test]
+fn bench_never_encrypts_an_input_or_saves_an_unrecoverable_index() -> anyhow::Result<()> {
+    let index = temp_path("bench", "silt");
+    let bench = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_silt"));
+        cmd.env_remove("SILT_KEY")
+            .env_remove("SILT_PASSPHRASE")
+            .args(["bench", "--iterations", "1"]);
+        cmd
+    };
+    let generate = || {
+        let mut cmd = bench();
+        cmd.args(["--preset", "100", "--save-index"]).arg(&index);
+        cmd
+    };
+    assert!(!generate().arg("--encrypt").output()?.status.success());
+    assert!(!index.try_exists()?);
+    assert!(generate().output()?.status.success());
+    let original = fs::read(&index)?;
+    for flag in ["--encrypt", "--compare-encrypted"] {
+        let out = bench().arg("--index").arg(&index).arg(flag).output()?;
+        assert!(!out.status.success());
+        assert_eq!(fs::read(&index)?, original);
+    }
+    let out = bench().arg("--index").arg(&index).output()?;
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert!(report["preset"].is_null());
+    assert_eq!(report["doc_count"], 100);
+    assert_eq!(fs::read(&index)?, original);
+    fs::remove_file(index)?;
+    Ok(())
+}
+
+#[test]
 fn cli_bench_compare_encrypted_reports_all_three_modes() {
     let bin = env!("CARGO_BIN_EXE_silt");
     let out = Command::new(bin)
