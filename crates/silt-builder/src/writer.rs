@@ -128,8 +128,16 @@ pub enum FastFieldValue {
 }
 
 impl FastFieldValue {
-    fn encode_as(self, kind: FastFieldKind, out: &mut Vec<u8>) {
-        match (self, kind) {
+    fn encode_as(self, field: &BuildFastField, external_id: i64, out: &mut Vec<u8>) -> Result<()> {
+        let invalid_float = || {
+            BuildError::InvalidSchema(format!(
+                "fast field `{}` for external_id {external_id} is not finite as {:?}",
+                field.name, field.kind
+            ))
+        };
+        match (self, field.kind) {
+            (Self::F32(v), _) if !v.is_finite() => return Err(invalid_float()),
+            (Self::F64(v), _) if !v.is_finite() => return Err(invalid_float()),
             (Self::I64(v), FastFieldKind::I64) => out.extend_from_slice(&v.to_le_bytes()),
             (Self::U32(v), FastFieldKind::I64) => {
                 out.extend_from_slice(&i64::from(v).to_le_bytes());
@@ -156,6 +164,9 @@ impl FastFieldValue {
                     reason = "explicit schema-configured f32 fast field narrowing"
                 )]
                 let narrow = v as f32;
+                if !narrow.is_finite() {
+                    return Err(invalid_float());
+                }
                 out.extend_from_slice(&narrow.to_le_bytes());
             }
             (Self::I64(v), FastFieldKind::F32) => {
@@ -181,6 +192,7 @@ impl FastFieldValue {
                 out.extend_from_slice(&0_u32.to_le_bytes());
             }
         }
+        Ok(())
     }
 }
 
@@ -915,7 +927,7 @@ impl BuildAccumulator {
                         .get(idx)
                         .copied()
                         .unwrap_or(FastFieldValue::I64(0));
-                    val.encode_as(col_spec.kind, buf);
+                    val.encode_as(col_spec, doc.external_id, buf)?;
                 }
             }
 

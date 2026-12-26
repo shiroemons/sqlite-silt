@@ -218,6 +218,19 @@ fn a_missing_column_of_weight_0_does_not_stop_the_build() -> TestResult {
 }
 
 #[test]
+fn an_overflowing_fast_field_cannot_reach_the_index() -> TestResult {
+    let schema = SCHEMA.replace("type = \"f64\"", "type = \"f32\"");
+    let rows = ROW.replace("4.5", "1e40");
+    let source = TempFile::with("jsonl", &rows)?;
+    let result = compile(&schema, &source);
+    assert!(
+        matches!(result, Err(silt_builder::BuildError::InvalidSchema(ref msg)) if msg.contains("rating") && msg.contains("not finite"))
+    );
+    compile(SCHEMA, &source)?;
+    Ok(())
+}
+
+#[test]
 fn values_that_are_not_numbers_of_the_type_give_a_warning() -> TestResult {
     let rows = |column: &str, value: &str| {
         let good = ROW.replace("\"id\":1", "\"id\":2");
