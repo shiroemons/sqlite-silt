@@ -846,7 +846,7 @@ test("Phase 1 tri-mode parity: HTTP (silt serve), Wasm (SiltWasm), and Local (Si
       sale,
       tags,
       _tags: tags,
-      city,
+      city: i === 14 ? "1" : i === 15 ? "001" : city,
       price_yen: priceYen,
       author: {
         name: i === 0 ? "Apple Team" : "Editor",
@@ -1127,6 +1127,18 @@ stored = ["brand", "status", "tags", "author", "secret", "price_yen"]
       ]);
       const maxTopScore = optBatch.results[0].hits[0]._score;
       const sumTopScore = optBatch.results[1].hits[0]._score;
+      const codes = await client.search(
+        ["001", '"001"'].map((label) => ({
+          indexName: "catalog",
+          params: {
+            numericFilters: ["price_yen>=1500", "price_yen<=1600"],
+            optionalFilters: [`city:${label}<score=10>`],
+          },
+        })),
+      );
+      for (const result of codes.results) {
+        assert.deepEqual(result.hits.map((hit) => hit.objectID), ["16", "15"], name);
+      }
       assert.ok(
         sumTopScore > maxTopScore + 3.0,
         `${name}: sumOrFiltersScores=true (${sumTopScore}) must exceed false (${maxTopScore})`,

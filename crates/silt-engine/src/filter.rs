@@ -657,9 +657,11 @@ pub fn parse_optional_filter_atom(raw: &str) -> Result<Option<OptionalFilter>> {
         return Ok(None);
     }
 
-    let value = val_str
-        .parse::<i64>()
-        .map_or(FilterValue::Str(val_str), FilterValue::Int);
+    // String facets distinguish "001" from "1". Only convert labels that round-trip exactly.
+    let value = match val_str.parse::<i64>() {
+        Ok(number) if number.to_string() == val_str => FilterValue::Int(number),
+        _ => FilterValue::Str(val_str),
+    };
 
     Ok(Some(OptionalFilter {
         field,
@@ -1576,6 +1578,17 @@ mod tests {
             ")".repeat(MAX_FILTER_DEPTH + 5)
         );
         assert!(parse_algolia_filters(&deep).is_err());
+    }
+
+    #[test]
+    fn optional_filters_preserve_numeric_looking_labels() -> Result<()> {
+        for atom in ["code:001<score=10>", r#"code:"001"<score=10>"#] {
+            assert_eq!(
+                parse_optional_filter_atom(atom)?.map(|filter| filter.value),
+                Some(FilterValue::Str("001".to_owned()))
+            );
+        }
+        Ok(())
     }
 
     #[test]
