@@ -924,7 +924,7 @@ pub struct Index {
     kana_infix: Option<KanaInfixSection>,
     facet_store: FacetStore,
     facet_name_to_id: HashMap<String, FieldId>,
-    facet_label_to_id: HashMap<String, HashMap<String, i64>>,
+    unsorted_facet_labels: HashMap<String, HashMap<String, i64>>,
     external_id_range: ByteRange,
     external_id_fallback: TryOnceLock<ExternalIds>,
     fast_field_bounds: OnceLock<BTreeMap<String, (f64, f64)>>,
@@ -1076,7 +1076,7 @@ impl Index {
             )));
         }
 
-        let (facet_store, facet_name_to_id, facet_label_to_id) =
+        let (facet_store, facet_name_to_id, unsorted_facet_labels) =
             parse_facets_and_labels(bytes, facets_range, &metadata)?;
 
         let (external_id_range, fast_columns, text_fields) =
@@ -1100,7 +1100,7 @@ impl Index {
             kana_infix,
             facet_store,
             facet_name_to_id,
-            facet_label_to_id,
+            unsorted_facet_labels,
             external_id_range,
             external_id_fallback: TryOnceLock::new(),
             fast_field_bounds: OnceLock::new(),
@@ -1158,6 +1158,10 @@ impl Index {
     /// Returns diagnostic metadata describing this index snapshot.
     #[must_use]
     pub fn info(&self) -> IndexInfo {
+        self.info_for_attributes(|_| true)
+    }
+
+    fn info_for_attributes(&self, include: impl Fn(&str) -> bool) -> IndexInfo {
         let mut schema_hash_hex = String::with_capacity(32);
         for byte in self.header.schema_hash {
             use std::fmt::Write;
@@ -1176,7 +1180,13 @@ impl Index {
             bm25_b: self.metadata.bm25_b,
             text_fields: self.metadata.text_fields.clone(),
             facet_fields: self.metadata.facet_fields.clone(),
-            facet_dictionaries: self.metadata.facet_dictionaries.clone(),
+            facet_dictionaries: self
+                .metadata
+                .facet_dictionaries
+                .iter()
+                .filter(|(name, _)| include(name))
+                .map(|(name, labels)| (name.clone(), labels.clone()))
+                .collect(),
             hierarchical_facets: self.metadata.hierarchical_facets.clone(),
             fast_fields: self.fast_field_names(),
             stored_fields: self.metadata.stored_fields.clone(),
@@ -1201,7 +1211,7 @@ impl Index {
     /// building an index from it and comparing these. The IDs of the fields count the visible ones only.
     #[must_use]
     pub fn info_with_policy(&self, policy: &SearchPolicy) -> IndexInfo {
-        let mut info = self.info();
+        let mut info = self.info_for_attributes(|name| policy.allows_attribute(name));
         info.search_defaults = info.search_defaults.under(policy);
         if policy.allowed_attributes.is_none() {
             return info;
@@ -1220,8 +1230,6 @@ impl Index {
         for (id, field) in (0..=u16::MAX).zip(&mut info.facet_fields) {
             field.id = FieldId(id);
         }
-        info.facet_dictionaries
-            .retain(|name, _| policy.allows_attribute(name));
         info.hierarchical_facets.retain_mut(|facet| {
             facet
                 .attributes
@@ -3146,14 +3154,10 @@ impl Index {
             let values: Cow<'_, [i64]> = match predicate {
                 FilterPredicate::In(values) => Cow::Borrowed(values),
                 FilterPredicate::InStrings(labels) => {
-                    let Some(ids) = self.facet_label_to_id.get(field) else {
+                    let Some(id_for) = self.facet_label_lookup(field) else {
                         return Ok(None);
                     };
-                    labels
-                        .iter()
-                        .filter_map(|label| ids.get(label))
-                        .copied()
-                        .collect()
+                    labels.iter().filter_map(|label| id_for(label)).collect()
                 }
                 FilterPredicate::Range(range) => {
                     let Some(&col) = self.fast_columns.get(field) else {
@@ -3339,6 +3343,20 @@ impl Index {
         }
     }
 
+    fn facet_label_lookup(&self, field: &str) -> Option<impl Fn(&str) -> Option<i64> + '_> {
+        let dict = self.metadata.facet_dictionaries.get(field)?;
+        let fallback = self.unsorted_facet_labels.get(field);
+        Some(move |label: &str| {
+            if let Some(ids) = fallback {
+                return ids.get(label).copied();
+            }
+            let id = dict
+                .binary_search_by(|entry| entry.as_str().cmp(label))
+                .ok()?;
+            i64::try_from(id).ok()
+        })
+    }
+
     fn resolve_facet_bitmap<'a>(
         &'a self,
         facets_sec: &'a [u8],
@@ -3348,9 +3366,12 @@ impl Index {
         let Some(&field_id) = self.facet_name_to_id.get(field) else {
             return Ok(None);
         };
-        if let Some(label_map) = self.facet_label_to_id.get(field) {
-            let label = value.to_label();
-            let Some(&val_id) = label_map.get(&label) else {
+        if let Some(id_for) = self.facet_label_lookup(field) {
+            let key = match value {
+                FilterValue::Str(label) => id_for(label),
+                FilterValue::Int(number) => id_for(&number.to_string()),
+            };
+            let Some(val_id) = key else {
                 return Ok(None);
             };
             return self.facet_store.get_bitmap(facets_sec, field_id, val_id);
@@ -4285,15 +4306,20 @@ fn parse_facets_and_labels(
             )));
         }
     }
-    let facet_label_to_id = build_facet_label_index(&metadata.facet_dictionaries)?;
-    Ok((facet_store, facet_name_to_id, facet_label_to_id))
+    let fallback = index_unsorted_labels(&metadata.facet_dictionaries)?;
+    Ok((facet_store, facet_name_to_id, fallback))
 }
 
-fn build_facet_label_index(
+// The builder assigns IDs in lexical order, so a binary search of the metadata usually suffices.
+// Keep a reverse map only for dictionaries whose original IDs would change if sorted.
+fn index_unsorted_labels(
     facet_dictionaries: &BTreeMap<String, Vec<String>>,
 ) -> Result<HashMap<String, HashMap<String, i64>>> {
-    let mut facet_label_to_id = HashMap::with_capacity(facet_dictionaries.len());
+    let mut facet_label_to_id = HashMap::new();
     for (field_name, dict) in facet_dictionaries {
+        if dict.is_sorted_by(|a, b| a < b) {
+            continue;
+        }
         let mut label_map = HashMap::with_capacity(dict.len());
         for (idx, label) in dict.iter().enumerate() {
             let id_i64 = i64::try_from(idx).map_err(|_| {
@@ -4822,6 +4848,21 @@ const fn orders_by_score_first(resolved_sorts: &[ResolvedSort]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorted_facet_dictionaries_need_no_second_copy() -> Result<()> {
+        let dictionaries = BTreeMap::from([
+            ("sorted".to_owned(), vec!["001".to_owned(), "1".to_owned()]),
+            ("legacy".to_owned(), vec!["1".to_owned(), "001".to_owned()]),
+        ]);
+        let fallback = index_unsorted_labels(&dictionaries)?;
+        assert!(!fallback.contains_key("sorted"));
+        assert_eq!(
+            fallback.get("legacy").and_then(|ids| ids.get("001")),
+            Some(&1)
+        );
+        Ok(())
+    }
 
     #[test]
     fn set_bits_marks_dense_and_sparse_lists() {
