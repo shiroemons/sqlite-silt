@@ -60,15 +60,26 @@ pub enum BuildWarning {
         /// The first of these rows, counted from 1.
         first_row: usize,
     },
-    /// 配列型のファセットに格納できない値がある。
-    InvalidFacetList {
-        /// 対象の列名。
+    /// Some values cannot be stored in a single-valued facet.
+    InvalidFacetValue {
+        /// Name of the column.
         column: String,
-        /// スキーマが要求する配列型。
-        list_type: &'static str,
-        /// 不正な値を含む行数。
+        /// Type required by the schema.
+        value_type: &'static str,
+        /// Number of rows with invalid values.
         rows: u64,
-        /// 最初に該当する行番号（1 始まり）。
+        /// First affected row, counted from 1.
+        first_row: usize,
+    },
+    /// Some values cannot be stored in a multi-valued facet.
+    InvalidFacetList {
+        /// Name of the column.
+        column: String,
+        /// List type required by the schema.
+        list_type: &'static str,
+        /// Number of rows with invalid values.
+        rows: u64,
+        /// First affected row, counted from 1.
         first_row: usize,
     },
     /// Every `[[fields.text]]` has the weight 0, so no match counts more than another.
@@ -136,7 +147,13 @@ impl fmt::Display for BuildWarning {
                     "the facet `{column}` is a list in {rows} row{plural}, first in row {first_row}, which needs type = \"{list_type}\""
                 )
             }
-            Self::InvalidFacetList {
+            Self::InvalidFacetValue {
+                column,
+                value_type: list_type,
+                rows,
+                first_row,
+            }
+            | Self::InvalidFacetList {
                 column,
                 list_type,
                 rows,
@@ -255,6 +272,7 @@ pub(crate) struct SourceCheck<'a> {
     /// For every fast field the rows whose value is not a number of its type.
     misfits: Vec<RowCount>,
     facet_misfits: Vec<RowCount>,
+    scalar_misfits: Vec<RowCount>,
 }
 
 impl<'a> SourceCheck<'a> {
@@ -266,6 +284,7 @@ impl<'a> SourceCheck<'a> {
             first_columns: None,
             misfits: vec![RowCount::default(); schema.fast_fields.len()],
             facet_misfits: vec![RowCount::default(); schema.explicit_facet_fields().len()],
+            scalar_misfits: vec![RowCount::default(); schema.explicit_facet_fields().len()],
         }
     }
 
@@ -294,6 +313,12 @@ impl<'a> SourceCheck<'a> {
     /// Notes that `row` has something else than a number of the right type in the fast field at `idx`.
     pub(crate) fn see_misfit(&mut self, idx: usize, row: usize) {
         if let Some(misfits) = self.misfits.get_mut(idx) {
+            misfits.add(row);
+        }
+    }
+
+    pub(crate) fn see_scalar_misfit(&mut self, idx: usize, row: usize) {
+        if let Some(misfits) = self.scalar_misfits.get_mut(idx) {
             misfits.add(row);
         }
     }
@@ -362,6 +387,25 @@ impl<'a> SourceCheck<'a> {
                 }
             },
         ));
+        let scalars = self
+            .schema
+            .explicit_facet_fields()
+            .iter()
+            .zip(&self.scalar_misfits);
+        for (field, &RowCount { rows, first_row }) in scalars {
+            if rows > 0 {
+                warnings.push(BuildWarning::InvalidFacetValue {
+                    column: field.name.clone(),
+                    value_type: if field.kind.is_string() {
+                        "string"
+                    } else {
+                        "i64"
+                    },
+                    rows,
+                    first_row,
+                });
+            }
+        }
         warnings.extend(definition_warnings(self.schema));
         Ok(warnings)
     }

@@ -255,6 +255,49 @@ fn values_that_are_not_numbers_of_the_type_give_a_warning() -> TestResult {
 }
 
 #[test]
+fn scalar_facet_checks_distinguish_invalid_values_lists_and_missing_data() -> TestResult {
+    let row = |brand| ROW.replace(r#""Hario""#, brand);
+    let rows = format!(
+        "{}\n{}\n{}\n{}",
+        row("null"),
+        row("123").replace("\"id\":1", "\"id\":2"),
+        row("[1]").replace("\"id\":1", "\"id\":3"),
+        ROW.replace("\"id\":1", "\"id\":4")
+            .replace(r#""brand":"Hario","#, ""),
+    );
+    let messages = warnings(SCHEMA, &rows)?;
+    assert_eq!(messages.len(), 2);
+    assert!(
+        messages
+            .iter()
+            .any(|msg| msg.contains("is a list in 1 row, first in row 3"))
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|msg| msg.contains("invalid string values in 1 row, first in row 2"))
+    );
+
+    let schema = SCHEMA.replace("type = \"string\"", "type = \"i64\"");
+    let messages = warnings(&schema, &row("\"123\""))?;
+    assert!(
+        messages
+            .iter()
+            .any(|msg| msg.contains("invalid i64 values in 1 row, first in row 1"))
+    );
+    let csv = "id,title,body,brand,region,city,price,stock,rating,lat,lng,url\n\
+               1,mug,blue,,Kanto,Tokyo,980,3,4.5,35.6,139.7,/1\n\
+               2,cup,red,bad,Kanto,Tokyo,980,3,4.5,35.6,139.7,/2\n";
+    let index = compile(&schema, &TempFile::with("csv", csv)?)?;
+    assert!(index.warnings().iter().any(|warning| {
+        warning
+            .to_string()
+            .contains("invalid i64 values in 1 row, first in row 2")
+    }));
+    Ok(())
+}
+
+#[test]
 fn numbers_in_csv_and_sqlite_are_checked_too() -> TestResult {
     let header = "id,title,body,brand,region,city,price,stock,rating,lat,lng,url";
     let csv = format!(

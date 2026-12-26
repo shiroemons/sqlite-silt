@@ -753,7 +753,13 @@ fn extract_json_document(
         let raw = json::look_up(obj, &ff.name);
         let (value, fits) = extract_json_facet_input(raw.as_deref(), ff.kind);
         if !fits {
-            check.see_facet_misfit(idx, row_num);
+            if matches!(ff.kind, FacetFieldKind::Integer | FacetFieldKind::String)
+                && !raw.as_deref().is_some_and(serde_json::Value::is_array)
+            {
+                check.see_scalar_misfit(idx, row_num);
+            } else {
+                check.see_facet_misfit(idx, row_num);
+            }
         }
         facet_values.push(value);
     }
@@ -1052,7 +1058,7 @@ fn extract_json_facet_input(
         return (FacetInput::None, true);
     };
     match kind {
-        FacetFieldKind::Integer => (FacetInput::from(v.as_i64()), !v.is_array()),
+        FacetFieldKind::Integer => (FacetInput::from(v.as_i64()), v.is_i64()),
         FacetFieldKind::IntegerArray => match v {
             serde_json::Value::Number(n) => (FacetInput::from(n.as_i64()), n.is_i64()),
             serde_json::Value::Array(arr) => int_facet_values(arr),
@@ -1062,7 +1068,7 @@ fn extract_json_facet_input(
         FacetFieldKind::String => (
             v.as_str()
                 .map_or(FacetInput::None, |s| FacetInput::Str(s.to_owned())),
-            !v.is_array(),
+            v.is_string(),
         ),
         FacetFieldKind::StringArray => match v {
             serde_json::Value::Array(arr) => string_facet_values(arr),

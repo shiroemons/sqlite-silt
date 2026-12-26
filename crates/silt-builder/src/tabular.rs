@@ -203,7 +203,13 @@ impl CellValue {
 
     fn to_facet_input(&self, kind: FacetFieldKind) -> (FacetInput, bool) {
         let value = match kind {
-            FacetFieldKind::Integer => FacetInput::from(self.as_i64()),
+            FacetFieldKind::Integer => {
+                let number = self.as_i64();
+                return (
+                    FacetInput::from(number),
+                    number.is_some() || matches!(self, Self::Empty),
+                );
+            }
             FacetFieldKind::IntegerArray => match self {
                 Self::Empty => FacetInput::None,
                 Self::Int(v) => FacetInput::Int(*v),
@@ -869,7 +875,11 @@ impl TabularColumnPlan {
                 .get(idx)
                 .map_or((FacetInput::None, true), |cell| cell.to_facet_input(kind));
             if !fits {
-                check.see_facet_misfit(facet_idx, row_num);
+                if kind == FacetFieldKind::Integer {
+                    check.see_scalar_misfit(facet_idx, row_num);
+                } else {
+                    check.see_facet_misfit(facet_idx, row_num);
+                }
             }
             facet_values.push(val);
         }
