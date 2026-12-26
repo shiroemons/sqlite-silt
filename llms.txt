@@ -2,7 +2,7 @@
 
 > Read-only, `mmap`-backed, typo-tolerant search engine and SQLite loadable extension written in Pure Rust — built for Japanese + English catalogs (10K–5M docs), sub-15ms p99 latency, and low-memory containers, mobile apps, and WebAssembly without a separate search daemon.
 
-Silt follows a read-only CQRS model: compile source data (SQLite, JSONL, CSV, TSV, or Excel/ODS `.xlsx`/`.xls`/`.ods`) offline into a single architecture-independent Little-Endian `.silt` file via `silt build`, then query it online via `mmap` or in-memory buffers.
+Silt follows a read-only CQRS model: compile source data (SQLite, JSON, JSONL, CSV, TSV, or Excel/ODS `.xlsx`/`.xls`/`.ods`) offline into a single architecture-independent Little-Endian `.silt` file via `silt build`, then query it online via `mmap` or in-memory buffers.
 
 Key facts to know before integrating or modifying Silt:
 

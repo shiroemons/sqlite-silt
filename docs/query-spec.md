@@ -164,7 +164,7 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
   - `match_all_terms`: When `true` (enabled by default in the InstantSearch adapters; `false` by default on direct Silt `Query` for v1 compatibility), all non-optional query tokens must match (`AND`).
   - `remove_words_if_no_results`: Fallback strategy when an `AND` query matches zero documents (`"none"`, `"lastWords"`, `"firstWords"`, `"allOptional"`).
   - `optional_words`: Query tokens treated as optional even when `match_all_terms: true`.
-  - `enable_synonyms`: Set to `false` to disable index synonym expansion for a query (default `true`).
+  - `enable_synonyms`: Set to `false` to disable [index synonyms](#synonyms-synonym) for a query (default `true`).
 
 ### Rules Response, Ranking Diagnostics, Click Analytics & Log Records
 - **`enable_rules` & `rule_contexts`**: Index rules (`[[rules]]` in `schema.toml`) support optional `id`, `contexts`, `action` (`boost` / `demote` / `exclude` / `none`), and arbitrary JSON `user_data`. Rules declaring `contexts` fire only when at least one context matches `query.rule_contexts`. Setting `enable_rules: false` skips all index rules (still respecting `query.exclude`).
@@ -282,7 +282,7 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
   - `user_token` comes from the Algolia parameter `userToken`, or from the header `X-User-Token` or `X-Algolia-UserToken`. A token with characters that Algolia does not allow, such as those of an e-mail address, is left out. There is never an IP address in the log
   - `tags` are the `analyticsTags` of InstantSearch. `trace_id` comes from the header `traceparent` or `X-Cloud-Trace-Context`
   - Searches with `analytics: false` are not logged. InstantSearch sets it for the additional searches with which it counts facet values. For `/indexes/:alias/search`, it is `?analytics=false` in the URL, with `GET` and `POST`, and the playground uses that. Searches in facet values, requests without a valid API key, and requests that the server was too busy to read are not logged either
-- Security & anti-scraping flags: `--key-file`, `--key-hex` (`SILT_KEY`), `--passphrase` (`SILT_PASSPHRASE`), `--strict-public`, `--api-key` (`SILT_API_KEY`), `--admin-key` (`SILT_ADMIN_KEY`), `--max-limit`, `--max-offset`, `--memory-budget`, `--allowed-attributes`, `--allowed-query-attributes`, `--disable-explain`, `--disable-empty-query`, `--allow-empty-query`, `--disable-playground`, `--disable-introspection`, `--cors-origin` (see [`docs/security.md`](security.md))
+- Security & anti-scraping flags: `--key-file`, `--key-hex` (`SILT_KEY`), `--passphrase` (`SILT_PASSPHRASE`), `--strict-public`, `--api-key` (`SILT_API_KEY`), `--admin-key` (`SILT_ADMIN_KEY`), `--max-limit`, `--max-offset`, `--max-facet-limit`, `--memory-budget`, `--allowed-attributes`, `--allowed-query-attributes`, `--disable-explain`, `--disable-empty-query`, `--allow-empty-query`, `--disable-playground`, `--disable-introspection`, `--cors-origin` (see [`docs/security.md`](security.md))
 
 ### Search Log Report (`silt report`)
 The [search log guide](search-log.md) shows how to get a log in every environment, and what to do about the results. `silt report <LOG>...` reads the logs of `silt serve --search-log` (`-` for standard input) and prints what users searched for, found, and clicked, in total, by day, and by query.
@@ -374,6 +374,16 @@ Whether a compound is one word, several, or has a hyphen differs from one title 
 - A word that differs in nothing but its separators counts as `Spacing`, which ranks below the same spelling and above longer words. If the last part or the joined word is only the start of a word, it counts as `Prefix`. `explain` shows the parts with spaces (`"matched_term": "mac book"`), and `highlight` marks each of them (`<em>Mac</em> <em>Book</em>`).
 - Neither counts as a typo, so `"typo_tolerance": "min"` and `"strict"` treat them like the same spelling, and `disable_typo_tolerance_on_attributes` does not apply. `"typo_tolerance": false` turns both off.
 - Quoted tokens and `-term` exclusions stay exact. Split and joined words match without typos, synonyms, and `ignore_plurals`.
+
+### Synonyms (`Synonym`)
+The `[synonyms]` of `schema.toml` also find documents with other words. `"tv" = ["television", "tele vision"]` lets `tv` find both, but not the other way round. They count as `Synonym`, which ranks below the words of the query:
+- A synonym with several words matches documents that have them one after the other in the same text field. This needs an index with `store_positions = true` (or `silt build --positions`). Without positions, all documents with the words anywhere would match, so such a synonym finds nothing and `silt build` warns about it.
+- A term with several words (`"tele vision" = ["tv"]`) applies where the query has these words next to each other in this order. It does not need positions. The other words of the query still have to match with `match_all_terms`.
+- Text is split into words like a query. `sonyカメラ` therefore is two words, and `wi-fi` is one.
+- Synonyms match only as a whole: not with typos, while they are typed, inside of compounds, or [with other separators](#words-that-are-separated-differently-spacing). List every spelling that documents have.
+- `highlight` marks each word of a synonym, and `explain` shows them with spaces (`"matched_term": "tele vision"`).
+- Quoted tokens, `-term` exclusions, and queries with `"enable_synonyms": false` do not use synonyms.
+- In v0.19.0 and older, neither synonyms nor terms with several words find anything. Rebuild the index to use them.
 
 ## Scoring & Merchandising Order
 1. **Text Relevance**: `text_score = sum(BM25F(term) * match_decay)` (configurable per-field weights, and `k1` and `b` from `[ranking]` in `schema.toml`, which are `1.2` and `0.75` by default). A field with weight `0` adds no score, so a document whose query terms match only there is not a hit. Quoted phrases and exclusions still look at it.

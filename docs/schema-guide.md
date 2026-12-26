@@ -9,7 +9,7 @@ A beginner-friendly guide to designing `schema.toml` and understanding how Silt 
 Silt compiles your data offline into a **single read-only `.silt` file**, then queries it at sub-millisecond speed:
 
 ```text
-Your data (SQLite / JSONL / CSV / TSV / Excel .xlsx)
+Your data (SQLite / JSON / JSONL / CSV / TSV / Excel .xlsx)
         │
         │  1) Optional: create schema.toml (`silt init`), or omit `--config` to auto-infer on `silt build`
         ▼
@@ -28,13 +28,13 @@ Your data (SQLite / JSONL / CSV / TSV / Excel .xlsx)
 
 ## 2. Fastest Way to Start: `silt init`
 
-You do not need to write `schema.toml` from scratch. Point `silt init` at an existing SQLite database, JSONL, CSV, TSV, or Excel (`.xlsx`/`.xls`/`.ods`) file, or pick a starter template:
+You do not need to write `schema.toml` from scratch. Point `silt init` at an existing SQLite database, JSON (an array of objects), JSONL, CSV, TSV, or Excel (`.xlsx`/`.xls`/`.ods`) file, or pick a starter template:
 
 ```bash
 # Infer columns automatically from an existing SQLite database
 silt init --source app.sqlite --table items --out schema.toml
 
-# Infer columns from CSV, TSV, Excel (.xlsx/.xls/.ods), or JSONL
+# Infer columns from CSV, TSV, Excel (.xlsx/.xls/.ods), JSONL, or a JSON array (.json)
 # Add `--store` to embed display attributes for `silt serve` and InstantSearch
 silt init --source catalog.csv --store --out schema.toml
 silt init --source places.tsv --store --out schema.toml
@@ -158,9 +158,9 @@ silt build --config schema.toml --source catalog.jsonl --out catalog.silt --deny
 
 # [Required] Source extraction settings
 [source]
-# SQL SELECT streamed during `silt build` (required for SQLite; optional for JSONL/CSV/TSV/Excel)
+# SQL SELECT streamed during `silt build` (required for SQLite; optional for JSON/JSONL/CSV/TSV/Excel)
 query = "SELECT id, title, brand_name, description, category_id, brand_id, price_yen, sales_30d FROM items WHERE is_deleted = 0"
-# Unique 64-bit integer primary key column (or "_row" to auto-assign 1-based row numbers for CSV/TSV/Excel/JSONL)
+# Unique 64-bit integer primary key column (or "_row" to auto-assign 1-based row numbers for all but SQLite)
 id_column = "id"
 # Optional CSV/TSV delimiter override (e.g. ",", ";", "|", "\t")
 # delimiter = ","
@@ -251,9 +251,12 @@ attributes_to_retrieve = ["title", "price_yen"]   # Default: none
 # bm25_k1 = 1.2   # 0..=10. With 0, a word counts the same however often it occurs in a document
 # bm25_b = 0.75   # 0..=1. With 0, a word counts the same in long and short fields
 
-# [Optional] Synonym dictionary (expanded at query time with 0.6x decay)
+# [Optional] Synonyms, which rank below the words of the query. They work in one direction only.
+# Synonyms with several words need `store_positions = true`
 [synonyms]
 "マグカップ" = ["コーヒーカップ", "mug"]
+"tv" = ["television", "tele vision"]
+"tele vision" = ["tv"]
 
 # [Optional] Default merchandising rules. `action` is { boost = N }, { demote = N }, "exclude", or "none"
 [[rules]]
@@ -278,6 +281,11 @@ action = { boost = 0.5 }
 - **How do I set up hierarchical category menus (`HierarchicalMenu` / `Breadcrumb`)?**
   - Add a `[[fields.hierarchical]]` block in `schema.toml` using either `columns = ["region", "prefecture", "category"]` or `source = "category_path"` (with optional `source_separator = "/"` and `max_depth = 3`). Silt compiles `<name>.lvl0`, `<name>.lvl1`, ... into standard Roaring Bitmap string facets and records `hierarchical_facets` metadata in `.silt` so Algolia InstantSearch `hierarchicalMenu`/`breadcrumb` and the built-in `silt serve` Playground render nested category trees automatically.
   - Already have Algolia-formatted JSONL (`{"categories": {"lvl0": "...", "lvl1": "..."}}`) or flat `categories.lvl0` / `categories.lvl1` CSV columns? `silt init` and `silt build` detect and index them automatically with dotted-path lookup.
+- **How do I use values inside of objects and lists?**
+  - In JSON and JSONL sources, write the path with dots: `maker.name` for `{"maker": {"name": "Kinto"}}`. It goes through lists as well, so `parts.name` finds `cup` and `lid` in `{"parts": [{"name": "cup"}, {"name": "lid"}]}`.
+  - Every text of a list can be found with `[[fields.text]]`, but no phrase goes on from one to the next. For facets, use the type `string[]` or `u32[]`. A `[[fields.fast]]` column needs a single number.
+  - `stored = ["parts"]` returns and highlights the list as it is in the source, and `stored = ["parts.name"]` returns only the names.
+  - `silt init` leaves these columns out, except for `lvl0`, `lvl1`, and so on. Add them to `schema.toml` yourself.
 - **How do I pass `string[]` tag arrays from SQLite?**
   - Store them as a JSON array string (`'["gift","sale"]'`) or comma-separated text (`'gift, sale'`); `silt build` parses both formats automatically.
 - **Why did my query return 0 hits?**

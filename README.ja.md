@@ -38,7 +38,7 @@ Silt は、データを変更不可の `.silt` ファイル 1 つに変換し、
 
 ```mermaid
 flowchart LR
-    data["SQLite、JSONL、CSV、<br/>TSV、Excel"] --> build["silt build"]
+    data["SQLite、JSON、JSONL、<br/>CSV、TSV、Excel"] --> build["silt build"]
     build --> file[("catalog.silt<br/>読み取り専用・暗号化")]
     file --> serve["silt serve<br/>HTTP API、<br/>プレイグラウンド"]
     file --> ext["SQLite 拡張<br/>JS、Go、Ruby、Rust"]

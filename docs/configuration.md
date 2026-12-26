@@ -27,6 +27,7 @@ flowchart LR
 | Return the title and the price unless a query says otherwise | `[search]` `attributes_to_retrieve = ["title", "price_yen"]` in `schema.toml` |
 | Keep the purchase price from everyone who can search | `allowed_attributes` in the policy, without this attribute. Better: leave it out of the index |
 | Allow at most 50 hits per request | `max_limit` in the policy |
+| List more than 100 values of a facet | `max_facet_limit` in the policy, and `maxValuesPerFacet` or `facet_limit` in the query |
 | Sort this one search by price | `"sort": ["price_yen:asc"]` in the query |
 
 Defaults are not limits: a query can replace each of them. Whatever callers must not do belongs in the policy.
@@ -77,6 +78,7 @@ The [security guide](security.md#what-a-searchpolicy-cannot-do) says what a poli
 | `--allowed-query-attributes sales_30d` | `"allowed_query_attributes": ["sales_30d"]` |
 | `--max-limit 24` | `"max_limit": 24` |
 | `--max-offset 500` | `"max_offset": 500` |
+| `--max-facet-limit 200` | `"max_facet_limit": 200` |
 | `--allow-empty-query`, `--disable-empty-query` | `"allow_empty_query": true`, `false` |
 | `--disable-explain` | `"allow_explain": false` |
 
@@ -137,6 +139,7 @@ let res = index.search_with_policy(&query, &policy)?;
 ### If Something Is Wrong With a Policy
 
 - A search beyond a limit is an error with the reason, such as `limit 51 exceeds policy max_limit 50`. The message is the same everywhere.
+- InstantSearch requests are the exception for facets: with a larger `maxValuesPerFacet` they get as many values as `max_facet_limit` allows, without an error. If a list of values ends too early, raise the limit.
 - A policy that is missing by mistake is an error, too: `NULL` in SQL, `undefined` or `null` in JavaScript, `nil` in Ruby, or an empty text. So is an unknown key.
 - In Swift and Kotlin the policy is an optional argument, and a search without it has no limits. In the C ABI, `NULL` stands for the default policy.
 - In Go, an empty `SearchPolicy{}` is the default policy, under which every attribute is public. So is every attribute if `AllowedAttributes` is `nil`, but `PresetStrictPublic` refuses that. An empty list allows no attribute.

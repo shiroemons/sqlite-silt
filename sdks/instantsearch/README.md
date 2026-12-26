@@ -20,7 +20,7 @@ npm install @shiroemons/silt-instantsearch
 
 ## 1. Quick Example — InstantSearch.js + `silt serve` (HTTP)
 
-First build and serve any CSV, TSV, Excel, JSONL, or SQLite dataset with `--store`:
+First build and serve any CSV, TSV, Excel, JSON, JSONL, or SQLite dataset with `--store`:
 
 ```bash
 # `silt build` encrypts by default (writes `places.silt.key`)
@@ -156,7 +156,7 @@ const searchClient = createSiltLocalSearchClient(silt, { aliases: ["places"] });
 
 Silt supports three ways to build hierarchical facets (`<name>.lvl0`, `<name>.lvl1`, ...) in `.silt` snapshots:
 
-1. **Compose from ordered columns in `schema.toml`** (SQLite, CSV, TSV, Excel, JSONL):
+1. **Compose from ordered columns in `schema.toml`** (SQLite, CSV, TSV, Excel, JSON, JSONL):
    ```toml
    [[fields.hierarchical]]
    name = "area"

@@ -36,7 +36,7 @@ Silt compiles your data into a single immutable `.silt` file and searches it fro
 
 ```mermaid
 flowchart LR
-    data["SQLite, JSONL, CSV,<br/>TSV, or Excel"] --> build["silt build"]
+    data["SQLite, JSON, JSONL,<br/>CSV, TSV, or Excel"] --> build["silt build"]
     build --> file[("catalog.silt<br/>read-only, encrypted")]
     file --> serve["silt serve<br/>HTTP API and playground"]
     file --> ext["SQLite extension<br/>JS, Go, Ruby, Rust"]
