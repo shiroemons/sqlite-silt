@@ -373,9 +373,11 @@ struct ScoreParts {
 }
 
 impl ScoreParts {
-    fn total(&self) -> f64 {
-        self.text + self.business + self.affinity + self.optional_filter + self.rule_boost
-            - self.rule_penalty
+    fn total(&self) -> Result<f64> {
+        crate::query::checked_score(
+            self.text + self.business + self.affinity + self.optional_filter + self.rule_boost
+                - self.rule_penalty,
+        )
     }
 }
 
@@ -2914,9 +2916,9 @@ impl Index {
     ) -> Result<Candidate> {
         let score = if plan.modifies_scores {
             self.score_parts(doc_id, text_score, plan.modifiers)?
-                .total()
+                .total()?
         } else {
-            text_score
+            crate::query::checked_score(text_score)?
         };
         self.candidate(plan, doc_id, score)
     }
@@ -2993,7 +2995,7 @@ impl Index {
                 let candidate = Candidate {
                     doc_id,
                     distance: Candidate::NO_DISTANCE,
-                    score: self.score_parts(doc_id, text_score, modifiers)?.total(),
+                    score: self.score_parts(doc_id, text_score, modifiers)?.total()?,
                 };
                 page.push((candidate, true));
             }

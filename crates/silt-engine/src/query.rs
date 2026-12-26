@@ -2267,6 +2267,16 @@ pub fn generate_query_id() -> Result<String> {
     Ok(out)
 }
 
+pub(crate) fn checked_score(score: f64) -> Result<f64> {
+    if score.is_finite() {
+        Ok(score)
+    } else {
+        Err(SiltError::InvalidQuery(
+            "ranking score is not finite, check boost values and weights".to_owned(),
+        ))
+    }
+}
+
 /// Single ranked search hit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {

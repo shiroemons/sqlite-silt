@@ -484,16 +484,8 @@ impl ReferenceEngine {
     ) -> Result<SearchResponse> {
         query.validate()?;
 
-        let normalized_q = normalize_text(&query.q);
         let parsed_query = parse_reference_query_tokens(query);
-
-        let rules = evaluate_rules_with_options(
-            &self.schema.rules,
-            &normalized_q,
-            &query.exclude,
-            query.enable_rules,
-            &query.rule_contexts,
-        );
+        let rules = self.evaluate_rules(query);
         let affinities = parse_affinity_entries(&query.affinity)?;
         let combined_expr = build_combined_filter_expr(query)?;
 
@@ -537,31 +529,35 @@ impl ReferenceEngine {
             );
         }
 
-        let (total_hits, mut organic) = if let Some((distinct_field, distinct_max)) =
-            distinct_target
-        {
-            let ranked =
-                self.rerank_candidates(query, &active_tokens, text_candidates, &affinities, &rules);
-            self.deduplicate_candidates(
-                query,
-                ranked,
-                distinct_field,
-                distinct_max,
-                stats_wants_all,
-                &stats_requested,
-                &mut facet_counts,
-                &mut stats_acc,
-                &mut rating_acc,
-            )
-        } else {
-            self.rank_standard_candidates(
-                query,
-                &active_tokens,
-                text_candidates,
-                &affinities,
-                &rules,
-            )
-        };
+        let (total_hits, mut organic) =
+            if let Some((distinct_field, distinct_max)) = distinct_target {
+                let ranked = self.rerank_candidates(
+                    query,
+                    &active_tokens,
+                    text_candidates,
+                    &affinities,
+                    &rules,
+                )?;
+                self.deduplicate_candidates(
+                    query,
+                    ranked,
+                    distinct_field,
+                    distinct_max,
+                    stats_wants_all,
+                    &stats_requested,
+                    &mut facet_counts,
+                    &mut stats_acc,
+                    &mut rating_acc,
+                )
+            } else {
+                self.rank_standard_candidates(
+                    query,
+                    &active_tokens,
+                    text_candidates,
+                    &affinities,
+                    &rules,
+                )?
+            };
 
         if let Some(div) = &query.diversity {
             organic = apply_organic_diversity(organic, div, |cand| {
@@ -580,7 +576,7 @@ impl ReferenceEngine {
             &affinities,
             combined_expr.as_ref(),
             grown_radius,
-        );
+        )?;
         self.finalize_reference_response(
             query,
             combined,
@@ -668,6 +664,16 @@ impl ReferenceEngine {
         }
     }
 
+    fn evaluate_rules(&self, query: &Query) -> EvaluatedRules {
+        evaluate_rules_with_options(
+            &self.schema.rules,
+            &normalize_text(&query.q),
+            &query.exclude,
+            query.enable_rules,
+            &query.rule_contexts,
+        )
+    }
+
     fn rank_standard_candidates(
         &self,
         query: &Query,
@@ -675,7 +681,7 @@ impl ReferenceEngine {
         mut text_candidates: Vec<TextCandidate>,
         affinities: &[(&str, i64, f64)],
         rules: &EvaluatedRules,
-    ) -> (u64, Vec<ScoredCandidate>) {
+    ) -> Result<(u64, Vec<ScoredCandidate>)> {
         let total = u64::try_from(text_candidates.len()).unwrap_or(u64::MAX);
         let sorts = effective_reference_sorts(query);
         let limit = if query.candidate_limit == 0 {
@@ -692,9 +698,9 @@ impl ReferenceEngine {
             text_candidates.truncate(limit);
         }
         let mut organic =
-            self.rerank_candidates(query, active_tokens, text_candidates, affinities, rules);
+            self.rerank_candidates(query, active_tokens, text_candidates, affinities, rules)?;
         organic.truncate(limit);
-        (total, organic)
+        Ok((total, organic))
     }
 
     #[expect(
@@ -752,7 +758,7 @@ impl ReferenceEngine {
         text_candidates: Vec<TextCandidate>,
         affinities: &[(&str, i64, f64)],
         rules: &EvaluatedRules,
-    ) -> Vec<ScoredCandidate> {
+    ) -> Result<Vec<ScoredCandidate>> {
         let mut organic = Vec::with_capacity(text_candidates.len());
         for cand in text_candidates {
             let Some(doc) = self.docs.get(cand.doc_idx) else {
@@ -776,12 +782,14 @@ impl ReferenceEngine {
                 .get(&doc.external_id)
                 .copied()
                 .unwrap_or(0.0);
-            let total = cand.text_score
-                + business_boost
-                + affinity_boost
-                + optional_filter_boost
-                + rule_boost
-                - rule_penalty;
+            let total = crate::query::checked_score(
+                cand.text_score
+                    + business_boost
+                    + affinity_boost
+                    + optional_filter_boost
+                    + rule_boost
+                    - rule_penalty,
+            )?;
 
             let ranking_info = query.get_ranking_info.then(|| {
                 let mut ri = build_ranking_info(
@@ -818,7 +826,7 @@ impl ReferenceEngine {
         organic.sort_by(|a, b| {
             compare_in_sort_order(&self.docs, query, a.rank_key(), b.rank_key(), &sorts)
         });
-        organic
+        Ok(organic)
     }
 
     fn resolve_field_masks(&self, query: &Query) -> (u16, u16) {
@@ -1600,7 +1608,7 @@ impl ReferenceEngine {
         affinities: &[(&str, i64, f64)],
         combined_expr: Option<&FilterExpr>,
         grown_radius: Option<u64>,
-    ) -> Vec<SearchHit> {
+    ) -> Result<Vec<SearchHit>> {
         let mut organic_by_ext: HashMap<i64, ScoredCandidate> =
             HashMap::with_capacity(organic.len());
         for cand in &organic {
@@ -1653,7 +1661,7 @@ impl ReferenceEngine {
                     expanded_groups,
                     affinities,
                     want_term_details,
-                ));
+                )?);
             }
         }
 
@@ -1675,7 +1683,7 @@ impl ReferenceEngine {
                 snippet_result: None,
             });
         }
-        final_hits
+        Ok(final_hits)
     }
 
     #[expect(
@@ -1691,7 +1699,7 @@ impl ReferenceEngine {
         expanded_groups: &[ReferenceTokenGroup],
         affinities: &[(&str, i64, f64)],
         want_term_details: bool,
-    ) -> SearchHit {
+    ) -> Result<SearchHit> {
         let (text_score, term_explains) =
             self.score_text_unconstrained(doc, expanded_groups, want_term_details);
         let business_boost = self.compute_business_boost(doc, &query.boost);
@@ -1712,9 +1720,10 @@ impl ReferenceEngine {
             .get(&doc.external_id)
             .copied()
             .unwrap_or(0.0);
-        let total =
+        let total = crate::query::checked_score(
             text_score + business_boost + affinity_boost + optional_filter_boost + rule_boost
-                - rule_penalty;
+                - rule_penalty,
+        )?;
 
         let ranking_info = query.get_ranking_info.then(|| {
             let mut ri = build_ranking_info(
@@ -1739,7 +1748,7 @@ impl ReferenceEngine {
             terms: term_explains,
         });
 
-        SearchHit {
+        Ok(SearchHit {
             doc_id: doc.doc_id,
             external_id: doc.external_id,
             score: total,
@@ -1750,7 +1759,7 @@ impl ReferenceEngine {
             highlights: None,
             highlight_result: None,
             snippet_result: None,
-        }
+        })
     }
 
     fn score_text_unconstrained(

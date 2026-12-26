@@ -960,6 +960,25 @@ fn rules_contexts_ranking_info_click_analytics_and_policy_match_reference()
 }
 
 #[test]
+fn unrepresentable_scores_fail_for_ranked_and_pinned_documents() -> silt_builder::Result<()> {
+    let (index, reference) = build_phase2_pair()?;
+    for (text, pin) in [("coffee", vec![]), ("unmatchedterm", vec![101])] {
+        let query = Query {
+            q: text.to_owned(),
+            pin,
+            boost: BTreeMap::from([("price".to_owned(), 1e308)]),
+            ..Query::default()
+        };
+        for response in [index.search(&query), reference.search(&query)] {
+            assert!(
+                matches!(response, Err(silt_engine::SiltError::InvalidQuery(ref message)) if message.contains("not finite"))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn snippets_html_escaping_japanese_and_policy_allowlist() -> silt_builder::Result<()> {
     let (index, _reference) = build_phase2_pair()?;
 
