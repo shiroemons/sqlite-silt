@@ -645,6 +645,13 @@ fn repeated_facet_queries_match_reference_on_10k() -> silt_builder::Result<()> {
         &reference,
         &[
             ("all documents", query("", None)),
+            (
+                "full-width digits in numeric facets",
+                Query {
+                    facet_query: Some("１".to_owned()),
+                    ..query("", None)
+                },
+            ),
             ("most documents", query("", Some("NOT category_id:10"))),
             ("text", query("まぐかっぷ", None)),
             ("few", query("", Some("price_yen < 1000"))),
@@ -676,6 +683,11 @@ fn repeated_string_facet_queries_match_reference() -> silt_builder::Result<()> {
             ("tag", query(Some("_tags:gift"), None, by_label)),
             ("not sold", query(Some("NOT status:sold"), None, by_count)),
             ("label", query(Some("brand:Sony"), Some("city-0"), by_label)),
+            (
+                "full-width digits in labels",
+                query(None, Some("－０１"), by_label),
+            ),
+            ("mixed case", query(None, Some("CiTY-０１"), by_count)),
             ("kana label", query(None, Some("ほっかいどう"), by_count)),
         ],
     )

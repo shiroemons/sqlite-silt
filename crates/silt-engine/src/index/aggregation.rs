@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 
 use roaring::RoaringBitmap;
 
@@ -14,6 +15,42 @@ use crate::format::FastFieldKind;
 use crate::query::{FacetBucket, FacetSortOrder, FacetStats, Query, RatingFacetSpec};
 use crate::text::{normalize_into, normalize_text};
 use crate::types::{DocId, FieldId, i64_to_f64, u64_to_f64};
+
+struct FacetQuery {
+    needle: String,
+    verbatim_ascii: bool,
+    normalized: String,
+}
+
+impl FacetQuery {
+    fn new(query: &str) -> Option<Self> {
+        let needle = normalize_text(query.trim());
+        // Case folding only changes ASCII letters. A normalized needle with
+        // none of those letters can search an ASCII label verbatim.
+        let verbatim_ascii = !needle.bytes().any(|b| b.is_ascii_lowercase());
+        (!needle.is_empty()).then_some(Self {
+            needle,
+            verbatim_ascii,
+            normalized: String::new(),
+        })
+    }
+
+    fn matches(&mut self, label: Option<&str>, key: i64) -> Result<bool> {
+        let haystack = match label {
+            Some(label) if self.verbatim_ascii && label.is_ascii() => label,
+            Some(label) => {
+                normalize_into(label, &mut self.normalized);
+                &self.normalized
+            }
+            None => {
+                self.normalized.clear();
+                write!(self.normalized, "{key}").map_err(std::io::Error::other)?;
+                &self.normalized
+            }
+        };
+        Ok(haystack.contains(&self.needle))
+    }
+}
 
 impl Index {
     /// Calls `visit` with every document of `docs` and its value in `col`, in document order.
@@ -128,10 +165,7 @@ impl Index {
         }
         let facets_sec = self.facets_section_slice()?;
         let matches_all_docs = matched.len() == u64::from(self.header.doc_count);
-        let norm_fq = facet_query
-            .map(|q| normalize_text(q.trim()))
-            .filter(|q| !q.is_empty());
-        let mut norm_label = String::new();
+        let mut label_filter = facet_query.and_then(FacetQuery::new);
 
         for field_name in requested {
             if out.contains_key(field_name) {
@@ -148,7 +182,7 @@ impl Index {
             {
                 // A label search may touch only a handful of bitmaps. Do not fault in
                 // every payload just to decide whether the scan can end early.
-                let singletons = if norm_fq.is_some() {
+                let singletons = if label_filter.is_some() {
                     self.facet_store.known_singletons(field_id)
                 } else {
                     self.facet_store
@@ -176,14 +210,10 @@ impl Index {
                             .ok()
                             .and_then(|idx| labels.get(idx))
                     });
-                    if let Some(ref needle) = norm_fq {
-                        match label {
-                            Some(label) => normalize_into(label, &mut norm_label),
-                            None => normalize_into(&entry.value_key.to_string(), &mut norm_label),
-                        }
-                        if !norm_label.contains(needle) {
-                            continue;
-                        }
+                    if let Some(filter) = &mut label_filter
+                        && !filter.matches(label, entry.value_key)?
+                    {
+                        continue;
                     }
                     let count = if let Some(count) = known_count {
                         count
