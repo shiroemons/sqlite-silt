@@ -162,7 +162,7 @@ For your own data, run `silt init --source app.sqlite --out schema.toml` to get 
 - **Install script**: set `SILT_INSTALL_EXT=1` for `install.sh` to install the SQLite extension as well. `install.ps1` always installs it.
 - **Archives**: download them with SHA-256 checksums from [GitHub Releases][releases].
 - **Cargo**: `cargo install silt-cli` (Rust 1.100.1 or later).
-- **Container image**: copy the binaries from `ghcr.io/shiroemons/sqlite-silt:0.22` into your own image. See [Deploy in a container](#deploy-in-a-container).
+- **Container image**: copy the binaries from `ghcr.io/shiroemons/sqlite-silt:0.23` into your own image. See [Deploy in a container](#deploy-in-a-container).
 
 ## Use it from your app
 
@@ -311,8 +311,8 @@ The image `ghcr.io/shiroemons/sqlite-silt` holds only the static CLI and the SQL
 
 ```dockerfile
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=ghcr.io/shiroemons/sqlite-silt:0.22 /usr/local/bin/silt /usr/local/bin/silt
-COPY --from=ghcr.io/shiroemons/sqlite-silt:0.22 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.23 /usr/local/bin/silt /usr/local/bin/silt
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.23 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
 ```
 
 The [deployment guide][deployment] shows how to build the index in the same Dockerfile and run with a read-only file system.
