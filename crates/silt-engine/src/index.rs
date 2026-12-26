@@ -3968,21 +3968,15 @@ impl Index {
             } else if !self.metadata.facet_dictionaries.contains_key(&spec.field)
                 && let Some(&field_id) = self.facet_name_to_id.get(&spec.field)
             {
-                for entry in self.facet_store.entries_for_field(field_id) {
-                    if entry.value_key < 1 {
-                        continue;
+                // 高い評価から文書を取り除けば、複数の値を持つ文書も最高値で一度だけ数えられる。
+                let mut remaining = matched.clone();
+                let entries = self.facet_store.entries_for_field(field_id);
+                let mut entries = entries.iter().rev().peekable();
+                for (stars, slot) in (1..=spec.max).rev().zip(counts.iter_mut().rev()) {
+                    while let Some(entry) = entries.next_if(|e| e.value_key >= i64::from(stars)) {
+                        subtract_docs(&mut remaining, entry.bitmap(facets_sec)?);
                     }
-                    let bm = entry.bitmap(facets_sec)?;
-                    let c = matched.intersection_len(bm);
-                    if c == 0 {
-                        continue;
-                    }
-                    for (idx, slot) in counts.iter_mut().enumerate() {
-                        let threshold = i64::try_from(idx.saturating_add(1)).unwrap_or(i64::MAX);
-                        if entry.value_key >= threshold {
-                            *slot = slot.saturating_add(c);
-                        }
-                    }
+                    *slot = matched.len().saturating_sub(remaining.len());
                 }
             }
 

@@ -184,6 +184,29 @@ fn values_in_lists_can_be_searched_filtered_and_counted() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn rating_thresholds_count_documents_once_across_integer_arrays() -> TestResult {
+    let source = json!([
+        {"id": 1, "title": "set", "parts": [{"shelves": [4, 5]}, {"shelves": [4]}]},
+        {"id": 2, "title": "set", "parts": [{"shelves": [0, 2]}]},
+        {"id": 3, "title": "set", "parts": []},
+        {"id": 4, "title": "other", "parts": [{"shelves": [7]}]}
+    ]);
+    let file = TempFile::new("silt");
+    compile(SCHEMA, "json", &source.to_string())?.write(&file.0)?;
+    let index = Index::from_bytes(std::fs::read(&file.0)?)?;
+    for (q, expected) in [("", [3, 3, 2, 2, 2]), ("set", [2, 2, 1, 1, 1])] {
+        let response = search(&index, &json!({"q": q, "rating_facets": ["parts.shelves"]}))?;
+        let buckets = response
+            .rating_facets
+            .get("parts.shelves")
+            .ok_or("missing rating facets")?;
+        let counts: Vec<_> = buckets.iter().map(|b| b.count).collect();
+        assert_eq!(counts, expected);
+    }
+    Ok(())
+}
+
 /// `Mac` and `Book mug` are two names of document 1, and `Mac Book stand` is one title of document 2.
 #[test]
 fn no_phrase_goes_on_from_one_value_of_a_list_to_the_next() -> TestResult {
