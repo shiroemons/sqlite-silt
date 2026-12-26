@@ -130,7 +130,7 @@ import { parseInsightsEvents } from "@shiroemons/silt-instantsearch";
 
 const INDEXES = ["shop"];
 const MAX_BYTES = 64 * 1024;
-const TEXTS = ["query", "query_normalized", "query_id", "filters", "sort", "error", "user_token"];
+const TEXTS = ["query", "query_normalized", "query_id", "filters", "sort", "silt_version", "error", "user_token"];
 const NUMBERS = ["total_hits", "offset", "limit", "duration_ms"];
 
 export default {

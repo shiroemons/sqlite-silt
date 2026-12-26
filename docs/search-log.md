@@ -16,12 +16,13 @@ Limits and prices of other products are those of December 2026.
 There is no log unless you switch it on, for `silt serve` with the option `--search-log` or the environment variable `SILT_SEARCH_LOG`. Every search is then one line of JSON, and so is every click, conversion, and view:
 
 ```json
-{"time":"2026-12-25T03:55:40.811Z","severity":"INFO","event":"search","query":"ﾏｸﾞｶｯﾌﾟ","query_normalized":"まぐかっぷ","query_id":"b583ea3ea16bd78b9832b4166837e163","total_hits":7,"hit_ids":["100007","100000"],"offset":0,"limit":2,"index":"shop","status":200,"duration_ms":1.097,"user_token":"anonymous-1"}
+{"time":"2026-12-25T03:55:40.811Z","severity":"INFO","event":"search","query":"ﾏｸﾞｶｯﾌﾟ","query_normalized":"まぐかっぷ","query_id":"b583ea3ea16bd78b9832b4166837e163","total_hits":7,"hit_ids":["100007","100000"],"offset":0,"limit":2,"silt_version":"0.21.0","index":"shop","status":200,"duration_ms":1.097,"user_token":"anonymous-1"}
 {"time":"2026-12-25T03:55:46.147Z","severity":"INFO","event":"click","event_name":"Hit Clicked","index":"shop","query_id":"b583ea3ea16bd78b9832b4166837e163","object_ids":["100007"],"positions":[1],"user_token":"anonymous-1"}
 ```
 
 - `query_normalized` is the same for spellings that find the same, so count by it and show `query`
 - `query_id` connects a click with its search. Only searches with `click_analytics` have one
+- `silt_version` tells which version of Silt searched, so you can see whether an update changed the hits or the speed. A click has none, but its `query_id` leads to the search
 - `user_token` is a random ID of a browser or an app. It shows which requests belong together while someone types, so [without it, the numbers are wrong](#user-tokens)
 - A key always has the same type and is left out if there is no value, so the lines fit into the columns of a database
 

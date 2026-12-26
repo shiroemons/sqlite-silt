@@ -177,6 +177,7 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
   - `query_id` is there with `click_analytics: true`.
   - `total_hits`, `offset`, `limit`, and `applied_rules` are as in the query and the response. `hit_ids` has the external IDs of up to 100 returned hits as strings.
   - `filters` has `filter`, `filter_expr`, and `filters` of the query as one text in the syntax of `filters`. `sort` has the sort clauses, separated by commas.
+  - `silt_version` is the version of Silt that searched, such as `0.21.0`. Versions up to v0.20.0 do not write it.
   - Texts end after 1,024 bytes, and empty values are left out. Locations and `affinity` are never in it.
 
 ### Geographic Search (`geoSearch`), Spatial Filtering & Distance Sorting
@@ -278,7 +279,7 @@ Run `silt serve catalog.silt --alias catalog --port 7700` to expose a zero-depen
 - Connections stay open for further requests (HTTP/1.1 keep-alive; HTTP/1.0 clients opt in with `Connection: keep-alive`). Request bodies need a `Content-Length`; `Transfer-Encoding: chunked` returns `501 Not Implemented`. A request has to arrive completely within 30 seconds, and the client has as long to receive the response
 - A request that needs more memory than others leave waits for up to 5 seconds, and then returns `503 Service Unavailable`. Those that need less than 1 MB, as nearly all do, never wait. The [security guide](security.md#hardened-http-server-silt-serve) explains the `--memory-budget`
 - `--search-log <FILE>` appends one line of JSON for every search, and `--search-log -` writes the lines to standard output, where the startup messages then make way for them. The environment variable `SILT_SEARCH_LOG` does the same if the flag is not there. Without either, there is no log
-  - A line has the keys of [`log_record`](#rules-response-ranking-diagnostics-click-analytics--log-records) and `time` (UTC), `severity`, `index`, `status`, and `duration_ms`. A search that failed has an `error` instead of `total_hits` and `duration_ms`. If the query could not be read, `query` is empty
+  - A line has the keys of [`log_record`](#rules-response-ranking-diagnostics-click-analytics--log-records) and `time` (UTC), `severity`, `index`, `status`, and `duration_ms`. A search that failed has an `error` instead of `total_hits` and `duration_ms`. If the query could not be read, `query` is empty. `silt_version` is only in the log: a response with `log_record` does not have it, because anybody who may search can ask for one
   - `user_token` comes from the Algolia parameter `userToken`, or from the header `X-User-Token` or `X-Algolia-UserToken`. A token with characters that Algolia does not allow, such as those of an e-mail address, is left out. There is never an IP address in the log
   - `tags` are the `analyticsTags` of InstantSearch. `trace_id` comes from the header `traceparent` or `X-Cloud-Trace-Context`
   - Searches with `analytics: false` are not logged. InstantSearch sets it for the additional searches with which it counts facet values. For `/indexes/:alias/search`, it is `?analytics=false` in the URL, with `GET` and `POST`, and the playground uses that. Searches in facet values, requests without a valid API key, and requests that the server was too busy to read are not logged either
