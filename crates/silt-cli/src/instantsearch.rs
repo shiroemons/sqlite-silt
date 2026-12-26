@@ -1453,17 +1453,14 @@ fn parse_rating_facets_param(val: &Value) -> Result<Vec<RatingFacetSpec>, String
 
 fn format_algolia_hit(hit: SearchHit) -> Value {
     let mut obj = Map::new();
+    if let Some(fields) = hit.fields {
+        obj.extend(fields);
+    }
     obj.insert(
         "objectID".to_owned(),
         Value::String(hit.external_id.to_string()),
     );
     obj.insert("id".to_owned(), Value::from(hit.external_id));
-
-    if let Some(fields) = hit.fields {
-        for (k, v) in fields {
-            obj.insert(k, v);
-        }
-    }
 
     obj.insert("_score".to_owned(), json!(hit.score));
     obj.insert("_pinned".to_owned(), Value::Bool(hit.pinned));
@@ -1568,7 +1565,19 @@ mod tests {
     use serde_json::json;
     use silt_engine::unescape_algolia_value;
 
-    use super::{extract_merged_params, highlight_facet_label};
+    use super::{extract_merged_params, format_algolia_hit, highlight_facet_label};
+
+    #[test]
+    fn stored_fields_cannot_replace_the_hit_identity() -> serde_json::Result<()> {
+        let hit = format_algolia_hit(serde_json::from_value(json!({
+            "external_id": 101, "doc_id": 0, "score": 1.0, "pinned": false,
+            "fields": {"objectID": "shared", "id": 42, "name": "富士山"}
+        }))?);
+        assert_eq!(hit.get("objectID"), Some(&json!("101")));
+        assert_eq!(hit.get("id"), Some(&json!(101)));
+        assert_eq!(hit.get("name"), Some(&json!("富士山")));
+        Ok(())
+    }
 
     #[test]
     fn encoded_search_text_matches_json_params() {

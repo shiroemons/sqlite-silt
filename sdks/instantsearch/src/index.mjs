@@ -1227,18 +1227,13 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
   const rawHits = Array.isArray(siltResponse?.hits) ? siltResponse.hits : [];
 
   const hits = rawHits.map((hit) => {
+    const fields = hit.fields && typeof hit.fields === "object" ? hit.fields : null;
     /** @type {Record<string, any>} */
     const out = {
+      ...fields,
       objectID: String(hit.external_id),
       id: hit.external_id,
     };
-
-    const fields = hit.fields && typeof hit.fields === "object" ? hit.fields : null;
-    if (fields) {
-      for (const [key, val] of Object.entries(fields)) {
-        out[key] = val;
-      }
-    }
 
     out._score = hit.score;
     out._pinned = Boolean(hit.pinned);

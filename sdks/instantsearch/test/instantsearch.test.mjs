@@ -225,7 +225,7 @@ test("parseIndexNameAndSort & translateAlgoliaRequestToSiltQuery", () => {
           external_id: 1,
           score: 3.5,
           pinned: false,
-          fields: { name: "富士山", elevation_m: 3776 },
+          fields: { name: "富士山", elevation_m: 3776, objectID: "shared", id: 42 },
           highlights: { name: "<mark>富士山</mark>" },
         },
       ],
@@ -244,6 +244,8 @@ test("parseIndexNameAndSort & translateAlgoliaRequestToSiltQuery", () => {
   );
   assert.equal(formatted.nbHits, 1);
   assert.equal(formatted.hits[0].objectID, "1");
+  assert.equal(formatted.hits[0].id, 1);
+  assert.equal(formatted.hits[0].name, "富士山");
   assert.equal(formatted.hits[0]._highlightResult.name.matchLevel, "full");
   // algoliasearch-helper requires `facets[field]` (even `{}`) alongside `facets_stats[field]`
   // so `rangeInput` / `rangeSlider` widgets receive dynamic min/max bounds.
