@@ -138,6 +138,8 @@ silt build --config schema.toml --source catalog.jsonl --check
 silt build --config schema.toml --source catalog.jsonl --out catalog.silt --deny-warnings
 ```
 
+For array facets, a warning reports the number of affected rows and the first such row in each column. For example, a `u32[]` value of `[1, "bad", 3.5]` indexes only `1`. The same checks apply to lists encoded as text. Missing columns in individual rows, null fields and empty lists are allowed.
+
 ```toml
 # [Optional] Default grouping attribute for `distinct: true | N` deduplication
 # attribute_for_distinct = "product_group"

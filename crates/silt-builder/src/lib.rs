@@ -544,8 +544,12 @@ impl SqliteColumnPlan {
             text_fields.push(val.unwrap_or_default());
         }
         let mut facet_values = Vec::with_capacity(total_facets);
-        for &(col_idx, kind) in &self.facet_col_indices {
-            facet_values.push(read_sqlite_facet_input(row, col_idx, kind)?);
+        for (idx, &(col_idx, kind)) in self.facet_col_indices.iter().enumerate() {
+            let (value, fits) = read_sqlite_facet_input(row, col_idx, kind)?;
+            if !fits {
+                check.see_facet_misfit(idx, row_num);
+            }
+            facet_values.push(value);
         }
         let mut stored_fields = BTreeMap::new();
         for (col_idx, name) in &self.stored_col_indices {
@@ -747,11 +751,11 @@ fn extract_json_document(
     let mut facet_values = Vec::with_capacity(schema.facet_fields.len());
     for (idx, ff) in schema.explicit_facet_fields().iter().enumerate() {
         let raw = json::look_up(obj, &ff.name);
-        let has_one_value = matches!(ff.kind, FacetFieldKind::Integer | FacetFieldKind::String);
-        if has_one_value && raw.as_deref().is_some_and(serde_json::Value::is_array) {
-            check.see_list(idx, row_num);
+        let (value, fits) = extract_json_facet_input(raw.as_deref(), ff.kind);
+        if !fits {
+            check.see_facet_misfit(idx, row_num);
         }
-        facet_values.push(extract_json_facet_input(raw.as_deref(), ff.kind));
+        facet_values.push(value);
     }
 
     let mut fast_values = Vec::with_capacity(schema.fast_fields.len());
@@ -1011,91 +1015,120 @@ fn read_sqlite_facet_input(
     row: &rusqlite::Row<'_>,
     col_idx: usize,
     kind: FacetFieldKind,
-) -> Result<FacetInput> {
+) -> Result<(FacetInput, bool)> {
     match kind {
-        FacetFieldKind::Integer => Ok(FacetInput::from(row.get::<_, Option<i64>>(col_idx)?)),
+        FacetFieldKind::Integer => {
+            Ok((FacetInput::from(row.get::<_, Option<i64>>(col_idx)?), true))
+        }
         FacetFieldKind::IntegerArray => match row.get_ref(col_idx)? {
-            rusqlite::types::ValueRef::Integer(v) => Ok(FacetInput::Int(v)),
+            rusqlite::types::ValueRef::Integer(v) => Ok((FacetInput::Int(v), true)),
             rusqlite::types::ValueRef::Text(bytes) => {
-                let raw = std::str::from_utf8(bytes).unwrap_or("");
-                Ok(FacetInput::Ints(parse_int_list_str(raw)))
+                let Ok(raw) = std::str::from_utf8(bytes) else {
+                    return Ok((FacetInput::None, false));
+                };
+                Ok(parse_int_list_str(raw, ','))
             }
-            _ => Ok(FacetInput::None),
+            rusqlite::types::ValueRef::Null => Ok((FacetInput::None, true)),
+            _ => Ok((FacetInput::None, false)),
         },
         FacetFieldKind::String => {
             let val: Option<String> = row.get(col_idx)?;
-            Ok(val.map_or(FacetInput::None, FacetInput::Str))
+            Ok((val.map_or(FacetInput::None, FacetInput::Str), true))
         }
         FacetFieldKind::StringArray => {
             let val: Option<String> = row.get(col_idx)?;
-            Ok(val.map_or(FacetInput::None, |raw| {
-                FacetInput::Strs(parse_string_list_str(&raw))
+            Ok(val.map_or((FacetInput::None, true), |raw| {
+                parse_string_list_str(&raw, ',')
             }))
         }
     }
 }
 
-fn extract_json_facet_input(val: Option<&serde_json::Value>, kind: FacetFieldKind) -> FacetInput {
-    let Some(v) = val else {
-        return FacetInput::None;
+fn extract_json_facet_input(
+    val: Option<&serde_json::Value>,
+    kind: FacetFieldKind,
+) -> (FacetInput, bool) {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return (FacetInput::None, true);
     };
     match kind {
-        FacetFieldKind::Integer => FacetInput::from(v.as_i64()),
+        FacetFieldKind::Integer => (FacetInput::from(v.as_i64()), !v.is_array()),
         FacetFieldKind::IntegerArray => match v {
-            serde_json::Value::Number(n) => FacetInput::from(n.as_i64()),
-            serde_json::Value::Array(arr) => {
-                FacetInput::Ints(arr.iter().filter_map(serde_json::Value::as_i64).collect())
-            }
-            serde_json::Value::String(s) => FacetInput::Ints(parse_int_list_str(s)),
-            _ => FacetInput::None,
+            serde_json::Value::Number(n) => (FacetInput::from(n.as_i64()), n.is_i64()),
+            serde_json::Value::Array(arr) => int_facet_values(arr),
+            serde_json::Value::String(s) => parse_int_list_str(s, ','),
+            _ => (FacetInput::None, false),
         },
-        FacetFieldKind::String => v
-            .as_str()
-            .map_or(FacetInput::None, |s| FacetInput::Str(s.to_owned())),
+        FacetFieldKind::String => (
+            v.as_str()
+                .map_or(FacetInput::None, |s| FacetInput::Str(s.to_owned())),
+            !v.is_array(),
+        ),
         FacetFieldKind::StringArray => match v {
-            serde_json::Value::Array(arr) => FacetInput::Strs(
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .collect(),
-            ),
-            serde_json::Value::String(s) => FacetInput::Strs(parse_string_list_str(s)),
-            _ => FacetInput::None,
+            serde_json::Value::Array(arr) => string_facet_values(arr),
+            serde_json::Value::String(s) => parse_string_list_str(s, ','),
+            _ => (FacetInput::None, false),
         },
     }
 }
 
-pub(crate) fn parse_string_list_str(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    if trimmed.starts_with('[')
-        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed)
-    {
-        return parsed;
-    }
-    trimmed
-        .split(',')
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect()
+fn string_facet_values(arr: &[serde_json::Value]) -> (FacetInput, bool) {
+    let values: Vec<_> = arr
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let fits = values.len() == arr.len();
+    (FacetInput::Strs(values), fits)
 }
 
-pub(crate) fn parse_int_list_str(raw: &str) -> Vec<i64> {
+fn int_facet_values(arr: &[serde_json::Value]) -> (FacetInput, bool) {
+    let values: Vec<_> = arr.iter().filter_map(serde_json::Value::as_i64).collect();
+    let fits = values.len() == arr.len();
+    (FacetInput::Ints(values), fits)
+}
+
+fn parse_string_list_str(raw: &str, separator: char) -> (FacetInput, bool) {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        // 不正な JSON を区切り文字で分解すると、引用符や括弧までラベルになる。
+        return serde_json::from_str::<Vec<serde_json::Value>>(trimmed)
+            .map_or((FacetInput::None, false), |values| {
+                string_facet_values(&values)
+            });
+    }
+    let values = trimmed
+        .split(separator)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (FacetInput::Strs(values), true)
+}
+
+fn parse_int_list_str(raw: &str, separator: char) -> (FacetInput, bool) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return (FacetInput::Ints(Vec::new()), true);
     }
-    if trimmed.starts_with('[')
-        && let Ok(parsed) = serde_json::from_str::<Vec<i64>>(trimmed)
-    {
-        return parsed;
-    }
-    trimmed
-        .split(',')
-        .filter_map(|s| s.trim().parse::<i64>().ok())
-        .collect()
+    let (body, mut fits) = if let Some(list) = trimmed.strip_prefix('[') {
+        if let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
+            return int_facet_values(&values);
+        }
+        // 壊れた数値リストでも、独立して整数と解釈できる要素を残す。
+        (list.strip_suffix(']').unwrap_or(list), false)
+    } else {
+        (trimmed, true)
+    };
+    let values = body
+        .split(separator)
+        .filter_map(|part| {
+            let number = part.trim().parse::<i64>().ok();
+            fits &= number.is_some();
+            number
+        })
+        .collect();
+    (FacetInput::Ints(values), fits)
 }
 
 /// Exports a deterministic Japanese + ASCII synthetic e-commerce dataset of size `preset`.

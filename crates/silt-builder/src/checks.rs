@@ -19,7 +19,7 @@ use silt_engine::text::tokenize_query;
 use silt_engine::{FastFieldKind, RenderingContent};
 
 use crate::strict::closest_name;
-use crate::writer::{BuildSchema, GeoSource, HierarchicalSource};
+use crate::writer::{BuildSchema, FacetFieldKind, GeoSource, HierarchicalSource};
 use crate::{BuildError, Result, SchemaConfig, json};
 
 /// Presets of `[tokenizer]`.
@@ -58,6 +58,17 @@ pub enum BuildWarning {
         /// How many rows have a list.
         rows: u64,
         /// The first of these rows, counted from 1.
+        first_row: usize,
+    },
+    /// 配列型のファセットに格納できない値がある。
+    InvalidFacetList {
+        /// 対象の列名。
+        column: String,
+        /// スキーマが要求する配列型。
+        list_type: &'static str,
+        /// 不正な値を含む行数。
+        rows: u64,
+        /// 最初に該当する行番号（1 始まり）。
         first_row: usize,
     },
     /// Every `[[fields.text]]` has the weight 0, so no match counts more than another.
@@ -123,6 +134,18 @@ impl fmt::Display for BuildWarning {
                 write!(
                     f,
                     "the facet `{column}` is a list in {rows} row{plural}, first in row {first_row}, which needs type = \"{list_type}\""
+                )
+            }
+            Self::InvalidFacetList {
+                column,
+                list_type,
+                rows,
+                first_row,
+            } => {
+                let plural = if *rows == 1 { "" } else { "s" };
+                write!(
+                    f,
+                    "the facet `{column}` has invalid {list_type} values in {rows} row{plural}, first in row {first_row}"
                 )
             }
             Self::NoTextWeight => {
@@ -231,8 +254,7 @@ pub(crate) struct SourceCheck<'a> {
     first_columns: Option<String>,
     /// For every fast field the rows whose value is not a number of its type.
     misfits: Vec<RowCount>,
-    /// For every facet field with one value the rows that have a list instead.
-    lists: Vec<RowCount>,
+    facet_misfits: Vec<RowCount>,
 }
 
 impl<'a> SourceCheck<'a> {
@@ -243,7 +265,7 @@ impl<'a> SourceCheck<'a> {
             missing: Vec::new(),
             first_columns: None,
             misfits: vec![RowCount::default(); schema.fast_fields.len()],
-            lists: vec![RowCount::default(); schema.explicit_facet_fields().len()],
+            facet_misfits: vec![RowCount::default(); schema.explicit_facet_fields().len()],
         }
     }
 
@@ -276,10 +298,9 @@ impl<'a> SourceCheck<'a> {
         }
     }
 
-    /// Notes that `row` has a list in the facet field at `idx`, whose type has one value.
-    pub(crate) fn see_list(&mut self, idx: usize, row: usize) {
-        if let Some(lists) = self.lists.get_mut(idx) {
-            lists.add(row);
+    pub(crate) fn see_facet_misfit(&mut self, idx: usize, row: usize) {
+        if let Some(misfits) = self.facet_misfits.get_mut(idx) {
+            misfits.add(row);
         }
     }
 
@@ -310,17 +331,35 @@ impl<'a> SourceCheck<'a> {
                 first_row,
             },
         ));
-        let lists = self.schema.explicit_facet_fields().iter().zip(&self.lists);
-        warnings.extend(lists.filter(|(_, count)| count.rows > 0).map(
-            |(field, &RowCount { rows, first_row })| BuildWarning::ListInFacet {
-                column: field.name.clone(),
-                list_type: if field.kind.is_string() {
+        let facets = self
+            .schema
+            .explicit_facet_fields()
+            .iter()
+            .zip(&self.facet_misfits);
+        warnings.extend(facets.filter(|(_, count)| count.rows > 0).map(
+            |(field, &RowCount { rows, first_row })| {
+                let column = field.name.clone();
+                let list_type = if field.kind.is_string() {
                     "string[]"
                 } else {
                     "u32[]"
-                },
-                rows,
-                first_row,
+                };
+                match field.kind {
+                    FacetFieldKind::Integer | FacetFieldKind::String => BuildWarning::ListInFacet {
+                        column,
+                        list_type,
+                        rows,
+                        first_row,
+                    },
+                    FacetFieldKind::IntegerArray | FacetFieldKind::StringArray => {
+                        BuildWarning::InvalidFacetList {
+                            column,
+                            list_type,
+                            rows,
+                            first_row,
+                        }
+                    }
+                }
             },
         ));
         warnings.extend(definition_warnings(self.schema));

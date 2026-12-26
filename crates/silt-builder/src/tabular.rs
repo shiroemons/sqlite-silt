@@ -201,14 +201,17 @@ impl CellValue {
         }
     }
 
-    fn to_facet_input(&self, kind: FacetFieldKind) -> FacetInput {
-        match kind {
+    fn to_facet_input(&self, kind: FacetFieldKind) -> (FacetInput, bool) {
+        let value = match kind {
             FacetFieldKind::Integer => FacetInput::from(self.as_i64()),
             FacetFieldKind::IntegerArray => match self {
                 Self::Empty => FacetInput::None,
                 Self::Int(v) => FacetInput::Int(*v),
-                Self::Float(_) => FacetInput::from(self.as_i64()),
-                Self::Text(s) => FacetInput::Ints(parse_tabular_int_list(s)),
+                Self::Float(_) => {
+                    let number = self.as_i64();
+                    return (FacetInput::from(number), number.is_some());
+                }
+                Self::Text(s) => return parse_int_list_str(s, list_separator(s)),
                 Self::Bool(b) => FacetInput::Int(i64::from(*b)),
             },
             FacetFieldKind::String => match self {
@@ -225,10 +228,11 @@ impl CellValue {
             },
             FacetFieldKind::StringArray => match self {
                 Self::Empty => FacetInput::None,
-                Self::Text(s) => FacetInput::Strs(parse_tabular_string_list(s)),
+                Self::Text(s) => return parse_string_list_str(s, list_separator(s)),
                 other => FacetInput::Str(other.as_text_string()),
             },
-        }
+        };
+        (value, true)
     }
 
     /// Returns what a fast field has for this cell, and whether that is the number in the cell.
@@ -273,17 +277,21 @@ impl CellValue {
                             return Some(serde_json::Value::Number(num));
                         }
                     }
-                    Some(NumericHint::StringArray) => {
-                        let list = parse_tabular_string_list(trimmed);
-                        return Some(serde_json::Value::Array(
-                            list.into_iter().map(serde_json::Value::String).collect(),
-                        ));
-                    }
-                    Some(NumericHint::IntegerArray) => {
-                        let list = parse_tabular_int_list(trimmed);
-                        return Some(serde_json::Value::Array(
-                            list.into_iter().map(serde_json::Value::from).collect(),
-                        ));
+                    Some(NumericHint::StringArray | NumericHint::IntegerArray) => {
+                        let list = if numeric_hint == Some(NumericHint::StringArray) {
+                            parse_string_list_str(trimmed, list_separator(trimmed))
+                        } else {
+                            parse_int_list_str(trimmed, list_separator(trimmed))
+                        };
+                        return Some(serde_json::Value::Array(match list.0 {
+                            FacetInput::Strs(values) => {
+                                values.into_iter().map(serde_json::Value::String).collect()
+                            }
+                            FacetInput::Ints(values) => {
+                                values.into_iter().map(serde_json::Value::from).collect()
+                            }
+                            _ => Vec::new(),
+                        }));
                     }
                     None => {}
                 }
@@ -856,10 +864,13 @@ impl TabularColumnPlan {
         }
 
         let mut facet_values = Vec::with_capacity(self.total_facet_count);
-        for &(idx, kind) in &self.facet_cols {
-            let val = cells
+        for (facet_idx, &(idx, kind)) in self.facet_cols.iter().enumerate() {
+            let (val, fits) = cells
                 .get(idx)
-                .map_or(FacetInput::None, |cell| cell.to_facet_input(kind));
+                .map_or((FacetInput::None, true), |cell| cell.to_facet_input(kind));
+            if !fits {
+                check.see_facet_misfit(facet_idx, row_num);
+            }
             facet_values.push(val);
         }
 
@@ -1090,45 +1101,12 @@ fn parse_trimmed_f64(raw: &str) -> Option<f64> {
     trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-fn parse_tabular_string_list(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    if trimmed.starts_with('[') {
-        return parse_string_list_str(trimmed);
-    }
-    let sep = if trimmed.contains('|') {
+fn list_separator(raw: &str) -> char {
+    if raw.contains('|') {
         '|'
-    } else if trimmed.contains(';') {
+    } else if raw.contains(';') {
         ';'
     } else {
         ','
-    };
-    trimmed
-        .split(sep)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn parse_tabular_int_list(raw: &str) -> Vec<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
     }
-    if trimmed.starts_with('[') {
-        return parse_int_list_str(trimmed);
-    }
-    let sep = if trimmed.contains('|') {
-        '|'
-    } else if trimmed.contains(';') {
-        ';'
-    } else {
-        ','
-    };
-    trimmed
-        .split(sep)
-        .filter_map(|s| s.trim().parse::<i64>().ok())
-        .collect()
 }

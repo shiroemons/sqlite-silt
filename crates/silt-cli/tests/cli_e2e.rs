@@ -1080,6 +1080,19 @@ fn cli_build_check_and_deny_warnings_write_no_files() -> anyhow::Result<()> {
     assert_eq!(fs::read(&out)?, index);
     assert_eq!(fs::read(file("items.silt.key"))?, key);
 
+    fs::write(
+        &schema,
+        format!("{schema_toml}[[fields.facet]]\nname = \"ratings\"\ntype = \"u32[]\"\n"),
+    )?;
+    fs::write(
+        &bad,
+        r#"{"id":1,"title":"mug","price":980,"ratings":[1,"bad",3.5]}"#,
+    )?;
+    let denied = build(&bad, &["--check", "--deny-warnings"])?;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8(denied.stderr)?.contains("invalid u32[] values in 1 row"));
+    assert_eq!(files()?, written);
+
     // An error in the schema names its file.
     fs::write(&schema, format!("kana_infx = false\n{schema_toml}"))?;
     let refused = build(&good, &["--check"])?;

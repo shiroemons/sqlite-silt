@@ -279,6 +279,55 @@ fn a_column_in_a_list_can_be_returned_by_its_name() -> TestResult {
 }
 
 #[test]
+fn invalid_facet_elements_warn_once_per_row_and_keep_valid_values() -> TestResult {
+    let schema = r#"
+source.id_column = "id"
+tokenizer.preset = "ja_en_default"
+[[fields.text]]
+name = "title"
+weight = 1.0
+[[fields.facet]]
+name = "numbers"
+type = "u32[]"
+[[fields.facet]]
+name = "tags"
+type = "string[]"
+"#;
+    let rows = json!([
+        {"id":1, "title":"a", "numbers":[], "tags":null},
+        {"id":2, "title":"b", "numbers":[1,"bad",3.5], "tags":["tea",501]},
+        {"id":3, "title":"c", "numbers":"[4,invalid,5]", "tags":"[\"tea\",501]"},
+        {"id":4, "title":"d"}
+    ]);
+    let tsv = "id\ttitle\tnumbers\ttags\n1\ta\t[]\t\n2\tb\t1|bad|3.5\t[\"tea\",501]\n3\tc\t4;invalid;5\t[\"tea\",501]\n4\td\t\t\n";
+    for compiled in [
+        compile(schema, "json", &rows.to_string())?,
+        compile(schema, "tsv", tsv)?,
+    ] {
+        let warnings: Vec<_> = compiled
+            .warnings()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "the facet `numbers` has invalid u32[] values in 2 rows, first in row 2",
+                "the facet `tags` has invalid string[] values in 2 rows, first in row 2",
+            ]
+        );
+        let file = TempFile::new("silt");
+        compiled.write(&file.0)?;
+        let index = Index::from_bytes(std::fs::read(&file.0)?)?;
+        for (number, id) in [(1, 2), (4, 3), (5, 3)] {
+            let query = json!({"q":"", "filter":{"numbers":[number], "tags":["tea"]}});
+            assert_eq!(found(&index, &query)?, [id]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_list_in_a_facet_with_one_value_gives_a_warning() -> TestResult {
     let warnings = |schema: &str| -> TestResult<Vec<String>> {
         let compiled = compile(schema, "json", &rows().to_string())?;
