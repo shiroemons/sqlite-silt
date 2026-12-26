@@ -34,7 +34,7 @@ name = "serial"
 type = "i64"
 "#;
 
-/// `common` is in all documents, and `a` is the start of one of 9,000 other words in each. Every `code`
+/// `common` is in all documents, and `ab` is the start of one of 9,000 other words in each. Every `code`
 /// and `serial` occurs once, but there are only 20 shelves.
 fn build_index() -> Result<Index, Box<dyn Error>> {
     let mut items = String::new();
@@ -42,7 +42,7 @@ fn build_index() -> Result<Index, Box<dyn Error>> {
         let word = id.wrapping_mul(7_919) % 9_000;
         writeln!(
             items,
-            r#"{{"id":{id},"title":"common a{word:04}","code":"c{id}","shelf":"s{}","serial":{}}}"#,
+            r#"{{"id":{id},"title":"common ab{word:04}","code":"c{id}","shelf":"s{}","serial":{}}}"#,
             id % 20,
             u64::from(id) + 1_000_000
         )?;
@@ -69,13 +69,14 @@ fn only_searches_that_need_much_memory_wait_for_others() -> TestResult {
     let index = build_index()?;
     let small = queries(&[
         json!({ "q": "" }),
-        json!({ "q": "a0042" }),
-        json!({ "q": "common a00", "facets": ["shelf"] }),
+        json!({ "q": "ab0042" }),
+        json!({ "q": "common ab00", "facets": ["shelf"] }),
         json!({ "q": "common", "distinct": 1, "attribute_for_distinct": "shelf" }),
         json!({ "q": "comon", "sort": ["serial:desc"] }),
     ])?;
     let large = queries(&[
         json!({ "q": "a" }),
+        json!({ "q": "ab common" }),
         json!({ "q": "common a", "query_type": "prefixAll" }),
         json!({ "q": "a", "typo_tolerance": "strict" }),
         json!({ "q": "a common", "remove_words_if_no_results": "lastWords", "query_type": "prefixAll" }),

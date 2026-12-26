@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::infix::infix_span;
+use crate::parts::starts_with_word;
 use crate::spelling::spellings_at;
 use crate::text::{
     SpannedTokens, TokenRun, is_kanji_char, normalize_text, normalize_with_char_spans,
@@ -148,6 +149,8 @@ pub(crate) struct PartialMatches {
     /// `Some(allow_prefix)` when the token matched inside compounds as written. The part to highlight
     /// follows from the document text alone, so these terms are not listed one by one.
     pub(crate) infix_prefix: Option<bool>,
+    /// Whether a longer term that starts with the token has to end a word behind it.
+    pub(crate) only_whole_words: bool,
     /// Matched characters per compound that matched with typos.
     pub(crate) typo_terms: HashMap<String, CharSpan>,
     /// The token joined with its neighbors.
@@ -180,9 +183,7 @@ impl JoinedMatch {
             }
             return;
         }
-        let at_start = run.text == self.text
-            || (self.allow_prefix && run.text.starts_with(self.text.as_str()));
-        if at_start {
+        if starts_with_word(&run.text, &self.text, self.allow_prefix) {
             spans.extend(byte_span(run, 0, chars));
         } else if self.is_inside
             && let Some(inside) = infix_span(&run.text, &self.text, self.allow_prefix)
@@ -286,7 +287,7 @@ impl HighlightGroup {
         // 2. Whole-run prefix match (highlight only the matched prefix characters).
         if let Some(ref prefix) = self.prefix
             && prefix.char_len > 0
-            && run.text.starts_with(prefix.term.as_str())
+            && starts_with_word(&run.text, &prefix.term, !self.partial.only_whole_words)
             && let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (
                 run.char_spans.first(),
                 run.char_spans.get(prefix.char_len.saturating_sub(1)),

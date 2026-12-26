@@ -26,7 +26,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::automaton::{
-    TokenExpandOptions, VocabMatch, expand_vocabulary, terms_ending_with_kanji,
+    TokenExpandOptions, VocabMatch, expand_vocabulary, terms_ending_with_kanji, word_start_ids,
 };
 use crate::budget::{MemoryBudget, MemoryReservation};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
@@ -52,7 +52,9 @@ use crate::highlight::{
     HighlightNode, HighlightPlan, JoinedMatch, PartialMatches, SnippetNode, SplitMatch,
     parse_snippet_attribute_spec,
 };
-use crate::infix::{InfixScripts, KanaInfixDictionary, is_kana_infix_token, is_kanji_infix_token};
+use crate::infix::{
+    InfixScripts, KanaInfixDictionary, TermReader, is_kana_infix_token, is_kanji_infix_token,
+};
 use crate::language::expand_plural_and_variant_forms;
 use crate::merchandising::{
     BoostNorm, EvaluatedRules, RuleTriggers, apply_organic_diversity, evaluate_rules_with_triggers,
@@ -2553,7 +2555,25 @@ impl Index {
             self.header.term_count,
             resolve_terms,
         )?;
-        if may_be_inside && let Some(dictionary) = self.infix_dictionary_for_token(word)? {
+        if !may_be_inside {
+            return Ok(matches);
+        }
+        if !options.allow_prefix {
+            let mut terms = TermReader::new(fst_map.as_fst(), self.header.term_count);
+            for ids in word_start_ids(fst_map.as_fst(), word, self.header.term_count)? {
+                for term_id in ids.map(TermId) {
+                    let term = resolve_terms.then(|| terms.read(term_id)).transpose()?;
+                    matches.push(VocabMatch {
+                        term,
+                        term_id,
+                        kind: MatchKind::Prefix,
+                        matched_chars: None,
+                    });
+                }
+            }
+            keep_closest(&mut matches);
+        }
+        if let Some(dictionary) = self.infix_dictionary_for_token(word)? {
             dictionary.extend_vocab_matches(
                 &fst_map,
                 word,
@@ -2562,7 +2582,7 @@ impl Index {
                 &mut matches,
             )?;
         }
-        if may_be_inside && is_single_kanji(word) {
+        if is_single_kanji(word) {
             let pairs = terms_ending_with_kanji(fst_map.as_fst(), word, self.header.term_count)?;
             matches.extend(pairs.into_iter().map(|(first, term_id)| VocabMatch {
                 term: resolve_terms.then(|| format!("{first}{word}")),
@@ -2570,12 +2590,8 @@ impl Index {
                 kind: MatchKind::Infix,
                 matched_chars: None,
             }));
-            // A character twice in a row also starts with it, and the closer match counts.
-            matches.sort_by(|a, b| {
-                let by_decay = b.kind.decay().total_cmp(&a.kind.decay());
-                a.term_id.cmp(&b.term_id).then(by_decay)
-            });
-            matches.dedup_by_key(|matched| matched.term_id);
+            // A character twice in a row also starts with it.
+            keep_closest(&mut matches);
         }
         Ok(matches)
     }
@@ -4839,6 +4855,15 @@ fn merge_snippet_node(target: &mut BTreeMap<String, SnippetNode>, key: &str, nod
     target.insert(key.to_owned(), node);
 }
 
+/// Orders `matches` by term, and keeps the closest one of each.
+fn keep_closest(matches: &mut Vec<VocabMatch>) {
+    matches.sort_by(|a, b| {
+        let by_decay = b.kind.decay().total_cmp(&a.kind.decay());
+        a.term_id.cmp(&b.term_id).then(by_decay)
+    });
+    matches.dedup_by_key(|matched| matched.term_id);
+}
+
 fn build_highlight_plan(
     query_tokens: &[String],
     expanded_groups: &[ExpandedGroup],
@@ -4849,7 +4874,10 @@ fn build_highlight_plan(
         let query_term = group.query_term.as_str();
         let mut exact_terms = Vec::new();
         let mut has_prefix_match = false;
-        let mut partial = PartialMatches::default();
+        let mut partial = PartialMatches {
+            only_whole_words: !group.allow_prefix,
+            ..PartialMatches::default()
+        };
         for item in &group.terms {
             match &item.source {
                 TermSource::Token => {}

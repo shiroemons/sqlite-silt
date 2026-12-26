@@ -12,6 +12,9 @@
 //! postings, term statistics, and field lengths untouched: a query resolves to the original
 //! compound terms and reads only their existing posting lists.
 //!
+//! Whole words inside of a term ([`crate::parts`]) are looked up here as well. They can be shorter,
+//! because the character in front of them is a part of the key (`-hdr`, `のえさ`).
+//!
 //! Kanji runs are indexed with their 2-grams, which cover queries of two characters. Longer ones
 //! would have to be put together from several 2-grams that do not tell whether they belong together,
 //! so they use this section as well.
@@ -24,9 +27,10 @@
 //! - `fst_len: u64`
 //! - `fst_len` bytes: `fst::Map` of key -> `u64` byte offset into the term lists.
 //!   - Kana: every suffix is a key of its own.
-//!   - ASCII and kanji: a key is the shortest head (4+ letters or 3+ kanji) that at most 128 suffixes
-//!     share. When more suffixes agree in all their bytes, their key is the suffix followed by `NUL`.
-//!     No such key is a prefix of another, so each suffix belongs to exactly one.
+//!   - ASCII and kanji: a key is the shortest head (4+ ASCII characters or 3+ kanji) that at most 128 suffixes
+//!     share. When more suffixes agree in all their bytes, or a suffix is shorter than that (`-tv`),
+//!     the key is the suffix followed by `NUL`. No such key is a prefix of another, so each suffix
+//!     belongs to exactly one.
 //! - Term lists: LEB128 `count` (`>= 1`), then `count` LEB128 values (first `TermId` is absolute,
 //!   subsequent ones are strictly positive deltas).
 
@@ -40,6 +44,7 @@ use crate::automaton::{
 };
 use crate::error::{Result, SiltError};
 use crate::format::{read_u64_le, read_varint, write_varint};
+use crate::parts::{self, starts_with_connected_part, starts_with_word};
 use crate::query::MatchKind;
 use crate::text::{is_kana_char, is_kanji_char};
 use crate::types::{ByteOffset, CharSpan, TermId};
@@ -170,8 +175,11 @@ impl InfixScripts {
     /// Returns `true` when `token` is eligible for infix matching in one of these scripts.
     #[must_use]
     pub fn match_token(self, token: &str) -> bool {
-        (self.kana && is_kana_infix_token(token))
-            || (self.ascii && is_ascii_infix_token(token))
+        let is_inner_part = parts::is_inner_part(token);
+        if token.is_ascii() {
+            return self.ascii && (is_inner_part || is_ascii_infix_token(token));
+        }
+        (self.kana && (is_inner_part || is_kana_infix_token(token)))
             || (self.kanji && is_kanji_infix_token(token))
     }
 
@@ -249,28 +257,32 @@ pub fn kanji_infix_suffixes(term: &str) -> impl Iterator<Item = &str> {
 /// Yields every indexed proper suffix of a normalized ASCII `term`, longest first.
 ///
 /// A suffix starts with [`MIN_ASCII_INFIX_LETTERS`] letters and runs to the end of the term, so
-/// `galaxybook4-pro` is found by `book`, `book4`, and `book4-pro`.
+/// `galaxybook4-pro` is found by `book`, `book4`, and `book4-pro`. Words behind a hyphen or underscore
+/// can be shorter. Their suffixes start with that character (`-hdr` of `4k-hdr`), which sets them apart
+/// from the middle of a word.
 pub fn ascii_infix_suffixes(term: &str) -> impl Iterator<Item = &str> {
     let eligible = term.len() <= MAX_ASCII_INFIX_TERM_CHARS && term.is_ascii();
-    let bytes = if eligible { term.as_bytes() } else { &[] };
-    bytes
-        .windows(MIN_ASCII_INFIX_LETTERS)
-        .enumerate()
-        .skip(1)
-        .filter(|(_, head)| head.iter().all(u8::is_ascii_lowercase))
-        .filter_map(|(start, _)| term.get(start..))
+    let starts = if eligible { 1..term.len() } else { 0..0 };
+    starts
+        .filter_map(|start| term.get(start..))
+        .filter(|&suffix| is_ascii_infix_token(suffix) || starts_with_connected_part(suffix))
 }
 
 /// Returns the characters of a normalized `term` that [`MatchKind::Infix`] matches for `token`: the
-/// leftmost suffix equal to `token`, or starting with it when `allow_prefix` is set.
+/// leftmost place where an indexed suffix has it as a whole word, or starts with it when `allow_prefix`
+/// is set.
 pub(crate) fn infix_span(term: &str, token: &str, allow_prefix: bool) -> Option<CharSpan> {
-    let suffix = InfixScripts::ALL
-        .suffixes(term)
-        .find(|&suffix| suffix == token || (allow_prefix && suffix.starts_with(token)))?;
-    let head = term.get(..term.len().checked_sub(suffix.len())?)?;
-    Some(CharSpan {
-        start: head.chars().count(),
-        len: token.chars().count(),
+    let leads = parts::leads(token);
+    InfixScripts::ALL.suffixes(term).find_map(|suffix| {
+        let head = term.get(..term.len().checked_sub(suffix.len())?)?;
+        let lead = leads.iter().find(|&lead| {
+            let word = suffix.strip_prefix(lead);
+            word.is_some_and(|word| starts_with_word(word, token, allow_prefix))
+        })?;
+        parts::may_precede(head, token).then(|| CharSpan {
+            start: head.chars().count().saturating_add(lead.chars().count()),
+            len: token.chars().count(),
+        })
     })
 }
 
@@ -499,9 +511,9 @@ impl<'a> KanaInfixDictionary<'a> {
     /// Adds infix matches for `token` to `matches`, keeping one entry per term with the
     /// highest-decay [`MatchKind`] and preserving ascending term order.
     ///
-    /// A suffix is treated as a word of its own: it matches when equal to `token`, or when it
-    /// starts with `token` and prefix matching is allowed. Typo matching against suffixes runs only
-    /// when nothing else matched, so tokens that already have results never pay for it. It is
+    /// A suffix is treated as a word of its own: it matches when `token` is a whole word at its start,
+    /// or when it starts with `token` and prefix matching is allowed. Typo matching against suffixes
+    /// runs only when nothing else matched, so tokens that already have results never pay for it. It is
     /// limited to kana: the parts of English and kanji compounds are short, and most of them are one
     /// edit away from an unrelated word.
     ///
@@ -531,44 +543,35 @@ impl<'a> KanaInfixDictionary<'a> {
         resolve_terms: bool,
         matches: &mut Vec<VocabMatch>,
     ) -> Result<()> {
-        let is_kana = is_kana_infix_token(token);
-        let buckets = if is_ascii_infix_token(token) {
-            Some(ASCII_BUCKETS)
-        } else if is_kanji_infix_token(token) {
-            Some(KANJI_BUCKETS)
-        } else {
-            None
-        };
-        if !is_kana && buckets.is_none() {
+        if !InfixScripts::ALL.match_token(token) {
             return Ok(());
         }
+        let is_kana = is_kana_infix_token(token);
         let token_chars = token.chars().count();
         let allow_prefix = options.allow_prefix;
         let mut terms = TermReader::new(vocabulary.as_fst(), self.term_count);
         let mut candidates = Vec::new();
 
-        if let Some(layout) = buckets {
-            let term_ids = self.bucket_term_ids(token, allow_prefix, layout, &mut terms)?;
+        if is_kana {
+            for (suffix, offset) in self.suffixes_with(token, token, allow_prefix)? {
+                let kind = MatchKind::Infix;
+                self.add_candidates(&mut candidates, &suffix, offset, kind, token_chars)?;
+            }
+        } else {
+            let layout = if parts::is_kana_pair(token) {
+                None
+            } else if token.is_ascii() {
+                Some(ASCII_BUCKETS)
+            } else {
+                Some(KANJI_BUCKETS)
+            };
+            let term_ids = self.term_ids_with(token, allow_prefix, layout, &mut terms)?;
             candidates.extend(term_ids.into_iter().map(|term_id| InfixCandidate {
                 term_id,
                 kind: MatchKind::Infix,
                 suffix_bytes: None,
                 matched_chars: token_chars,
             }));
-        } else if allow_prefix {
-            for (suffix, offset) in self.search_prefix(token)? {
-                let kind = MatchKind::Infix;
-                self.add_candidates(&mut candidates, &suffix, offset, kind, token_chars)?;
-            }
-        } else if let Some(offset) = guard_fst(|| self.suffixes.get(token))? {
-            let kind = MatchKind::Infix;
-            self.add_candidates(
-                &mut candidates,
-                token,
-                ByteOffset(offset),
-                kind,
-                token_chars,
-            )?;
         }
 
         if is_kana && matches.is_empty() && candidates.is_empty() {
@@ -634,39 +637,41 @@ impl<'a> KanaInfixDictionary<'a> {
         Ok(())
     }
 
-    /// Returns the terms with a suffix that equals `token`, or starts with it when `allow_prefix` is
-    /// set, in ascending order. The suffixes of the script of `token` are grouped by `layout`.
-    fn bucket_term_ids(
+    /// Returns the terms with `token` as a whole word inside of them, or as the start of one when
+    /// `allow_prefix` is set, in ascending order. The suffixes of the script of `token` are grouped by
+    /// `layout`, or not at all.
+    fn term_ids_with(
         &self,
         token: &str,
         allow_prefix: bool,
-        layout: BucketLayout,
+        layout: Option<BucketLayout>,
         terms: &mut TermReader<'_>,
     ) -> Result<Vec<TermId>> {
-        let sought = if allow_prefix {
-            token.to_owned()
-        } else {
-            complete_suffix_key(token)
-        };
-        // A key shorter than what is sought is a bucket that also holds other suffixes.
-        let key_lens =
-            (layout.min_key_chars..layout.max_term_chars).map(|chars| layout.key_bytes(chars));
-        for key_len in key_lens.take_while(|&len| len < sought.len()) {
-            let key = head(&sought, key_len);
-            if let Some(offset) = guard_fst(|| self.suffixes.get(key))? {
-                let term_ids = self.term_ids_at(ByteOffset(offset))?;
-                let mut found = Vec::new();
-                for term_id in term_ids {
-                    if infix_span(&terms.read(term_id)?, token, allow_prefix).is_some() {
-                        found.push(term_id);
-                    }
-                }
-                return Ok(found);
+        let mut term_ids = Vec::new();
+        let mut candidates = Vec::new();
+        for lead in parts::leads(token) {
+            let sought = format!("{lead}{token}");
+            let bucket = layout.map(|layout| self.bucket_around(&sought, allow_prefix, layout));
+            if let Some(bucket) = bucket.transpose()?.flatten() {
+                candidates.extend(self.term_ids_at(bucket)?);
+                continue;
+            }
+            // A suffix does not tell what is in front of it, which matters for kana.
+            let found = if layout.is_some() {
+                &mut term_ids
+            } else {
+                &mut candidates
+            };
+            for (_, offset) in self.suffixes_with(&sought, token, allow_prefix)? {
+                found.extend(self.term_ids_at(offset)?);
             }
         }
-        let mut term_ids = Vec::new();
-        for (_, offset) in self.search_prefix(&sought)? {
-            term_ids.extend(self.term_ids_at(offset)?);
+        candidates.sort_unstable();
+        candidates.dedup();
+        for term_id in candidates {
+            if infix_span(&terms.read(term_id)?, token, allow_prefix).is_some() {
+                term_ids.push(term_id);
+            }
         }
         // Sorting bare ids is much cheaper than sorting the candidates made from them.
         term_ids.sort_unstable();
@@ -674,18 +679,47 @@ impl<'a> KanaInfixDictionary<'a> {
         Ok(term_ids)
     }
 
-    fn search_prefix(&self, token: &str) -> Result<Vec<(String, ByteOffset)>> {
-        guard_fst(|| {
-            let mut stream = self
-                .suffixes
-                .search(PrefixAutomaton::new(token))
-                .into_stream();
-            let mut out = Vec::new();
-            while let Some((key, offset)) = stream.next() {
-                out.push((utf8_key(key)?.to_owned(), ByteOffset(offset)));
+    /// Returns the term list of the bucket that has all suffixes with `sought`, if it also has others.
+    fn bucket_around(
+        &self,
+        sought: &str,
+        allow_prefix: bool,
+        layout: BucketLayout,
+    ) -> Result<Option<ByteOffset>> {
+        // Not every suffix that starts with `sought` ends a word there.
+        let longest = sought.len().saturating_sub(usize::from(allow_prefix));
+        let key_lens =
+            (layout.min_key_chars..layout.max_term_chars).map(|chars| layout.key_bytes(chars));
+        for key_len in key_lens.take_while(|&len| len <= longest) {
+            let key = head(sought, key_len);
+            if let Some(offset) = guard_fst(|| self.suffixes.get(key))? {
+                return Ok(Some(ByteOffset(offset)));
             }
-            Ok(out)
-        })?
+        }
+        Ok(None)
+    }
+
+    /// Returns the keys that start with `sought`, which ends with `token`, in ascending order. The token
+    /// has to end a word there unless `allow_prefix` is set.
+    fn suffixes_with(
+        &self,
+        sought: &str,
+        token: &str,
+        allow_prefix: bool,
+    ) -> Result<Vec<(String, ByteOffset)>> {
+        if allow_prefix {
+            let keys = self.suffixes.search(PrefixAutomaton::new(sought));
+            return collect_keys(keys);
+        }
+        let complete = self.suffixes.range().ge(sought);
+        let mut found = collect_keys(complete.le(complete_suffix_key(sought)))?;
+        for followers in parts::followers(token) {
+            let first = format!("{sought}{}", followers.start());
+            // No character of a term comes behind this one, so all keys with `last` are in front of it.
+            let last = format!("{sought}{}{}", followers.end(), char::MAX);
+            found.extend(collect_keys(self.suffixes.range().ge(first).le(last))?);
+        }
+        Ok(found)
     }
 
     fn search_typos(&self, token: &str, max_dist: usize) -> Result<Vec<(String, u64, MatchKind)>> {
@@ -746,6 +780,22 @@ impl<'a> KanaInfixDictionary<'a> {
     }
 }
 
+/// Returns all keys of `keys` with the offsets of their term lists.
+fn collect_keys<K, S>(keys: K) -> Result<Vec<(String, ByteOffset)>>
+where
+    K: for<'k> IntoStreamer<'k, Into = S, Item = (&'k [u8], u64)>,
+    S: for<'k> Streamer<'k, Item = (&'k [u8], u64)>,
+{
+    guard_fst(|| {
+        let mut keys = keys.into_stream();
+        let mut out = Vec::new();
+        while let Some((key, offset)) = keys.next() {
+            out.push((utf8_key(key)?.to_owned(), ByteOffset(offset)));
+        }
+        Ok(out)
+    })?
+}
+
 impl InfixCandidate {
     /// Returns the characters of `term` that `token` matched.
     fn char_span(&self, term: &str, token: &str, allow_prefix: bool) -> Result<CharSpan> {
@@ -771,7 +821,7 @@ impl InfixCandidate {
 /// Ids are assigned in ascending term order, so every FST node covers one contiguous id range. The
 /// path of the previous term is kept because neighbouring ids share most of it, which matters when
 /// a short token matches tens of thousands of terms.
-struct TermReader<'f> {
+pub(crate) struct TermReader<'f> {
     fst: &'f Fst<&'f [u8]>,
     path: Vec<PathNode<'f>>,
     key: Vec<u8>,
@@ -784,7 +834,7 @@ struct PathNode<'f> {
 }
 
 impl<'f> TermReader<'f> {
-    fn new(fst: &'f Fst<&'f [u8]>, term_count: u32) -> Self {
+    pub(crate) fn new(fst: &'f Fst<&'f [u8]>, term_count: u32) -> Self {
         let root = PathNode {
             node: fst.root(),
             first_id: 0,
@@ -797,7 +847,7 @@ impl<'f> TermReader<'f> {
         }
     }
 
-    fn read(&mut self, term_id: TermId) -> Result<String> {
+    pub(crate) fn read(&mut self, term_id: TermId) -> Result<String> {
         let id = u64::from(term_id.as_u32());
         while self.path.len() > 1
             && self
@@ -906,16 +956,18 @@ mod tests {
     }
 
     #[test]
-    fn ascii_suffixes_start_with_four_letters() {
+    fn ascii_suffixes_start_with_four_letters_or_a_connector() {
         let suffixes = |term| -> Vec<&str> { ascii_infix_suffixes(term).collect() };
         assert_eq!(suffixes("macbook"), ["acbook", "cbook", "book"]);
-        assert_eq!(suffixes("t-shirt"), ["shirt", "hirt"]);
+        assert_eq!(suffixes("t-shirt"), ["-shirt", "shirt", "hirt"]);
         assert_eq!(
-            suffixes("galaxybook4-pro").last(),
+            suffixes("galaxybook4-pro").iter().rev().nth(1),
             Some(&"book4-pro"),
             "the rest of the term follows the letters"
         );
-        for term in ["book", "wh-1000xm5", "8140100", "2026-12-23", "かっぷ", ""] {
+        assert_eq!(suffixes("4k-hdr_10m"), ["-hdr_10m", "_10m"]);
+        assert_eq!(suffixes("wh-1000xm5"), ["-1000xm5"]);
+        for term in ["book", "usb-c", "8140100", "2026-12-23", "かっぷ", ""] {
             assert_eq!(suffixes(term), [""; 0], "{term}");
         }
         assert_eq!(ascii_infix_suffixes(&"a".repeat(31)).count(), 27);
@@ -966,6 +1018,11 @@ mod tests {
                 terms.push(format!("{a}bookshelf{b}"));
                 terms.push(format!("{a}{b}-bookbook"));
                 terms.push(format!("{a}boot{b}5"));
+                terms.push(format!("{a}{b}book7-{a}"));
+                terms.push(format!("{a}{b}-hub"));
+                terms.push(format!("{a}{b}_hub{b}"));
+                terms.push(format!("{a}{b}-hub_{b}{a}"));
+                terms.push(format!("{a}hub{b}-h{b}7x"));
             }
         }
         terms.sort_unstable();
@@ -994,35 +1051,98 @@ mod tests {
         terms
     }
 
+    /// Same as [`crowded_ascii_terms`] for kana that `の` links to other words.
+    fn crowded_kana_terms() -> Vec<String> {
+        let mut terms = vec!["いのしし".to_owned(), "陶器".to_owned()];
+        for a in 'あ'..='と' {
+            for b in 'な'..='ほ' {
+                terms.push(format!("{a}{b}のいす"));
+                terms.push(format!("{b}{a}いす"));
+                terms.push(format!("{a}{b}のいすず"));
+                terms.push(format!("{a}{b}のいすのあし"));
+            }
+            terms.push(format!("{a}のいす"));
+        }
+        terms.sort_unstable();
+        terms.dedup();
+        terms
+    }
+
+    /// Returns the first character behind the start of `term` where `token` matches, without the
+    /// dictionary or the rules it is built with.
+    fn scan(term: &str, token: &str, allow_prefix: bool) -> Option<usize> {
+        let last = token.chars().last().unwrap();
+        let may_go_on = |next: char| match next {
+            '-' | '_' => token.is_ascii(),
+            '0'..='9' => last.is_ascii_lowercase(),
+            'a'..='z' => last.is_ascii_digit(),
+            'の' => is_kana_char(last),
+            _ => false,
+        };
+        let starts = term.char_indices().enumerate().skip(1);
+        let mut places = starts.filter(|&(start, (at, _))| {
+            let (head, rest) = term.split_at(at);
+            let behind = rest.strip_prefix(token);
+            let ends = behind
+                .is_some_and(|behind| allow_prefix || behind.chars().next().is_none_or(may_go_on));
+            let is_anywhere = is_ascii_infix_token(token)
+                || is_kana_infix_token(token)
+                || is_kanji_infix_token(token);
+            let starts = if is_anywhere {
+                InfixScripts::ALL
+                    .suffixes(term)
+                    .any(|suffix| suffix == rest)
+            } else if token.contains(|ch: char| ch.is_ascii_lowercase()) {
+                head.ends_with(['-', '_'])
+            } else {
+                !token.is_ascii() && head.ends_with('の') && start > 2
+            };
+            starts && ends
+        });
+        places.next().map(|(start, _)| start)
+    }
+
     /// Checks the matches for every token, with and without prefixes, against a scan of all `terms`.
     fn assert_matches_agree_with_a_scan(terms: &[String], tokens: &[&str]) {
         for &token in tokens {
             for allow_prefix in [false, true] {
-                let matches_at =
-                    |rest: &str| rest == token || (allow_prefix && rest.starts_with(token));
+                let len = token.chars().count();
                 let expected: Vec<_> = terms
                     .iter()
-                    .filter(|term| InfixScripts::ALL.suffixes(term).any(matches_at))
-                    .map(|term| {
-                        // Every suffix starts at a later character than the term itself, and the
-                        // leftmost one wins.
-                        let starts = term.char_indices().enumerate().skip(1);
-                        let (start, _) = starts
-                            .into_iter()
-                            .find(|&(_, (at, _))| matches_at(&term[at..]))
-                            .unwrap();
-                        let len = token.chars().count();
-                        (
-                            term.clone(),
-                            MatchKind::Infix,
-                            Some(CharSpan { start, len }),
-                        )
+                    .filter_map(|term| {
+                        let start = scan(term, token, allow_prefix)?;
+                        let chars = Some(CharSpan { start, len });
+                        Some((term.clone(), MatchKind::Infix, chars))
                     })
                     .collect();
                 let actual = infix_matches(terms, token, allow_prefix);
                 assert_eq!(actual, expected, "{token} (prefix: {allow_prefix})");
             }
         }
+    }
+
+    #[test]
+    fn words_behind_connectors_agree_with_a_scan_of_every_term() {
+        let tokens = [
+            "hub", "hu", "huba", "hub_aa", "hub_a", "ha7", "ha7x", "ha", "h7", "xm5", "1000xm5",
+            "1000x", "10", "zz",
+        ];
+        let terms = crowded_ascii_terms();
+        assert_matches_agree_with_a_scan(&terms, &tokens);
+        assert_eq!(infix_matches(&terms, "hub", false).len(), 26 * 14 * 2);
+        assert_eq!(infix_matches(&terms, "1000xm5", false).len(), 1);
+    }
+
+    #[test]
+    fn linked_kana_agree_with_a_scan_of_every_term() {
+        let terms = crowded_kana_terms();
+        assert_matches_agree_with_a_scan(
+            &terms,
+            &["いす", "いすず", "あし", "しし", "すず", "のい"],
+        );
+        assert_eq!(infix_matches(&terms, "しし", true), []);
+        let linked = terms.iter().filter(|term| term.ends_with("のあし")).count();
+        assert_eq!(infix_matches(&terms, "あし", false).len(), linked);
     }
 
     #[test]
@@ -1109,6 +1229,8 @@ mod tests {
             "books",
             "bookb",
             "bookbook",
+            "book7",
+            "book7-a",
             "bookshelf",
             "bookshelfa",
             "bookshelfaa",
@@ -1151,6 +1273,8 @@ mod tests {
             "bookbook",
             "macbook",
             "notebooks",
+            "usb-hub",
+            "いすのあし",
             "国立美術館",
             "美術館別館",
         ];
@@ -1175,6 +1299,9 @@ mod tests {
                     ("美術館", true),
                     ("術館別館", true),
                     ("美術館", false),
+                    ("hub", false),
+                    ("hu", true),
+                    ("あし", false),
                 ] {
                     let options = TokenExpandOptions {
                         allow_prefix,

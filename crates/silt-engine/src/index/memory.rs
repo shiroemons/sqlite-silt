@@ -13,7 +13,7 @@ use super::{
     Attempt, CountedFacetValue, EarlierAttempts, ExpandedGroup, ExpandedTermItem, Index,
     ResolvedTextPlan, SearchPlan, SearchScratch, TermSource, TextRequest, typo_caps,
 };
-use crate::automaton::{prefix_term_ids, terms_ending_with_kanji};
+use crate::automaton::{prefix_term_ids, terms_ending_with_kanji, word_start_ids};
 use crate::error::{Result, SiltError};
 use crate::query::{FacetSortOrder, Query, QueryType};
 use crate::text::is_single_kanji;
@@ -61,14 +61,16 @@ impl Index {
         let (mut always, mut largest_last) = (0_usize, 0_usize);
         for (position, token) in tokens.iter().enumerate() {
             let inside_runs = request.matches_inside_runs(token);
-            if token.exact_only || (position < first_prefix && !inside_runs) {
+            if token.exact_only {
                 continue;
             }
-            let bytes = self.prefix_bytes(&token.text)?;
             if inside_runs || query.query_type == QueryType::PrefixAll {
-                always = always.saturating_add(bytes);
-            } else {
-                largest_last = largest_last.max(bytes);
+                always = always.saturating_add(self.prefix_bytes(&token.text)?);
+                continue;
+            }
+            always = always.saturating_add(self.word_start_bytes(&token.text)?);
+            if position >= first_prefix {
+                largest_last = largest_last.max(self.prefix_bytes(&token.text)?);
             }
         }
         always = always.saturating_add(self.spacing_bytes(request, first_prefix)?);
@@ -101,9 +103,12 @@ impl Index {
             bytes =
                 bytes.saturating_add(self.synonym_bytes(token, options, &neighbors.synonyms)?);
             for joined in neighbors.joined {
-                if joined.options.allow_prefix {
-                    bytes = bytes.saturating_add(self.prefix_bytes(&joined.text)?);
-                }
+                let longer = if joined.options.allow_prefix {
+                    self.prefix_bytes(&joined.text)?
+                } else {
+                    self.word_start_bytes(&joined.text)?
+                };
+                bytes = bytes.saturating_add(longer);
             }
         }
         Ok(bytes)
@@ -140,12 +145,27 @@ impl Index {
         } else {
             Vec::new()
         };
-        let terms =
-            (ids.len().saturating_add(pairs.len())).saturating_mul(size_of::<ExpandedTermItem>());
         let ids = ids.map(TermId).chain(pairs.into_iter().map(|(_, id)| id));
-        let frequencies = ids.map(|id| self.read_term_entry(id).map_or(0, |entry| entry.df));
+        Ok(self.term_bytes(&ids.collect::<Vec<_>>()))
+    }
+
+    /// Same as [`Self::prefix_bytes`] for the terms in which `word` is the first of several words.
+    fn word_start_bytes(&self, word: &str) -> Result<usize> {
+        let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
+        let fst_map = Map::new(vocab_bytes)
+            .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
+        let ids = word_start_ids(fst_map.as_fst(), word, self.header.term_count)?;
+        let ids: Vec<TermId> = ids.into_iter().flatten().map(TermId).collect();
+        Ok(self.term_bytes(&ids))
+    }
+
+    fn term_bytes(&self, ids: &[TermId]) -> usize {
+        let terms = ids.len().saturating_mul(size_of::<ExpandedTermItem>());
+        let frequencies = ids.iter();
+        let frequencies =
+            frequencies.map(|&id| self.read_term_entry(id).map_or(0, |entry| entry.df));
         let scoring = max_scoring_bytes(self.header.doc_count, iter::once(frequencies));
-        Ok(terms.saturating_add(scoring))
+        terms.saturating_add(scoring)
     }
 
     /// Waits until the search of `scratch` may use the memory to find the documents of `query`. Returns

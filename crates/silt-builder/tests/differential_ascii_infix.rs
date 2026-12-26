@@ -305,7 +305,7 @@ fn vocabulary_without_long_ascii_words_is_unaffected() {
         let mut item = compound_catalog().into_iter().next().unwrap();
         title.clone_into(&mut item.title);
         item.brand_name = "Sony".to_owned();
-        item.description = "WH-1000XM5 8140100".to_owned();
+        item.description = "XM5 03-8140100".to_owned();
         let schema = BuildSchema {
             ascii_infix,
             ..BuildSchema::default_ec_catalog()

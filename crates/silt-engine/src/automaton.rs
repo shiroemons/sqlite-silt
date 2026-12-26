@@ -12,6 +12,7 @@ use fst::raw::{Fst, Node};
 use fst::{Automaton, IntoStreamer, Map, Streamer};
 
 use crate::error::{Result, SiltError};
+use crate::parts::followers;
 use crate::query::MatchKind;
 use crate::text::{damerau_levenshtein_within, is_kanji_char, max_typo_distance};
 use crate::types::{CharSpan, TermId};
@@ -893,18 +894,49 @@ pub(crate) fn prefix_term_ids(
     prefix: &str,
     term_count: u32,
 ) -> Result<Range<u32>> {
-    let Some((first, last)) = guard_fst(|| prefix_value_bounds(fst, prefix.as_bytes()))? else {
-        return Ok(0..0);
-    };
+    let bounds = guard_fst(|| {
+        let (node, output) = descend(fst, fst.root(), prefix.as_bytes())?;
+        value_bounds(fst, node, output)
+    })?;
+    bounds.map_or(Ok(0..0), |bounds| term_id_range(bounds, term_count))
+}
+
+/// Returns the ids of all terms that start with `word` and go on behind the end of it
+/// ([`followers`]), as ascending ranges.
+pub(crate) fn word_start_ids(
+    fst: &Fst<&[u8]>,
+    word: &str,
+    term_count: u32,
+) -> Result<Vec<Range<u32>>> {
+    let followers = followers(word);
+    if followers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bounds: Vec<(u64, u64)> = guard_fst(|| {
+        let Some((node, output)) = descend(fst, fst.root(), word.as_bytes()) else {
+            return Vec::new();
+        };
+        let next = followers.iter().cloned().flatten();
+        let bounds = next.filter_map(|ch| {
+            let (node, last) = descend(fst, node, ch.encode_utf8(&mut [0; 4]).as_bytes())?;
+            value_bounds(fst, node, output.saturating_add(last))
+        });
+        bounds.collect()
+    })?;
+    let ranges = bounds.into_iter();
+    ranges
+        .map(|bounds| term_id_range(bounds, term_count))
+        .collect()
+}
+
+fn term_id_range((first, last): (u64, u64), term_count: u32) -> Result<Range<u32>> {
     let first = validate_term_id(first, term_count)?.as_u32();
     let last = validate_term_id(last, term_count)?.as_u32();
     Ok(first..last.saturating_add(1))
 }
 
-/// Returns the values of the first and last key starting with `prefix`.
-fn prefix_value_bounds(fst: &Fst<&[u8]>, prefix: &[u8]) -> Option<(u64, u64)> {
-    let (mut node, output) = descend(fst, fst.root(), prefix)?;
-
+/// Returns the values of the first and last key that lead through `node`, to which `output` belongs.
+fn value_bounds<'f>(fst: &'f Fst<&[u8]>, mut node: Node<'f>, output: u64) -> Option<(u64, u64)> {
     let mut first_node = node;
     let mut first = output;
     while !first_node.is_final() {

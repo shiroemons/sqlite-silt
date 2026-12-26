@@ -15,7 +15,7 @@ use super::{
     Attempt, ExpandedTermItem, Index, NO_EXPANSION, SearchScratch, TermSource, TextRequest,
     effective_term_field_mask,
 };
-use crate::automaton::{TokenExpandOptions, VocabMatch, prefix_term_ids};
+use crate::automaton::{TokenExpandOptions, VocabMatch, prefix_term_ids, word_start_ids};
 use crate::error::{Result, SiltError};
 use crate::format::{TermTableEntry, quantize_max_score_q16};
 use crate::positions::{open_phrase_batch, open_phrase_bytes, visit_open_phrase, visit_phrase};
@@ -163,9 +163,13 @@ impl Index {
         let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
         let fst_map = Map::new(vocab_bytes)
             .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
-        if long_enough
-            && !prefix_term_ids(fst_map.as_fst(), word, self.header.term_count)?.is_empty()
-        {
+        let term_count = self.header.term_count;
+        let is_start = if long_enough {
+            !prefix_term_ids(fst_map.as_fst(), word, term_count)?.is_empty()
+        } else {
+            !word_start_ids(fst_map.as_fst(), word, term_count)?.is_empty()
+        };
+        if is_start {
             return Ok(true);
         }
         let mut inside = Vec::new();

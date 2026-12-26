@@ -16,12 +16,13 @@ use crate::geo::{
     AroundPrecision, AroundRadius, GeoPoint, compute_minimum_around_radius_cutoff,
     haversine_distance_u64,
 };
-use crate::infix::{InfixScripts, is_kana_infix_token, is_kanji_infix_token};
+use crate::infix::{InfixScripts, infix_span, is_kana_infix_token, is_kanji_infix_token};
 use crate::language::{apply_stop_word_removal, expand_plural_and_variant_forms};
 pub use crate::merchandising::{BoostNorm, MerchandisingRule as ReferenceRule, RuleAction};
 use crate::merchandising::{
     EvaluatedRules, apply_organic_diversity, evaluate_rules_with_options, parse_affinity_entries,
 };
+use crate::parts::starts_with_word;
 use crate::positions::{MAX_PHRASE_COUNT, has_consecutive_phrase};
 use crate::query::{
     FacetBucket, FacetSortOrder, FacetStats, FilterPredicate, MatchKind, Query, QueryType,
@@ -1121,7 +1122,7 @@ impl ReferenceEngine {
                 let required = !force_all_optional
                     && (token_spec.from_phrase || !optional_set.contains(token.as_str()));
                 let candidates = self.expand_query_token(
-                    token,
+                    token_spec,
                     allow_prefix,
                     max_dist,
                     enable_syns,
@@ -1152,7 +1153,7 @@ impl ReferenceEngine {
     )]
     fn expand_query_token(
         &self,
-        token: &str,
+        token_spec: &QueryTokenSpec,
         allow_prefix: bool,
         max_dist: usize,
         enable_synonyms: bool,
@@ -1164,6 +1165,7 @@ impl ReferenceEngine {
         allowed_field_mask: u16,
         disable_typo_field_mask: u16,
     ) -> Vec<ExpandedTerm> {
+        let token = token_spec.text.as_str();
         let mut best_by_term: BTreeMap<String, MatchKind> = BTreeMap::new();
 
         for variant in extra_exact_variants {
@@ -1175,7 +1177,7 @@ impl ReferenceEngine {
         for vocab_term in self.doc_freqs.keys() {
             let candidate_kind = if vocab_term == token {
                 Some(MatchKind::Exact)
-            } else if allow_prefix && vocab_term.starts_with(token) {
+            } else if !token_spec.exact_only && starts_with_word(vocab_term, token, allow_prefix) {
                 Some(MatchKind::Prefix)
             } else if max_dist > 0 {
                 match damerau_levenshtein_within(token, vocab_term, max_dist) {
@@ -1283,7 +1285,7 @@ impl ReferenceEngine {
         for vocab_term in self.doc_freqs.keys() {
             if vocab_term == word {
                 update_best_match(best_by_term, vocab_term, MatchKind::Spacing);
-            } else if allow_prefix && vocab_term.starts_with(word) {
+            } else if starts_with_word(vocab_term, word, allow_prefix) {
                 update_best_match(best_by_term, vocab_term, MatchKind::Prefix);
             }
         }
@@ -1422,10 +1424,7 @@ impl ReferenceEngine {
         max_dist: usize,
     ) {
         for vocab_term in self.doc_freqs.keys() {
-            let matched = InfixScripts::ALL
-                .suffixes(vocab_term)
-                .any(|suffix| suffix == token || (allow_prefix && suffix.starts_with(token)));
-            if matched {
+            if infix_span(vocab_term, token, allow_prefix).is_some() {
                 update_best_match(best_by_term, vocab_term, MatchKind::Infix);
             }
         }

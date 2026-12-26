@@ -19,6 +19,7 @@ pub mod language;
 pub mod merchandising;
 #[cfg(all(feature = "mmap", not(target_family = "wasm")))]
 pub mod mmap;
+pub mod parts;
 pub mod policy;
 pub mod positions;
 pub mod postings;

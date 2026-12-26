@@ -289,14 +289,16 @@ fn cli_ascii_infix_matches_inside_words_unless_disabled() -> anyhow::Result<()> 
         assert_eq!(query_ids(bin, idx_s, r#"{"q":"カップ"}"#)?, [101]);
 
         let inside = if enabled { vec![108, 109] } else { vec![] };
+        let behind_hyphen = if enabled { vec![106] } else { vec![] };
         for (query, expected) in [
             (r#"{"q":"book"}"#, inside.clone()),
             (r#"{"q":"BOOK"}"#, inside),
             (r#"{"q":"macb"}"#, vec![108, 109]),
             // Shorter than the four-letter minimum.
             (r#"{"q":"ook"}"#, vec![]),
-            // Digits do not count as letters.
-            (r#"{"q":"1000xm5"}"#, vec![]),
+            // Behind a hyphen, any word with a letter counts.
+            (r#"{"q":"1000xm5"}"#, behind_hyphen),
+            (r#"{"q":"xm5"}"#, vec![]),
         ] {
             assert_eq!(query_ids(bin, idx_s, query)?, expected, "{query}");
         }
