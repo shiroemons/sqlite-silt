@@ -795,6 +795,30 @@ fn repeated_distinct_and_diversity_queries_match_reference() -> silt_builder::Re
             ),
             ("few values", distinct("product", "brand", 2)),
             ("several values", distinct("", "_tags", 1)),
+            ("diverse unique values", diverse("", "city")),
+            (
+                "diversity with distinct and a bounded page",
+                Query {
+                    distinct: Some(DistinctConfig::count(4)),
+                    attribute_for_distinct: Some("brand".to_owned()),
+                    facets: vec!["status".to_owned()],
+                    offset: 2,
+                    limit: 3,
+                    candidate_limit: 10,
+                    ..diverse("product", "city")
+                },
+            ),
+            (
+                "diversity cap covers the whole window",
+                Query {
+                    diversity: Some(DiversityConfig {
+                        field: "brand".to_owned(),
+                        max_per_window: 3,
+                        window: 3,
+                    }),
+                    ..Query::default()
+                },
+            ),
             ("diverse labels", diverse("product", "status")),
             ("diverse browse", diverse("", "brand")),
             ("diverse several values", diverse("product", "_tags")),

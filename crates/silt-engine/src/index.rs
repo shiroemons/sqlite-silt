@@ -392,6 +392,8 @@ struct SearchPlan<'a> {
     modifiers: &'a ScoreModifiers<'a>,
     /// Whether anything besides the text adds to scores.
     modifies_scores: bool,
+    /// How many ranked hits can still affect the page after diversity and pinning.
+    organic_window: usize,
     relevancy_strictness: u32,
     /// What the search has reserved already, before it knows how many documents match.
     reserved_bytes: usize,
@@ -1710,6 +1712,18 @@ impl Index {
         // Stages 3-5: Retrieve, score, and order the organic candidates.
         let matches_no_term =
             !text_plan.active_tokens.is_empty() && text_plan.expanded_groups.is_empty();
+        let diversity = match &query.diversity {
+            Some(div)
+                if div.window > div.max_per_window
+                    && prepared.is_some()
+                    && !matches_no_term
+                    && (div.max_per_window == 0
+                        || !self.facet_values_are_unshared(&div.field)?) =>
+            {
+                Some(div)
+            }
+            _ => None,
+        };
         let (summary, mut organic) = match prepared.as_ref() {
             Some(filters) if !matches_no_term => {
                 let by_distance =
@@ -1729,6 +1743,7 @@ impl Index {
                     distances,
                     modifiers: &modifiers,
                     modifies_scores: modifies_scores(query, &rules),
+                    organic_window: organic_window(query, diversity.is_some()),
                     relevancy_strictness: applied_relevancy_strictness.unwrap_or(0),
                     reserved_bytes,
                 };
@@ -1742,7 +1757,7 @@ impl Index {
         };
 
         // Stage 6a: Apply top-window organic diversity before pinning.
-        if let Some(div) = &query.diversity {
+        if let Some(div) = diversity {
             organic = apply_organic_diversity(organic, div, |cand| {
                 self.lookup_facet_value(&div.field, cand.doc_id)
             })?;
@@ -1821,7 +1836,7 @@ impl Index {
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<(MatchSummary, Vec<Candidate>)> {
-        let mut first = FirstCandidates::new(plan.order, organic_window(plan.query));
+        let mut first = FirstCandidates::new(plan.order, plan.organic_window);
         let visit = |doc_id, text_score| {
             first.push(self.rank_candidate(plan, doc_id, text_score)?);
             Ok(())
@@ -1836,6 +1851,17 @@ impl Index {
         Ok((summary, first.into_sorted()))
     }
 
+    /// A positive cap cannot defer or discard a document when no value is shared.
+    /// Missing values also remain independent, even on multi-valued fields.
+    fn facet_values_are_unshared(&self, field: &str) -> Result<bool> {
+        let Some(&id) = self.facet_name_to_id.get(field) else {
+            return Ok(false);
+        };
+        Ok(self
+            .facet_store
+            .all_singletons(self.facets_section_slice()?, id, self.header.doc_count))
+    }
+
     /// Like [`Self::retrieve_ranked`], but keeps only the first `max_per_value` candidates per value
     /// of `field`. The others do not count as hits either.
     fn retrieve_distinct(
@@ -1845,15 +1871,7 @@ impl Index {
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<(MatchSummary, Vec<Candidate>)> {
-        // A positive group cap cannot discard a document when no value is shared.
-        // Documents without a value also remain independent, even on multi-valued fields.
-        if let Some(&field_id) = self.facet_name_to_id.get(field)
-            && self.facet_store.all_singletons(
-                self.facets_section_slice()?,
-                field_id,
-                self.header.doc_count,
-            )
-        {
+        if self.facet_values_are_unshared(field)? {
             return self.retrieve_ranked(plan, scratch, stats);
         }
         let has_text = !plan.text.active_tokens.is_empty();
@@ -1877,7 +1895,7 @@ impl Index {
         // How many groups there are is only known in the end. Often they are few.
         let mut bytes_for_all = Some(bytes_for(&groups, match_count));
         let mut first_per_group = FirstPerGroup::new(plan.order, max_per_value);
-        let mut first = FirstCandidates::new(plan.order, organic_window(plan.query));
+        let mut first = FirstCandidates::new(plan.order, plan.organic_window);
         let mut docs = RoaringBitmap::new();
         let mut visit = |doc_id, text_score| {
             let candidate = self.rank_candidate(plan, doc_id, text_score)?;
@@ -4481,9 +4499,9 @@ fn merge_doc_ids(target: &mut RoaringBitmap, doc_ids: &mut Vec<u32>) -> Result<(
 }
 
 /// Returns how many of the first organic candidates the response can depend on.
-fn organic_window(query: &Query) -> usize {
+fn organic_window(query: &Query, apply_diversity: bool) -> usize {
     // Diversity moves candidates back by an amount that depends on the ones behind them.
-    let wanted = if query.diversity.is_some() {
+    let wanted = if apply_diversity {
         usize::MAX
     } else {
         query.offset.saturating_add(query.limit)
@@ -4497,7 +4515,7 @@ fn organic_window(query: &Query) -> usize {
 /// Returns how many of the `total_hits` matches have to be retrieved to find those that end up first.
 fn retrieval_top_k(plan: &SearchPlan<'_>, total_hits: u64) -> usize {
     let candidates = match plan.query.candidate_limit {
-        _ if !plan.modifies_scores => organic_window(plan.query),
+        _ if !plan.modifies_scores => plan.organic_window,
         0 => usize::MAX,
         limit => limit,
     };
