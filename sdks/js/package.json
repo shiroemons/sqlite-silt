@@ -1,6 +1,6 @@
 {
   "name": "@shiroemons/silt",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "description": "Thin JavaScript/TypeScript SQLite adapter SDK for the Silt read-only mmap search engine (Node.js, Bun, better-sqlite3)",
   "license": "MIT OR Apache-2.0",
   "publishConfig": {
