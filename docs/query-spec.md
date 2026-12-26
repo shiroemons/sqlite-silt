@@ -160,7 +160,7 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
   - `min_word_size_for_1_typo` (default `4`) and `min_word_size_for_2_typos` (default `8`).
   - `disable_typo_tolerance_on_attributes`: Indexed text fields where `Typo1`/`Typo2` matches are suppressed (e.g. SKU / code columns).
 - **Prefix, multi-token `AND`, fallback & synonyms**:
-  - `query_type`: `"prefixLast"` (default), `"prefixAll"`, or `"prefixNone"`. Two or more kanji match [inside kanji compounds](#matching-inside-kanji-compounds-infix) with every setting. Three or more kana match [inside kana compounds](#matching-inside-kana-compounds-infix) at every position of the query, but only at the end of a compound with `"prefixNone"`.
+  - `query_type`: `"prefixLast"` (default), `"prefixAll"`, or `"prefixNone"`. Any number of kanji match [inside kanji compounds](#matching-inside-kanji-compounds-infix) with every setting. Three or more kana match [inside kana compounds](#matching-inside-kana-compounds-infix) at every position of the query, but only at the end of a compound with `"prefixNone"`.
   - `match_all_terms`: When `true` (enabled by default in the InstantSearch adapters; `false` by default on direct Silt `Query` for v1 compatibility), all non-optional query tokens must match (`AND`).
   - `remove_words_if_no_results`: Fallback strategy when an `AND` query matches zero documents (`"none"`, `"lastWords"`, `"firstWords"`, `"allOptional"`).
   - `optional_words`: Query tokens treated as optional even when `match_all_terms: true`.
@@ -312,11 +312,11 @@ The report counts like this:
 | 4–7 chars | `1` | Trailing query token only |
 | 8+ chars | `2` | Trailing query token only |
 
-Three or more kana or kanji also match as a prefix before the trailing token, because their runs have no word boundaries ([kana](#matching-inside-kana-compounds-infix), [kanji](#matching-inside-kanji-compounds-infix)).
+Three or more kana, and any number of kanji, also match as a prefix before the trailing token, because their runs have no word boundaries ([kana](#matching-inside-kana-compounds-infix), [kanji](#matching-inside-kanji-compounds-infix)).
 
 Match kind decay multipliers:
 - Exact: `1.00`
-- Spacing (same word with [other separators](#words-that-are-separated-differently-spacing)): `0.90`
+- Spacing (same word with [other separators](#words-that-are-separated-differently-spacing) or [other characters](#words-that-are-written-differently-spacing)): `0.90`
 - Prefix: `0.85`
 - Infix (inside a kana or kanji compound or an ASCII word): `0.75`
 - Typo (dist 1): `0.70`
@@ -350,14 +350,15 @@ Closed and hyphenated compounds such as `MacBook` and `T-shirt` are one term as 
 - The settings for kana, ASCII, and kanji are independent. Indexes built with v0.8.0 or older need to be rebuilt to match inside ASCII words.
 
 ### Matching Inside Kanji Compounds (`Infix`)
-Kanji runs have no word boundaries either. A run of 3 or more kanji is indexed as a whole and as 2-grams, so two kanji match anywhere inside it (`財布` -> `本革長財布`). Indexes match longer tokens inside a run as well (`美術館` -> `国立美術館`, `長財布` -> `本革長財布`) unless they are built with `kanji_infix = false` (or `silt build --no-kanji-infix`):
-- Applies to query tokens of 3 or more characters that are all kanji. In runs longer than 64 characters, they match only at the start. Suffixes starting with `々` are not covered.
-- A token matches anywhere in a run, wherever it stands in the query and whatever `query_type` says (`美術館 前売券` finds `国立美術館別館`), because two kanji do so too. At the start of a run it is a prefix match, and an infix match everywhere else.
+Kanji runs have no word boundaries either. A run of 3 or more kanji is indexed as a whole and as 2-grams, so one or two kanji match anywhere inside it (`財布` -> `本革長財布`, `鍋` -> `土鍋`). Indexes match longer tokens inside a run as well (`美術館` -> `国立美術館`, `長財布` -> `本革長財布`) unless they are built with `kanji_infix = false` (or `silt build --no-kanji-infix`):
+- The setting applies to query tokens of 3 or more characters that are all kanji. In runs longer than 64 characters, they match only at the start. Suffixes starting with `々` are not covered.
+- A token matches anywhere in a run, wherever it stands in the query and whatever `query_type` says (`美術館 前売券` finds `国立美術館別館`), because one or two kanji do so too. At the start of a run it is a prefix match, and an infix match everywhere else.
 - The characters can belong to different words: `京都市` also matches inside `東京都市大学`. Documents with the word itself rank first when they are otherwise alike.
 - Typos are not looked up inside a run. Whole runs keep their usual typo tolerance.
-- Quoted tokens and `-term` exclusions stay exact: `"美術館"` does not find `国立美術館`, and `-美術館` does not exclude it. For two kanji, the 2-grams count as exact.
+- Quoted tokens and `-term` exclusions stay exact: `"美術館"` does not find `国立美術館`, and `-美術館` does not exclude it. For two kanji, the 2-grams count as exact. A single quoted kanji only finds the kanji that stands alone.
 - `highlight` marks only the matched part (`国立<em>美術館</em>`), and scores of documents matched in other ways do not change.
-- Indexes built with v0.17.0 or older need to be rebuilt to match three or more kanji inside a run. Until then, they find them only at the start, with prefix matching enabled by `query_type`.
+- A single kanji is part of many words, so without `match_all_terms`, `東京 駅` finds every document with `駅` somewhere. Documents with both words still rank first.
+- Indexes built with v0.17.0 or older need to be rebuilt to match three or more kanji inside a run. Until then, they find them only at the start, with prefix matching enabled by `query_type`. A single kanji matches inside a run in all existing indexes, but v0.21.0 and older find it only at the start.
 
 ### Words That Are Separated Differently (`Spacing`)
 Whether a compound is one word, several, or has a hyphen differs from one title to the next. A query also finds the other spellings (`macbook` -> `Mac Book`, `wi fi` -> `Wi-Fi`, `山田太郎` -> `山田 太郎`):
@@ -368,7 +369,7 @@ Whether a compound is one word, several, or has a hyphen differs from one title 
 | **Join**: two or three neighboring words of the query are one in the document | `mac book`, `wi fi` | `MacBook`, `wifi`, `Wi-Fi` | No |
 
 - Splitting needs an index that is built with `store_positions = true` (or `silt build --positions`), because the parts have to follow each other in the same text field. Without positions, all documents with the parts anywhere would match, so no word is split. Existing indexes with positions do not need to be rebuilt.
-- Words of 4 or more characters are split, or of 2 or more if they are all kanji. All words that are joined have to be of the same script: ASCII letters and digits, kana, or kanji. Other text is separated between scripts anyway.
+- Words of 4 or more characters are split, or of 2 or more if they are all kanji. Shorter ones are only split between a number and the letters next to it (`5kg` finds `5 kg`, `ps5` finds `PS 5`), but not behind a single letter (`a4`). All words that are joined have to be of the same script: ASCII letters and digits, kana, or kanji. Other text is separated between scripts anyway.
 - Two digits are never split or joined, because `xc90 2020` and `xc902020` are different numbers. Numbers with a hyphen in the query or the document still match (`03-1234` finds `03 1234`).
 - While a word is typed, its last part matches the start of longer words from 2 characters on (`macbo` finds `Mac Book`), wherever `query_type` allows prefix matches. This is left out for a part that more than 4,096 terms, or terms with more than 262,144 documents in total, start with. A longer part brings it back.
 - Joined words also match as a prefix from 4 characters on (2 for kanji) and inside of compounds, like a single word does.
@@ -376,12 +377,32 @@ Whether a compound is one word, several, or has a hyphen differs from one title 
 - Neither counts as a typo, so `"typo_tolerance": "min"` and `"strict"` treat them like the same spelling, and `disable_typo_tolerance_on_attributes` does not apply. `"typo_tolerance": false` turns both off.
 - Quoted tokens and `-term` exclusions stay exact. Split and joined words match without typos, synonyms, and `ignore_plurals`.
 
+### Words That Are Written Differently (`Spacing`)
+The same word can also have other characters. `silt build` indexes the words of the first column a second time as in the third one, which finds all of them. A query in any of the forms finds the others (`渡辺`, `渡邊`, and `渡邉` find each other), except for the last row: `ペン` finds `万年筆とペン`, but `とペン` does not find `ペン`.
+
+| Documents | Example | Also indexed as |
+| :--- | :--- | :--- |
+| Old and rare forms of kanji | `渡邊`, `髙島屋`, `齋藤` | `渡辺`, `高島屋`, `斎藤` |
+| Whole numbers from 1 to 99 next to kanji | `第2章`, `12月` | `第二章`, `十二月` |
+| Kanji of a word with one kana in between, and the kana at its end | `取り扱い説明書`, `問い合わせ` | `取扱説明書`, `問合` |
+| Single letters with periods | `U.S.B.` | `usb` |
+| Two or more katakana next to hiragana | `万年筆とペン` | `ぺん` |
+
+- Old forms are the 302 of `kJapaneseNewVariant` in the Unicode Han Database and 69 others that are common in names and in print. Different characters with the same reading stay apart (`斎藤` and `斉藤`), and so do different readings of a word (`靴下` and `くつした`). Use [synonyms](#synonyms-synonym) for those.
+- The parts of such a word have to follow each other without anything in between, in documents and in queries: `受付け` finds `受付`, but `東京 もり` does not find `東京` alone.
+- The kana between two kanji are left out only if they are an ending more often than a particle: `山の上` does not match `山上`. Neither does a counter such as `一ケ月` match `一月`.
+- Numbers with a separator (`1.5倍`, `1,500円`) and those from 100 on are only indexed as they are. A number with kanji on both sides is one word with both (`5丁目12番` is `五丁目` and `丁目十二番`). Because `12枚` is also `十二枚`, the single kanji `十` finds it as well.
+- A query in the form of the third column is an exact match for all of these documents. A query in another form is one for the documents that have the same, and a `Spacing` match for the others. `"typo_tolerance": false` and quotes leave out the latter, so `"渡邊 商店"` only finds this spelling, but `"渡辺 商店"` finds both.
+- `highlight` marks what the document says (`渡辺` marks `<em>渡邊</em>`, and `usb` marks `<em>U.S.B.</em>`).
+- The second form has the position of the last word that it stands for, so phrases and split words go on behind it. It does not count for the length of the text, so documents with such words do not rank lower for others.
+- Indexes built with v0.21.0 or older need to be rebuilt. Until then, a query with an old form, a number, or the kana finds documents that are written like the third column. Older versions open the new indexes and find the forms in the third column.
+
 ### Synonyms (`Synonym`)
 The `[synonyms]` of `schema.toml` also find documents with other words. `"tv" = ["television", "tele vision"]` lets `tv` find both, but not the other way round. They count as `Synonym`, which ranks below the words of the query:
 - A synonym with several words matches documents that have them one after the other in the same text field. This needs an index with `store_positions = true` (or `silt build --positions`). Without positions, all documents with the words anywhere would match, so such a synonym finds nothing and `silt build` warns about it.
 - A term with several words (`"tele vision" = ["tv"]`) applies where the query has these words next to each other in this order. It does not need positions. The other words of the query still have to match with `match_all_terms`. `remove_stop_words` takes its words out of the query first, so `"bank of america" = ["bofa"]` then does not apply.
 - Text is split into words like a query. `sonyカメラ` therefore is two words, and `wi-fi` is one.
-- Synonyms match only as a whole: not with typos, while they are typed, inside of compounds, or [with other separators](#words-that-are-separated-differently-spacing). List every spelling that documents have.
+- Synonyms match only as a whole: not with typos, while they are typed, inside of compounds, or [with other separators](#words-that-are-separated-differently-spacing). List every spelling that documents have. A synonym in a [common form](#words-that-are-written-differently-spacing) finds the other ones as well (`"watanabe" = ["渡辺"]` finds `渡邊`).
 - `highlight` marks each word of a synonym, and `explain` shows them with spaces (`"matched_term": "tele vision"`).
 - Quoted tokens, `-term` exclusions, and queries with `"enable_synonyms": false` do not use synonyms.
 - In v0.19.0 and older, neither synonyms nor terms with several words find anything. Indexes from these versions do not need a rebuild, except for terms whose words are not separated by exactly one space (`"sonyカメラ" = ["camera"]`).
