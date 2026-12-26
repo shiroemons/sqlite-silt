@@ -54,20 +54,31 @@ pub(crate) struct Cut {
     pub(crate) start: usize,
 }
 
-/// Returns the places where the normalized `word` can be split, in ascending order. There are none in a
-/// word that is too short or too long.
+/// Returns the places where the normalized `word` can be split, in ascending order.
+///
+/// Words that are not [long enough](is_long_enough) are only split between a number and its unit or name
+/// (`5kg`, `ps5`).
 pub(crate) fn cuts(word: &str) -> Vec<Cut> {
-    if !is_long_enough(word) {
+    let anywhere = is_long_enough(word);
+    let is_short = word.len() < MIN_CHARS && class_of_run(word) == Some(CharClass::AsciiAlnum);
+    if !anywhere && !is_short {
         return Vec::new();
     }
     let chars = word.char_indices().zip(word.chars().skip(1));
     let cuts = chars.filter_map(|((offset, ch), next)| {
         let start = offset.saturating_add(ch.len_utf8());
         if is_ascii_connector(ch) {
-            return Some(Cut { end: offset, start });
+            return anywhere.then_some(Cut { end: offset, start });
         }
         let end = start;
-        (!is_ascii_connector(next) && separates(ch, next)).then_some(Cut { end, start })
+        let is_place = if anywhere {
+            !is_ascii_connector(next) && separates(ch, next)
+        } else {
+            // A single letter before a number is not split off, because `a 4` hardly ever is `A4`.
+            (ch.is_ascii_digit() && next.is_ascii_lowercase())
+                || (ch.is_ascii_lowercase() && next.is_ascii_digit() && end > 1)
+        };
+        is_place.then_some(Cut { end, start })
     });
     cuts.collect()
 }
@@ -166,6 +177,13 @@ mod tests {
         assert_eq!(halves("林太郎"), [("林", "太郎"), ("林太", "郎")]);
         // Short words, and digits that belong to the same number.
         assert_eq!(halves("tvs"), Vec::new());
+        assert_eq!(halves("5kg"), [("5", "kg")]);
+        assert_eq!(halves("5g"), [("5", "g")]);
+        assert_eq!(halves("ps5"), [("ps", "5")]);
+        // `a 4` and `x 5` hardly ever are one word.
+        assert_eq!(halves("a4"), Vec::new());
+        assert_eq!(halves("x5"), Vec::new());
+        assert_eq!(halves("a-4"), Vec::new());
         assert_eq!(halves("20260"), Vec::new());
         assert_eq!(halves("300ml"), [("300", "ml"), ("300m", "l")]);
         assert_eq!(halves("03-12"), [("03", "12")]);

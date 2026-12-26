@@ -17,7 +17,7 @@ use silt_engine::{
 };
 
 /// Words that belong together. Documents have them with any of [`SEPARATORS`] in between.
-const COMPOUNDS: [&[&str]; 18] = [
+const COMPOUNDS: [&[&str]; 20] = [
     &["mac", "book", "pro"],
     &["mac", "book", "air"],
     &["book", "stand"],
@@ -28,6 +28,8 @@ const COMPOUNDS: [&[&str]; 18] = [
     &["xc90", "2020"],
     &["usb", "c", "hub"],
     &["03", "1234"],
+    &["5", "kg"],
+    &["ps", "5"],
     &["ワイヤレス", "ヘッドホン"],
     &["マグ", "カップ"],
     &["コーヒー", "メーカー"],
