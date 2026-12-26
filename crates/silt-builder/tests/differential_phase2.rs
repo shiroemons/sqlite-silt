@@ -782,6 +782,21 @@ fn query_type_and_remove_words_optional_words_and_synonyms_match_reference()
 }
 
 #[test]
+fn rating_thresholds_agree_across_repeated_browse_and_filtered_searches() -> silt_builder::Result<()>
+{
+    let (index, reference) = build_phase2_pair()?;
+    for (text, max) in [("", 2), ("coffee", 5), ("", 20), ("", 1), ("mug", 3)] {
+        let query = Query {
+            q: text.to_owned(),
+            rating_facets: vec![RatingFacetSpec::with_max("rating_int", max)],
+            ..Query::default()
+        };
+        assert_phase2_agreement(text, &index.search(&query)?, &reference.search(&query)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn facet_sorting_rating_facets_rendering_content_rules_and_diagnostics_match_reference()
 -> silt_builder::Result<()> {
     let (index, reference) = build_phase2_pair()?;

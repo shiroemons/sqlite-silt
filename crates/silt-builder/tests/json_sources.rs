@@ -195,8 +195,14 @@ fn rating_thresholds_count_documents_once_across_integer_arrays() -> TestResult 
     let file = TempFile::new("silt");
     compile(SCHEMA, "json", &source.to_string())?.write(&file.0)?;
     let index = Index::from_bytes(std::fs::read(&file.0)?)?;
-    for (q, expected) in [("", [3, 3, 2, 2, 2]), ("set", [2, 2, 1, 1, 1])] {
-        let response = search(&index, &json!({"q": q, "rating_facets": ["parts.shelves"]}))?;
+    for (q, expected) in [
+        ("", vec![3, 3]),
+        ("set", vec![2, 2, 1, 1, 1]),
+        ("", vec![3, 3, 2, 2, 2, 1, 1]),
+        ("", vec![3, 3, 2, 2, 2]),
+    ] {
+        let spec = json!({"field":"parts.shelves", "max":expected.len()});
+        let response = search(&index, &json!({"q": q, "rating_facets": [spec]}))?;
         let buckets = response
             .rating_facets
             .get("parts.shelves")

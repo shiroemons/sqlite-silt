@@ -1401,6 +1401,16 @@ pub(crate) fn filter_docs(
     doc_id_bitmap(kept.into_iter())
 }
 
+pub(crate) fn subtract_docs(docs: &mut RoaringBitmap, excluded: &RoaringBitmap) {
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "RoaringBitmap SubAssign performs set difference (andnot) without integer overflow"
+    )]
+    {
+        *docs -= excluded;
+    }
+}
+
 /// Builds a bitmap from documents in ascending order.
 pub(crate) fn doc_id_bitmap(doc_ids: impl Iterator<Item = DocId>) -> Result<RoaringBitmap> {
     RoaringBitmap::from_sorted_iter(doc_ids.map(DocId::as_u32))

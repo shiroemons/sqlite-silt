@@ -35,7 +35,7 @@ use crate::error::{Result, SiltError};
 use crate::facets::{FacetEntry, FacetStore};
 use crate::filter::{
     ColumnTest, FilterExpr, FilterValue, OptionalFilterGroup, ValueTest, doc_id_bitmap,
-    filter_docs, visit_docs, visit_elements,
+    filter_docs, subtract_docs, visit_docs, visit_elements,
 };
 use crate::format::{
     EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
@@ -3971,16 +3971,13 @@ impl Index {
             } else if !self.metadata.facet_dictionaries.contains_key(&spec.field)
                 && let Some(&field_id) = self.facet_name_to_id.get(&spec.field)
             {
-                // 高い評価から文書を取り除けば、複数の値を持つ文書も最高値で一度だけ数えられる。
-                let mut remaining = matched.clone();
-                let entries = self.facet_store.entries_for_field(field_id);
-                let mut entries = entries.iter().rev().peekable();
-                for (stars, slot) in (1..=spec.max).rev().zip(counts.iter_mut().rev()) {
-                    while let Some(entry) = entries.next_if(|e| e.value_key >= i64::from(stars)) {
-                        subtract_docs(&mut remaining, entry.bitmap(facets_sec)?);
-                    }
-                    *slot = matched.len().saturating_sub(remaining.len());
-                }
+                self.facet_store.count_ratings(
+                    facets_sec,
+                    field_id,
+                    self.doc_count(),
+                    matched,
+                    &mut counts,
+                )?;
             }
 
             let mut buckets = Vec::with_capacity(max_stars);
@@ -5566,17 +5563,6 @@ fn detect_geo_columns(
         found.copied().filter(|col| col.kind == FastFieldKind::F64)
     };
     column(GEO_LAT_COLUMN).zip(column(GEO_LNG_COLUMN))
-}
-
-/// Removes every document of `excluded` from `docs`.
-fn subtract_docs(docs: &mut RoaringBitmap, excluded: &RoaringBitmap) {
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "RoaringBitmap SubAssign performs set difference (andnot) without integer overflow"
-    )]
-    {
-        *docs -= excluded;
-    }
 }
 
 fn compute_applied_relevancy_strictness(query: &Query, has_text_tokens: bool) -> Option<u32> {

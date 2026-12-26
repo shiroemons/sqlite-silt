@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use roaring::RoaringBitmap;
 
 use crate::error::{Result, SiltError};
-use crate::filter::visit_docs;
+use crate::filter::{subtract_docs, visit_docs};
 use crate::format::{read_i64_le, read_u16_le, read_u32_le, read_u64_le};
-use crate::types::{DocId, FieldId};
+use crate::query::MAX_RATING_FACET_STARS;
+use crate::types::{DocId, FieldId, to_index};
 
 /// Fixed byte length of the `RoaringFacets` section header.
 pub const FACET_HEADER_SIZE: usize = 8;
@@ -125,6 +126,8 @@ const ORDINAL_BUILD_READS_PER_DOC: u64 = 2;
 #[derive(Debug, Default)]
 struct FieldFacets {
     entries: Vec<FacetEntry>,
+    // 全件一致なら、クエリの max によらず列ごとに一組だけ保持すればよい。
+    rating_counts: OnceLock<Box<[u64]>>,
     /// Entry index per document, or `None` when the field cannot have such a column.
     ordinals: OnceLock<Option<Ordinals>>,
     /// Document reads that an ordinal column would have saved so far.
@@ -228,6 +231,48 @@ impl FacetStore {
         self.by_field
             .get(&field_id)
             .map_or(&[], |field| field.entries.as_slice())
+    }
+
+    pub(crate) fn count_ratings(
+        &self,
+        section: &[u8],
+        field_id: FieldId,
+        doc_count: u32,
+        matched: &RoaringBitmap,
+        counts: &mut [u64],
+    ) -> Result<()> {
+        let Some(field) = self.by_field.get(&field_id) else {
+            return Ok(());
+        };
+        let count = |slots: &mut [u64]| -> Result<()> {
+            // 高い評価から文書を取り除けば、複数の値を持つ文書も最高値で一度だけ数えられる。
+            let mut remaining = matched.clone();
+            let mut entries = field.entries.iter().rev().peekable();
+            for (index, slot) in slots.iter_mut().enumerate().rev() {
+                let below = i64::try_from(index).unwrap_or(i64::MAX);
+                while let Some(entry) = entries.next_if(|e| e.value_key > below) {
+                    subtract_docs(&mut remaining, entry.bitmap(section)?);
+                }
+                *slot = matched.len().saturating_sub(remaining.len());
+            }
+            Ok(())
+        };
+        if matched.len() != u64::from(doc_count) || matched.max().is_some_and(|id| id >= doc_count)
+        {
+            return count(counts);
+        }
+        let all = if let Some(cached) = field.rating_counts.get() {
+            cached
+        } else {
+            let mut all = vec![0; to_index(MAX_RATING_FACET_STARS)];
+            count(&mut all)?;
+            field.rating_counts.get_or_init(|| all.into_boxed_slice())
+        };
+        let requested = all.get(..counts.len()).ok_or_else(|| {
+            SiltError::InvalidQuery("rating threshold exceeds supported maximum".to_owned())
+        })?;
+        counts.copy_from_slice(requested);
+        Ok(())
     }
 
     /// Returns the entry index of every document for a field with at most one value per document, or
