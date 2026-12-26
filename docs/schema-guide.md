@@ -283,7 +283,7 @@ action = { boost = 0.5 }
   - Already have Algolia-formatted JSONL (`{"categories": {"lvl0": "...", "lvl1": "..."}}`) or flat `categories.lvl0` / `categories.lvl1` CSV columns? `silt init` and `silt build` detect and index them automatically with dotted-path lookup.
 - **How do I use values inside of objects and lists?**
   - In JSON and JSONL sources, write the path with dots: `maker.name` for `{"maker": {"name": "Kinto"}}`. It goes through lists as well, so `parts.name` finds `cup` and `lid` in `{"parts": [{"name": "cup"}, {"name": "lid"}]}`.
-  - Every text of a list can be found with `[[fields.text]]`, but no phrase goes on from one to the next. For facets, use the type `string[]` or `u32[]`. A `[[fields.fast]]` column needs a single number.
+  - Every text of a list can be found with `[[fields.text]]`, but no phrase goes on from one to the next if the index has positions (`store_positions = true`) or stores the column. For facets, use the type `string[]` or `u32[]`. A `[[fields.fast]]` column needs a single number.
   - `stored = ["parts"]` returns and highlights the list as it is in the source, and `stored = ["parts.name"]` returns only the names.
   - `silt init` leaves these columns out, except for `lvl0`, `lvl1`, and so on. Add them to `schema.toml` yourself.
 - **How do I pass `string[]` tag arrays from SQLite?**

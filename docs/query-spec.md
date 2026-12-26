@@ -378,12 +378,12 @@ Whether a compound is one word, several, or has a hyphen differs from one title 
 ### Synonyms (`Synonym`)
 The `[synonyms]` of `schema.toml` also find documents with other words. `"tv" = ["television", "tele vision"]` lets `tv` find both, but not the other way round. They count as `Synonym`, which ranks below the words of the query:
 - A synonym with several words matches documents that have them one after the other in the same text field. This needs an index with `store_positions = true` (or `silt build --positions`). Without positions, all documents with the words anywhere would match, so such a synonym finds nothing and `silt build` warns about it.
-- A term with several words (`"tele vision" = ["tv"]`) applies where the query has these words next to each other in this order. It does not need positions. The other words of the query still have to match with `match_all_terms`.
+- A term with several words (`"tele vision" = ["tv"]`) applies where the query has these words next to each other in this order. It does not need positions. The other words of the query still have to match with `match_all_terms`. `remove_stop_words` takes its words out of the query first, so `"bank of america" = ["bofa"]` then does not apply.
 - Text is split into words like a query. `sonyカメラ` therefore is two words, and `wi-fi` is one.
 - Synonyms match only as a whole: not with typos, while they are typed, inside of compounds, or [with other separators](#words-that-are-separated-differently-spacing). List every spelling that documents have.
 - `highlight` marks each word of a synonym, and `explain` shows them with spaces (`"matched_term": "tele vision"`).
 - Quoted tokens, `-term` exclusions, and queries with `"enable_synonyms": false` do not use synonyms.
-- In v0.19.0 and older, neither synonyms nor terms with several words find anything. Rebuild the index to use them.
+- In v0.19.0 and older, neither synonyms nor terms with several words find anything. Indexes from these versions do not need a rebuild, except for terms whose words are not separated by exactly one space (`"sonyカメラ" = ["camera"]`).
 
 ## Scoring & Merchandising Order
 1. **Text Relevance**: `text_score = sum(BM25F(term) * match_decay)` (configurable per-field weights, and `k1` and `b` from `[ranking]` in `schema.toml`, which are `1.2` and `0.75` by default). A field with weight `0` adds no score, so a document whose query terms match only there is not a hit. Quoted phrases and exclusions still look at it.
