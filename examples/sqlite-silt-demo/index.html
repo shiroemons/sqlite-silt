@@ -1001,6 +1001,16 @@
         color: var(--muted);
       }
 
+      .waiting-sample {
+        margin: 0.6rem 0 0;
+        font-size: 0.84rem;
+        color: var(--muted);
+      }
+
+      .waiting-sample:empty {
+        margin: 0;
+      }
+
       .loading-box {
         text-align: center;
         padding: 3rem 1rem;
@@ -1147,6 +1157,21 @@
             <button type="button" class="chip" data-is-query='"Mount Fuji"'>"Mount Fuji"（英語フレーズ）</button>
             <button type="button" class="chip" data-is-query="清水寺">清水寺</button>
           </div>
+          <p id="is-waiting-sample" class="waiting-sample" role="status"></p>
+          <script>
+            // 検索の準備が終わる前に押された見本は、覚えておいて後で検索する。下のモジュールの読み込みも待たないよう、ここで受け付ける。
+            const placeSamples = {
+              waiting: "",
+              search(query) {
+                this.waiting = query;
+                document.getElementById("is-waiting-sample").textContent =
+                  `読み込みが終わり次第、${query} を検索します。`;
+              },
+            };
+            for (const btn of document.querySelectorAll("[data-is-query]")) {
+              btn.addEventListener("click", () => placeSamples.search(btn.dataset.isQuery));
+            }
+          </script>
           <div class="query-options" role="group" aria-label="キーワードの解釈">
             <label>
               <input id="is-adv-syntax" class="switch" type="checkbox" role="switch" checked />
@@ -1599,6 +1624,7 @@
           const search = window.instantsearch({
             indexName: "places",
             searchClient: createSiltWasmSearchClient(silt, { onSearch: keepSearch, userToken }),
+            initialUiState: { places: { query: placeSamples.waiting } },
           });
 
           const hierDefs = getHierarchicalFacets(silt.info("places"));
@@ -1834,6 +1860,8 @@
 
           search.start();
           instantSearchInstance = search;
+          placeSamples.search = (query) => search.helper.setQuery(query).search();
+          document.getElementById("is-waiting-sample").textContent = "";
 
           // 距離順には起点が要る。拠点が未選択なら東京駅・無制限を選び、検索条件にも同じ値を入れる。
           search.helper.on("change", ({ state }) => {
@@ -1845,13 +1873,6 @@
               .setQueryParameter("aroundLatLng", aroundLatLng)
               .setQueryParameter("aroundRadius", aroundRadius);
           });
-
-          for (const btn of document.querySelectorAll("[data-is-query]")) {
-            btn.addEventListener("click", () => {
-              const q = btn.getAttribute("data-is-query") ?? "";
-              search.helper?.setQuery(q).search();
-            });
-          }
 
           const syncPhase3Params = () => {
             if (!search.helper) return;
