@@ -30,6 +30,24 @@ just example-scale 100k
 
 To find out why something is slow, see the [Profiling Guide](../docs/profiling.md).
 
+### Mixed workload with unsorted IDs
+
+The following workload uses one million rows, two text fields, scalar and multi-value ratings, and a synonym that also matches as a typo. The ID permutation assumes the `1m` preset. Run from the repository root with a SQLite shell that supports extension loading. On macOS use `libsilt.dylib` in the load command.
+
+```bash
+cargo build --release --locked -p silt-cli -p silt-sqlite
+root="$PWD"
+work=$(mktemp -d)
+target/release/silt sample --preset 1m --sqlite "$work/items.sqlite" --out "$work/sample.silt"
+target/release/silt build --config benchmarks/mixed.toml --source "$work/items.sqlite" --no-encrypt --out "$work/mixed.silt"
+(
+  cd "$work" || exit 1
+  sqlite3 -bail :memory: ".load '$root/target/release/libsilt.so'" ".read '$root/benchmarks/mixed.sql'"
+)
+```
+
+The first rows give the hit counts and warm each query. Each timed row reports a name, the number of calls and the total response length. Divide the elapsed time by 2,400 for the mean per call, including SQLite and JSON overhead. Alternate the two builds on the same index and compare medians across several runs. Measure build memory separately with `/usr/bin/time` as described in the profiling guide.
+
 ## Measured Encryption Overhead (Apple Silicon, `--release`)
 
 Comparing plaintext `mmap` (`--no-encrypt`) against default **XChaCha20-Poly1305** 64 KiB STREAM encryption with both **HKDF-SHA256** (32-byte key / Keychain & Android Keystore) and **Argon2id** (`m=19 MiB, t=2, p=1` passphrase). Measured with `v0.15.0`; times are medians of 7 runs with 100 measured queries per class. Other apps were using the CPU at the same time, so expect slightly shorter times on an idle machine. In runs that alternated between the two versions, `v0.10.0` was equally fast.

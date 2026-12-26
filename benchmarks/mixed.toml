@@ -1,0 +1,35 @@
+[source]
+id_column = "id"
+query = """
+SELECT (id * 48271) % 1000003 AS id,
+       CASE id % 1000 WHEN 0 THEN 'colour' WHEN 1 THEN 'color'
+                      WHEN 2 THEN '鍋 土鍋' ELSE 'cup' END AS title,
+       CASE id % 1000 WHEN 3 THEN 'colour' ELSE 'store' END AS sku,
+       (id % 5) + 1 AS rating,
+       ((id % 5) + 1) || ',' || (((id + 1) % 5) + 1) AS ratings
+FROM items ORDER BY items.id
+"""
+
+[tokenizer]
+preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 2.0
+store = true
+
+[[fields.text]]
+name = "sku"
+weight = 1.0
+store = true
+
+[[fields.facet]]
+name = "rating"
+type = "u32"
+
+[[fields.facet]]
+name = "ratings"
+type = "u32[]"
+
+[synonyms]
+color = ["colour"]
