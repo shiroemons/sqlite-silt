@@ -6,9 +6,11 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use silt_builder::{BuildDocument, BuildSchema, build_iter_to_bytes};
-use silt_engine::format::{FileHeader, SectionKind, TOC_ENTRY_SIZE, TocEntry};
+use silt_engine::format::{FileFooter, FileHeader, SectionKind, TOC_ENTRY_SIZE, TocEntry, crc32c};
 use silt_engine::stored::MAX_COMPRESSED_BLOCK_LEN;
-use silt_engine::{CatalogPreset, DocId, Index, Query, SyntheticCatalogIter};
+use silt_engine::{
+    CatalogPreset, DocId, FOOTER_SIZE, Index, Query, SiltError, SyntheticCatalogIter,
+};
 
 /// Written by `silt build` v0.7.1: 24 documents, plain stored fields, no positions.
 const V0_7_1_INDEX: &[u8] = include_bytes!("fixtures/stored-v0.7.1.bin");
@@ -278,6 +280,67 @@ fn invalid_block_tables_are_rejected() {
         // Blocks that were not touched stay readable.
         assert!(index.read_stored_doc(DocId(199)).is_ok(), "{what}");
     }
+}
+
+#[test]
+fn verification_rejects_invalid_internal_boundaries_even_with_valid_checksums()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (kind, offset, value) in [
+        (SectionKind::StoredDocs, 16_usize, 0_u64),
+        (SectionKind::Positions, 16, 0),
+        (SectionKind::StoredDocs, 8, u64::MAX),
+        (SectionKind::Positions, 8, u64::MAX),
+        (SectionKind::CompressedStoredDocs, 24, 0),
+    ] {
+        let schema = BuildSchema {
+            store_positions: true,
+            compress_stored: kind == SectionKind::CompressedStoredDocs,
+            ..BuildSchema::default_ec_catalog_with_stored()
+        };
+        let (mut bytes, _) = build_iter_to_bytes(&schema, catalog(200))?;
+        let header = FileHeader::decode(&bytes)?;
+        let toc_start = usize::try_from(header.toc_offset.as_u64())?;
+        let end = bytes
+            .len()
+            .checked_sub(FOOTER_SIZE)
+            .ok_or("missing footer")?;
+        let (payload, footer) = bytes.split_at_mut_checked(end).ok_or("missing payload")?;
+        let (data, toc) = payload
+            .split_at_mut_checked(toc_start)
+            .ok_or("missing TOC")?;
+        let mut found = false;
+        for slot in toc.as_chunks_mut::<TOC_ENTRY_SIZE>().0 {
+            let mut entry = TocEntry::decode(slot)?;
+            if entry.kind == kind {
+                let start = usize::try_from(entry.offset.as_u64())?;
+                let end = start
+                    .checked_add(usize::try_from(entry.len)?)
+                    .ok_or("overflow")?;
+                let section = data.get_mut(start..end).ok_or("missing section")?;
+                section
+                    .get_mut(offset..offset.saturating_add(8))
+                    .ok_or("missing offset")?
+                    .copy_from_slice(&value.to_le_bytes());
+                entry.crc32c = crc32c(section);
+                *slot = entry.encode();
+                found = true;
+            }
+        }
+        assert!(found);
+        footer.copy_from_slice(
+            &FileFooter {
+                payload_crc32c: crc32c(payload),
+                toc_offset: header.toc_offset,
+            }
+            .encode(),
+        );
+        let index = Index::from_bytes(bytes)?;
+        assert!(
+            matches!(index.verify_payload(), Err(SiltError::InvalidFormat(_))),
+            "{kind:?} at {offset}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

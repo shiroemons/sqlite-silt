@@ -197,6 +197,36 @@ pub enum SectionKind {
     CompressedStoredDocs = 10,
 }
 
+// Leave the full scan to explicit verification so opening only needs to check the boundaries.
+pub(crate) fn verify_offsets(kind: SectionKind, section: &[u8], count: u32) -> Result<()> {
+    let table_len = usize::try_from(count)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_mul(8))
+        .ok_or_else(|| SiltError::InvalidFormat(format!("{kind:?} offset table too large")))?;
+    let (table, payload) = section
+        .split_at_checked(table_len)
+        .ok_or_else(|| SiltError::InvalidFormat(format!("{kind:?} offset table truncated")))?;
+    let mut previous = 0;
+    for (index, raw) in table.as_chunks::<8>().0.iter().enumerate() {
+        let offset = usize::try_from(u64::from_le_bytes(*raw))
+            .map_err(|_| SiltError::InvalidFormat(format!("{kind:?} offset {index} too large")))?;
+        if (index == 0 && offset != 0) || offset < previous || offset > payload.len() {
+            return Err(SiltError::InvalidFormat(format!(
+                "{kind:?} offset {index} invalid: {offset} after {previous}, payload length {}",
+                payload.len()
+            )));
+        }
+        previous = offset;
+    }
+    if previous != payload.len() {
+        return Err(SiltError::InvalidFormat(format!(
+            "{kind:?} offsets do not cover the payload"
+        )));
+    }
+    Ok(())
+}
+
 impl SectionKind {
     /// Decodes a raw `u32` section tag into a [`SectionKind`].
     ///

@@ -1110,7 +1110,7 @@ impl Index {
         })
     }
 
-    /// Verifies the full payload CRC32C and every individual TOC section's CRC32C.
+    /// Verifies payload and section checksums, stored document boundaries and position offsets.
     ///
     /// # Errors
     /// Returns [`SiltError::ChecksumMismatch`] or [`SiltError::InvalidFormat`] on corruption.
@@ -1130,12 +1130,25 @@ impl Index {
 
         for entry in &self.toc {
             let range = ByteRange::from_offset_len(entry.offset, entry.len, payload_end)?;
-            let sec_crc = crc32c(range.slice(bytes)?);
+            let section = range.slice(bytes)?;
+            let sec_crc = crc32c(section);
             if sec_crc != entry.crc32c {
                 return Err(SiltError::ChecksumMismatch {
                     expected: entry.crc32c,
                     actual: sec_crc,
                 });
+            }
+            match entry.kind {
+                SectionKind::StoredDocs => {
+                    crate::format::verify_offsets(entry.kind, section, self.header.doc_count)?;
+                }
+                SectionKind::Positions => {
+                    crate::format::verify_offsets(entry.kind, section, self.header.term_count)?;
+                }
+                SectionKind::CompressedStoredDocs => {
+                    crate::stored::verify_compressed(section, self.header.doc_count)?;
+                }
+                _ => {}
             }
         }
 

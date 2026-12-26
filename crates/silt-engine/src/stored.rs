@@ -165,10 +165,13 @@ impl<'a> CompressedDocs<'a> {
     }
 
     fn load(self, doc: u32, block: &mut LoadedBlock<'a>) -> Result<()> {
+        self.load_block(self.find_block(doc)?, doc, block)
+    }
+
+    fn load_block(self, index: usize, doc: u32, block: &mut LoadedBlock<'a>) -> Result<()> {
         // A block that fails to decode must not be served by the next call.
         block.docs = 0..0;
 
-        let index = self.find_block(doc)?;
         let entry = self.entry(index)?;
         let next = index.saturating_add(1);
         let docs_end = if next < self.block_count() {
@@ -210,6 +213,27 @@ impl<'a> CompressedDocs<'a> {
         block.docs = docs;
         Ok(())
     }
+}
+
+// Decode each block once and check that its document lengths account for the entire payload.
+pub(crate) fn verify_compressed(section: &[u8], doc_count: u32) -> Result<()> {
+    let docs = CompressedDocs::parse(section, doc_count)?;
+    let mut block = LoadedBlock::default();
+    for index in 0..docs.block_count() {
+        docs.load_block(index, block.docs.end, &mut block)?;
+        let mut rest = block.uncompressed.unwrap_or(&block.buffer);
+        let mut total = 0_usize;
+        for _ in block.docs.clone() {
+            let len = to_usize(u64::from(read_varint(&mut rest)?))?;
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| corrupt("document length overflow"))?;
+        }
+        if total != rest.len() {
+            return Err(corrupt("document lengths do not cover the block"));
+        }
+    }
+    Ok(())
 }
 
 /// Most recently decoded block: one LEB128 length per document, then the JSON objects.

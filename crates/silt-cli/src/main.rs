@@ -128,7 +128,7 @@ enum Command {
     Inspect {
         /// Path to `.silt` file.
         index: PathBuf,
-        /// Verify full payload CRC32C checksum.
+        /// Verify checksums, stored document boundaries and term position offsets.
         #[arg(long)]
         verify: bool,
         /// Decryption key options for encrypted `.silt` snapshots.
