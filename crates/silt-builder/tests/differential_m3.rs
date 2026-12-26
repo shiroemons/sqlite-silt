@@ -294,6 +294,40 @@ fn duplicate_ids_fail_builds_and_are_all_excluded_from_legacy_indexes()
 }
 
 #[test]
+fn external_id_validation_preserves_signed_ids_and_original_row_numbers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = BuildSchema::default_ec_catalog();
+    let mut docs: Vec<_> = SyntheticCatalogIter::with_default_seed(CatalogPreset::Custom(4))
+        .zip([i64::MAX, -17, i64::MIN, 0])
+        .map(|(item, id)| {
+            let mut doc = BuildDocument::from_synthetic(&item);
+            doc.external_id = id;
+            doc
+        })
+        .collect();
+    let (bytes, _) = build_to_bytes(&schema, &docs)?;
+    let index = Index::from_bytes(bytes)?;
+    let query = Query {
+        pin: vec![-17, i64::MIN, i64::MAX],
+        ..Query::default()
+    };
+    let hits = index.search(&query)?.hits;
+    let ids: Vec<_> = hits
+        .iter()
+        .map(|hit| (hit.external_id, hit.doc_id.as_u32()))
+        .collect();
+    assert_eq!(ids, [(-17, 1), (i64::MIN, 2), (i64::MAX, 0), (0, 3)]);
+    docs.last_mut().ok_or("no documents")?.external_id = -17;
+    let error = build_to_bytes(&schema, &docs).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate external ID -17 in documents 2 and 4")
+    );
+    Ok(())
+}
+
+#[test]
 fn unsorted_external_ids_fallback_supports_pin_and_exclude() {
     let mut items: Vec<SyntheticItem> =
         SyntheticCatalogIter::with_default_seed(CatalogPreset::Custom(64)).collect();

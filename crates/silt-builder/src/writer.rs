@@ -998,25 +998,62 @@ pub fn build_iter_to_bytes(
     compile_documents(schema, documents.into_iter().map(Ok))
 }
 
-// 昇順ならコピー不要。順不同でも元の文書順は索引内の DocId に対応するので変えない。
-fn validate_external_ids(ids: &[i64]) -> Result<bool> {
+// DocId 順の列を先に確定し、重複検査には使い終えた入力バッファを再利用する。
+fn encode_external_ids(ids: &mut [i64]) -> Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::with_capacity(size_of_val(ids));
+    for id in ids.iter() {
+        bytes.extend_from_slice(&id.to_le_bytes());
+    }
     if ids.windows(2).all(|pair| pair.first() < pair.get(1)) {
-        return Ok(true);
+        return Ok((bytes, true));
     }
-    let mut sorted = ids.to_vec();
-    sorted.sort_unstable();
-    if let Some(&[id, _]) = sorted.windows(2).find(|pair| pair.first() == pair.get(1)) {
-        let mut rows = ids
-            .iter()
-            .enumerate()
-            .filter_map(|(row, &value)| (value == id).then_some(row.saturating_add(1)));
-        if let (Some(first), Some(second)) = (rows.next(), rows.next()) {
-            return Err(BuildError::InvalidSchema(format!(
-                "duplicate external ID {id} in documents {first} and {second}"
-            )));
+    let encoded = bytes.as_chunks::<8>().0;
+    if let Some(id) = duplicate_external_id(ids, encoded)? {
+        let mut rows = encoded.iter().enumerate().filter_map(|(row, &value)| {
+            (i64::from_le_bytes(value) == id).then_some(row.saturating_add(1))
+        });
+        let message = match (rows.next(), rows.next()) {
+            (Some(first), Some(second)) => {
+                format!("duplicate external ID {id} in documents {first} and {second}")
+            }
+            _ => format!("duplicate external ID {id}"),
+        };
+        return Err(BuildError::InvalidSchema(message));
+    }
+    Ok((bytes, false))
+}
+
+fn duplicate_external_id(ids: &mut [i64], encoded: &[[u8; 8]]) -> Result<Option<i64>> {
+    // 連番に近い ID は範囲内の各値を 1 ビットで管理する。範囲の広い ID でも
+    // 入力バッファより大きな領域を確保しない。
+    let min = ids.iter().copied().min().unwrap_or_default();
+    let max = ids.iter().copied().max().unwrap_or_default();
+    if let Ok(last) = usize::try_from(max.abs_diff(min) / 64)
+        && let Some(bits) = ids.get_mut(..=last)
+    {
+        bits.fill(0);
+        for &bytes in encoded {
+            let id = i64::from_le_bytes(bytes);
+            let offset = id.abs_diff(min);
+            let word = usize::try_from(offset / 64)
+                .ok()
+                .and_then(|i| bits.get_mut(i))
+                .ok_or_else(|| {
+                    BuildError::InvalidSchema("external ID outside observed range".to_owned())
+                })?;
+            let bit = 1_i64 << (offset % 64);
+            if *word & bit != 0 {
+                return Ok(Some(id));
+            }
+            *word |= bit;
         }
+        return Ok(None);
     }
-    Ok(false)
+    ids.sort_unstable();
+    Ok(ids
+        .windows(2)
+        .find(|pair| pair.first() == pair.get(1))
+        .and_then(|pair| pair.first().copied()))
 }
 
 /// Compiles documents while they are read from their source, which never holds more than one batch of
@@ -1043,10 +1080,11 @@ pub(crate) fn compile_documents(
     }
     if !batch.is_empty() {
         acc.ingest_batch(schema, &batch)?;
-        batch.clear();
     }
+    drop(batch);
 
-    let external_ids_sorted = validate_external_ids(&acc.external_ids)?;
+    let (external_ids, external_ids_sorted) =
+        encode_external_ids(&mut std::mem::take(&mut acc.external_ids))?;
     let doc_count = acc.doc_count;
     let text_field_metas = build_text_field_metas(schema, &acc.field_len_totals, doc_count);
 
@@ -1061,10 +1099,11 @@ pub(crate) fn compile_documents(
 
     let facet_dictionaries = finalize_string_facets(schema, &mut acc)?;
     let facets_bytes = encode_facet_store(&acc.facet_bitmaps)?;
-    let (fast_fields_bytes, fast_field_metas) = encode_fast_fields(schema, &acc)?;
+    // 未圧縮の保存データを解放してから残りの高速列を連結し、ピークメモリを抑える。
     let stored_docs = (!schema.stored_fields.is_empty())
-        .then(|| acc.stored.encode(schema.compress_stored))
+        .then(|| std::mem::take(&mut acc.stored).encode(schema.compress_stored))
         .transpose()?;
+    let (fast_fields_bytes, fast_field_metas) = encode_fast_fields(schema, &acc, external_ids)?;
 
     let term_count = u32::try_from(acc.inverted.len())
         .map_err(|_| BuildError::InvalidSchema("vocabulary exceeds u32::MAX".to_owned()))?;
@@ -1698,8 +1737,8 @@ fn tokenize_doc(
 fn encode_fast_fields(
     schema: &BuildSchema,
     acc: &BuildAccumulator,
+    mut bytes: Vec<u8>,
 ) -> Result<(Vec<u8>, Vec<FastFieldMeta>)> {
-    let mut bytes = Vec::new();
     let total_cols = schema
         .text_fields
         .len()
@@ -1708,18 +1747,12 @@ fn encode_fast_fields(
     let mut metas = Vec::with_capacity(total_cols);
 
     // 1. __external_id (i64)
-    let ext_offset = pad_to_8(&mut bytes)?;
-    for &ext_id in &acc.external_ids {
-        bytes.extend_from_slice(&ext_id.to_le_bytes());
-    }
-    let ext_len = u64::try_from(bytes.len())
-        .unwrap_or(0)
-        .saturating_sub(ext_offset.as_u64());
     metas.push(FastFieldMeta {
         name: EXTERNAL_ID_COLUMN.to_owned(),
         kind: FastFieldKind::I64,
-        offset: ext_offset,
-        len: ext_len,
+        offset: ByteOffset(0),
+        len: u64::try_from(bytes.len())
+            .map_err(|_| BuildError::InvalidSchema("external ID column exceeds u64".to_owned()))?,
     });
 
     // 2. Per-text-field document token lengths (__dl_<field_id>, u32)
