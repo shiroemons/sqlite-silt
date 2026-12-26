@@ -2107,7 +2107,7 @@ function createInProcessSearchClient(driver, options = {}) {
    */
   function executeFacetValuesRequest(req, knownAliases, readInfo) {
     const rawIndexName = String(req.indexName ?? options.defaultAlias ?? "default");
-    const { alias: parsedAlias } = parseIndexNameAndSort(rawIndexName, knownAliases);
+    const { alias: parsedAlias, sort } = parseIndexNameAndSort(rawIndexName, knownAliases);
     const alias = knownAliases.has(parsedAlias)
       ? parsedAlias
       : (options.defaultAlias ?? parsedAlias);
@@ -2126,7 +2126,7 @@ function createInProcessSearchClient(driver, options = {}) {
     const customPreTag = customTag(params.highlightPreTag);
     const customPostTag = customTag(params.highlightPostTag);
 
-    const translated = translateAlgoliaRequestToSiltQuery(req, { indexInfo, policy });
+    const translated = translateAlgoliaRequestToSiltQuery(req, { indexInfo, policy, sort });
     /** @type {Record<string, any>} */
     const siltQuery = {
       ...translated.siltQuery,

@@ -268,7 +268,7 @@ fn execute_algolia_facet_request(
             "facet search request missing `facet` / `facetName`".to_owned(),
         ));
     }
-    let (alias, _sort) = resolve_index_name_and_sort(index_name, registry);
+    let (alias, replica_sort) = resolve_index_name_and_sort(index_name, registry);
     let idx = registry
         .get(&alias)
         .map_err(|msg| (404, "Not Found", msg))?;
@@ -284,8 +284,8 @@ fn execute_algolia_facet_request(
             .flatten()
     };
 
-    let mut silt_query =
-        build_silt_query(params, &idx, policy, None).map_err(|msg| (400, "Bad Request", msg))?;
+    let mut silt_query = build_silt_query(params, &idx, policy, replica_sort)
+        .map_err(|msg| (400, "Bad Request", msg))?;
     silt_query.limit = 0;
     silt_query.offset = 0;
     silt_query.facets = vec![facet_name.to_owned()];

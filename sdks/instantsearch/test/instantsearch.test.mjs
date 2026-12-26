@@ -2272,6 +2272,17 @@ stored = ["category", "brand", "price", "rating"]
         batch.results[8].nbHits >= 1 && batch.results[8].nbHits < batch.results[7].nbHits,
         `${name}: relevancyStrictness=85 must prune weaker hits`,
       );
+      const [brands] = await client.searchForFacetValues([
+        {
+          indexName: "places:price:asc",
+          params: { query: "coffee mug", relevancyStrictness: 85, facetName: "brand" },
+        },
+      ]);
+      assert.deepEqual(
+        Object.fromEntries(brands.facetHits.map(({ value, count }) => [value, count])),
+        batch.results[8].facets.brand,
+        `${name}: facet search must apply the replica's relevance threshold`,
+      );
 
       // 9 & 10: language processing
       assert.deepEqual(
