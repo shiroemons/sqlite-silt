@@ -82,8 +82,9 @@ impl Index {
         Ok(terms.saturating_add(docs.min(EarlierAttempts::MAX_TOKEN_DOCS_BYTES)))
     }
 
-    /// Returns the bytes that it takes to look up the tokens of `request` joined with their neighbors and
-    /// split into several words. Those from `first_prefix` on can match as the start of longer words.
+    /// Returns the bytes that it takes to look up the tokens of `request` joined with their neighbors, and
+    /// those that documents have as several words, as well as their synonyms. Tokens from `first_prefix` on
+    /// can match as the start of longer words.
     fn spacing_bytes(&self, request: &TextRequest<'_>, first_prefix: usize) -> Result<usize> {
         let attempt = Attempt {
             tokens: &request.parsed.positive_tokens,
@@ -95,7 +96,10 @@ impl Index {
             let mut options = request.expand_options(attempt, position, token);
             options.allow_prefix |= position >= first_prefix;
             bytes = bytes.saturating_add(self.split_bytes(request, token, options)?);
-            for joined in request.joined_tokens(attempt, position) {
+            let neighbors = request.neighbors(attempt, position);
+            bytes =
+                bytes.saturating_add(self.synonym_bytes(token, options, &neighbors.synonyms)?);
+            for joined in neighbors.joined {
                 if joined.options.allow_prefix {
                     bytes = bytes.saturating_add(self.prefix_bytes(&joined.text)?);
                 }

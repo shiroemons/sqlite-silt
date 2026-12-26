@@ -104,6 +104,7 @@ pub struct SchemaConfig {
     /// What to search in, filter by, sort by, and return.
     pub fields: FieldsConfig,
     /// Words that also find others, such as `"マグカップ" = ["mug"]`. These matches score less.
+    /// Synonyms with several words need `store_positions = true`.
     #[serde(default)]
     pub synonyms: BTreeMap<String, Vec<String>>,
     /// Rules that boost, demote, or exclude documents, or that return data such as a banner.

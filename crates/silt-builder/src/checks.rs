@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde_json::{Map, Value};
+use silt_engine::text::tokenize_query;
 use silt_engine::{FastFieldKind, RenderingContent};
 
 use crate::strict::closest_name;
@@ -57,6 +58,18 @@ pub enum BuildWarning {
     },
     /// `[search]` keeps some hits of each group, but nothing tells what the groups are.
     DistinctWithoutAttribute,
+    /// A synonym has several words, which only an index with positions finds one after the other.
+    SynonymNeedsPositions {
+        /// The term with the synonym.
+        term: String,
+        /// The synonym with several words.
+        synonym: String,
+    },
+    /// `[synonyms]` has a term or a synonym without letters and digits.
+    SynonymWithoutWords {
+        /// The term or synonym.
+        text: String,
+    },
     /// Several `[[rules]]` have the same `id`.
     DuplicateRuleId {
         /// The `id` that they share.
@@ -98,6 +111,14 @@ impl fmt::Display for BuildWarning {
             ),
             Self::DistinctWithoutAttribute => f.write_str(
                 "[search] has distinct, which has no effect without attribute_for_distinct",
+            ),
+            Self::SynonymNeedsPositions { term, synonym } => write!(
+                f,
+                "the synonym `{synonym}` of `{term}` has several words, so it finds nothing without store_positions = true"
+            ),
+            Self::SynonymWithoutWords { text } => write!(
+                f,
+                "[synonyms] has `{text}`, which has no letters or digits to search for"
             ),
             Self::DuplicateRuleId { id } => write!(f, "several [[rules]] have the id `{id}`"),
             Self::RuleWithoutEffect { id } => write!(
@@ -307,6 +328,8 @@ fn definition_warnings(schema: &BuildSchema) -> Vec<BuildWarning> {
         warnings.push(BuildWarning::DistinctWithoutAttribute);
     }
 
+    warnings.extend(synonym_warnings(schema));
+
     let known = attributes(schema);
     let ordered = schema.rendering_content.iter().flat_map(ordered_facets);
     warnings.extend((ordered.filter(|name| !known.contains(name))).map(|name| {
@@ -326,6 +349,30 @@ fn definition_warnings(schema: &BuildSchema) -> Vec<BuildWarning> {
             let id = rule.id.clone().unwrap_or_else(|| format!("rule-{idx}"));
             warnings.push(BuildWarning::RuleWithoutEffect { id });
         }
+    }
+    warnings
+}
+
+fn synonym_warnings(schema: &BuildSchema) -> Vec<BuildWarning> {
+    let mut warnings = Vec::new();
+    for (term, synonyms) in &schema.synonyms {
+        let texts = std::iter::once(term).chain(synonyms);
+        let without_words = texts.filter(|text| tokenize_query(text).is_empty());
+        warnings.extend(
+            without_words.map(|text| BuildWarning::SynonymWithoutWords { text: text.clone() }),
+        );
+        if schema.store_positions {
+            continue;
+        }
+        let several_words = synonyms
+            .iter()
+            .filter(|synonym| tokenize_query(synonym).len() > 1);
+        warnings.extend(
+            several_words.map(|synonym| BuildWarning::SynonymNeedsPositions {
+                term: term.clone(),
+                synonym: synonym.clone(),
+            }),
+        );
     }
     warnings
 }

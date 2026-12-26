@@ -9,6 +9,7 @@ mod candidates;
 mod memory;
 mod once;
 mod spacing;
+mod synonyms;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -84,6 +85,7 @@ use candidates::{
 use memory::relevancy_bytes;
 use once::TryOnceLock;
 use spacing::{JoinedToken, SplitWord};
+use synonyms::SynonymRun;
 
 /// Backing byte storage for an immutable `.silt` snapshot.
 #[derive(Debug)]
@@ -420,7 +422,7 @@ enum TermSource {
     Token,
     /// The token matches it together with its neighbors, see [`JoinedToken`].
     Joined,
-    /// Documents have the token as several words. This is not a term of the index.
+    /// Documents have the token, or a synonym of it, as several words. This is not a term of the index.
     Split(Box<SplitWord>),
 }
 
@@ -445,6 +447,15 @@ impl ExpandedTermItem {
         )?;
         range.slice(postings_section)
     }
+}
+
+/// What a token matches together with its neighbors in the query.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct Neighbors {
+    /// The token joined with its neighbors.
+    joined: Vec<JoinedToken>,
+    /// Synonyms of several words that the token is one of.
+    synonyms: Vec<String>,
 }
 
 /// Vocabulary terms matched by one query token.
@@ -527,6 +538,8 @@ struct TextRequest<'q> {
     uses_field_mask: bool,
     /// Neighboring words that are one word in the index ([`Index::known_joined_words`]).
     known_joined_words: HashSet<String>,
+    /// Neighboring words that have synonyms as a whole.
+    synonym_runs: Vec<SynonymRun>,
     /// Scripts in which the index matches inside compounds.
     infix_scripts: InfixScripts,
 }
@@ -540,6 +553,14 @@ impl TextRequest<'_> {
             total_expanded_terms: 0,
             precomputed_eligible: None,
             uses_field_mask: self.uses_field_mask,
+        }
+    }
+
+    /// Returns what the token at `position` of `attempt` matches together with its neighbors.
+    fn neighbors(&self, attempt: Attempt<'_>, position: usize) -> Neighbors {
+        Neighbors {
+            joined: self.joined_tokens(attempt, position),
+            synonyms: self.run_synonyms(attempt, position),
         }
     }
 
@@ -620,8 +641,8 @@ struct TokenKey<'q> {
     /// Whether only `text` itself counts, and no other form of the word.
     exact_only: bool,
     options: TokenExpandOptions,
-    /// The token joined with its neighbors, which depend on the attempt.
-    joined: Vec<JoinedToken>,
+    /// What depends on the other tokens of the attempt.
+    neighbors: Neighbors,
     /// Text fields that count.
     field_mask: u16,
 }
@@ -1998,6 +2019,7 @@ impl Index {
             disable_typo_field_mask: disable_typo,
             uses_field_mask: scoring_field_mask != u16::MAX || disable_typo != 0,
             known_joined_words: self.known_joined_words(query, &parsed.positive_tokens)?,
+            synonym_runs: self.synonym_runs(query, &parsed.positive_tokens),
             infix_scripts: (self.kana_infix.as_ref())
                 .map_or(InfixScripts::NONE, |section| section.scripts),
         })
@@ -2179,17 +2201,17 @@ impl Index {
             let mut terms = None;
             if !requires_some || request.requires(attempt, token) {
                 let options = request.expand_options(attempt, position, token);
-                let joined = request.joined_tokens(attempt, position);
+                let neighbors = request.neighbors(attempt, position);
                 let key = TokenKey {
                     text: &token.text,
                     exact_only: token.exact_only,
                     options,
-                    joined: joined.clone(),
+                    neighbors: neighbors.clone(),
                     field_mask: request.scoring_field_mask,
                 };
                 let docs = token_docs(earlier.as_deref_mut(), key, || {
                     stats.tokens_looked_up = stats.tokens_looked_up.saturating_add(1);
-                    let found = self.expand_token(request, token, options, &joined, scratch)?;
+                    let found = self.expand_token(request, token, options, &neighbors, scratch)?;
                     self.collect_group_doc_ids(terms.insert(found), scratch)
                 })?;
                 let docs = match matched {
@@ -2320,7 +2342,7 @@ impl Index {
                 text: token,
                 exact_only: true,
                 options: NO_EXPANSION,
-                joined: Vec::new(),
+                neighbors: Neighbors::default(),
                 field_mask: allowed_field_mask,
             };
             let docs = token_docs(earlier.as_deref_mut(), key, || {
@@ -2434,17 +2456,17 @@ impl Index {
         let mut total_terms = 0_usize;
         for (position, token) in attempt.tokens.iter().enumerate() {
             let options = request.expand_options(attempt, position, token);
-            let joined = request.joined_tokens(attempt, position);
+            let neighbors = request.neighbors(attempt, position);
             let terms = match known_terms.get_mut(position).and_then(Option::take) {
                 Some(terms) => terms,
-                None => self.expand_token(request, token, options, &joined, scratch)?,
+                None => self.expand_token(request, token, options, &neighbors, scratch)?,
             };
             total_terms = total_terms.saturating_add(terms.len());
             if !terms.is_empty() || request.requires(attempt, token) {
                 groups.push(ExpandedGroup {
                     query_term: token.text.clone(),
                     allow_prefix: options.allow_prefix,
-                    joined,
+                    joined: neighbors.joined,
                     terms,
                 });
             }
@@ -2455,14 +2477,14 @@ impl Index {
         })
     }
 
-    /// Looks up the terms that `token` matches on its own, `joined` with its neighbors, and split into
-    /// several words.
+    /// Looks up the terms that `token` matches on its own, together with its neighbors, and as several
+    /// words.
     fn expand_token(
         &self,
         request: &TextRequest<'_>,
         token: &QueryTokenSpec,
         options: TokenExpandOptions,
-        joined: &[JoinedToken],
+        neighbors: &Neighbors,
         scratch: &mut SearchScratch,
     ) -> Result<Vec<ExpandedTermItem>> {
         let query = request.query;
@@ -2481,7 +2503,7 @@ impl Index {
         )?;
         let mut terms = self.scorable_terms(request, matches, &TermSource::Token)?;
 
-        for word in joined {
+        for word in &neighbors.joined {
             let mut matches =
                 self.match_vocabulary(&word.text, word.options, &[], true, query.explain)?;
             for matched in &mut matches {
@@ -2491,7 +2513,8 @@ impl Index {
             }
             terms.extend(self.scorable_terms(request, matches, &TermSource::Joined)?);
         }
-        if !joined.is_empty() {
+        terms.extend(self.single_word_synonyms(request, &neighbors.synonyms)?);
+        if *neighbors != Neighbors::default() {
             // The closest match of each term counts, and the token itself if there are several.
             terms.sort_by(|a, b| {
                 let by_decay = b.matched.kind.decay().total_cmp(&a.matched.kind.decay());
@@ -2500,6 +2523,8 @@ impl Index {
             terms.dedup_by_key(|item| item.matched.term_id);
         }
 
+        let run_synonyms = &neighbors.synonyms;
+        terms.extend(self.phrase_synonyms(request, token, options, run_synonyms)?);
         terms.extend(self.split_token(request, token, options, scratch)?);
         Ok(terms)
     }
@@ -5624,7 +5649,7 @@ mod tests {
                 text,
                 exact_only: true,
                 options: NO_EXPANSION,
-                joined: Vec::new(),
+                neighbors: Neighbors::default(),
                 field_mask: u16::MAX,
             };
             let found = attempts.docs_of(token, || {

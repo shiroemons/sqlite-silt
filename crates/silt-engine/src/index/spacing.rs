@@ -37,7 +37,7 @@ pub(super) struct JoinedToken {
     pub(super) is_inside: bool,
 }
 
-/// A query word that documents write as several words.
+/// A query word, or a synonym, that documents write as several words.
 #[derive(Debug, Clone)]
 pub(super) struct SplitWord {
     /// The words of the documents.
@@ -49,12 +49,12 @@ pub(super) struct SplitWord {
     pub(super) postings: Vec<u8>,
 }
 
-/// A term of the index that is a part of a word.
+/// A term of the index that is a part of a word, or one of the words of a synonym.
 #[derive(Debug, Clone, Copy)]
-struct KnownTerm<'w> {
+pub(super) struct KnownTerm<'w> {
     text: &'w str,
     id: TermId,
-    df: u32,
+    pub(super) df: u32,
 }
 
 /// What the last part of a word can be.
@@ -186,17 +186,9 @@ impl Index {
         let mut docs_by_last_part = HashMap::new();
         for split in self.splits(request, token, options)? {
             if let Some(whole) = split.last.whole {
-                let mut postings = PostingCollector::new(self);
-                let terms: Vec<TermId> = (split.head.iter().chain([&whole]))
-                    .map(|term| term.id)
-                    .collect();
-                visit_phrase(
-                    self.positions()?,
-                    self.header.term_count,
-                    &terms,
-                    |doc_id, field_id, count| postings.push(doc_id, field_id, count),
-                )?;
-                found.extend(postings.finish(request, &split, false)?);
+                let mut terms = split.head.clone();
+                terms.push(whole);
+                found.extend(self.phrase_term(request, &terms, MatchKind::Spacing)?);
             }
             if !split.last.longer.is_empty() {
                 let mut postings = PostingCollector::new(self);
@@ -217,10 +209,44 @@ impl Index {
                     open_phrase_batch(split.max_docs().1),
                     |doc_id, field_id, count| postings.push(doc_id, field_id, count),
                 )?;
-                found.extend(postings.finish(request, &split, true)?);
+                let head = split.head.iter().map(|term| term.text);
+                let parts = head.chain([split.last.text]).map(str::to_owned).collect();
+                found.extend(postings.finish(request, MatchKind::Prefix, parts, true)?);
             }
         }
         Ok(found)
+    }
+
+    /// Returns the documents that have `terms` one after the other as if these were a single term, or
+    /// `None` if there are none.
+    pub(super) fn phrase_term(
+        &self,
+        request: &TextRequest<'_>,
+        terms: &[KnownTerm<'_>],
+        kind: MatchKind,
+    ) -> Result<Option<ExpandedTermItem>> {
+        let ids: Vec<TermId> = terms.iter().map(|term| term.id).collect();
+        let mut postings = PostingCollector::new(self);
+        visit_phrase(
+            self.positions()?,
+            self.header.term_count,
+            &ids,
+            |doc_id, field_id, count| postings.push(doc_id, field_id, count),
+        )?;
+        let parts = terms.iter().map(|term| term.text.to_owned()).collect();
+        postings.finish(request, kind, parts, false)
+    }
+
+    /// Returns about how many bytes a [`SplitWord`] takes that `docs` documents have.
+    pub(super) fn phrase_bytes(&self, docs: u32) -> usize {
+        /// Document, fields, and size of the block, for each document.
+        const POSTING: usize = 8;
+        /// Frequency in a field, which is at most 1,000.
+        const FREQUENCY: usize = 2;
+        let per_doc = (self.metadata.text_fields.len())
+            .saturating_mul(FREQUENCY)
+            .saturating_add(POSTING);
+        to_index(docs).saturating_mul(per_doc)
     }
 
     /// Returns about how many bytes the results of [`Self::split_token`] take, and finding them.
@@ -230,13 +256,6 @@ impl Index {
         token: &QueryTokenSpec,
         options: TokenExpandOptions,
     ) -> Result<usize> {
-        /// Document, fields, and size of the block, for each document.
-        const POSTING: usize = 8;
-        /// Frequency in a field, which is at most 1,000.
-        const FREQUENCY: usize = 2;
-        let per_doc = (self.metadata.text_fields.len())
-            .saturating_mul(FREQUENCY)
-            .saturating_add(POSTING);
         let bitmap = to_index(self.header.doc_count).div_ceil(8);
         let mut bytes = 0_usize;
         let mut last_parts = HashSet::new();
@@ -252,8 +271,8 @@ impl Index {
                     bytes = bytes.saturating_add(sparse.min(bitmap));
                 }
             }
-            let docs = to_index(whole).saturating_add(to_index(longer));
-            bytes = bytes.saturating_add(docs.saturating_mul(per_doc));
+            bytes = (bytes.saturating_add(self.phrase_bytes(whole)))
+                .saturating_add(self.phrase_bytes(longer));
         }
         if largest_batch > 0 {
             bytes = bytes.saturating_add(open_phrase_bytes(largest_batch));
@@ -307,9 +326,12 @@ impl Index {
     }
 
     fn known_part<'w>(&self, word: &'w str, part: Range<usize>) -> Result<Option<KnownTerm<'w>>> {
-        let Some(text) = word.get(part) else {
-            return Ok(None);
-        };
+        word.get(part)
+            .map_or(Ok(None), |text| self.known_term(text))
+    }
+
+    /// Returns the term `text` if a document has it.
+    pub(super) fn known_term<'w>(&self, text: &'w str) -> Result<Option<KnownTerm<'w>>> {
         let found = self.lookup_term(text)?;
         Ok(found
             .filter(|(_, entry)| entry.df > 0 && entry.block_count > 0)
@@ -459,25 +481,19 @@ impl<'i> PostingCollector<'i> {
     fn finish(
         mut self,
         request: &TextRequest<'_>,
-        split: &Split<'_>,
+        kind: MatchKind,
+        parts: Vec<String>,
         is_open: bool,
     ) -> Result<Option<ExpandedTermItem>> {
         if self.df == 0 {
             return Ok(None);
         }
         self.encode_block()?;
-        let kind = if is_open {
-            MatchKind::Prefix
-        } else {
-            MatchKind::Spacing
-        };
         let field_mask = effective_term_field_mask(
             kind,
             request.scoring_field_mask,
             request.disable_typo_field_mask,
         );
-        let texts = split.head.iter().map(|term| term.text);
-        let parts: Vec<String> = texts.chain([split.last.text]).map(str::to_owned).collect();
         let posting_len = u32::try_from(self.encoder.out.len())
             .map_err(|_| SiltError::InvalidFormat("posting list exceeds u32::MAX".to_owned()))?;
         Ok((field_mask != 0).then(|| ExpandedTermItem {

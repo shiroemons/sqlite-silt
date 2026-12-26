@@ -28,7 +28,7 @@ use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
 use silt_engine::positions::{TermPositions, encode_positions_section};
 use silt_engine::postings::{PostingInput, encode_posting_list};
 use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
-use silt_engine::text::{normalize_text, tokenize_document_with_positions};
+use silt_engine::text::{normalize_text, tokenize_document_with_positions, tokenize_query};
 use silt_engine::types::{i64_to_f64, u64_to_f64};
 use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SearchDefaults, SyntheticItem};
 
@@ -371,7 +371,7 @@ pub struct BuildSchema {
     pub fast_field_norms: BTreeMap<String, BoostNorm>,
     /// Optional geographic coordinate configuration (`[fields.geo]`).
     pub geo_field: Option<BuildGeoField>,
-    /// Normalized synonym map (`term -> synonyms`).
+    /// Synonyms of a term as in `schema.toml`. The build normalizes them.
     pub synonyms: BTreeMap<String, Vec<String>>,
     /// Default merchandising rules persisted into `.silt` metadata.
     pub rules: Vec<MerchandisingRule>,
@@ -498,7 +498,6 @@ impl BuildSchema {
             .transpose()?;
 
         config.ranking.validate()?;
-        let synonyms = normalize_synonym_map(&config.synonyms);
 
         for rule in &config.rules {
             rule.validate()?;
@@ -518,7 +517,7 @@ impl BuildSchema {
             fast_fields,
             fast_field_norms,
             geo_field,
-            synonyms,
+            synonyms: config.synonyms.clone(),
             rules: config.rules.clone(),
             stored_fields,
             attribute_for_distinct: config.attribute_for_distinct.clone(),
@@ -1548,15 +1547,26 @@ fn detect_explicit_hierarchical_facets(
     out
 }
 
+/// Brings synonyms into the form in which a search compares them: normalized words with single spaces.
+///
+/// Terms that a search cannot tell apart share their synonyms.
 fn normalize_synonym_map(
     synonyms: &BTreeMap<String, Vec<String>>,
 ) -> BTreeMap<String, Vec<String>> {
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (term, list) in synonyms {
-        out.insert(
-            normalize_text(term),
-            list.iter().map(|s| normalize_text(s)).collect(),
-        );
+        let term = tokenize_query(term).join(" ");
+        let list = list.iter().map(|synonym| tokenize_query(synonym).join(" "));
+        let mut list = list.filter(|synonym| !synonym.is_empty()).peekable();
+        if term.is_empty() || list.peek().is_none() {
+            continue;
+        }
+        let known = out.entry(term).or_default();
+        for synonym in list {
+            if !known.contains(&synonym) {
+                known.push(synonym);
+            }
+        }
     }
     out
 }

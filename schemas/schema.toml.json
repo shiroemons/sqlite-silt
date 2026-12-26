@@ -569,7 +569,7 @@
         "type": "array"
       },
       "default": {},
-      "description": "Words that also find others, such as `\"マグカップ\" = [\"mug\"]`. These matches score less.",
+      "description": "Words that also find others, such as `\"マグカップ\" = [\"mug\"]`. These matches score less.\nSynonyms with several words need `store_positions = true`.",
       "type": "object"
     },
     "tokenizer": {

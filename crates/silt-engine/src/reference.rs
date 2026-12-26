@@ -1106,6 +1106,11 @@ impl ReferenceEngine {
                 let max_dist = typo_cap.map_or(base_typo, |cap| base_typo.min(cap));
                 let enable_syns =
                     !token_spec.exact_only && options.enable_synonyms && query.enable_synonyms;
+                let synonyms = if enable_syns {
+                    self.synonyms_of_runs(query_tokens, idx)
+                } else {
+                    Vec::new()
+                };
                 let extra_variants = if !token_spec.exact_only && plural_langs.any() {
                     expand_plural_and_variant_forms(token, plural_langs)
                 } else {
@@ -1125,6 +1130,7 @@ impl ReferenceEngine {
                     },
                     &extra_variants,
                     &joined,
+                    &synonyms,
                     ignores_spacing && !token_spec.exact_only && self.schema.store_positions,
                     allowed_field_mask,
                     disable_typo_field_mask,
@@ -1151,6 +1157,7 @@ impl ReferenceEngine {
         infix_scripts: InfixScripts,
         extra_exact_variants: &[String],
         joined: &[(String, bool)],
+        run_synonyms: &[String],
         may_be_split: bool,
         allowed_field_mask: u16,
         disable_typo_field_mask: u16,
@@ -1199,6 +1206,14 @@ impl ReferenceEngine {
             self.expand_joined(&mut best_by_term, word, *allow_prefix, infix_scripts);
         }
 
+        for synonym in run_synonyms {
+            if let [word] = tokenize_query(synonym).as_slice()
+                && self.doc_freqs.contains_key(word)
+            {
+                update_best_match(&mut best_by_term, word, MatchKind::Synonym);
+            }
+        }
+
         let mut expanded: Vec<ExpandedTerm> = best_by_term
             .into_iter()
             .filter_map(|(term, kind)| {
@@ -1225,6 +1240,18 @@ impl ReferenceEngine {
 
         if may_be_split {
             expanded.extend(self.expand_split(token, allow_prefix, allowed_field_mask));
+        }
+
+        if enable_synonyms && self.schema.store_positions {
+            let own = self.schema.synonyms.get(token).into_iter().flatten();
+            for synonym in own.chain(run_synonyms) {
+                let words = tokenize_query(synonym);
+                let words: Vec<&str> = words.iter().map(String::as_str).collect();
+                if words.len() > 1 {
+                    let kind = MatchKind::Synonym;
+                    expanded.extend(self.expand_phrase(&words, kind, false, allowed_field_mask));
+                }
+            }
         }
 
         // No term counts as rarer than a closer match. Synonyms are neither closer nor further.
@@ -1260,6 +1287,55 @@ impl ReferenceEngine {
         }
     }
 
+    /// Looks for documents that have `parts` at consecutive positions. The last one only has to be the
+    /// start of a longer term if `is_open`.
+    fn expand_phrase(
+        &self,
+        parts: &[&str],
+        kind: MatchKind,
+        is_open: bool,
+        allowed_field_mask: u16,
+    ) -> Option<ExpandedTerm> {
+        let mut tfs = HashMap::new();
+        let mut docs = HashSet::new();
+        for doc in &self.docs {
+            for (&field_id, positions) in &doc.field_term_positions {
+                let count = count_split_word(positions, parts, is_open);
+                if count > 0 {
+                    tfs.insert((doc.doc_id, field_id), count);
+                    docs.insert(doc.doc_id);
+                }
+            }
+        }
+        (!docs.is_empty() && allowed_field_mask != 0).then(|| ExpandedTerm {
+            term: parts.join(" "),
+            kind,
+            counted_df: u32::try_from(docs.len()).unwrap_or(u32::MAX),
+            field_mask: allowed_field_mask,
+            split_tfs: Some(tfs),
+        })
+    }
+
+    /// Returns the synonyms of all neighboring words of `tokens` that the one at `position` belongs to.
+    fn synonyms_of_runs(&self, tokens: &[QueryTokenSpec], position: usize) -> Vec<String> {
+        let mut found = Vec::new();
+        for (term, synonyms) in &self.schema.synonyms {
+            let words = tokenize_query(term);
+            if words.len() < 2 {
+                continue;
+            }
+            for (start, run) in tokens.windows(words.len()).enumerate() {
+                let is_run = run.iter().all(|token| !token.exact_only)
+                    && run.iter().map(|token| &token.text).eq(&words);
+                let end = start.saturating_add(words.len());
+                if is_run && (start..end).contains(&position) {
+                    found.extend(synonyms.iter().cloned());
+                }
+            }
+        }
+        found
+    }
+
     /// Tries every way to split `token` into two or three parts and looks for documents that have these
     /// at consecutive positions.
     fn expand_split(
@@ -1288,31 +1364,12 @@ impl ReferenceEngine {
                 if is_open && !(allow_prefix && self.can_be_open(&parts)) {
                     continue;
                 }
-                let mut tfs = HashMap::new();
-                let mut docs = HashSet::new();
-                for doc in &self.docs {
-                    for (&field_id, positions) in &doc.field_term_positions {
-                        let count = count_split_word(positions, &parts, is_open);
-                        if count > 0 {
-                            tfs.insert((doc.doc_id, field_id), count);
-                            docs.insert(doc.doc_id);
-                        }
-                    }
-                }
-                if docs.is_empty() || allowed_field_mask == 0 {
-                    continue;
-                }
-                expanded.push(ExpandedTerm {
-                    term: parts.join(" "),
-                    kind: if is_open {
-                        MatchKind::Prefix
-                    } else {
-                        MatchKind::Spacing
-                    },
-                    counted_df: u32::try_from(docs.len()).unwrap_or(u32::MAX),
-                    field_mask: allowed_field_mask,
-                    split_tfs: Some(tfs),
-                });
+                let kind = if is_open {
+                    MatchKind::Prefix
+                } else {
+                    MatchKind::Spacing
+                };
+                expanded.extend(self.expand_phrase(&parts, kind, is_open, allowed_field_mask));
             }
         }
         expanded
@@ -1393,11 +1450,8 @@ impl ReferenceEngine {
                 }
                 let decay = expanded.kind.decay();
                 let contribution = bm25 * decay;
-                let is_better = best.as_ref().is_none_or(|prev| {
-                    contribution > prev.contribution
-                        || ((contribution - prev.contribution).abs() <= f64::EPSILON
-                            && expanded.term < prev.matched_term)
-                });
+                let is_better = (best.as_ref())
+                    .is_none_or(|prev| is_better_match(&expanded.term, contribution, prev));
                 if is_better {
                     best = Some(TermExplain {
                         query_term: group.query_term.clone(),
@@ -1673,11 +1727,8 @@ impl ReferenceEngine {
                 }
                 let decay = expanded.kind.decay();
                 let contribution = bm25 * decay;
-                let is_better = best.as_ref().is_none_or(|prev| {
-                    contribution > prev.contribution
-                        || ((contribution - prev.contribution).abs() <= f64::EPSILON
-                            && expanded.term < prev.matched_term)
-                });
+                let is_better = (best.as_ref())
+                    .is_none_or(|prev| is_better_match(&expanded.term, contribution, prev));
                 if is_better {
                     best = Some(TermExplain {
                         query_term: group.query_term.clone(),
@@ -1800,6 +1851,14 @@ fn doc_matches_phrase(doc: &IndexedDoc, phrase: &[String], allowed_field_mask: u
         }
     }
     false
+}
+
+/// Returns whether `term` scores higher than `best`. If both score the same, a single term comes before
+/// several words, and then the first one in alphabetical order.
+fn is_better_match(term: &str, contribution: f64, best: &TermExplain) -> bool {
+    let order = |term: &str| (term.contains(' '), term.to_owned());
+    let is_equal = (contribution - best.contribution).abs() <= f64::EPSILON;
+    contribution > best.contribution || (is_equal && order(term) < order(&best.matched_term))
 }
 
 /// Counts the positions of a field at which `parts` follow each other. The last one only has to be the

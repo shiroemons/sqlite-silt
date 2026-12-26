@@ -520,3 +520,32 @@ fn ranking_values_reach_the_index_within_their_range() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn synonyms_that_find_nothing_give_a_warning() -> TestResult {
+    let with_synonyms = |positions: bool, synonyms: &str| {
+        format!("store_positions = {positions}\n{SCHEMA}\n[synonyms]\n{synonyms}\n")
+    };
+    // `coffee-mug` and `ＴＶ` are one word, unlike a text that changes its script.
+    let synonyms = r#"mug = ["cup", "tea cup", "coffee-mug", "マグcup"]
+"tea cup" = ["mug", "ＴＶ"]"#;
+    let needs_positions = |synonym: &str| {
+        format!(
+            "the synonym `{synonym}` of `mug` has several words, so it finds nothing without store_positions = true"
+        )
+    };
+    assert_eq!(
+        warnings(&with_synonyms(false, synonyms), ROW)?,
+        [needs_positions("tea cup"), needs_positions("マグcup")]
+    );
+    assert_eq!(warnings(&with_synonyms(true, synonyms), ROW)?, [""; 0]);
+
+    let without_words = |text: &str| {
+        format!("[synonyms] has `{text}`, which has no letters or digits to search for")
+    };
+    assert_eq!(
+        warnings(&with_synonyms(true, r#""&" = ["and", "!"]"#), ROW)?,
+        [without_words("&"), without_words("!")]
+    );
+    Ok(())
+}
