@@ -426,6 +426,7 @@ pub(crate) mod tests {
         let expected = json!({
             "severity": "ERROR", "event": "search", "query": "", "query_normalized": "",
             "offset": 0, "limit": 20, "index": "shop", "status": 503,
+            "silt_version": env!("CARGO_PKG_VERSION"),
             "error": "x".repeat(MAX_LOG_TEXT_BYTES),
         });
         assert_eq!(output.take_lines(), [expected]);

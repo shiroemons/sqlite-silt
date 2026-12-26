@@ -10,7 +10,7 @@
 
 const INDEXES = ["places", "catalog"];
 const MAX_BYTES = 64 * 1024;
-const TEXTS = ["query", "query_normalized", "filters", "sort", "error", "user_token"];
+const TEXTS = ["query", "query_normalized", "filters", "sort", "silt_version", "error", "user_token"];
 const NUMBERS = ["total_hits", "offset", "limit", "duration_ms"];
 
 export default {

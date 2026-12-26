@@ -71,6 +71,7 @@ struct SiltSmokeTest {
         assertTrue(logged.logRecord?.totalHits == logged.totalHits, "expected the hits of the search")
         assertTrue(logged.logRecord?.hitIds == logged.hits.map { String($0.externalId) }, "expected the IDs of the hits")
         assertTrue(logged.queryId != nil && logged.logRecord?.queryId == logged.queryId, "expected the ID for clicks")
+        assertTrue(logged.logRecord?.siltVersion == SiltIndex.version, "expected the version that searched")
         let line = String(decoding: try JSONEncoder().encode(logged.logRecord), as: UTF8.self)
         assertTrue(line.contains("\"event\":\"search\"") && !line.contains("\n"), "expected one line of JSON")
         assertTrue(resp.logRecord == nil, "records are only for queries that ask for them")

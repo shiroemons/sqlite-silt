@@ -56,6 +56,10 @@ pub struct SearchLogRecord {
     /// [`SearchResponse::applied_rules`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied_rules: Vec<String>,
+    /// Version of Silt that searched, so that a log can tell whether an update changed the results or
+    /// the speed. Records of version 0.20.0 and older have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silt_version: Option<String>,
 }
 
 impl SearchLogRecord {
@@ -78,6 +82,7 @@ impl SearchLogRecord {
             sort: describe_sort(query),
             applied_rules: response
                 .map_or_else(Vec::new, |response| response.applied_rules.clone()),
+            silt_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         }
     }
 }
@@ -293,6 +298,7 @@ mod tests {
             "offset": 0,
             "limit": 20,
             "sort": "price:asc,_score:desc",
+            "silt_version": env!("CARGO_PKG_VERSION"),
         });
         assert_eq!(json, expected);
         let parsed: SearchLogRecord =

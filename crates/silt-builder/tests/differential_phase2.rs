@@ -915,6 +915,7 @@ fn rules_contexts_ranking_info_click_analytics_and_policy_match_reference()
         filters: String::new(),
         sort: String::new(),
         applied_rules: a_rules.applied_rules.clone(),
+        silt_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
     };
     assert_eq!(log_of(&a_rules).as_ref(), Some(&expected_log));
     assert_eq!(log_of(&e_rules).as_ref(), Some(&expected_log));

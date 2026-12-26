@@ -259,6 +259,8 @@ export interface SearchRecord extends LogRecord {
   /** `<field>:asc` or `<field>:desc`, separated by commas. */
   sort?: string;
   applied_rules?: string[];
+  /** Version of Silt that searched. */
+  silt_version?: string;
   /** Always about `0` in Cloudflare Workers, where clocks stand still while code runs. */
   duration_ms?: number;
   error?: string;

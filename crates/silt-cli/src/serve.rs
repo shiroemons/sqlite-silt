@@ -1413,9 +1413,13 @@ fn execute_search(
     };
     let start = Instant::now();
     match idx.search_with_policy_and_scratch(&query, policy, &mut registry.scratch()) {
-        Ok(response) => {
+        Ok(mut response) => {
             let elapsed = start.elapsed();
             log.success(alias, &query, &response, elapsed);
+            if let Some(record) = &mut response.log_record {
+                // Anybody can ask for the record, and the version tells which flaws the server may have.
+                record.silt_version = None;
+            }
             HttpResponse::json_serializable(
                 200,
                 "OK",

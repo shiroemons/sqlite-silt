@@ -226,6 +226,7 @@ test("silt-wasm E2E: SiltSingleIndex, SiltWasm registry, and SQLite hybrid JOIN 
         hit_ids: logged.hits.map((hit) => String(hit.external_id)),
         offset: 0,
         limit: 10,
+        silt_version: extensionVersion(),
       });
       assert.equal("log_record" in res, false);
 

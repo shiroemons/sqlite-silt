@@ -87,7 +87,7 @@ fn native_searches_are_logged_with_user_and_trace() -> Result<()> {
         "query": "マグ", "query_normalized": "まぐ", "query_id": body["query_id"],
         "total_hits": body["total_hits"], "hit_ids": hit_ids, "offset": 1, "limit": 3,
         "filters": "price_yen >= 1", "sort": "price_yen:asc",
-        "user_token": "user-1", "trace_id": trace_id,
+        "silt_version": env!("CARGO_PKG_VERSION"), "user_token": "user-1", "trace_id": trace_id,
     });
     assert_eq!(lines, [expected]);
 
@@ -105,6 +105,21 @@ fn native_searches_are_logged_with_user_and_trace() -> Result<()> {
         (&line["query"], &line["limit"]),
         (&json!("kinto"), &json!(1))
     );
+    Ok(())
+}
+
+#[test]
+fn only_the_log_tells_the_version_of_the_server() -> Result<()> {
+    let server = LoggedServer::start("log_version")?;
+    let query = json!({ "q": "マグ", "limit": 1, "log_record": true });
+    let (status, body, lines) = server.send(&post("/indexes/shop/search", &query))?;
+    assert_eq!(status, 200);
+    assert_eq!(body["log_record"]["query"], "マグ");
+    assert!(!body.to_string().contains("silt_version"), "{body}");
+    let [line] = lines.as_slice() else {
+        anyhow::bail!("expected one line: {lines:?}");
+    };
+    assert_eq!(line["silt_version"], env!("CARGO_PKG_VERSION"));
     Ok(())
 }
 
@@ -181,6 +196,7 @@ fn instantsearch_logs_what_the_user_searched_for() -> Result<()> {
         "query": "マグ", "query_normalized": "まぐ", "query_id": result["queryID"],
         "total_hits": result["nbHits"], "hit_ids": ids(&result["hits"], "objectID"),
         "offset": 2, "limit": 2, "filters": "category:\"アウトドア・キャンプ\" OR category:\"キッチン・食器\"", "sort": "price_yen:desc",
+        "silt_version": env!("CARGO_PKG_VERSION"),
         "user_token": "anonymous-1", "tags": ["web", "top"],
     });
     let mut lines = lines;

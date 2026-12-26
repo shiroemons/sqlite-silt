@@ -389,6 +389,8 @@ type SearchLogRecord struct {
 	// Sort has `<field>:asc` or `<field>:desc`, separated by commas.
 	Sort         string   `json:"sort,omitempty"`
 	AppliedRules []string `json:"applied_rules,omitempty"`
+	// SiltVersion is the version of Silt that searched.
+	SiltVersion string `json:"silt_version,omitempty"`
 }
 
 // SearchResponse is returned by `silt_search`.

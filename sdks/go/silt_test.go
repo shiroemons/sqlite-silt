@@ -144,7 +144,7 @@ func TestQueryWireEncoding(t *testing.T) {
 }
 
 func TestLogRecordsKeepTheirJSON(t *testing.T) {
-	const record = `{"event":"search","query":"マグ","query_normalized":"まぐ","query_id":"0123456789abcdef0123456789abcdef","total_hits":0,"hit_ids":["102"],"offset":0,"limit":10,"filters":"category_id:10","sort":"price_yen:asc","applied_rules":["r1"]}`
+	const record = `{"event":"search","query":"マグ","query_normalized":"まぐ","query_id":"0123456789abcdef0123456789abcdef","total_hits":0,"hit_ids":["102"],"offset":0,"limit":10,"filters":"category_id:10","sort":"price_yen:asc","applied_rules":["r1"],"silt_version":"0.21.0"}`
 	var res SearchResponse
 	if err := json.Unmarshal([]byte(`{"hits":[],"total_hits":0,"facets":{},"log_record":`+record+`}`), &res); err != nil {
 		t.Fatalf("unmarshal failed: %v", err)

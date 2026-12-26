@@ -573,6 +573,8 @@ public struct SiltSearchLogRecord: Codable, Sendable, Equatable {
     /// `<field>:asc` or `<field>:desc`, separated by commas.
     public let sort: String?
     public let appliedRules: [String]?
+    /// Version of Silt that searched.
+    public let siltVersion: String?
 
     enum CodingKeys: String, CodingKey {
         case event, query, offset, limit, filters, sort
@@ -581,6 +583,7 @@ public struct SiltSearchLogRecord: Codable, Sendable, Equatable {
         case totalHits = "total_hits"
         case hitIds = "hit_ids"
         case appliedRules = "applied_rules"
+        case siltVersion = "silt_version"
     }
 }
 

@@ -281,6 +281,8 @@ export interface SearchLogRecord {
   /** `<field>:asc` or `<field>:desc`, separated by commas. */
   sort?: string;
   applied_rules?: string[];
+  /** Version of Silt that searched. */
+  silt_version?: string;
 }
 
 export interface SearchResponse {
