@@ -6,8 +6,8 @@ use silt_builder::{
     BuildDocument, BuildSchema, SchemaConfig, build_from_jsonl, build_iter_to_bytes,
 };
 use silt_engine::{
-    CatalogPreset, HighlightField, HighlightNode, Index, Query, SearchPolicy, SnippetField,
-    SnippetNode, SyntheticCatalogIter,
+    CatalogPreset, HighlightField, HighlightMatchLevel, HighlightNode, Index, Query, SearchPolicy,
+    SnippetField, SnippetNode, SyntheticCatalogIter,
 };
 
 const STORED_SCHEMA: &str = r#"
@@ -314,6 +314,23 @@ fn quoted_single_kanji_highlights_only_standalone_matches() -> Result<(), Box<dy
         assert_eq!(field.value, expected);
         assert_eq!(snippet.value, expected);
         assert_eq!(field.matched_words, ["鍋"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_terms_count_once_in_highlights_and_snippets() -> Result<(), Box<dyn std::error::Error>>
+{
+    for (q, expected) in [
+        ("test test", HighlightMatchLevel::Full),
+        ("Test ＴＥＳＴ", HighlightMatchLevel::Full),
+        ("test test missing", HighlightMatchLevel::Partial),
+    ] {
+        let (field, snippet) = highlight_title("test test", q)?;
+        assert_eq!(field.matched_words, ["test"]);
+        assert_eq!(field.fully_highlighted, Some(true));
+        assert_eq!(field.match_level, expected, "{q}");
+        assert_eq!(snippet.match_level, expected, "{q}");
     }
     Ok(())
 }

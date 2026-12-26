@@ -387,6 +387,7 @@ impl HighlightGroup {
 ///   `"マグカップ"` -> `"マグ<em>カップ</em>"`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HighlightPlan {
+    // 同じ語でも出現位置で一致候補が変わるため、グループ数と検索語の種類数は一致しない。
     total_query_tokens: usize,
     groups: Vec<HighlightGroup>,
 }
@@ -473,9 +474,6 @@ impl HighlightPlan {
             partial,
             single_kanji_chars,
         });
-        if self.total_query_tokens < self.groups.len() {
-            self.total_query_tokens = self.groups.len();
-        }
     }
 
     /// Registers a standalone full-token normalized term (convenience helper for unit tests).
@@ -530,6 +528,16 @@ impl HighlightPlan {
         self.render_field(original, self.analyze_spans(original), pre_tag, post_tag)
     }
 
+    const fn match_level(&self, matched_tokens: usize) -> HighlightMatchLevel {
+        if matched_tokens == 0 {
+            HighlightMatchLevel::None
+        } else if matched_tokens == self.total_query_tokens {
+            HighlightMatchLevel::Full
+        } else {
+            HighlightMatchLevel::Partial
+        }
+    }
+
     fn render_field(
         &self,
         original: &str,
@@ -537,13 +545,7 @@ impl HighlightPlan {
         pre_tag: &str,
         post_tag: &str,
     ) -> HighlightField {
-        let match_level = if matched_words.is_empty() {
-            HighlightMatchLevel::None
-        } else if self.total_query_tokens > 0 && matched_words.len() >= self.total_query_tokens {
-            HighlightMatchLevel::Full
-        } else {
-            HighlightMatchLevel::Partial
-        };
+        let match_level = self.match_level(matched_words.len());
         HighlightField {
             value: render_merged_spans(original, &merged, pre_tag, post_tag, true),
             match_level,
@@ -616,13 +618,7 @@ impl HighlightPlan {
         } else {
             self.analyze_spans_of_tokens(&tokens)
         };
-        let match_level = if matched_words.is_empty() {
-            HighlightMatchLevel::None
-        } else if self.total_query_tokens > 0 && matched_words.len() >= self.total_query_tokens {
-            HighlightMatchLevel::Full
-        } else {
-            HighlightMatchLevel::Partial
-        };
+        let match_level = self.match_level(matched_words.len());
 
         if max_words == 0 {
             return SnippetField {
