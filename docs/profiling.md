@@ -140,7 +140,7 @@ On ARM64, Callgrind takes many returns for recursive calls and adds `'2` to the 
 
 ## 6. Measure the cost of distinct facet values
 
-The number of unique labels matters even when a query never filters on that field. Opening a v1 index reads the JSON dictionaries and checks each bitmap directory entry. Sorted dictionaries double as the label lookup table. The bitmap cache allocates pages of 128 slots on demand and decodes each bitmap separately.
+The number of unique labels matters even when a query never filters on that field. Opening a v1 index reads the JSON dictionaries and checks each bitmap directory entry. Sorted dictionaries double as the label lookup table. The bitmap cache allocates pages of 128 slots on demand. Facet counts can read single-document values directly from the mapped bytes.
 
 To isolate this cost, generate the SQLite sample with `silt sample --preset 1m --sqlite items.sqlite --out sample.silt`. Build two unencrypted indexes with a single text field `title`, integer facets `category_id`, `brand_id` and `color_id`, an `i64` fast field `price_yen`, and a string facet `code`. Use `id` as the primary key and this source query for the first build.
 
@@ -151,6 +151,14 @@ FROM items
 ```
 
 For the second build, replace `id % 10` with `id`. This changes the number of labels from ten to one million. Compare `cold_open_ms` and `process_rss_mb` from `silt bench --index <file> --iterations 300` across fresh processes. RSS includes mapped pages touched by the benchmark queries. The standard queries leave `code` unused. Measure a separate query with `"facets": ["code"]` to include the cost of counting all its values.
+
+Compare a fresh process with repeated requests to the same server. Without a label filter, the first aggregation checks whether every value has exactly one document. If so, subsequent requests can stop as soon as they have enough values in the requested order. A `facet_query` searches labels before reading their bitmaps. Check peak RSS for all three cases.
+
+```bash
+silt query catalog.silt '{"limit":0,"facets":["code"],"facet_limit":3}'
+silt query catalog.silt '{"limit":0,"facets":["code"],"facet_limit":3,"sort_facet_values_by":"alpha","filters":"category_id:10"}'
+silt query catalog.silt '{"limit":0,"facets":["code"],"facet_limit":3,"facet_query":"9999"}'
+```
 
 ## 7. Prove That a Change Helps
 

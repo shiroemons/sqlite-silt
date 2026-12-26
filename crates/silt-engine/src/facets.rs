@@ -43,6 +43,37 @@ pub struct FacetEntry {
 }
 
 impl FacetEntry {
+    /// The portable no-run encoding of one document has one array container,
+    /// cardinality minus one of zero and an offset of 16. Leave all other
+    /// encodings, including malformed ones, to the checked bitmap decoder.
+    pub(crate) fn singleton_doc(&self, section: &[u8]) -> Option<DocId> {
+        let bytes = section.get(bitmap_range(section, self.directory_index).ok()?)?;
+        let [
+            0x3a,
+            0x30,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            hi0,
+            hi1,
+            0,
+            0,
+            16,
+            0,
+            0,
+            0,
+            lo0,
+            lo1,
+        ] = bytes
+        else {
+            return None;
+        };
+        Some(DocId(u32::from_le_bytes([*lo0, *lo1, *hi0, *hi1])))
+    }
+
     /// Returns the deserialized [`RoaringBitmap`] for this facet value, caching it lazily.
     ///
     /// # Errors
@@ -146,6 +177,8 @@ const ORDINAL_BUILD_READS_PER_DOC: u64 = 2;
 #[derive(Debug, Default)]
 struct FieldFacets {
     entries: Vec<FacetEntry>,
+    // A unique label per document needs neither a bitmap cache nor an ordinal column.
+    all_singletons: OnceLock<bool>,
     // All-document counts are independent of the maximum rating requested by a query.
     rating_counts: OnceLock<Box<[u64]>>,
     /// Entry index per document, or `None` when the field cannot have such a column.
@@ -244,6 +277,20 @@ impl FacetStore {
         self.by_field
             .get(&field_id)
             .map_or(&[], |field| field.entries.as_slice())
+    }
+
+    /// Check the payloads on first use so opening an index never touches them.
+    pub(crate) fn all_singletons(&self, section: &[u8], field_id: FieldId, doc_count: u32) -> bool {
+        let Some(field) = self.by_field.get(&field_id) else {
+            return false;
+        };
+        *field.all_singletons.get_or_init(|| {
+            field.entries.iter().all(|entry| {
+                entry
+                    .singleton_doc(section)
+                    .is_some_and(|id| id.as_u32() < doc_count)
+            })
+        })
     }
 
     pub(crate) fn count_ratings(
@@ -495,6 +542,38 @@ mod tests {
             .collect();
         let encoded = encode_facet_store(&BTreeMap::from([(FieldId(0), bitmaps)])).unwrap();
         (FacetStore::parse(&encoded).unwrap(), encoded)
+    }
+
+    #[test]
+    fn singleton_docs_round_trip_across_container_boundaries() {
+        let ids = [0, 65_535, 65_536, 0x1234_abcd, u32::MAX - 1];
+        let (store, bytes) = store_of(&[
+            (-7, &[0]),
+            (1, &[65_535]),
+            (2, &[65_536]),
+            (4, &[0x1234_abcd]),
+            (9, &[u32::MAX - 1]),
+        ]);
+        assert!(store.all_singletons(&bytes, FieldId(0), u32::MAX));
+        for (entry, id) in store.entries_for_field(FieldId(0)).iter().zip(ids) {
+            assert_eq!(entry.singleton_doc(&bytes), Some(DocId(id)));
+        }
+    }
+
+    #[test]
+    fn singleton_scan_requires_every_bitmap_to_be_valid() -> Result<()> {
+        for docs in [&[][..], &[1, 2], &[1, 65_536], &[70_000]] {
+            let (store, bytes) = store_of(&[(1, &[2]), (2, docs)]);
+            assert!(!store.all_singletons(&bytes, FieldId(0), 70_000));
+        }
+        let (store, mut bytes) = store_of(&[(1, &[2]), (2, &[3])]);
+        let last = bitmap_range(&bytes, 1)?;
+        if let Some(cookie) = bytes.get_mut(last.start) {
+            *cookie = 0;
+        }
+        assert!(!store.all_singletons(&bytes, FieldId(0), 4));
+        assert!(store.get_bitmap(&bytes, FieldId(0), 2).is_err());
+        Ok(())
     }
 
     #[test]

@@ -633,6 +633,31 @@ fn repeated_string_facet_queries_match_reference() -> silt_builder::Result<()> {
 }
 
 #[test]
+fn limited_singleton_facets_match_reference_after_filtering() -> silt_builder::Result<()> {
+    let (index, reference) = build_rich_string_facet_pair()?;
+    let query = |sort_by, limit, needle: Option<&str>| Query {
+        filters: Some("brand:Sony".to_owned()),
+        facets: vec!["city".to_owned()],
+        facet_limit: limit,
+        facet_query: needle.map(str::to_owned),
+        sort_facet_values_by: sort_by,
+        ..Query::default()
+    };
+    let (count, alpha) = (FacetSortOrder::Count, FacetSortOrder::Alpha);
+    assert_repeated_searches_agree(
+        &index,
+        &reference,
+        &[
+            ("count ties", query(count, 3, None)),
+            ("late labels", query(alpha, 2, Some("CITY-1"))),
+            ("one match", query(count, 1, Some("City-157"))),
+            ("no labels", query(alpha, 2, Some("missing"))),
+            ("zero limit", query(count, 0, None)),
+        ],
+    )
+}
+
+#[test]
 fn repeated_distinct_and_diversity_queries_match_reference() -> silt_builder::Result<()> {
     let distinct = |q: &str, field: &str, max: usize| Query {
         q: q.to_owned(),

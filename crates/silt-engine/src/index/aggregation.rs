@@ -8,6 +8,7 @@ use roaring::RoaringBitmap;
 
 use super::{Index, MatchSummary, RuntimeFastColumn};
 use crate::error::Result;
+use crate::facets::FacetEntry;
 use crate::filter::visit_elements;
 use crate::format::FastFieldKind;
 use crate::query::{FacetBucket, FacetSortOrder, FacetStats, Query, RatingFacetSpec};
@@ -97,6 +98,19 @@ impl Index {
         ordinals.count(matched, values).map(Some)
     }
 
+    /// Numeric keys sort differently from their decimal strings. Older dictionaries
+    /// can also use non-lexical IDs, and missing labels fall back to decimal strings.
+    fn labels_in_key_order(&self, field: &str, entries: &[FacetEntry]) -> bool {
+        let Some(labels) = self.metadata.facet_dictionaries.get(field) else {
+            return false;
+        };
+        !self.unsorted_facet_labels.contains_key(field)
+            && entries.first().is_some_and(|first| first.value_key >= 0)
+            && entries.last().is_some_and(|last| {
+                usize::try_from(last.value_key).is_ok_and(|key| key < labels.len())
+            })
+    }
+
     fn compute_facets(
         &self,
         matched: &RoaringBitmap,
@@ -120,15 +134,32 @@ impl Index {
             if out.contains_key(field_name) {
                 continue;
             }
+            if facet_limit == 0 || matched.is_empty() {
+                out.insert(field_name.clone(), Vec::new());
+                continue;
+            }
             let mut counted = Vec::new();
             let dict = self.metadata.facet_dictionaries.get(field_name);
             if let Some(&field_id) = self.facet_name_to_id.get(field_name) {
                 let entries = self.facet_store.entries_for_field(field_id);
-                let counts = self.count_by_ordinal(matched, field_id, entries.len())?;
+                // A label search may touch only a handful of bitmaps. Do not fault in
+                // every payload just to decide whether the scan can end early.
+                let singletons = norm_fq.is_none()
+                    && self
+                        .facet_store
+                        .all_singletons(facets_sec, field_id, self.header.doc_count);
+                // All nonzero counts tie for singleton values. The directory's ascending
+                // key order breaks those ties even after filtering by document or label.
+                let in_order = singletons
+                    && (sort_by == FacetSortOrder::Count
+                        || self.labels_in_key_order(field_name, entries));
+                let counts = if singletons {
+                    None
+                } else {
+                    self.count_by_ordinal(matched, field_id, entries.len())?
+                };
                 for (idx, entry) in entries.iter().enumerate() {
-                    let known_count = counts
-                        .as_ref()
-                        .map(|counts| counts.get(idx).copied().unwrap_or(0));
+                    let known_count = counts.as_ref().and_then(|counts| counts.get(idx)).copied();
                     if known_count == Some(0) {
                         continue;
                     }
@@ -146,10 +177,16 @@ impl Index {
                             continue;
                         }
                     }
-                    let count = match known_count {
-                        Some(count) => count,
-                        None if matches_all_docs => entry.bitmap(facets_sec)?.len(),
-                        None => matched.intersection_len(entry.bitmap(facets_sec)?),
+                    let count = if let Some(count) = known_count {
+                        count
+                    } else if singletons && matches_all_docs {
+                        1
+                    } else if let Some(doc) = entry.singleton_doc(facets_sec) {
+                        u64::from(matches_all_docs || matched.contains(doc.as_u32()))
+                    } else if matches_all_docs {
+                        entry.bitmap(facets_sec)?.len()
+                    } else {
+                        matched.intersection_len(entry.bitmap(facets_sec)?)
                     };
                     if count > 0 {
                         counted.push(CountedFacetValue {
@@ -157,6 +194,9 @@ impl Index {
                             label,
                             count,
                         });
+                        if in_order && counted.len() == facet_limit {
+                            break;
+                        }
                     }
                 }
             }
