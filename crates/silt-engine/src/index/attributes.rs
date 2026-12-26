@@ -220,13 +220,13 @@ impl AttributeSelector {
             || (self.nested_includes.contains_key(field) && !self.excludes.contains(field))
     }
 
-    fn nested_paths_for(&self, field: &str) -> Option<Vec<&str>> {
+    fn nested_paths_for(&self, field: &str) -> Option<Vec<(&str, ())>> {
         if self.includes_top_level(field) || self.excludes.contains(field) {
             return None;
         }
         self.nested_includes
             .get(field)
-            .map(|paths| paths.iter().map(String::as_str).collect())
+            .map(|paths| paths.iter().map(|path| (path.as_str(), ())).collect())
     }
 }
 
@@ -245,9 +245,13 @@ fn build_hit_highlights(
                 continue;
             }
             if let Some(sub_paths) = spec.nested_paths_for(field) {
-                if let Some(node) =
-                    highlight_nested_paths(highlight_plan, val, &sub_paths, pre_tag, post_tag)
-                {
+                if let Some(node) = select_nested(
+                    val,
+                    &sub_paths,
+                    &|value, ()| highlight_plan.highlight_json_value(value, pre_tag, post_tag),
+                    HighlightNode::Object,
+                    HighlightNode::Array,
+                ) {
                     highlight_result.insert(field.clone(), node);
                 }
                 continue;
@@ -279,9 +283,15 @@ fn build_hit_snippets(
     let mut snippet_result = BTreeMap::new();
     for (field, val) in doc_map {
         if let Some(sub_paths) = spec.nested_paths_for(field) {
-            if let Some(node) =
-                snippet_nested_paths(highlight_plan, val, &sub_paths, pre_tag, post_tag, ellipsis)
-            {
+            if let Some(node) = select_nested(
+                val,
+                &sub_paths,
+                &|value, words| {
+                    highlight_plan.snippet_json_value(value, words, pre_tag, post_tag, ellipsis)
+                },
+                SnippetNode::Object,
+                SnippetNode::Array,
+            ) {
                 snippet_result.insert(field.clone(), node);
             }
             continue;
@@ -296,48 +306,41 @@ fn build_hit_snippets(
     snippet_result
 }
 
-fn highlight_nested_paths(
-    plan: &HighlightPlan,
+// Visit paths with a common parent together so that deeper siblings never replace one another.
+fn select_nested<T: Copy, N>(
     value: &serde_json::Value,
-    sub_paths: &[&str],
-    pre_tag: &str,
-    post_tag: &str,
-) -> Option<HighlightNode> {
-    let serde_json::Value::Object(map) = value else {
-        return None;
-    };
-    let mut out = BTreeMap::new();
-    for path in sub_paths {
-        if let Some((head, tail)) = path.split_once('.') {
-            if let Some(child_val) = map.get(head)
-                && let Some(node) =
-                    highlight_nested_paths(plan, child_val, &[tail], pre_tag, post_tag)
-            {
-                merge_highlight_node(&mut out, head, node);
-            }
-        } else if let Some(child_val) = map.get(*path)
-            && let Some(node) = plan.highlight_json_value(child_val, pre_tag, post_tag)
+    paths: &[(&str, T)],
+    leaf: &impl Fn(&serde_json::Value, T) -> Option<N>,
+    object: fn(BTreeMap<String, N>) -> N,
+    array: fn(Vec<N>) -> N,
+) -> Option<N> {
+    if let Some((_, option)) = paths.iter().rev().find(|(path, _)| path.is_empty()) {
+        return leaf(value, *option);
+    }
+    if let Some(items) = value.as_array() {
+        let children: Vec<_> = items
+            .iter()
+            .filter_map(|item| select_nested(item, paths, leaf, object, array))
+            .collect();
+        return (!children.is_empty()).then(|| array(children));
+    }
+    let map = value.as_object()?;
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for &(path, option) in paths {
+        let (head, tail) = path.split_once('.').unwrap_or((path, ""));
+        if !head.is_empty() && !path.ends_with('.') {
+            groups.entry(head).or_default().push((tail, option));
+        }
+    }
+    let mut children = BTreeMap::new();
+    for (name, sub_paths) in groups {
+        if let Some(child) = map.get(name)
+            && let Some(node) = select_nested(child, &sub_paths, leaf, object, array)
         {
-            out.insert((*path).to_owned(), node);
+            children.insert(name.to_owned(), node);
         }
     }
-    (!out.is_empty()).then_some(HighlightNode::Object(out))
-}
-
-fn merge_highlight_node(
-    target: &mut BTreeMap<String, HighlightNode>,
-    key: &str,
-    node: HighlightNode,
-) {
-    if let (Some(HighlightNode::Object(existing)), HighlightNode::Object(incoming)) =
-        (target.get_mut(key), &node)
-    {
-        for (k, v) in incoming {
-            existing.insert(k.clone(), v.clone());
-        }
-        return;
-    }
-    target.insert(key.to_owned(), node);
+    (!children.is_empty()).then(|| object(children))
 }
 
 #[derive(Debug, Clone)]
@@ -423,54 +426,6 @@ impl SnippetSelector {
                 .collect()
         })
     }
-}
-
-fn snippet_nested_paths(
-    plan: &HighlightPlan,
-    value: &serde_json::Value,
-    sub_paths: &[(&str, usize)],
-    pre_tag: &str,
-    post_tag: &str,
-    ellipsis: &str,
-) -> Option<SnippetNode> {
-    let serde_json::Value::Object(map) = value else {
-        return None;
-    };
-    let mut out = BTreeMap::new();
-    for &(path, words) in sub_paths {
-        if let Some((head, tail)) = path.split_once('.') {
-            if let Some(child_val) = map.get(head)
-                && let Some(node) = snippet_nested_paths(
-                    plan,
-                    child_val,
-                    &[(tail, words)],
-                    pre_tag,
-                    post_tag,
-                    ellipsis,
-                )
-            {
-                merge_snippet_node(&mut out, head, node);
-            }
-        } else if let Some(child_val) = map.get(path)
-            && let Some(node) =
-                plan.snippet_json_value(child_val, words, pre_tag, post_tag, ellipsis)
-        {
-            out.insert(path.to_owned(), node);
-        }
-    }
-    (!out.is_empty()).then_some(SnippetNode::Object(out))
-}
-
-fn merge_snippet_node(target: &mut BTreeMap<String, SnippetNode>, key: &str, node: SnippetNode) {
-    if let (Some(SnippetNode::Object(existing)), SnippetNode::Object(incoming)) =
-        (target.get_mut(key), &node)
-    {
-        for (k, v) in incoming {
-            existing.insert(k.clone(), v.clone());
-        }
-        return;
-    }
-    target.insert(key.to_owned(), node);
 }
 
 fn build_highlight_plan(

@@ -460,7 +460,11 @@ fn build_phase2_pair() -> silt_builder::Result<(Index, ReferenceEngine)> {
         stored.insert("product_group".to_owned(), json!(item.group));
         stored.insert("brand".to_owned(), json!(item.brand));
         stored.insert("tags".to_owned(), json!(item.tags));
-        stored.insert("author".to_owned(), json!({ "bio": item.author_bio }));
+        stored.insert("author".to_owned(), json!({
+            "bio": item.author_bio,
+            "profile": { "name": { "given": "Mina", "family": "Mori", "other": "hidden" } },
+            "works": [{ "title": "Coffee", "type": "Essay" }, { "title": "Tea", "type": "Book" }],
+        }));
         stored.insert("secret".to_owned(), json!(format!("secret-{}", item.id)));
 
         build_docs.push(BuildDocument {
@@ -974,6 +978,48 @@ fn unrepresentable_scores_fail_for_ranked_and_pinned_documents() -> silt_builder
                 matches!(response, Err(silt_engine::SiltError::InvalidQuery(ref message)) if message.contains("not finite"))
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_highlights_and_snippets_preserve_siblings_and_array_items()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (index, _) = build_phase2_pair()?;
+    let paths: Vec<String> = [
+        "author.profile.name.given",
+        "author.works.title",
+        "author.profile.name.family",
+        "author.works.type",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let response = index.search(&Query {
+        highlight: true,
+        attributes_to_highlight: Some(paths.clone()),
+        attributes_to_snippet: Some(paths),
+        limit: 1,
+        ..Query::default()
+    })?;
+    let hit = response.hits.first().ok_or("missing hit")?;
+    for tree in [
+        serde_json::to_value(&hit.highlight_result)?,
+        serde_json::to_value(&hit.snippet_result)?,
+    ] {
+        for (path, value) in [
+            ("/author/profile/name/given/value", "Mina"),
+            ("/author/profile/name/family/value", "Mori"),
+            ("/author/works/0/title/value", "Coffee"),
+            ("/author/works/1/type/value", "Book"),
+        ] {
+            assert_eq!(
+                tree.pointer(path).and_then(serde_json::Value::as_str),
+                Some(value)
+            );
+        }
+        assert!(tree.pointer("/author/profile/name/other").is_none());
+        assert!(tree.pointer("/author/bio").is_none());
     }
     Ok(())
 }
