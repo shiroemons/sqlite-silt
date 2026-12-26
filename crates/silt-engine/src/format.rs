@@ -123,15 +123,30 @@ pub fn crc32c_update(prev_crc: u32, data: &[u8]) -> u32 {
 /// Computes a deterministic 128-bit schema fingerprint over canonical metadata JSON bytes.
 #[must_use]
 pub fn compute_schema_hash(metadata_json: &[u8]) -> [u8; 16] {
-    let seeds: [[u8; 4]; 4] = [*b"SLT0", *b"SLT1", *b"SLT2", *b"SLT3"];
-    let mut out = [0_u8; 16];
-    for (slot, seed) in seeds.iter().enumerate() {
-        let mut h = crc32c(seed);
-        h = crc32c_update(h, metadata_json);
-        let start = slot.saturating_mul(4);
-        if let Some(dest) = out.get_mut(start..start.saturating_add(4)) {
-            dest.copy_from_slice(&h.to_le_bytes());
+    let mut states = [*b"SLT0", *b"SLT1", *b"SLT2", *b"SLT3"].map(|seed| !crc32c(&seed));
+    let (steps, tail) = metadata_json.as_chunks::<CRC_LANES>();
+    for step in steps {
+        // Only the first four bytes mix with the previous CRC. The remaining
+        // twelve table lookups are identical for all four v1 seeds.
+        let lanes = CRC32C_LANES.iter().rev().zip(step);
+        let shared = lanes
+            .clone()
+            .skip(size_of::<u32>())
+            .fold(0, |acc, (lane, &byte)| {
+                acc ^ lane.get(usize::from(byte)).copied().unwrap_or(0)
+            });
+        for state in &mut states {
+            *state = lanes.clone().zip(state.to_le_bytes()).fold(
+                shared,
+                |acc, ((lane, &byte), prev)| {
+                    acc ^ lane.get(usize::from(byte ^ prev)).copied().unwrap_or(0)
+                },
+            );
         }
+    }
+    let mut out = [0_u8; 16];
+    for (dest, state) in out.as_chunks_mut::<4>().0.iter_mut().zip(states) {
+        *dest = crc32c_update(!state, tail).to_le_bytes();
     }
     out
 }
@@ -891,6 +906,22 @@ mod tests {
             });
             assert_eq!(crc32c(&data[..len]), bytewise, "len {len}");
         }
+    }
+
+    #[test]
+    fn schema_hash_matches_independent_v1_checksums() -> std::result::Result<(), &'static str> {
+        let bytes: Vec<u8> = (0..=255).rev().cycle().take(65_537).collect();
+        for len in (0..=256).chain([4095, 4096, 4097, 65_535, 65_536, 65_537]) {
+            let metadata = bytes.get(..len).ok_or("missing metadata test bytes")?;
+            let expected = [*b"SLT0", *b"SLT1", *b"SLT2", *b"SLT3"]
+                .map(|seed| crc32c_update(crc32c(&seed), metadata).to_le_bytes());
+            assert_eq!(
+                compute_schema_hash(metadata),
+                expected.as_flattened(),
+                "len {len}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
