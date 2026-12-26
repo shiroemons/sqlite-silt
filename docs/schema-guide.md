@@ -120,7 +120,7 @@ Map every column in your source table to one of five roles:
 | `kanji_infix` (default `true`; `false` or `silt build --no-kanji-infix` disables it) | `{"q": "美術館"}` (also finds `国立美術館`) |
 | `attribute_for_distinct = "product_group"` | `{"q": "coffee", "distinct": true}` (variant deduplication with consistent `facets`) |
 | `[search] limit = 24, highlight = true` | `{"q": "coffee"}` (same as `{"q": "coffee", "limit": 24, "highlight": true}`). See [all keys that can have a default](query-spec.md#defaults-of-the-index-search) |
-| `[source] id_column = "id"` | Returned as `external_id` / `silt_hits.doc_id`, and used in `pin` / `exclude` |
+| `[source] id_column = "id"` | Unique integer returned as `external_id` / `silt_hits.doc_id` and used in `pin` / `exclude`. Both `build` and `build --check` reject duplicate IDs. |
 
 ---
 

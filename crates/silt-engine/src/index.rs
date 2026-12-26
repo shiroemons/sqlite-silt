@@ -895,6 +895,13 @@ impl SearchScratch {
     }
 }
 
+#[derive(Debug)]
+struct ExternalIds {
+    last: HashMap<i64, DocId>,
+    // 重複を許していた旧索引だけが追加の文書 ID を必要とする。
+    earlier: HashMap<i64, Vec<DocId>>,
+}
+
 /// Read-only `.silt` v1 search index backed by `mmap` (or owned bytes in tests).
 #[derive(Debug)]
 pub struct Index {
@@ -918,7 +925,7 @@ pub struct Index {
     facet_name_to_id: HashMap<String, FieldId>,
     facet_label_to_id: HashMap<String, HashMap<String, i64>>,
     external_id_range: ByteRange,
-    external_id_fallback: TryOnceLock<HashMap<i64, DocId>>,
+    external_id_fallback: TryOnceLock<ExternalIds>,
     fast_field_bounds: OnceLock<BTreeMap<String, (f64, f64)>>,
     fast_columns: HashMap<String, RuntimeFastColumn>,
     /// Latitudes and longitudes, both `F64`.
@@ -2914,7 +2921,7 @@ impl Index {
             {
                 continue;
             }
-            let Some(doc_id) = self.lookup_doc_id_by_external_id(external_id)? else {
+            let Some((doc_id, _)) = self.lookup_external_id(external_id)? else {
                 continue;
             };
             let accepted = query.pin_ignore_filters
@@ -3469,8 +3476,9 @@ impl Index {
     fn resolve_excluded_bitmap(&self, rules: &EvaluatedRules) -> Result<RoaringBitmap> {
         let mut bm = RoaringBitmap::new();
         for &ext_id in &rules.excluded_external_ids {
-            if let Some(doc_id) = self.lookup_doc_id_by_external_id(ext_id)? {
+            if let Some((doc_id, earlier)) = self.lookup_external_id(ext_id)? {
                 bm.insert(doc_id.as_u32());
+                bm.extend(earlier.iter().map(|id| id.as_u32()));
             }
         }
         Ok(bm)
@@ -3542,7 +3550,7 @@ impl Index {
         Ok(None)
     }
 
-    fn lookup_doc_id_by_external_id(&self, external_id: i64) -> Result<Option<DocId>> {
+    fn lookup_external_id(&self, external_id: i64) -> Result<Option<(DocId, &[DocId])>> {
         if self.header.doc_count == 0 {
             return Ok(None);
         }
@@ -3553,7 +3561,7 @@ impl Index {
                 let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
                 let val = self.read_external_id(DocId(mid))?;
                 match val.cmp(&external_id) {
-                    std::cmp::Ordering::Equal => return Ok(Some(DocId(mid))),
+                    std::cmp::Ordering::Equal => return Ok(Some((DocId(mid), &[]))),
                     std::cmp::Ordering::Less => lo = mid.saturating_add(1),
                     std::cmp::Ordering::Greater => hi = mid,
                 }
@@ -3562,14 +3570,25 @@ impl Index {
         }
 
         let map = (self.external_id_fallback).get_or_try_init(|| self.map_external_ids())?;
-        Ok(map.get(&external_id).copied())
+        Ok(map.last.get(&external_id).map(|&last| {
+            (
+                last,
+                map.earlier.get(&external_id).map_or_default(Vec::as_slice),
+            )
+        }))
     }
 
     /// Returns the document of every external ID, for an index whose IDs are not in ascending order.
-    fn map_external_ids(&self) -> Result<HashMap<i64, DocId>> {
-        let mut map = HashMap::with_capacity(to_index(self.header.doc_count));
+    fn map_external_ids(&self) -> Result<ExternalIds> {
+        let mut map = ExternalIds {
+            last: HashMap::with_capacity(to_index(self.header.doc_count)),
+            earlier: HashMap::new(),
+        };
         for doc_id in (0..self.header.doc_count).map(DocId) {
-            map.insert(self.read_external_id(doc_id)?, doc_id);
+            let id = self.read_external_id(doc_id)?;
+            if let Some(previous) = map.last.insert(id, doc_id) {
+                map.earlier.entry(id).or_default().push(previous);
+            }
         }
         Ok(map)
     }

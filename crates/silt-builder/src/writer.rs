@@ -998,6 +998,27 @@ pub fn build_iter_to_bytes(
     compile_documents(schema, documents.into_iter().map(Ok))
 }
 
+// 昇順ならコピー不要。順不同でも元の文書順は索引内の DocId に対応するので変えない。
+fn validate_external_ids(ids: &[i64]) -> Result<bool> {
+    if ids.windows(2).all(|pair| pair.first() < pair.get(1)) {
+        return Ok(true);
+    }
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    if let Some(&[id, _]) = sorted.windows(2).find(|pair| pair.first() == pair.get(1)) {
+        let mut rows = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(row, &value)| (value == id).then_some(row.saturating_add(1)));
+        if let (Some(first), Some(second)) = (rows.next(), rows.next()) {
+            return Err(BuildError::InvalidSchema(format!(
+                "duplicate external ID {id} in documents {first} and {second}"
+            )));
+        }
+    }
+    Ok(false)
+}
+
 /// Compiles documents while they are read from their source, which never holds more than one batch of
 /// them in memory. Stops at the first document that cannot be read.
 pub(crate) fn compile_documents(
@@ -1025,6 +1046,7 @@ pub(crate) fn compile_documents(
         batch.clear();
     }
 
+    let external_ids_sorted = validate_external_ids(&acc.external_ids)?;
     let doc_count = acc.doc_count;
     let text_field_metas = build_text_field_metas(schema, &acc.field_len_totals, doc_count);
 
@@ -1055,10 +1077,6 @@ pub(crate) fn compile_documents(
             doc_count,
         )?;
 
-    let external_ids_sorted = acc
-        .external_ids
-        .windows(2)
-        .all(|pair| pair.first() < pair.get(1));
     let normalized_synonyms = normalize_synonym_map(&schema.synonyms);
     for rule in &schema.rules {
         rule.validate()?;

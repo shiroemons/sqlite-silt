@@ -11,7 +11,7 @@ use silt_builder::{BuildDocument, BuildSchema, build_to_bytes};
 use silt_engine::{
     CatalogPreset, DiversityConfig, FilterPredicate, Index, MatchKind, MerchandisingRule,
     NumericRange, Query, ReferenceDocument, ReferenceEngine, ReferenceSchema, RuleAction,
-    SearchScratch, SyntheticCatalogIter, SyntheticItem,
+    SearchScratch, SectionKind, SyntheticCatalogIter, SyntheticItem,
 };
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +242,55 @@ fn synonyms_and_pin_ignore_filters_match_reference() {
     assert_full_m3_agreement("pin_ignores_filter", &a_ignore, &e_ignore);
     assert_eq!(a_ignore.hits[0].external_id, 100_002);
     assert!(a_ignore.hits[0].pinned);
+}
+
+#[test]
+fn duplicate_ids_fail_builds_and_are_all_excluded_from_legacy_indexes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = BuildSchema::default_ec_catalog();
+    let mut docs: Vec<_> = SyntheticCatalogIter::with_default_seed(CatalogPreset::Custom(3))
+        .zip([42, 43, 41])
+        .map(|(item, id)| {
+            let mut doc = BuildDocument::from_synthetic(&item);
+            doc.external_id = id;
+            doc
+        })
+        .collect();
+    let (mut bytes, _) = build_to_bytes(&schema, &docs)?;
+    docs.last_mut().ok_or("no documents")?.external_id = 42;
+    let error = build_to_bytes(&schema, &docs).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate external ID 42 in documents 1 and 3")
+    );
+
+    // 旧ビルダーの形式を再現するため、先頭の高速列にある最後の外部 ID を書き換える。
+    let section = Index::from_bytes(bytes.clone())?
+        .info()
+        .sections
+        .into_iter()
+        .find(|section| section.kind == SectionKind::FastFields)
+        .ok_or("missing fast fields")?;
+    let start = usize::try_from(section.offset.as_u64())?;
+    bytes
+        .get_mut(start..)
+        .and_then(|fields| fields.as_chunks_mut::<8>().0.get_mut(2))
+        .ok_or("missing external ID")?
+        .copy_from_slice(&42_i64.to_le_bytes());
+    let index = Index::from_bytes(bytes)?;
+    let mut query = Query {
+        pin: vec![42],
+        ..Query::default()
+    };
+    let pinned = index.search(&query)?;
+    assert_eq!(pinned.total_hits, 3);
+    assert_eq!(pinned.hits.first().map(|hit| hit.doc_id.as_u32()), Some(2));
+    query.exclude = vec![42];
+    let filtered = index.search(&query)?;
+    assert_eq!(filtered.total_hits, 1);
+    assert_eq!(filtered.hits.first().map(|hit| hit.external_id), Some(43));
+    Ok(())
 }
 
 #[test]
