@@ -446,9 +446,7 @@ pub fn build_from_path(
 
 /// Compiles like [`build_from_path`] and encrypts in memory, so that plaintext never touches disk.
 ///
-/// `key_out` receives the raw key of the new file. It is written once the encrypted index is on disk
-/// and just before that replaces the file at `out_path`, so a failure leaves neither an index without
-/// its key nor a new key next to an old index.
+/// See [`CompiledIndex::write_encrypted`] for the requirements on `key_out`.
 ///
 /// # Errors
 /// Returns [`BuildError`] like [`build_from_path`], and if encryption fails or `key_out` cannot be

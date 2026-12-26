@@ -68,6 +68,8 @@ silt query catalog.silt '{"q":"まぐかっぷ","facets":["category_id"],"limit"
 # silt query catalog.silt --query-file query.json --key-file catalog.silt.key
 ```
 
+Each build example above assumes a fresh key path. To rebuild with the same key, add `--key-file catalog.silt.key`. To rotate the key, choose a new path with `--key-out`. The builder refuses to overwrite a generated key or use the same path for the key and the index.
+
 ### Let Your Editor Help
 
 The first line that `silt init` writes tells your editor which keys exist:

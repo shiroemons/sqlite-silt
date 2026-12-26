@@ -1225,23 +1225,33 @@ pub fn default_key_path_for(index_path: &Path) -> PathBuf {
 /// # Errors
 /// Returns [`BuildError`] if `key` is not a raw 32-byte key or filesystem I/O fails.
 pub fn write_key_file_restricted(path: impl AsRef<Path>, key: &SiltKey) -> Result<()> {
-    let hex = key.to_hex().ok_or_else(|| {
-        BuildError::InvalidSchema("cannot write key file for passphrase-based SiltKey".to_owned())
-    })?;
-    let dest = path.as_ref();
+    let hex = key.to_hex().ok_or_else(missing_raw_key)?;
+    let file = open_key_file(
+        path.as_ref(),
+        OpenOptions::new().create(true).truncate(true),
+    )?;
+    write_key_contents(file, &hex)
+}
+
+fn missing_raw_key() -> BuildError {
+    BuildError::InvalidSchema("cannot write key file for passphrase-based SiltKey".to_owned())
+}
+
+fn open_key_file(dest: &Path, opts: &mut OpenOptions) -> std::io::Result<File> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(dest)?;
+    opts.write(true).open(dest)
+}
+
+fn write_key_contents(mut file: File, hex: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2114,11 +2124,9 @@ impl<'a> StagedFile<'a> {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("index.silt");
-        let staged = Self {
-            tmp_path: dest.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}")),
-            dest,
-        };
-        let mut file = File::create(&staged.tmp_path)?;
+        let tmp_path = dest.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut file = File::create_new(&tmp_path)?;
+        let staged = Self { tmp_path, dest };
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(staged)
@@ -2128,6 +2136,34 @@ impl<'a> StagedFile<'a> {
     pub(crate) fn commit(self) -> Result<()> {
         fs::rename(&self.tmp_path, self.dest)?;
         Ok(())
+    }
+
+    pub(crate) fn commit_with_key(self, path: &Path, key: &SiltKey) -> Result<()> {
+        let hex = key.to_hex().ok_or_else(missing_raw_key)?;
+        let file = open_key_file(path, OpenOptions::new().create_new(true)).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                std::io::Error::new(err.kind(), format!(
+                    "key file {} already exists, reuse it with --key-file or choose a new --key-out",
+                    path.display()
+                ))
+            } else {
+                err
+            }
+        })?;
+        // 新規作成後なら、別名で指定された同じ出力先も検出できる。
+        let result = (|| {
+            if self.dest.try_exists()? && fs::canonicalize(self.dest)? == fs::canonicalize(path)? {
+                return Err(BuildError::InvalidSchema(
+                    "the index and key must have different paths".to_owned(),
+                ));
+            }
+            write_key_contents(file, &hex)?;
+            self.commit()
+        })();
+        if result.is_err() {
+            fs::remove_file(path)?;
+        }
+        result
     }
 }
 

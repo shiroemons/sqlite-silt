@@ -9,10 +9,7 @@ use silt_engine::{SiltKey, encrypt_silt_bytes};
 use crate::checks::{BuildWarning, SourceCheck};
 use crate::tabular::compile_path;
 use crate::writer::{StagedFile, compile_documents, write_file_atomically};
-use crate::{
-    BuildDocument, BuildSchema, BuildStats, ImportOptions, Result, SchemaConfig,
-    write_key_file_restricted,
-};
+use crate::{BuildDocument, BuildSchema, BuildStats, ImportOptions, Result, SchemaConfig};
 
 /// An index that is compiled, but not written yet.
 ///
@@ -88,9 +85,8 @@ impl CompiledIndex {
 
     /// Encrypts the index in memory, so that plaintext never touches disk, and writes it to `out_path`.
     ///
-    /// `key_out` receives the raw key of the new file. It is written once the encrypted index is on disk
-    /// and just before that replaces the file at `out_path`, so a failure leaves neither an index without
-    /// its key nor a new key next to an old index.
+    /// `key_out` must be a new path distinct from `out_path`. The key is written before the index
+    /// is replaced and removed if the replacement fails. Pass `None` to use a key you already store.
     ///
     /// # Errors
     /// Returns [`BuildError`](crate::BuildError) if encryption fails or a file cannot be written.
@@ -111,9 +107,10 @@ impl CompiledIndex {
 
         let staged = StagedFile::write(out_path.as_ref(), &encrypted)?;
         if let Some(key_out) = key_out {
-            write_key_file_restricted(key_out, key)?;
+            staged.commit_with_key(key_out, key)?;
+        } else {
+            staged.commit()?;
         }
-        staged.commit()?;
         Ok(stats)
     }
 }

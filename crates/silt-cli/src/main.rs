@@ -355,7 +355,7 @@ struct BuildArgs {
     /// Disable default XChaCha20-Poly1305 encryption and write a plaintext `.silt` v1 file.
     #[arg(long)]
     no_encrypt: bool,
-    /// Optional path to write the auto-generated key file (defaults to `<out>.key`).
+    /// New path for the generated key (defaults to `<out>.key`). Reuse an existing key with `--key-file`.
     #[arg(long)]
     key_out: Option<PathBuf>,
     /// Encryption key or passphrase (default: auto-generates a 256-bit key into `<out>.key`).
@@ -584,8 +584,32 @@ fn cmd_init(
     Ok(())
 }
 
+fn check_build_output(args: &BuildArgs) -> Result<()> {
+    let Some(path) = args.out.as_deref().filter(|_| !args.check) else {
+        return Ok(());
+    };
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let output = fs::canonicalize(path)?;
+    for input in [
+        Some(&args.source),
+        args.config.as_ref(),
+        args.key.key_file.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if input.try_exists()? && fs::canonicalize(input)? == output {
+            anyhow::bail!("--out would replace an input file: {}", input.display());
+        }
+    }
+    Ok(())
+}
+
 fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
     let start = Instant::now();
+    check_build_output(&args)?;
     let options = build_import_options(
         args.table,
         args.sheet,

@@ -784,6 +784,83 @@ fn cli_build_with_an_unusable_key_keeps_the_previous_index() -> anyhow::Result<(
 }
 
 #[test]
+fn cli_build_preserves_inputs_and_rolls_back_new_keys() -> anyhow::Result<()> {
+    let dir = temp_path("build_paths", "d");
+    fs::create_dir(&dir)?;
+    let source = dir.join("items.jsonl");
+    let index = dir.join("catalog.silt");
+    let key = dir.join("catalog.silt.key");
+    let data = "{\"id\":7,\"title\":\"陶器 マグカップ\"}\n";
+    fs::write(&source, data)?;
+    let build = |dest: &std::path::Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_silt"));
+        cmd.env_remove("SILT_KEY")
+            .env_remove("SILT_PASSPHRASE")
+            .args(["build", "--source"])
+            .arg(&source)
+            .arg("--out")
+            .arg(dest);
+        cmd
+    };
+    let collision = build(&index)
+        .arg("--key-out")
+        .arg(dir.join("./catalog.silt"))
+        .output()?;
+    assert!(!collision.status.success());
+    assert!(!index.try_exists()?);
+    assert!(
+        !build(&source)
+            .arg("--no-encrypt")
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&source)?, data);
+
+    // ディレクトリへの置換は、鍵の作成後に失敗する。
+    assert!(
+        !build(&dir)
+            .arg("--key-out")
+            .arg(&key)
+            .output()?
+            .status
+            .success()
+    );
+    assert!(!key.try_exists()?);
+    assert!(build(&index).output()?.status.success());
+    let previous = fs::read(&index)?;
+    let original_key = fs::read(&key)?;
+    let rebuild = build(&index).output()?;
+    assert!(!rebuild.status.success());
+    assert!(String::from_utf8_lossy(&rebuild.stderr).contains("--key-file"));
+    assert_eq!(fs::read(&index)?, previous);
+    assert!(
+        !build(&key)
+            .arg("--key-file")
+            .arg(&key)
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&key)?, original_key);
+    assert!(
+        build(&index)
+            .arg("--key-file")
+            .arg(&key)
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&key)?, original_key);
+    assert_eq!(fs::read_dir(&dir)?.count(), 3);
+    fs::remove_file(index)?;
+    fs::remove_file(key)?;
+    fs::remove_file(source)?;
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[test]
 fn cli_build_writes_only_the_encrypted_index_and_its_key() -> anyhow::Result<()> {
     let bin = env!("CARGO_BIN_EXE_silt");
     let dir = temp_path("encrypted_build", "d");
