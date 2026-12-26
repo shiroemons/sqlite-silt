@@ -1,6 +1,6 @@
 {
   "name": "@shiroemons/silt-instantsearch",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "description": "Algolia InstantSearch adapter for Silt (HTTP `silt serve`, in-browser `silt-wasm`, and native Node/Bun `SiltClient`)",
   "license": "MIT OR Apache-2.0",
   "publishConfig": {

@@ -10,13 +10,13 @@ Key facts to know before integrating or modifying Silt:
 - **Encrypted by default (`SILTENC\0` v1)**: `silt build` wraps snapshots in authenticated `XChaCha20-Poly1305` (64 KiB STREAM) encryption and writes a `0600` 256-bit key to `<out>.key` (HKDF-SHA256). Pass `--passphrase` for Argon2id key derivation or `--no-encrypt` for plaintext `mmap` snapshots.
 - **Japanese + English search**: Default `ja_en_default` tokenizer performs NFKC normalization, full/half-width folding, katakana-to-hiragana folding, ASCII/model-number protection, CJK 2-gram fallback, matching inside kana compounds (`カップ` -> `マグカップ`), ASCII words (`book` -> `MacBook`), and kanji compounds (`美術館` -> `国立美術館`; all on by default, `kana_infix = false` / `ascii_infix = false` / `kanji_infix = false` to disable), other separators within a word (`mac book` -> `MacBook`, and `macbook` -> `Mac Book` with the optional `Positions` section), staged Damerau-Levenshtein typo tolerance (`true`/`false`/`min`/`strict`), configurable `queryType`, multi-term `AND` + `removeWordsIfNoResults` + `optionalWords`, `advancedSyntax` (`"exact phrase"` via optional `Positions` section & `-term` exclusions), EN/JA `removeStopWords` & `ignorePlurals`, Roaring Bitmap integer/string/array & hierarchical facets (`[[fields.hierarchical]]`), boolean `filters` AST & `optionalFilters`, dynamic `facets_stats`, cumulative `rating_facets`, `distinct` deduplication, `geoSearch` (`[fields.geo]`, radius / bbox / polygon / distance sort), `relevantSort` (`relevancyStrictness`), merchandising rules (`pin`, `exclude`, `diversity`, `affinity`, `ruleContexts`, `userData`), stored attributes, `_highlightResult` / `_snippetResult`, `_rankingInfo`, `queryID`, and score `explain`.
 - **CLI subcommands**: `silt init`, `silt build` (`--check`, `--deny-warnings`, `--positions`, `--no-kana-infix`, `--no-ascii-infix`, `--no-kanji-infix`, `--no-compress-stored`, `--store`, `--no-encrypt`, `--passphrase`), `silt query` (inline JSON, `--query-file`, or `-` stdin), `silt inspect`, `silt sample`, `silt serve` (`--search-log`), `silt report`, `silt bench`.
-- **Distribution (`v0.19.0`)**:
+- **Distribution (`v0.20.0`)**:
   - Prebuilt CLI & SQLite extensions (GitHub Releases + `scripts/install.sh` / `scripts/install.ps1`): Linux (`amd64`, `arm64`), macOS (`arm64`, `amd64`), Windows (`amd64`, `arm64`)
   - crates.io: `silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`
   - npm: `@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`
   - RubyGems: `silt-search`
   - Go: `github.com/shiroemons/sqlite-silt/sdks/go`
-  - Container artifact image: `ghcr.io/shiroemons/sqlite-silt:0.19` (`/usr/local/bin/silt`, `/usr/local/lib/libsilt.so`)
+  - Container artifact image: `ghcr.io/shiroemons/sqlite-silt:0.20` (`/usr/local/bin/silt`, `/usr/local/lib/libsilt.so`)
 - **Non-goals (v1)**: No real-time SQLite `INSERT`/`UPDATE`/`DELETE` or WAL sync, no long-document snippet optimization, no built-in LLM inference or dense vector search, and no distributed clustering/replication.
 
 ## Core Documentation
