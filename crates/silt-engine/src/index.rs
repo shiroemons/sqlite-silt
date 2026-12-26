@@ -25,7 +25,9 @@ use fst::Map;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use crate::automaton::{TokenExpandOptions, VocabMatch, expand_vocabulary};
+use crate::automaton::{
+    TokenExpandOptions, VocabMatch, expand_vocabulary, terms_ending_with_kanji,
+};
 use crate::budget::{MemoryBudget, MemoryReservation};
 use crate::crypto::{SiltKey, decrypt_silt_bytes, is_encrypted_silt};
 use crate::defaults::{IndexDefaults, SearchDefaults};
@@ -69,8 +71,8 @@ use crate::query::{
 use crate::stored::{StoredDocsReader, any_stored_text, parse_stored_fields};
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
-    QueryTokenSpec, max_typo_distance_with_thresholds, normalize_into, normalize_text,
-    text_contains_exact_phrase, tokenize_query,
+    QueryTokenSpec, is_single_kanji, max_typo_distance_with_thresholds, normalize_into,
+    normalize_text, text_contains_exact_phrase, tokenize_query,
 };
 use crate::types::{ByteOffset, DocId, FieldId, Number, TermId, i64_to_f64, to_index, u64_to_f64};
 use crate::wand::{
@@ -577,8 +579,9 @@ impl TextRequest<'_> {
         if token.exact_only {
             return false;
         }
-        // Two kanji match through the 2-grams of a run whatever `query_type` says, and so do more.
-        let kanji = self.infix_scripts.kanji && is_kanji_infix_token(&token.text);
+        // One or two kanji match through the 2-grams of a run whatever `query_type` says, and so do more.
+        let kanji = is_single_kanji(&token.text)
+            || (self.infix_scripts.kanji && is_kanji_infix_token(&token.text));
         let kana = self.infix_scripts.kana && self.query.query_type != QueryType::PrefixNone;
         kanji || (kana && is_kana_infix_token(&token.text))
     }
@@ -2558,6 +2561,21 @@ impl Index {
                 resolve_terms,
                 &mut matches,
             )?;
+        }
+        if may_be_inside && is_single_kanji(word) {
+            let pairs = terms_ending_with_kanji(fst_map.as_fst(), word, self.header.term_count)?;
+            matches.extend(pairs.into_iter().map(|(first, term_id)| VocabMatch {
+                term: resolve_terms.then(|| format!("{first}{word}")),
+                term_id,
+                kind: MatchKind::Infix,
+                matched_chars: None,
+            }));
+            // A character twice in a row also starts with it, and the closer match counts.
+            matches.sort_by(|a, b| {
+                let by_decay = b.kind.decay().total_cmp(&a.kind.decay());
+                a.term_id.cmp(&b.term_id).then(by_decay)
+            });
+            matches.dedup_by_key(|matched| matched.term_id);
         }
         Ok(matches)
     }

@@ -13,9 +13,10 @@ use super::{
     Attempt, CountedFacetValue, EarlierAttempts, ExpandedGroup, ExpandedTermItem, Index,
     ResolvedTextPlan, SearchPlan, SearchScratch, TermSource, TextRequest, typo_caps,
 };
-use crate::automaton::prefix_term_ids;
+use crate::automaton::{prefix_term_ids, terms_ending_with_kanji};
 use crate::error::{Result, SiltError};
 use crate::query::{FacetSortOrder, Query, QueryType};
+use crate::text::is_single_kanji;
 use crate::types::{DocId, TermId, to_index};
 use crate::wand::max_scoring_bytes;
 
@@ -126,15 +127,23 @@ impl Index {
             .saturating_add(max_scoring_bytes(self.header.doc_count, frequencies))
     }
 
-    /// Same as [`Self::group_bytes`] for the terms that start with `prefix`.
+    /// Same as [`Self::group_bytes`] for the terms that start with `prefix`, and if that is a single kanji,
+    /// also for those of two kanji that end with it.
     fn prefix_bytes(&self, prefix: &str) -> Result<usize> {
         let vocab_bytes = self.vocab_range.slice(self.backing.as_bytes())?;
         let fst_map = Map::new(vocab_bytes)
             .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
-        let ids = prefix_term_ids(fst_map.as_fst(), prefix, self.header.term_count)?;
-        let terms = ids.len().saturating_mul(size_of::<ExpandedTermItem>());
-        let frequencies =
-            ids.map(|id| self.read_term_entry(TermId(id)).map_or(0, |entry| entry.df));
+        let term_count = self.header.term_count;
+        let ids = prefix_term_ids(fst_map.as_fst(), prefix, term_count)?;
+        let pairs = if is_single_kanji(prefix) {
+            terms_ending_with_kanji(fst_map.as_fst(), prefix, term_count)?
+        } else {
+            Vec::new()
+        };
+        let terms =
+            (ids.len().saturating_add(pairs.len())).saturating_mul(size_of::<ExpandedTermItem>());
+        let ids = ids.map(TermId).chain(pairs.into_iter().map(|(_, id)| id));
+        let frequencies = ids.map(|id| self.read_term_entry(id).map_or(0, |entry| entry.df));
         let scoring = max_scoring_bytes(self.header.doc_count, iter::once(frequencies));
         Ok(terms.saturating_add(scoring))
     }

@@ -102,6 +102,12 @@ pub(crate) const fn is_kanji_char(ch: char) -> bool {
     )
 }
 
+/// Returns `true` for a term of one kanji. Documents have it inside of longer words as well (`鍋` in `土鍋`).
+pub(crate) fn is_single_kanji(term: &str) -> bool {
+    let mut chars = term.chars();
+    chars.next().is_some_and(is_kanji_char) && chars.next().is_none()
+}
+
 fn classify_char(ch: char) -> CharClass {
     if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
         CharClass::AsciiAlnum

@@ -36,8 +36,9 @@ use crate::spacing::{
 use crate::synth::SyntheticItem;
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
-    QueryTokenSpec, damerau_levenshtein_within, max_typo_distance_with_thresholds, normalize_text,
-    parse_advanced_query, tokenize_document_with_positions, tokenize_query,
+    QueryTokenSpec, damerau_levenshtein_within, is_kanji_char, is_single_kanji,
+    max_typo_distance_with_thresholds, normalize_text, parse_advanced_query,
+    tokenize_document_with_positions, tokenize_query,
 };
 use crate::types::{DocId, FieldId, Number, u64_to_f64};
 
@@ -1071,7 +1072,8 @@ impl ReferenceEngine {
             options.enable_typo && query.typo_tolerance != TypoToleranceMode::False;
         let matches_start_at = |position: usize, token: &str| {
             let is_trailing = position.saturating_add(1) == query_tokens.len();
-            let inside_kanji = self.schema.kanji_infix && is_kanji_infix_token(token);
+            let inside_kanji =
+                is_single_kanji(token) || (self.schema.kanji_infix && is_kanji_infix_token(token));
             let inside_kana = self.schema.kana_infix && is_kana_infix_token(token);
             options.enable_prefix
                 && match query.query_type {
@@ -1198,6 +1200,9 @@ impl ReferenceEngine {
             }
         }
 
+        if allow_prefix && is_single_kanji(token) {
+            self.expand_kanji_pairs(&mut best_by_term, token);
+        }
         if infix_scripts.match_token(token) {
             self.expand_infix(&mut best_by_term, token, allow_prefix, max_dist);
         }
@@ -1284,6 +1289,16 @@ impl ReferenceEngine {
         }
         if infix_scripts.match_token(word) {
             self.expand_infix(best_by_term, word, allow_prefix, 0);
+        }
+    }
+
+    /// Adds the terms of two kanji that end with `kanji`. Longer runs have such a term as a 2-gram.
+    fn expand_kanji_pairs(&self, best_by_term: &mut BTreeMap<String, MatchKind>, kanji: &str) {
+        for vocab_term in self.doc_freqs.keys() {
+            let mut before = vocab_term.strip_suffix(kanji).unwrap_or_default().chars();
+            if before.next().is_some_and(is_kanji_char) && before.next().is_none() {
+                update_best_match(best_by_term, vocab_term, MatchKind::Infix);
+            }
         }
     }
 

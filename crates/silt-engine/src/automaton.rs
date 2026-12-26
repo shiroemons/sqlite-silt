@@ -13,7 +13,7 @@ use fst::{Automaton, IntoStreamer, Map, Streamer};
 
 use crate::error::{Result, SiltError};
 use crate::query::MatchKind;
-use crate::text::{damerau_levenshtein_within, max_typo_distance};
+use crate::text::{damerau_levenshtein_within, is_kanji_char, max_typo_distance};
 use crate::types::{CharSpan, TermId};
 
 /// Maximum Unicode character length supported by the stack-allocated DFA state.
@@ -924,6 +924,62 @@ fn prefix_value_bounds(fst: &Fst<&[u8]>, prefix: &[u8]) -> Option<(u64, u64)> {
         node = fst.node(transition.addr);
     }
     Some((first, last.saturating_add(node.final_output().value())))
+}
+
+/// Returns the terms of two kanji that end with `kanji`, each with its first character, in ascending order.
+///
+/// Every run of three or more kanji is also indexed as 2-grams. Together with the terms that start with
+/// `kanji`, these terms thus have all documents with the character.
+pub(crate) fn terms_ending_with_kanji(
+    fst: &Fst<&[u8]>,
+    kanji: &str,
+    term_count: u32,
+) -> Result<Vec<(char, TermId)>> {
+    let found = guard_fst(|| {
+        let mut found = Vec::new();
+        visit_kanji(fst, fst.root(), &mut |first, node, output| {
+            if let Some((node, last)) = descend(fst, node, kanji.as_bytes())
+                && node.is_final()
+            {
+                let id = output.saturating_add(last);
+                found.push((first, id.saturating_add(node.final_output().value())));
+            }
+        });
+        found
+    })?;
+    let ids = found.into_iter();
+    ids.map(|(first, id)| Ok((first, validate_term_id(id, term_count)?)))
+        .collect()
+}
+
+/// Calls `visit` for each kanji behind `node` with the node it leads to and the sum of the outputs.
+fn visit_kanji<'f>(
+    fst: &'f Fst<&[u8]>,
+    node: Node<'f>,
+    visit: &mut impl FnMut(char, Node<'f>, u64),
+) {
+    // All kanji take three bytes, see `is_kanji_char`.
+    for first in node
+        .transitions()
+        .filter(|t| (0xE3..=0xEF).contains(&t.inp))
+    {
+        let second_node = fst.node(first.addr);
+        for second in second_node.transitions() {
+            let third_node = fst.node(second.addr);
+            for third in third_node.transitions() {
+                let bytes = [first.inp, second.inp, third.inp];
+                let ch = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|ch| ch.chars().next());
+                if let Some(ch) = ch.filter(|&ch| is_kanji_char(ch)) {
+                    let output = (first.out.value())
+                        .saturating_add(second.out.value())
+                        .saturating_add(third.out.value());
+                    visit(ch, fst.node(third.addr), output);
+                }
+            }
+        }
+    }
 }
 
 fn collect_fst_matches<A: Automaton>(

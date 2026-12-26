@@ -3,8 +3,8 @@
 //!
 //! - Verifies 100% agreement between `Index` and the brute-force `ReferenceEngine` on hits, scores,
 //!   facets, and `explain` across every matching control.
-//! - Verifies that three or more kanji find exactly the documents whose text contains them, at any
-//!   place of the query, as two kanji do through 2-grams.
+//! - Verifies that any number of kanji finds exactly the documents whose text contains them, at any
+//!   place of the query.
 //! - Verifies that indexes that cannot use kanji suffixes stay identical to those of older versions.
 //! - Verifies highlighting of the matched part.
 
@@ -154,7 +154,6 @@ fn matching_control_cases() -> Result<Vec<(&'static str, Query)>> {
         ("repeated_in_one_compound", query("美術館美術館")),
         ("starts_with_the_iteration_mark", query("々木美術")),
         ("two_kanji_use_2_grams", query("術館")),
-        ("one_kanji", query("館")),
         ("typo_is_not_looked_up_inside", query("美術舘別館")),
         ("whole_compounds_keep_their_typos", query("東京国立美術舘")),
         ("no_match_at_all", query("植物園入口")),
@@ -235,6 +234,36 @@ fn matching_control_cases() -> Result<Vec<(&'static str, Query)>> {
     ])
 }
 
+/// A single kanji is looked up at the start of terms and at the end of those of two kanji.
+fn one_kanji_cases() -> Vec<(&'static str, Query)> {
+    vec![
+        ("one_kanji", query("館")),
+        ("one_kanji_before_the_last_token", query("財 陶器")),
+        ("iteration_mark", query("々 館")),
+        (
+            "one_kanji_without_prefixes",
+            Query {
+                query_type: QueryType::PrefixNone,
+                ..query("布")
+            },
+        ),
+        (
+            "one_kanji_with_all_terms",
+            Query {
+                match_all_terms: true,
+                ..query("館 前")
+            },
+        ),
+        (
+            "quoted_kanji_stays_exact",
+            Query {
+                advanced_syntax: true,
+                ..query("\"館\"")
+            },
+        ),
+    ]
+}
+
 /// Runs the selected cases; they are split across tests so the brute-force scans run in parallel.
 fn assert_cases_match_reference(selected: impl Fn(usize) -> bool) -> Result<()> {
     let items = compound_catalog();
@@ -243,7 +272,10 @@ fn assert_cases_match_reference(selected: impl Fn(usize) -> bool) -> Result<()> 
         ReferenceSchema::default_ec_catalog(),
         items.iter().map(ReferenceDocument::from_synthetic),
     );
-    for (idx, (label, q)) in matching_control_cases()?.into_iter().enumerate() {
+    let cases = matching_control_cases()?
+        .into_iter()
+        .chain(one_kanji_cases());
+    for (idx, (label, q)) in cases.enumerate() {
         if selected(idx) {
             let actual = index.search(&q)?;
             assert_agreement(label, &actual, &reference.search(&q)?);
@@ -293,8 +325,10 @@ fn kanji_queries_find_every_document_that_contains_them() {
         if !chars.iter().all(|&ch| ch == '々' || ch >= '\u{3400}') {
             continue;
         }
-        for len in 2..=chars.len() {
-            let windows = chars.windows(len).filter(|part| part[0] != '々');
+        for len in 1..=chars.len() {
+            let windows = chars
+                .windows(len)
+                .filter(|part| len == 1 || part[0] != '々');
             fragments.extend(windows.map(|part| part.iter().collect::<String>()));
         }
     }
