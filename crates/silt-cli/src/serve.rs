@@ -776,7 +776,7 @@ pub(crate) fn run_server(
     let grouping = registry
         .get(alias)
         .ok()
-        .and_then(|index| index.metadata().attribute_for_distinct.clone());
+        .and_then(|index| index.attribute_for_distinct().map(str::to_owned));
     if let Some(name) = grouping
         && !config.search_policy.allows_attribute(&name)
     {

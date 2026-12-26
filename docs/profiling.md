@@ -140,7 +140,7 @@ On ARM64, Callgrind takes many returns for recursive calls and adds `'2` to the 
 
 ## 6. Measure the cost of distinct facet values
 
-The number of unique labels matters even when a query never filters on that field. Opening a v1 index reads the JSON dictionaries and checks each bitmap directory entry. Sorted dictionaries double as the label lookup table. The bitmap cache allocates pages of 128 slots on demand. Facet counts can read single-document values directly from the mapped bytes.
+The number of unique labels matters even when a query never filters on that field. Opening a v1 index reads the JSON dictionaries and checks each bitmap directory entry. Consecutive keys can share a starting key and record number. Large, sorted dictionaries of unescaped strings can use offsets into the metadata in place of individual string allocations. The bitmap cache allocates pages of 128 slots on demand. Facet counts can read single-document values directly from the mapped bytes.
 
 To isolate this cost, generate the SQLite sample with `silt sample --preset 1m --sqlite items.sqlite --out sample.silt`. Build two unencrypted indexes with a single text field `title`, integer facets `category_id`, `brand_id` and `color_id`, an `i64` fast field `price_yen`, and a string facet `code`. Use `id` as the primary key and this source query for the first build.
 
@@ -151,6 +151,8 @@ FROM items
 ```
 
 For the second build, replace `id % 10` with `id`. This changes the number of labels from ten to one million. Compare `cold_open_ms` and `process_rss_mb` from `silt bench --index <file> --iterations 300` across fresh processes. RSS includes mapped pages touched by the benchmark queries. The standard queries leave `code` unused. Measure a separate query with `"facets": ["code"]` to include the cost of counting all its values.
+
+To isolate the cost of the dictionary, build a third index with `id AS code` and an integer facet type. It has the same number of directory records as the million-label index. Compare the two on open, before requesting full metadata. In Rust, `Index::metadata()` materializes all dictionary strings on first use. Call `facet_fields()`, `string_facet_names()`, `stored_fields()` or `attribute_for_distinct()` when only field definitions are needed.
 
 Compare a fresh process with repeated requests to the same server. Without a label filter, the first aggregation checks whether every value has exactly one document. If so, subsequent requests can stop as soon as they have enough values in the requested order. A `facet_query` searches labels before reading their bitmaps. Check peak RSS for all three cases.
 

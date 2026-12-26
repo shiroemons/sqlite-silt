@@ -101,7 +101,7 @@ impl Index {
     /// Numeric keys sort differently from their decimal strings. Older dictionaries
     /// can also use non-lexical IDs, and missing labels fall back to decimal strings.
     fn labels_in_key_order(&self, field: &str, entries: &FacetValues) -> bool {
-        let Some(labels) = self.metadata.facet_dictionaries.get(field) else {
+        let Some(labels) = self.labels(field) else {
             return false;
         };
         !self.unsorted_facet_labels.contains_key(field)
@@ -142,7 +142,7 @@ impl Index {
                 continue;
             }
             let mut counted = Vec::new();
-            let dict = self.metadata.facet_dictionaries.get(field_name);
+            let dict = self.labels(field_name);
             if let Some(&field_id) = self.facet_name_to_id.get(field_name)
                 && let Some(entries) = self.facet_store.values(field_id)
             {
@@ -363,7 +363,7 @@ pub(super) fn empty_rating_facet_map(
 /// Facet value with matching documents, not yet known to be among those returned.
 pub(super) struct CountedFacetValue<'a> {
     value: i64,
-    label: Option<&'a String>,
+    label: Option<&'a str>,
     count: u64,
 }
 
@@ -390,10 +390,9 @@ fn retain_top_values(
         }
         FacetSortOrder::Alpha => {
             counted.sort_by_cached_key(|item| {
-                let name = item.label.map_or_else(
-                    || Cow::Owned(item.value.to_string()),
-                    |label| Cow::Borrowed(label.as_str()),
-                );
+                let name = item
+                    .label
+                    .map_or_else(|| Cow::Owned(item.value.to_string()), Cow::Borrowed);
                 (name, item.value)
             });
         }
@@ -414,7 +413,7 @@ fn top_facet_buckets(
         .into_iter()
         .map(|item| FacetBucket {
             value: item.value,
-            label: item.label.cloned(),
+            label: item.label.map(str::to_owned),
             count: item.count,
         })
         .collect()

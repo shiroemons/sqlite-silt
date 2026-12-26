@@ -578,20 +578,11 @@ fn build_silt_query(
         query.q = q;
     }
 
-    let schema = idx.metadata();
     let defaults = idx.search_defaults();
     let fast_fields = idx.fast_field_names();
-    let facet_names: BTreeSet<&str> = schema
-        .facet_fields
-        .iter()
-        .map(|f| f.name.as_str())
-        .collect();
+    let facet_names: BTreeSet<&str> = idx.facet_fields().iter().map(|f| f.name.as_str()).collect();
     let fast_names: BTreeSet<&str> = fast_fields.iter().map(String::as_str).collect();
-    let string_facets: BTreeSet<&str> = schema
-        .facet_dictionaries
-        .keys()
-        .map(String::as_str)
-        .collect();
+    let string_facets: BTreeSet<&str> = idx.string_facet_names().collect();
 
     let requested_facets = parse_requested_facets(params);
     if requested_facets.iter().any(|f| f == "*") {
@@ -670,7 +661,7 @@ fn build_silt_query(
     // InstantSearch expects hits to have all words, unless the index has another default.
     query.match_all_terms = defaults.match_all_terms.unwrap_or(true);
     apply_matching_control_params(params, &mut query)?;
-    let stored_fields = &schema.stored_fields;
+    let stored_fields = idx.stored_fields();
     if stored_fields.iter().any(|name| policy.returns_field(name)) {
         apply_stored_and_highlight_params(params, defaults, &mut query);
     } else {
@@ -1372,7 +1363,7 @@ fn build_algolia_rendering_content(
         .as_ref()
         .is_some_and(|f| !f.order.is_empty());
     if !has_configured_order {
-        let names = idx.metadata().facet_fields.iter().map(|f| &f.name);
+        let names = idx.facet_fields().iter().map(|f| &f.name);
         let public = names.filter(|name| policy.allows_attribute(name));
         let order: Vec<String> = public.cloned().collect();
         ordering.facets = (!order.is_empty()).then_some(FacetOrderingFacets { order });

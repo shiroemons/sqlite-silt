@@ -8,6 +8,7 @@
 mod aggregation;
 mod attributes;
 mod candidates;
+mod labels;
 mod memory;
 mod once;
 mod spacing;
@@ -910,6 +911,7 @@ pub struct Index {
     footer: FileFooter,
     toc: Vec<TocEntry>,
     metadata: IndexMetadata,
+    mapped_labels: Option<Box<labels::MappedLabels>>,
     /// In a box, so that the fields which every score needs stay close together. Otherwise CPUs need
     /// more instructions to load them.
     pub(crate) defaults: Box<IndexDefaults>,
@@ -1042,7 +1044,8 @@ impl Index {
             validate_positions_section(range.slice(bytes)?, header.term_count)?;
         }
 
-        let metadata = parse_metadata(meta_range.slice(bytes)?, &header)?;
+        let (metadata, mapped_labels) =
+            parse_metadata(meta_range.slice(bytes)?, meta_range.end, &header)?;
         let defaults = Box::new(IndexDefaults::from_metadata(&metadata.search_defaults));
         let kana_infix = parse_kana_infix_section(
             bytes,
@@ -1090,6 +1093,7 @@ impl Index {
             toc,
             rule_triggers: RuleTriggers::new(&metadata.rules),
             metadata,
+            mapped_labels,
             defaults,
             vocab_range,
             term_table_range,
@@ -1180,13 +1184,7 @@ impl Index {
             bm25_b: self.metadata.bm25_b,
             text_fields: self.metadata.text_fields.clone(),
             facet_fields: self.metadata.facet_fields.clone(),
-            facet_dictionaries: self
-                .metadata
-                .facet_dictionaries
-                .iter()
-                .filter(|(name, _)| include(name))
-                .map(|(name, labels)| (name.clone(), labels.clone()))
-                .collect(),
+            facet_dictionaries: self.dictionaries_for(include),
             hierarchical_facets: self.metadata.hierarchical_facets.clone(),
             fast_fields: self.fast_field_names(),
             stored_fields: self.metadata.stored_fields.clone(),
@@ -1340,10 +1338,27 @@ impl Index {
         names
     }
 
-    /// Returns the metadata stored in this index: its fields, facet labels, synonyms and rules.
+    /// Returns facet definitions without materializing their dictionaries.
     #[must_use]
-    pub const fn metadata(&self) -> &IndexMetadata {
-        &self.metadata
+    pub fn facet_fields(&self) -> &[FacetFieldMeta] {
+        &self.metadata.facet_fields
+    }
+
+    /// Returns the names of facets that use string labels.
+    pub fn string_facet_names(&self) -> impl Iterator<Item = &str> {
+        self.metadata.facet_dictionaries.keys().map(String::as_str)
+    }
+
+    /// Returns the names of the fields stored on each document.
+    #[must_use]
+    pub fn stored_fields(&self) -> &[String] {
+        &self.metadata.stored_fields
+    }
+
+    /// Returns the default grouping attribute, if configured.
+    #[must_use]
+    pub fn attribute_for_distinct(&self) -> Option<&str> {
+        self.metadata.attribute_for_distinct.as_deref()
     }
 
     /// Returns the values that this index has for what queries leave out.
@@ -3355,16 +3370,13 @@ impl Index {
     }
 
     fn facet_label_lookup(&self, field: &str) -> Option<impl Fn(&str) -> Option<i64> + '_> {
-        let dict = self.metadata.facet_dictionaries.get(field)?;
+        let dict = self.labels(field)?;
         let fallback = self.unsorted_facet_labels.get(field);
         Some(move |label: &str| {
             if let Some(ids) = fallback {
                 return ids.get(label).copied();
             }
-            let id = dict
-                .binary_search_by(|entry| entry.as_str().cmp(label))
-                .ok()?;
-            i64::try_from(id).ok()
+            dict.find(label)
         })
     }
 
@@ -4625,16 +4637,26 @@ fn require_section(
         .ok_or_else(|| SiltError::InvalidFormat(format!("missing required section: {kind:?}")))
 }
 
-fn parse_metadata(bytes: &[u8], header: &FileHeader) -> Result<IndexMetadata> {
+fn parse_metadata(
+    bytes: &[u8],
+    file_end: usize,
+    header: &FileHeader,
+) -> Result<(IndexMetadata, Option<Box<labels::MappedLabels>>)> {
     if compute_schema_hash(bytes) != header.schema_hash {
         return Err(SiltError::InvalidFormat(
             "metadata schema_hash mismatch".to_owned(),
         ));
     }
-    let metadata: IndexMetadata = serde_json::from_slice(bytes)
-        .map_err(|err| SiltError::InvalidFormat(format!("invalid metadata JSON: {err}")))?;
+    let (metadata, mapped) =
+        if let Some((metadata, mapped)) = labels::compact_metadata(bytes, file_end) {
+            (metadata, Some(mapped))
+        } else {
+            let metadata: IndexMetadata = serde_json::from_slice(bytes)
+                .map_err(|err| SiltError::InvalidFormat(format!("invalid metadata JSON: {err}")))?;
+            (metadata, None)
+        };
     validate_metadata(&metadata)?;
-    Ok(metadata)
+    Ok((metadata, mapped))
 }
 
 fn validate_metadata(metadata: &IndexMetadata) -> Result<()> {

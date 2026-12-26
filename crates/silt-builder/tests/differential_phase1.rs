@@ -314,6 +314,10 @@ stored = ["brand", "_tags", "author", "secret"]
 "#;
 
 fn build_rich_string_facet_pair() -> silt_builder::Result<(Index, ReferenceEngine)> {
+    build_city_pair("")
+}
+
+fn build_city_pair(suffix: &str) -> silt_builder::Result<(Index, ReferenceEngine)> {
     let cfg = SchemaConfig::from_toml_str(RICH_SCHEMA_TOML)?;
     let build_schema = BuildSchema::from_config(&cfg)?;
 
@@ -357,7 +361,7 @@ fn build_rich_string_facet_pair() -> silt_builder::Result<(Index, ReferenceEngin
         let city = if i == 155 {
             "ホッカイドウ札幌市".to_owned()
         } else {
-            format!("City-{i:03}")
+            format!("City-{i:03}{suffix}")
         };
         let price = i64::from(i.saturating_add(1)).saturating_mul(100);
         let title = if i == 0 {
@@ -416,6 +420,47 @@ fn build_rich_string_facet_pair() -> silt_builder::Result<(Index, ReferenceEngin
     let index = Index::from_bytes(bytes)?;
     let reference = ReferenceEngine::new(ref_schema, ref_docs);
     Ok((index, reference))
+}
+
+#[test]
+fn large_string_dictionaries_preserve_filters_order_and_visibility() -> silt_builder::Result<()> {
+    for suffix in ["東京".repeat(90), "市区町村\"\\".repeat(50)] {
+        let (index, reference) = build_city_pair(&suffix)?;
+        let policy = SearchPolicy::default().with_allowed_attributes(vec!["brand".to_owned()]);
+        let restricted = index.info_with_policy(&policy);
+        assert_eq!(restricted.facet_dictionaries.len(), 1);
+        assert!(restricted.facet_dictionaries.contains_key("brand"));
+        let query = |sort_by, needle: Option<&str>| Query {
+            facets: ["city", "brand"].map(str::to_owned).to_vec(),
+            facet_limit: 4,
+            facet_query: needle.map(str::to_owned),
+            sort_facet_values_by: sort_by,
+            ..Query::default()
+        };
+        let mut filtered = query(FacetSortOrder::Count, None);
+        filtered.filters = Some("city:ホッカイドウ札幌市".to_owned());
+        for q in [
+            filtered,
+            query(FacetSortOrder::Alpha, Some("ほっかいどう")),
+            query(FacetSortOrder::Count, Some("CITY-15")),
+        ] {
+            assert_phase1_agreement(
+                "large dictionaries",
+                &index.search(&q)?,
+                &reference.search(&q)?,
+            );
+        }
+        let info = index.info();
+        assert_eq!(index.metadata().facet_dictionaries, info.facet_dictionaries);
+        assert_eq!(info.facet_dictionaries.get("city").map(Vec::len), Some(160));
+        assert_eq!(
+            info.facet_dictionaries
+                .get("city")
+                .and_then(|labels| labels.first()),
+            Some(&format!("City-000{suffix}"))
+        );
+    }
+    Ok(())
 }
 
 #[test]
