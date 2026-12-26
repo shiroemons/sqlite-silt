@@ -1,0 +1,358 @@
+#![forbid(unsafe_code)]
+//! Facet buckets, rating counts and numeric statistics over the matching documents.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use roaring::RoaringBitmap;
+
+use super::{Index, MatchSummary, RuntimeFastColumn};
+use crate::error::Result;
+use crate::filter::visit_elements;
+use crate::format::FastFieldKind;
+use crate::query::{FacetBucket, FacetSortOrder, FacetStats, Query, RatingFacetSpec};
+use crate::text::{normalize_into, normalize_text};
+use crate::types::{DocId, FieldId, i64_to_f64, u64_to_f64};
+
+impl Index {
+    /// Calls `visit` with every document of `docs` and its value in `col`, in document order.
+    ///
+    /// Like [`crate::filter::ColumnTest::retain`], resolves the value type once per column.
+    fn for_each_value(
+        &self,
+        col: RuntimeFastColumn,
+        docs: &RoaringBitmap,
+        mut visit: impl FnMut(DocId, f64),
+    ) -> Result<()> {
+        let column = col.range.slice(self.backing.as_bytes())?;
+        match col.kind {
+            FastFieldKind::I64 => visit_elements(column, docs, |doc_id, raw| {
+                visit(doc_id, i64_to_f64(i64::from_le_bytes(raw)));
+            }),
+            FastFieldKind::U32 => visit_elements(column, docs, |doc_id, raw| {
+                visit(doc_id, f64::from(u32::from_le_bytes(raw)));
+            }),
+            FastFieldKind::F32 => visit_elements(column, docs, |doc_id, raw| {
+                visit(doc_id, f64::from(f32::from_le_bytes(raw)));
+            }),
+            FastFieldKind::F64 => visit_elements(column, docs, |doc_id, raw| {
+                visit(doc_id, f64::from_le_bytes(raw));
+            }),
+        }
+    }
+
+    pub(super) fn summarize(&self, matched: &RoaringBitmap, query: &Query) -> Result<MatchSummary> {
+        Ok(MatchSummary {
+            total_hits: matched.len(),
+            facets: self.compute_facets(
+                matched,
+                &query.facets,
+                query.facet_limit,
+                query.facet_query.as_deref(),
+                query.sort_facet_values_by,
+            )?,
+            facets_stats: self.compute_facets_stats(matched, &query.facet_stats)?,
+            rating_facets: self.compute_rating_facets(matched, &query.rating_facets)?,
+        })
+    }
+
+    /// Estimates what intersecting `matched_docs` documents with the bitmaps of `values` facet values
+    /// costs, in document reads.
+    ///
+    /// Sparse results are stored as sorted lists and have to be merged with the list of every value.
+    /// Otherwise the bitmaps decide, whose cost stops growing once they become lists as well.
+    pub(super) fn bitmap_intersection_cost(&self, matched_docs: u64, values: usize) -> u64 {
+        let docs = u64::from(self.header.doc_count);
+        let values = u64::try_from(values).unwrap_or(u64::MAX);
+        let lists = matched_docs < docs / 16 && values > 16;
+        let intersect = if lists {
+            values.saturating_mul(matched_docs).saturating_add(docs) / 2
+        } else {
+            values.saturating_mul(docs / 512).min(docs / 4)
+        };
+        intersect.saturating_add(values.saturating_mul(32))
+    }
+
+    /// Counts `matched` per facet value with one read per document, or returns `None` when
+    /// intersecting it with the bitmap of every value is the better choice.
+    fn count_by_ordinal(
+        &self,
+        matched: &RoaringBitmap,
+        field_id: FieldId,
+        values: usize,
+    ) -> Result<Option<Vec<u64>>> {
+        let saving = self
+            .bitmap_intersection_cost(matched.len(), values)
+            .saturating_sub(matched.len());
+        if saving == 0 || matched.len() == u64::from(self.header.doc_count) {
+            return Ok(None);
+        }
+        let facets_sec = self.facets_section_slice()?;
+        let Some(ordinals) =
+            self.facet_store
+                .ordinals(facets_sec, field_id, self.header.doc_count, saving)
+        else {
+            return Ok(None);
+        };
+        ordinals.count(matched, values).map(Some)
+    }
+
+    fn compute_facets(
+        &self,
+        matched: &RoaringBitmap,
+        requested: &[String],
+        facet_limit: usize,
+        facet_query: Option<&str>,
+        sort_by: FacetSortOrder,
+    ) -> Result<BTreeMap<String, Vec<FacetBucket>>> {
+        let mut out = BTreeMap::new();
+        if requested.is_empty() {
+            return Ok(out);
+        }
+        let facets_sec = self.facets_section_slice()?;
+        let matches_all_docs = matched.len() == u64::from(self.header.doc_count);
+        let norm_fq = facet_query
+            .map(|q| normalize_text(q.trim()))
+            .filter(|q| !q.is_empty());
+        let mut norm_label = String::new();
+
+        for field_name in requested {
+            if out.contains_key(field_name) {
+                continue;
+            }
+            let mut counted = Vec::new();
+            let dict = self.metadata.facet_dictionaries.get(field_name);
+            if let Some(&field_id) = self.facet_name_to_id.get(field_name) {
+                let entries = self.facet_store.entries_for_field(field_id);
+                let counts = self.count_by_ordinal(matched, field_id, entries.len())?;
+                for (idx, entry) in entries.iter().enumerate() {
+                    let known_count = counts
+                        .as_ref()
+                        .map(|counts| counts.get(idx).copied().unwrap_or(0));
+                    if known_count == Some(0) {
+                        continue;
+                    }
+                    let label = dict.and_then(|labels| {
+                        usize::try_from(entry.value_key)
+                            .ok()
+                            .and_then(|idx| labels.get(idx))
+                    });
+                    if let Some(ref needle) = norm_fq {
+                        match label {
+                            Some(label) => normalize_into(label, &mut norm_label),
+                            None => normalize_into(&entry.value_key.to_string(), &mut norm_label),
+                        }
+                        if !norm_label.contains(needle) {
+                            continue;
+                        }
+                    }
+                    let count = match known_count {
+                        Some(count) => count,
+                        None if matches_all_docs => entry.bitmap(facets_sec)?.len(),
+                        None => matched.intersection_len(entry.bitmap(facets_sec)?),
+                    };
+                    if count > 0 {
+                        counted.push(CountedFacetValue {
+                            value: entry.value_key,
+                            label,
+                            count,
+                        });
+                    }
+                }
+            }
+            out.insert(
+                field_name.clone(),
+                top_facet_buckets(counted, sort_by, facet_limit),
+            );
+        }
+
+        Ok(out)
+    }
+
+    fn compute_rating_facets(
+        &self,
+        matched: &RoaringBitmap,
+        specs: &[RatingFacetSpec],
+    ) -> Result<BTreeMap<String, Vec<FacetBucket>>> {
+        let mut out = BTreeMap::new();
+        if specs.is_empty() {
+            return Ok(out);
+        }
+        if matched.is_empty() {
+            return Ok(empty_rating_facet_map(specs));
+        }
+        let facets_sec = self.facets_section_slice()?;
+
+        for spec in specs {
+            let max_stars = usize::try_from(spec.max).unwrap_or(5);
+            let mut counts = vec![0_u64; max_stars];
+
+            if let Some(&col) = self.fast_columns.get(&spec.field) {
+                let highest = f64::from(spec.max);
+                self.for_each_value(col, matched, |_, value| {
+                    if value.is_finite() && value >= 1.0 {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "the value is at least one and at most `spec.max`"
+                        )]
+                        let stars = value.min(highest) as usize;
+                        if let Some(slot) = counts.get_mut(stars.saturating_sub(1)) {
+                            *slot = slot.saturating_add(1);
+                        }
+                    }
+                })?;
+                // A value also counts for every threshold below the highest one it reaches.
+                let mut reached = 0_u64;
+                for slot in counts.iter_mut().rev() {
+                    reached = reached.saturating_add(*slot);
+                    *slot = reached;
+                }
+            } else if !self.metadata.facet_dictionaries.contains_key(&spec.field)
+                && let Some(&field_id) = self.facet_name_to_id.get(&spec.field)
+            {
+                self.facet_store.count_ratings(
+                    facets_sec,
+                    field_id,
+                    self.doc_count(),
+                    matched,
+                    &mut counts,
+                )?;
+            }
+
+            let mut buckets = Vec::with_capacity(max_stars);
+            for (idx, count) in counts.into_iter().enumerate() {
+                if count > 0 {
+                    let star = i64::try_from(idx.saturating_add(1)).unwrap_or(i64::MAX);
+                    buckets.push(FacetBucket {
+                        value: star,
+                        label: None,
+                        count,
+                    });
+                }
+            }
+            out.insert(spec.field.clone(), buckets);
+        }
+
+        Ok(out)
+    }
+
+    fn compute_facets_stats(
+        &self,
+        matched: &RoaringBitmap,
+        requested: &[String],
+    ) -> Result<BTreeMap<String, FacetStats>> {
+        let mut out = BTreeMap::new();
+        if requested.is_empty() || matched.is_empty() {
+            return Ok(out);
+        }
+
+        let target_fields: Vec<String> = if requested.iter().any(|f| f == "*") {
+            self.fast_field_names()
+        } else {
+            let mut dedup = BTreeSet::new();
+            for field in requested {
+                if !field.starts_with("__") && self.fast_columns.contains_key(field) {
+                    dedup.insert(field.clone());
+                }
+            }
+            dedup.into_iter().collect()
+        };
+
+        if target_fields.is_empty() {
+            return Ok(out);
+        }
+
+        for field_name in target_fields {
+            let Some(&col) = self.fast_columns.get(&field_name) else {
+                continue;
+            };
+
+            let mut min_v = f64::INFINITY;
+            let mut max_v = f64::NEG_INFINITY;
+            let mut sum = 0.0_f64;
+            let mut count = 0_u64;
+
+            self.for_each_value(col, matched, |_, value| {
+                if value.is_finite() {
+                    min_v = min_v.min(value);
+                    max_v = max_v.max(value);
+                    sum += value;
+                    count = count.saturating_add(1);
+                }
+            })?;
+
+            if count > 0 && min_v.is_finite() && max_v.is_finite() {
+                out.insert(
+                    field_name,
+                    FacetStats {
+                        min: min_v,
+                        max: max_v,
+                        avg: sum / u64_to_f64(count),
+                        sum,
+                    },
+                );
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+pub(super) fn empty_rating_facet_map(
+    specs: &[RatingFacetSpec],
+) -> BTreeMap<String, Vec<FacetBucket>> {
+    let mut out = BTreeMap::new();
+    for spec in specs {
+        out.insert(spec.field.clone(), Vec::new());
+    }
+    out
+}
+
+/// Facet value with matching documents, not yet known to be among those returned.
+pub(super) struct CountedFacetValue<'a> {
+    value: i64,
+    label: Option<&'a String>,
+    count: u64,
+}
+
+/// Returns the first `limit` of `counted` in the requested order.
+///
+/// Facets such as brands or tags have far more values than a response holds, so only the values that
+/// are returned are sorted by count or copied.
+fn top_facet_buckets(
+    mut counted: Vec<CountedFacetValue<'_>>,
+    sort_by: FacetSortOrder,
+    limit: usize,
+) -> Vec<FacetBucket> {
+    match sort_by {
+        FacetSortOrder::Count => {
+            let order = |a: &CountedFacetValue<'_>, b: &CountedFacetValue<'_>| {
+                b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value))
+            };
+            if limit < counted.len() {
+                counted.select_nth_unstable_by(limit, order);
+                counted.truncate(limit);
+            }
+            counted.sort_unstable_by(order);
+        }
+        FacetSortOrder::Alpha => {
+            counted.sort_by_cached_key(|item| {
+                let name = item.label.map_or_else(
+                    || Cow::Owned(item.value.to_string()),
+                    |label| Cow::Borrowed(label.as_str()),
+                );
+                (name, item.value)
+            });
+            counted.truncate(limit);
+        }
+    }
+    counted
+        .into_iter()
+        .map(|item| FacetBucket {
+            value: item.value,
+            label: item.label.cloned(),
+            count: item.count,
+        })
+        .collect()
+}

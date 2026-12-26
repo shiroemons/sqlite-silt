@@ -9,9 +9,10 @@ use std::iter;
 
 use fst::Map;
 
+use super::aggregation::CountedFacetValue;
 use super::{
-    Attempt, CountedFacetValue, EarlierAttempts, ExpandedGroup, ExpandedTermItem, Index,
-    ResolvedTextPlan, SearchPlan, SearchScratch, TermSource, TextRequest, typo_caps,
+    Attempt, EarlierAttempts, ExpandedGroup, ExpandedTermItem, Index, ResolvedTextPlan, SearchPlan,
+    SearchScratch, TermSource, TextRequest, typo_caps,
 };
 use crate::automaton::{prefix_term_ids, terms_ending_with_kanji, word_start_ids};
 use crate::error::{Result, SiltError};
