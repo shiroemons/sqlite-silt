@@ -10,7 +10,8 @@
 //!
 //! Terms already end where one script meets another, so all of this is about words of one script.
 
-use crate::text::{CharClass, QueryTokenSpec, class_of_run, is_ascii_connector};
+use crate::spelling::respelled_words;
+use crate::text::{CharClass, QueryTokenSpec, class_of_run, is_ascii_connector, is_single_kanji};
 
 /// Most words that a word is split into, and most that are joined to one.
 const MAX_WORDS: usize = 3;
@@ -34,8 +35,7 @@ pub(crate) const MAX_OPEN_PART_TERMS: usize = 4_096;
 /// Same as [`MAX_OPEN_PART_TERMS`] for the documents of these terms, each counted per term.
 pub(crate) const MAX_OPEN_PART_POSTINGS: u64 = 1 << 18;
 
-/// Returns whether `word` is long enough to be split. Joined words of the same length may also be the
-/// start of a longer one.
+/// Returns whether `word` is long enough to be split anywhere.
 pub(crate) fn is_long_enough(word: &str) -> bool {
     let fewest = match class_of_run(word) {
         Some(CharClass::Kanji) => MIN_KANJI,
@@ -43,6 +43,11 @@ pub(crate) fn is_long_enough(word: &str) -> bool {
         None => return false,
     };
     (fewest..=MAX_CHARS).contains(&word.chars().count())
+}
+
+/// Returns whether joined or respelled words that make up `word` may also be the start of a longer one.
+pub(crate) fn may_be_longer(word: &str) -> bool {
+    is_long_enough(word) || is_single_kanji(word)
 }
 
 /// A place where a word can be split.
@@ -89,7 +94,7 @@ const fn separates(before: char, behind: char) -> bool {
     !(before.is_ascii_digit() && behind.is_ascii_digit())
 }
 
-/// Neighboring query words written as one.
+/// Neighboring query words written as one, or a query word in another spelling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JoinedWords {
     pub(crate) text: String,
@@ -97,7 +102,8 @@ pub(crate) struct JoinedWords {
     pub(crate) last: usize,
 }
 
-/// Returns all ways to join the word at `position` of `words` with its neighbors.
+/// Returns all ways to join the word at `position` of `words` with its neighbors, and the words that they
+/// are another spelling of.
 pub(crate) fn joined_words(words: &[QueryTokenSpec], position: usize) -> Vec<JoinedWords> {
     let mut joined = Vec::new();
     for count in 2..=MAX_WORDS {
@@ -114,6 +120,7 @@ pub(crate) fn joined_words(words: &[QueryTokenSpec], position: usize) -> Vec<Joi
             }
         }
     }
+    joined.extend(respelled_words(words, position));
     joined
 }
 
@@ -138,7 +145,7 @@ fn connectors(words: &[QueryTokenSpec]) -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::tokenize_query;
+    use crate::text::plain_query_tokens;
 
     fn halves(word: &str) -> Vec<(&str, &str)> {
         let cuts = cuts(word).into_iter();
@@ -147,14 +154,7 @@ mod tests {
     }
 
     fn joined(query: &str, position: usize) -> Vec<String> {
-        let words: Vec<QueryTokenSpec> = tokenize_query(query)
-            .into_iter()
-            .map(|text| QueryTokenSpec {
-                text,
-                exact_only: false,
-                from_phrase: false,
-            })
-            .collect();
+        let words = plain_query_tokens(query);
         joined_words(&words, position)
             .into_iter()
             .map(|joined| joined.text)
@@ -198,7 +198,9 @@ mod tests {
             joined("a b c d", 1),
             [
                 "ab", "a-b", "a_b", "bc", "b-c", "b_c", "abc", "a-b-c", "a_b_c", "bcd", "b-c-d",
-                "b_c_d"
+                "b_c_d",
+                // Initials in a row are an abbreviation, however many there are.
+                "abcd"
             ]
         );
         assert_eq!(joined("ねこ cafe", 0), Vec::<String>::new());

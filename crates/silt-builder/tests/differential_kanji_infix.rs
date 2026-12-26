@@ -358,7 +358,14 @@ fn kanji_queries_find_every_document_that_contains_them() {
                 })
                 .unwrap();
             let found: BTreeSet<i64> = response.hits.iter().map(|hit| hit.external_id).collect();
-            assert_eq!(found, expected, "{q}");
+            // Numbers are indexed as kanji, too, so `十` also finds `12枚`.
+            let mut missing = expected.difference(&found);
+            assert_eq!(missing.next(), None, "{q}");
+            let is_numeral = fragment.contains(|ch| "一二三四五六七八九十".contains(ch));
+            assert!(
+                is_numeral || found == expected,
+                "{q}: {found:?} is not {expected:?}"
+            );
         }
     }
 }

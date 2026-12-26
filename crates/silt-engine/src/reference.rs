@@ -30,15 +30,15 @@ use crate::query::{
     build_ranking_info, generate_query_id, relevancy_score_threshold,
 };
 use crate::spacing::{
-    MAX_OPEN_PART_POSTINGS, MAX_OPEN_PART_TERMS, MIN_OPEN_PART_CHARS, cuts, is_long_enough,
-    joined_words,
+    MAX_OPEN_PART_POSTINGS, MAX_OPEN_PART_TERMS, MIN_OPEN_PART_CHARS, cuts, joined_words,
+    may_be_longer,
 };
 use crate::synth::SyntheticItem;
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
     QueryTokenSpec, damerau_levenshtein_within, is_kanji_char, is_single_kanji,
-    max_typo_distance_with_thresholds, normalize_text, parse_advanced_query,
-    tokenize_document_with_positions, tokenize_query,
+    max_typo_distance_with_thresholds, normalize_text, parse_advanced_query, plain_query_tokens,
+    tokenize_document_field, tokenize_query,
 };
 use crate::types::{DocId, FieldId, Number, u64_to_f64};
 
@@ -379,15 +379,15 @@ impl ReferenceEngine {
 
             for field in &schema.text_fields {
                 let raw = doc.text_fields.get(&field.id).map_or("", String::as_str);
-                let tokens = tokenize_document_with_positions(raw);
-                let len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+                let text = tokenize_document_field(raw);
+                let len = text.length;
                 field_lengths.insert(field.id, len);
                 let total_entry = field_len_totals.entry(field.id).or_insert(0);
                 *total_entry = total_entry.saturating_add(u64::from(len));
 
                 let mut tf_map: HashMap<String, u32> = HashMap::new();
                 let mut pos_map: HashMap<String, Vec<u32>> = HashMap::new();
-                for (token, pos) in tokens {
+                for (token, pos) in text.tokens {
                     let count = tf_map.entry(token.clone()).or_insert(0);
                     *count = count.saturating_add(1);
                     let pos_list = pos_map.entry(token.clone()).or_default();
@@ -1093,7 +1093,7 @@ impl ReferenceEngine {
                 if ignores_spacing {
                     for word in joined_words(query_tokens, idx) {
                         let allow_prefix =
-                            is_long_enough(&word.text) && matches_start_at(word.last, &word.text);
+                            may_be_longer(&word.text) && matches_start_at(word.last, &word.text);
                         joined.push((word.text, allow_prefix));
                     }
                 }
@@ -1286,6 +1286,9 @@ impl ReferenceEngine {
             } else if allow_prefix && vocab_term.starts_with(word) {
                 update_best_match(best_by_term, vocab_term, MatchKind::Prefix);
             }
+        }
+        if allow_prefix && is_single_kanji(word) {
+            self.expand_kanji_pairs(best_by_term, word);
         }
         if infix_scripts.match_token(word) {
             self.expand_infix(best_by_term, word, allow_prefix, 0);
@@ -1792,14 +1795,7 @@ fn parse_reference_query_tokens(query: &Query) -> ParsedAdvancedQuery {
         parse_advanced_query(&query.q)
     } else {
         ParsedAdvancedQuery {
-            positive_tokens: tokenize_query(&query.q)
-                .into_iter()
-                .map(|text| QueryTokenSpec {
-                    text,
-                    exact_only: false,
-                    from_phrase: false,
-                })
-                .collect(),
+            positive_tokens: plain_query_tokens(&query.q),
             phrases: Vec::new(),
             excluded_tokens: Vec::new(),
             excluded_phrases: Vec::new(),

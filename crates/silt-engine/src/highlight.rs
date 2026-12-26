@@ -16,8 +16,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::infix::infix_span;
+use crate::spelling::spellings_at;
 use crate::text::{
-    TokenRun, is_kanji_char, normalize_text, normalize_with_char_spans, tokenize_with_spans,
+    SpannedTokens, TokenRun, is_kanji_char, normalize_text, normalize_with_char_spans,
+    tokenize_with_spans,
 };
 use crate::types::CharSpan;
 
@@ -164,17 +166,29 @@ pub(crate) struct JoinedMatch {
 }
 
 impl JoinedMatch {
-    /// Returns the original byte span of the part of `run` that matches.
-    fn span(&self, run: &TokenRun) -> Option<(usize, usize)> {
+    /// Adds the original byte spans of the parts of `run` that match.
+    fn collect_spans(&self, run: &TokenRun, spans: &mut Vec<(usize, usize)>) {
+        let chars = self.text.chars().count();
+        // One or two kanji match at every place of a run, like its 2-grams do.
+        if run.is_kanji && chars <= 2 {
+            for (byte_start, _) in run.text.match_indices(self.text.as_str()) {
+                let start = run
+                    .text
+                    .get(..byte_start)
+                    .map_or(0, |head| head.chars().count());
+                spans.extend(byte_span(run, start, chars));
+            }
+            return;
+        }
         let at_start = run.text == self.text
             || (self.allow_prefix && run.text.starts_with(self.text.as_str()));
         if at_start {
-            return byte_span(run, 0, self.text.chars().count());
+            spans.extend(byte_span(run, 0, chars));
+        } else if self.is_inside
+            && let Some(inside) = infix_span(&run.text, &self.text, self.allow_prefix)
+        {
+            spans.extend(byte_span(run, inside.start, inside.len));
         }
-        let inside = (self.is_inside)
-            .then(|| infix_span(&run.text, &self.text, self.allow_prefix))
-            .flatten()?;
-        byte_span(run, inside.start, inside.len)
     }
 }
 
@@ -187,26 +201,33 @@ pub(crate) struct SplitMatch {
 }
 
 impl SplitMatch {
-    /// Returns the original byte spans of the parts if `runs` start with them.
-    fn spans(&self, runs: &[TokenRun]) -> Option<Vec<(usize, usize)>> {
+    /// Returns the original byte spans of the parts if `tokens` have them from the run at `start` on.
+    fn spans(&self, tokens: &SpannedTokens, start: usize) -> Option<Vec<(usize, usize)>> {
+        let places = (start..).zip(&self.parts);
         let mut spans = Vec::with_capacity(self.parts.len());
-        for (idx, part) in self.parts.iter().enumerate() {
-            let run = runs.get(idx)?;
-            let part_chars = part.chars().count();
-            let is_last = idx.saturating_add(1) == self.parts.len();
-            let is_start = self.is_open && is_last && run.text.starts_with(part.as_str());
-            if run.text == *part || is_start {
-                spans.push(byte_span(run, 0, part_chars)?);
-                continue;
-            }
-            // Two kanji also are a term of their own inside of a longer run.
-            let is_pair = run.is_kanji && part_chars == 2;
-            let head = run.text.split(part.as_str()).next();
-            let head = head.filter(|head| is_pair && head.len() < run.text.len())?;
-            spans.push(byte_span(run, head.chars().count(), part_chars)?);
+        for (place, part) in places {
+            let is_last = spans.len().saturating_add(1) == self.parts.len();
+            let is_open = self.is_open && is_last;
+            let spellings = spellings_at(&tokens.spellings, place, |(last_run, _)| *last_run);
+            let mut runs =
+                (tokens.runs.get(place).into_iter()).chain(spellings.iter().map(|(_, run)| run));
+            spans.push(runs.find_map(|run| part_span(run, part, is_open))?);
         }
         Some(spans)
     }
+}
+
+/// Returns the original byte span of `part` if it is a term of `run`, or its start if `is_open`.
+fn part_span(run: &TokenRun, part: &str, is_open: bool) -> Option<(usize, usize)> {
+    let part_chars = part.chars().count();
+    if run.text == part || (is_open && run.text.starts_with(part)) {
+        return byte_span(run, 0, part_chars);
+    }
+    // Two kanji also are a term of their own inside of a longer run.
+    let is_pair = run.is_kanji && part_chars == 2;
+    let head = run.text.split(part).next();
+    let head = head.filter(|head| is_pair && head.len() < run.text.len())?;
+    byte_span(run, head.chars().count(), part_chars)
 }
 
 /// Returns the original byte span of `len` characters of `run` from `start` on.
@@ -237,15 +258,13 @@ impl HighlightGroup {
         byte_span(run, span.start, span.len)
     }
 
-    /// Collects the spans of all places in `runs` where the token stands as several words. Returns
+    /// Collects the spans of all places in `tokens` where the token stands as several words. Returns
     /// whether there is one.
-    fn collect_split_spans(&self, runs: &[TokenRun], spans: &mut Vec<(usize, usize)>) -> bool {
+    fn collect_split_spans(&self, tokens: &SpannedTokens, spans: &mut Vec<(usize, usize)>) -> bool {
         let before = spans.len();
         for word in &self.partial.split {
-            for start in 0..runs.len() {
-                if let Some(found) = runs.get(start..).and_then(|runs| word.spans(runs)) {
-                    spans.extend(found);
-                }
+            for start in 0..tokens.runs.len() {
+                spans.extend(word.spans(tokens, start).into_iter().flatten());
             }
         }
         spans.len() > before
@@ -287,7 +306,7 @@ impl HighlightGroup {
 
         // 4. The token joined with its neighbors, which matches like a single one.
         for joined in &self.partial.joined {
-            spans.extend(joined.span(run));
+            joined.collect_spans(run, spans);
         }
 
         // 5. Indexed Kanji 2-gram matches for Kanji runs of 3+ characters.
@@ -585,11 +604,12 @@ impl HighlightPlan {
             };
         }
 
-        let runs = tokenize_with_spans(original);
+        let tokens = tokenize_with_spans(original);
+        let runs = &tokens.runs;
         let (merged, matched_words, _) = if self.is_empty() {
             (Vec::new(), Vec::new(), false)
         } else {
-            self.analyze_spans_with_runs(&runs)
+            self.analyze_spans_of_tokens(&tokens)
         };
         let match_level = if matched_words.is_empty() {
             HighlightMatchLevel::None
@@ -718,15 +738,15 @@ impl HighlightPlan {
         if original.is_empty() || self.is_empty() {
             return (Vec::new(), Vec::new(), false);
         }
-        let runs = tokenize_with_spans(original);
-        self.analyze_spans_with_runs(&runs)
+        self.analyze_spans_of_tokens(&tokenize_with_spans(original))
     }
 
-    fn analyze_spans_with_runs(&self, runs: &[TokenRun]) -> SpanAnalysis {
+    fn analyze_spans_of_tokens(&self, tokens: &SpannedTokens) -> SpanAnalysis {
         let mut spans: Vec<(usize, usize)> = Vec::new();
         let mut matched_groups = vec![false; self.groups.len()];
 
-        for run in runs {
+        let spellings = tokens.spellings.iter().map(|(_, run)| run);
+        for run in tokens.runs.iter().chain(spellings) {
             for (g_idx, group) in self.groups.iter().enumerate() {
                 if group.collect_run_spans(run, &mut spans)
                     && let Some(slot) = matched_groups.get_mut(g_idx)
@@ -737,7 +757,7 @@ impl HighlightPlan {
         }
 
         for (group, matched) in self.groups.iter().zip(&mut matched_groups) {
-            *matched |= group.collect_split_spans(runs, &mut spans);
+            *matched |= group.collect_split_spans(tokens, &mut spans);
         }
 
         let merged = merge_spans(spans);
@@ -750,9 +770,9 @@ impl HighlightPlan {
             }
         }
 
-        let fully_highlighted = !runs.is_empty()
+        let fully_highlighted = !tokens.runs.is_empty()
             && !merged.is_empty()
-            && runs.iter().all(|run| {
+            && tokens.runs.iter().all(|run| {
                 let (Some(&(start, _)), Some(&(_, end))) =
                     (run.char_spans.first(), run.char_spans.last())
                 else {

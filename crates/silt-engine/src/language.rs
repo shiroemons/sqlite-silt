@@ -540,6 +540,7 @@ fn collect_japanese_variants(token: &str, out: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::{parse_advanced_query, plain_query_tokens};
 
     #[test]
     fn stop_word_tables_are_strictly_sorted() {
@@ -557,34 +558,14 @@ mod tests {
         assert!(!is_stop_word("陶器", langs_all));
 
         // Pure stop-word query retains original tokens
-        let only_stop = vec![QueryTokenSpec {
-            text: "the".to_owned(),
-            exact_only: false,
-            from_phrase: false,
-        }];
+        let only_stop = plain_query_tokens("the");
         assert_eq!(
             apply_stop_word_removal(&only_stop, false, langs_all).len(),
             1
         );
 
         // Quoted stop words are preserved
-        let mixed = vec![
-            QueryTokenSpec {
-                text: "the".to_owned(),
-                exact_only: false,
-                from_phrase: false,
-            },
-            QueryTokenSpec {
-                text: "coffee".to_owned(),
-                exact_only: false,
-                from_phrase: false,
-            },
-            QueryTokenSpec {
-                text: "for".to_owned(),
-                exact_only: true,
-                from_phrase: true,
-            },
-        ];
+        let mixed = parse_advanced_query("the coffee \"for\"").positive_tokens;
         let kept = apply_stop_word_removal(&mixed, false, langs_all);
         let kept_texts: Vec<&str> = kept.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(kept_texts, vec!["coffee", "for"]);

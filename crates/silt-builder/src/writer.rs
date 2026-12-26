@@ -28,7 +28,7 @@ use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
 use silt_engine::positions::{TermPositions, encode_positions_section};
 use silt_engine::postings::{PostingInput, encode_posting_list};
 use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
-use silt_engine::text::{normalize_text, tokenize_document_with_positions, tokenize_query};
+use silt_engine::text::{normalize_text, tokenize_document_field, tokenize_query};
 use silt_engine::types::{i64_to_f64, u64_to_f64};
 use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SearchDefaults, SyntheticItem};
 
@@ -1632,9 +1632,9 @@ fn tokenize_doc(
     let fields = field_lengths.iter_mut().zip(&doc.text_fields);
     for (field_idx, (length, raw)) in (0_u16..).zip(fields) {
         let bit = 1_u16.checked_shl(u32::from(field_idx)).unwrap_or(0);
-        let tokens = tokenize_document_with_positions(raw);
-        *length = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
-        for (term, position) in tokens {
+        let text = tokenize_document_field(raw);
+        *length = text.length;
+        for (term, position) in text.tokens {
             // The fields come one after the other, so the last entries belong to this one.
             let posting = per_term.entry(term).or_default();
             if posting.mask & bit == 0 {

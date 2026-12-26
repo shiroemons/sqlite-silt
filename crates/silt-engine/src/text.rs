@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 //! Deterministic Japanese + ASCII text normalization, tokenization, and edit distance.
 
+use std::ops::Range;
+
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::canonical_combining_class;
+
+use crate::spelling::{other_spellings, spellings_at};
 
 /// Character class used by the `ja_en_default` tokenizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +32,17 @@ pub fn normalize_text(input: &str) -> String {
 /// Replaces the content of `out` with what [`normalize_text`] returns for `input`, so that callers
 /// with many short texts can share one buffer.
 pub(crate) fn normalize_into(input: &str, out: &mut String) {
+    normalize_with(input, out, fold_katakana_to_hiragana);
+}
+
+/// Same as [`normalize_text`], but katakana stay what they are.
+fn normalize_except_katakana(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    normalize_with(input, &mut out, |ch| ch);
+    out
+}
+
+fn normalize_with(input: &str, out: &mut String, fold: impl Fn(char) -> char) {
     out.clear();
     let mut previous = (0, 0);
     for (start, ch) in input.char_indices() {
@@ -35,24 +50,25 @@ pub(crate) fn normalize_into(input: &str, out: &mut String) {
             // A combining mark changes the character before it, so that one is taken back.
             let (input_start, out_len) = previous;
             out.truncate(out_len);
-            normalize_any(input.get(input_start..).unwrap_or(""), out);
+            normalize_any(input.get(input_start..).unwrap_or(""), out, fold);
             return;
         };
         previous = (start, out.len());
-        out.push(normalized);
+        out.push(fold(normalized));
     }
 }
 
-fn normalize_any(input: &str, out: &mut String) {
+fn normalize_any(input: &str, out: &mut String, fold: impl Fn(char) -> char) {
     for ch in input.nfkc() {
         for lower in ch.to_lowercase() {
-            out.push(fold_katakana_to_hiragana(lower));
+            out.push(fold(lower));
         }
     }
 }
 
-/// Returns the normalized form of a character that has a single one and never combines with the
-/// character before it, which spares most Japanese and English text the Unicode tables.
+/// Returns the normalized form, except for the folding of katakana, of a character that has a single one
+/// and never combines with the character before it, which spares most Japanese and English text the
+/// Unicode tables.
 const fn normalize_simple_char(ch: char) -> Option<char> {
     match ch {
         '\0'..='\x7F' => Some(ch.to_ascii_lowercase()),
@@ -62,7 +78,7 @@ const fn normalize_simple_char(ch: char) -> Option<char> {
         | '\u{4E00}'..='\u{9FFF}'
         | '\u{3001}'..='\u{3003}'
         | '\u{3005}'
-        | '\u{300C}'..='\u{3011}' => Some(fold_katakana_to_hiragana(ch)),
+        | '\u{300C}'..='\u{3011}' => Some(ch),
         '\u{3000}' => Some(' '),
         // Full-width ASCII.
         '\u{FF01}'..='\u{FF5E}' => match char::from_u32((ch as u32).saturating_sub(0xFEE0)) {
@@ -132,32 +148,38 @@ pub(crate) const fn is_ascii_connector(ch: char) -> bool {
     matches!(ch, '-' | '_')
 }
 
-/// Splits normalized characters into the runs of one character class that become tokens.
-fn token_runs<T>(
-    chars: &[T],
-    char_of: impl Fn(&T) -> char,
-) -> impl Iterator<Item = (CharClass, &[T])> {
+/// Adjacent characters of one class, which become a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Run {
+    pub(crate) class: CharClass,
+    /// The place of the characters in the normalized text.
+    pub(crate) chars: Range<usize>,
+}
+
+/// Splits normalized characters into [`Run`]s. Katakana count as hiragana, whether they are folded or not.
+fn token_runs(chars: &[char]) -> impl Iterator<Item = Run> {
     let mut next = 0_usize;
     std::iter::from_fn(move || {
-        let class_at = |idx: usize| chars.get(idx).map(|item| classify_char(char_of(item)));
+        let class_of = |ch: char| classify_char(fold_katakana_to_hiragana(ch));
+        let class_at = |idx: usize| chars.get(idx).copied().map(class_of);
         while class_at(next)? == CharClass::Delimiter {
             next = next.saturating_add(1);
         }
         let start = next;
         let class = class_at(start)?;
         next = next.saturating_add(1);
-        while let Some(item) = chars.get(next) {
-            let ch = char_of(item);
+        while let Some(&ch) = chars.get(next) {
             // Keep internal `-` or `_` inside ASCII/alphanumeric model numbers (e.g. `wh-1000xm5`).
             let connects = class == CharClass::AsciiAlnum
                 && is_ascii_connector(ch)
                 && class_at(next.saturating_add(1)) == Some(CharClass::AsciiAlnum);
-            if !connects && classify_char(ch) != class {
+            if !connects && class_of(ch) != class {
                 break;
             }
             next = next.saturating_add(1);
         }
-        chars.get(start..next).map(|run| (class, run))
+        let chars = start..next;
+        Some(Run { class, chars })
     })
 }
 
@@ -167,6 +189,14 @@ pub(crate) struct TokenRun {
     pub(crate) text: String,
     pub(crate) char_spans: Vec<(usize, usize)>,
     pub(crate) is_kanji: bool,
+}
+
+/// The tokens of a text with their places in it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SpannedTokens {
+    pub(crate) runs: Vec<TokenRun>,
+    /// Other spellings of the words, each with the index of the last run that it stands for.
+    pub(crate) spellings: Vec<(usize, TokenRun)>,
 }
 
 /// Returns `true` when `ch` can combine with the preceding character under Unicode NFKC
@@ -185,11 +215,20 @@ fn attaches_to_prev_nfkc_cluster(ch: char) -> bool {
 
 /// Normalizes `input` identically to [`normalize_text`] while recording the original UTF-8 byte
 /// span `(orig_start, orig_end)` for every emitted normalized character.
+#[must_use]
+pub(crate) fn normalize_with_char_spans(input: &str) -> Vec<(char, usize, usize)> {
+    let mut chars = spans_of_normalized_chars(input);
+    for (ch, _, _) in &mut chars {
+        *ch = fold_katakana_to_hiragana(*ch);
+    }
+    chars
+}
+
+/// Same as [`normalize_with_char_spans`], but katakana stay what they are.
 ///
 /// Groups combining sequences (such as half-width Katakana `ｸﾞ` or NFD `か\u{3099}`) before
 /// applying NFKC so voiced/accented characters compose identically to whole-string normalization.
-#[must_use]
-pub(crate) fn normalize_with_char_spans(input: &str) -> Vec<(char, usize, usize)> {
+fn spans_of_normalized_chars(input: &str) -> Vec<(char, usize, usize)> {
     let mut out = Vec::with_capacity(input.len());
     let mut iter = input.char_indices().peekable();
 
@@ -215,7 +254,7 @@ pub(crate) fn normalize_with_char_spans(input: &str) -> Vec<(char, usize, usize)
         }
 
         if let Some(cluster_slice) = input.get(cluster_start..cluster_end) {
-            let norm_piece = normalize_text(cluster_slice);
+            let norm_piece = normalize_except_katakana(cluster_slice);
             for norm_ch in norm_piece.chars() {
                 out.push((norm_ch, cluster_start, cluster_end));
             }
@@ -228,43 +267,113 @@ pub(crate) fn normalize_with_char_spans(input: &str) -> Vec<(char, usize, usize)
 /// Tokenizes `input` into character-class runs matching [`tokenize_document`], preserving each
 /// normalized character's byte span in `input` for accurate match highlighting.
 #[must_use]
-pub(crate) fn tokenize_with_spans(input: &str) -> Vec<TokenRun> {
-    let chars = normalize_with_char_spans(input);
-    token_runs(&chars, |&(ch, _, _)| ch)
-        .map(|(class, run)| TokenRun {
-            text: run.iter().map(|&(ch, _, _)| ch).collect(),
-            char_spans: run.iter().map(|&(_, start, end)| (start, end)).collect(),
-            is_kanji: class == CharClass::Kanji,
-        })
-        .collect()
+pub(crate) fn tokenize_with_spans(input: &str) -> SpannedTokens {
+    let spanned = spans_of_normalized_chars(input);
+    let chars: Vec<char> = spanned.iter().map(|&(ch, _, _)| ch).collect();
+    let span_of = |place: &Range<usize>| {
+        let covered = spanned.get(place.clone()).unwrap_or_default();
+        let start = covered.first().map_or(0, |&(_, start, _)| start);
+        let end = covered.last().map_or(start, |&(_, _, end)| end);
+        (start, end)
+    };
+    let runs: Vec<Run> = token_runs(&chars).collect();
+    let spellings = other_spellings(&chars, &runs).into_iter();
+    SpannedTokens {
+        spellings: spellings
+            .map(|spelling| {
+                let run = TokenRun {
+                    text: spelling.text(),
+                    char_spans: spelling.sources().map(span_of).collect(),
+                    is_kanji: spelling.class == CharClass::Kanji,
+                };
+                (spelling.last_run, run)
+            })
+            .collect(),
+        runs: runs
+            .iter()
+            .map(|run| {
+                let covered = spanned.get(run.chars.clone()).unwrap_or_default();
+                TokenRun {
+                    text: folded(covered.iter().map(|(ch, _, _)| ch)),
+                    char_spans: covered
+                        .iter()
+                        .map(|&(_, start, end)| (start, end))
+                        .collect(),
+                    is_kanji: run.class == CharClass::Kanji,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn folded<'c>(chars: impl IntoIterator<Item = &'c char>) -> String {
+    let chars = chars.into_iter();
+    chars.map(|&ch| fold_katakana_to_hiragana(ch)).collect()
 }
 
 /// Separates the texts of a list that is one text field. No phrase goes on from one to the next.
 pub const LIST_SEPARATOR: char = '\u{1E}';
 
+/// The tokens of one text field of a document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentTokens {
+    /// All tokens, each with its position.
+    pub tokens: Vec<(String, u32)>,
+    /// Length of the text for BM25F, which is the number of its tokens without other spellings. These say
+    /// nothing new, so a document with such words does not rank lower for all others.
+    pub length: u32,
+}
+
 /// Tokenizes document text for indexing together with zero-based token run positions.
 ///
 /// Each character-class run increments the position counter by `1`; Kanji 2-grams derived from
 /// 3+ character Kanji runs share their parent run's position so exact phrase search matches
-/// adjacent words seamlessly across both English and Japanese text. A [`LIST_SEPARATOR`] takes up a
-/// position of its own.
+/// adjacent words seamlessly across both English and Japanese text. Other spellings of a word
+/// (`渡辺` for `渡邊`, `usb` for `U.S.B.`) have the position of the last run that they stand for. A
+/// [`LIST_SEPARATOR`] takes up a position of its own.
 #[must_use]
-pub fn tokenize_document_with_positions(input: &str) -> Vec<(String, u32)> {
-    let chars: Vec<char> = normalize_text(input).chars().collect();
+pub fn tokenize_document_field(input: &str) -> DocumentTokens {
+    let chars: Vec<char> = normalize_except_katakana(input).chars().collect();
     let mut tokens = Vec::new();
+    let mut spelling_tokens = 0_usize;
     let mut position = 0_u32;
     for text in chars.split(|&ch| ch == LIST_SEPARATOR) {
-        for (class, run) in token_runs(text, |&ch| ch) {
-            tokens.push((run.iter().collect(), position));
-            if class == CharClass::Kanji && run.len() >= 3 {
-                let bigrams = run.windows(2).map(|pair| (pair.iter().collect(), position));
+        let runs: Vec<Run> = token_runs(text).collect();
+        let mut spellings = other_spellings(text, &runs).into_iter().peekable();
+        for (idx, run) in runs.iter().enumerate() {
+            let chars = text.get(run.chars.clone()).unwrap_or_default();
+            tokens.push((folded(chars), position));
+            if run.class == CharClass::Kanji && chars.len() >= 3 {
+                let bigrams = chars
+                    .windows(2)
+                    .map(|pair| (pair.iter().collect(), position));
                 tokens.extend(bigrams);
             }
+            let own_tokens = tokens.len();
+            while let Some(spelling) = spellings.next_if(|spelling| spelling.last_run == idx) {
+                tokens.push((spelling.text(), position));
+                let bigrams = spelling
+                    .pairs()
+                    .map(|pair| (pair.iter().collect(), position));
+                tokens.extend(bigrams);
+            }
+            let added = tokens.len().saturating_sub(own_tokens);
+            spelling_tokens = spelling_tokens.saturating_add(added);
             position = position.saturating_add(1);
         }
         position = position.saturating_add(1);
     }
-    tokens
+    let length = tokens.len().saturating_sub(spelling_tokens);
+    DocumentTokens {
+        tokens,
+        length: u32::try_from(length).unwrap_or(u32::MAX),
+    }
+}
+
+/// Returns the [`tokens`](DocumentTokens::tokens) of a document text.
+#[must_use]
+pub fn tokenize_document_with_positions(input: &str) -> Vec<(String, u32)> {
+    tokenize_document_field(input).tokens
 }
 
 /// Checks whether `text` contains the exact consecutive normalized token `phrase` when tokenized
@@ -274,21 +383,34 @@ pub fn text_contains_exact_phrase(text: &str, phrase: &[String]) -> bool {
     if phrase.is_empty() {
         return false;
     }
-    let chars: Vec<char> = normalize_text(text).chars().collect();
+    let chars: Vec<char> = normalize_except_katakana(text).chars().collect();
     let mut texts = chars.split(|&ch| ch == LIST_SEPARATOR);
     texts.any(|text| {
-        let runs: Vec<_> = token_runs(text, |&ch| ch).collect();
-        runs.windows(phrase.len()).any(|runs| {
-            let mut pairs = runs.iter().zip(phrase);
-            pairs.all(|(&(class, run), token)| run_yields_token(class, run, token))
+        let runs: Vec<Run> = token_runs(text).collect();
+        let spellings = other_spellings(text, &runs);
+        let has_token_at = |position: usize, token: &str| {
+            let run = runs.get(position);
+            run.is_some_and(|run| run_yields_token(text, run, token))
+                || spellings_at(&spellings, position, |other| other.last_run)
+                    .iter()
+                    .any(|other| other.yields_token(token))
+        };
+        (0..runs.len()).any(|start| {
+            let mut words = (start..).zip(phrase);
+            words.all(|(position, token)| has_token_at(position, token))
         })
     })
 }
 
-/// Returns `true` if [`tokenize_document_with_positions`] makes `token` out of `run`.
-fn run_yields_token(class: CharClass, run: &[char], token: &str) -> bool {
-    let is_token = |chars: &[char]| chars.iter().copied().eq(token.chars());
-    is_token(run) || class == CharClass::Kanji && run.len() >= 3 && run.windows(2).any(is_token)
+/// Returns `true` if [`tokenize_document_with_positions`] makes `token` out of `run` itself.
+fn run_yields_token(text: &[char], run: &Run, token: &str) -> bool {
+    let chars = text.get(run.chars.clone()).unwrap_or_default();
+    let is_token = |chars: &[char]| {
+        let chars = chars.iter().map(|&ch| fold_katakana_to_hiragana(ch));
+        chars.eq(token.chars())
+    };
+    is_token(chars)
+        || run.class == CharClass::Kanji && chars.len() >= 3 && chars.windows(2).any(is_token)
 }
 
 /// Single positive token produced by [`parse_advanced_query`].
@@ -300,6 +422,9 @@ pub struct QueryTokenSpec {
     pub exact_only: bool,
     /// When `true`, this token originated inside a quoted phrase.
     pub from_phrase: bool,
+    /// Where its characters are in the normalized query, which is counted on with a gap behind every quoted or
+    /// unquoted part. A word that starts where another one ends is written without anything in between.
+    pub chars: Range<usize>,
 }
 
 /// Parsed representation of a query string with Algolia `advancedSyntax` enabled (`"phrase"` and `-term`).
@@ -373,29 +498,45 @@ pub fn parse_advanced_query(input: &str) -> ParsedAdvancedQuery {
             let inner = consume_quoted_segment(&chars, &mut i);
             let toks = tokenize_query(&inner);
             if toks.len() >= 2 {
-                parsed.phrases.push(toks.clone());
+                parsed.phrases.push(toks);
             }
-            for tok in toks {
-                parsed.positive_tokens.push(QueryTokenSpec {
-                    text: tok,
-                    exact_only: true,
-                    from_phrase: true,
-                });
-            }
+            push_query_tokens(&inner, true, &mut parsed.positive_tokens);
             continue;
         }
 
         let word = consume_unquoted_segment(&chars, &mut i);
-        for tok in tokenize_query(&word) {
-            parsed.positive_tokens.push(QueryTokenSpec {
-                text: tok,
-                exact_only: false,
-                from_phrase: false,
-            });
-        }
+        push_query_tokens(&word, false, &mut parsed.positive_tokens);
     }
 
     parsed
+}
+
+/// Returns the words of a query without [`parse_advanced_query`] syntax.
+#[must_use]
+pub fn plain_query_tokens(input: &str) -> Vec<QueryTokenSpec> {
+    let mut tokens = Vec::new();
+    push_query_tokens(input, false, &mut tokens);
+    tokens
+}
+
+/// Appends the words of a part of a query, which is quoted or not.
+fn push_query_tokens(part: &str, is_quoted: bool, tokens: &mut Vec<QueryTokenSpec>) {
+    let chars: Vec<char> = normalize_text(part).chars().collect();
+    let first = tokens
+        .last()
+        .map_or(0, |token| token.chars.end.saturating_add(1));
+    tokens.extend(token_runs(&chars).map(|run| {
+        QueryTokenSpec {
+            text: chars
+                .get(run.chars.clone())
+                .unwrap_or_default()
+                .iter()
+                .collect(),
+            exact_only: is_quoted,
+            from_phrase: is_quoted,
+            chars: first.saturating_add(run.chars.start)..first.saturating_add(run.chars.end),
+        }
+    }));
 }
 
 fn consume_quoted_segment(chars: &[char], idx: &mut usize) -> String {
@@ -441,8 +582,8 @@ pub fn tokenize_document(input: &str) -> Vec<String> {
 #[must_use]
 pub fn tokenize_query(input: &str) -> Vec<String> {
     let chars: Vec<char> = normalize_text(input).chars().collect();
-    token_runs(&chars, |&ch| ch)
-        .map(|(_, run)| run.iter().collect())
+    token_runs(&chars)
+        .filter_map(|run| Some(chars.get(run.chars)?.iter().collect()))
         .collect()
 }
 
@@ -581,7 +722,7 @@ mod tests {
     /// Normalizes without the shortcut for simple characters.
     fn normalize_with_tables(input: &str) -> String {
         let mut out = String::new();
-        normalize_any(input, &mut out);
+        normalize_any(input, &mut out, fold_katakana_to_hiragana);
         out
     }
 
@@ -592,7 +733,7 @@ mod tests {
             if let Some(normalized) = normalize_simple_char(ch) {
                 assert_eq!(
                     normalize_with_tables(&ch.to_string()),
-                    normalized.to_string()
+                    fold_katakana_to_hiragana(normalized).to_string()
                 );
                 assert!(!attaches_to_prev_nfkc_cluster(ch), "{ch:?}");
                 simple += 1;
@@ -713,6 +854,11 @@ mod tests {
             "カップ",
             "mug",
             "wh-1000",
+            "渡邊",
+            "取り扱い",
+            "第2章",
+            "U.S.B.",
+            "とペン",
             "7",
         ];
         let separators = ["", " ", "、", "\u{1E}"];
@@ -735,10 +881,28 @@ mod tests {
             "かっぷ",
             "mug",
             "wh-1000",
+            "渡邊",
+            "渡辺",
+            "取扱",
+            "第二",
+            "usb",
+            "とぺん",
             "7",
         ] {
             phrases.push(vec![first.to_owned()]);
-            for second in ["財布", "布専", "皿", "かっぷ", "mug", "革財布"] {
+            for second in [
+                "財布",
+                "布専",
+                "皿",
+                "かっぷ",
+                "mug",
+                "革財布",
+                "渡辺",
+                "取扱",
+                "二章",
+                "usb",
+                "ぺん",
+            ] {
                 phrases.push(vec![first.to_owned(), second.to_owned()]);
                 phrases.push(vec![first.to_owned(), second.to_owned(), first.to_owned()]);
             }
@@ -773,33 +937,37 @@ mod tests {
     fn parses_advanced_syntax_phrases_and_exclusions() {
         let parsed =
             parse_advanced_query(r#"coffee "ceramic mug" -red -"travel steel" WH-1000XM5"#);
-        assert_eq!(
-            parsed.positive_tokens,
-            vec![
-                QueryTokenSpec {
-                    text: "coffee".to_owned(),
-                    exact_only: false,
-                    from_phrase: false,
-                },
-                QueryTokenSpec {
-                    text: "ceramic".to_owned(),
-                    exact_only: true,
-                    from_phrase: true,
-                },
-                QueryTokenSpec {
-                    text: "mug".to_owned(),
-                    exact_only: true,
-                    from_phrase: true,
-                },
-                QueryTokenSpec {
-                    text: "wh-1000xm5".to_owned(),
-                    exact_only: false,
-                    from_phrase: false,
-                },
-            ]
-        );
+        let words = (parsed.positive_tokens.iter())
+            .map(|word| (word.text.as_str(), word.exact_only, word.from_phrase));
+        let expected = [
+            ("coffee", false, false),
+            ("ceramic", true, true),
+            ("mug", true, true),
+            ("wh-1000xm5", false, false),
+        ];
+        assert!(words.eq(expected), "{:?}", parsed.positive_tokens);
         assert_eq!(parsed.phrases, vec![vec!["ceramic", "mug"]]);
         assert_eq!(parsed.excluded_tokens, vec!["red"]);
         assert_eq!(parsed.excluded_phrases, vec![vec!["travel", "steel"]]);
+    }
+
+    #[test]
+    fn query_words_know_whether_something_is_between_them() {
+        for (query, touches) in [
+            ("第2章", true),
+            ("第 2 章", false),
+            ("第・2／章", false),
+            ("\"第\"2\"章\"", false),
+            ("第 -x 2 章", false),
+        ] {
+            let words = parse_advanced_query(query).positive_tokens;
+            assert_eq!(words.len(), 3, "{query}");
+            let mut pairs = words.windows(2);
+            assert!(
+                pairs.all(|pair| (pair[0].chars.end == pair[1].chars.start) == touches),
+                "{query}: {words:?}"
+            );
+            assert!(words.is_sorted_by_key(|word| word.chars.start));
+        }
     }
 }

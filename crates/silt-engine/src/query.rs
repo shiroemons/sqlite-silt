@@ -16,7 +16,7 @@ use crate::geo::{
 use crate::highlight::{HighlightNode, SnippetNode, parse_snippet_attribute_spec};
 use crate::language::{LanguageOption, apply_stop_word_removal};
 use crate::search_log::SearchLogRecord;
-use crate::text::{ParsedAdvancedQuery, QueryTokenSpec, parse_advanced_query, tokenize_query};
+use crate::text::{ParsedAdvancedQuery, parse_advanced_query, plain_query_tokens, tokenize_query};
 use crate::types::{DocId, Number};
 
 /// Default maximum number of hits returned when `limit` is omitted.
@@ -1650,14 +1650,7 @@ impl Query {
             parse_advanced_query(&self.q)
         } else {
             ParsedAdvancedQuery {
-                positive_tokens: tokenize_query(&self.q)
-                    .into_iter()
-                    .map(|text| QueryTokenSpec {
-                        text,
-                        exact_only: false,
-                        from_phrase: false,
-                    })
-                    .collect(),
+                positive_tokens: plain_query_tokens(&self.q),
                 ..ParsedAdvancedQuery::default()
             }
         };

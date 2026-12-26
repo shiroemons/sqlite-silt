@@ -24,7 +24,7 @@ use crate::query::{MatchKind, Query, TypoToleranceMode};
 use crate::spacing::{
     self, MAX_OPEN_PART_POSTINGS, MAX_OPEN_PART_TERMS, MIN_OPEN_PART_CHARS, cuts, joined_words,
 };
-use crate::text::QueryTokenSpec;
+use crate::text::{QueryTokenSpec, is_single_kanji};
 use crate::types::{ByteOffset, DocId, FieldId, TermId, to_index};
 use crate::wand::PostingScorer;
 
@@ -101,11 +101,12 @@ impl TextRequest<'_> {
         joined
             .filter(|joined| self.known_joined_words.contains(&joined.text))
             .map(|joined| {
-                let long_enough = spacing::is_long_enough(&joined.text);
+                let may_be_longer = spacing::may_be_longer(&joined.text);
                 let token = QueryTokenSpec {
                     text: joined.text,
                     exact_only: false,
                     from_phrase: false,
+                    chars: 0..0,
                 };
                 let allow_prefix = self
                     .expand_options(attempt, joined.last, &token)
@@ -114,7 +115,7 @@ impl TextRequest<'_> {
                     is_inside: self.infix_scripts.match_token(&token.text),
                     text: token.text,
                     options: TokenExpandOptions {
-                        allow_prefix: allow_prefix && long_enough,
+                        allow_prefix: allow_prefix && may_be_longer,
                         max_typo_dist: 0,
                         enable_synonyms: false,
                     },
@@ -134,7 +135,7 @@ impl Index {
         tokens: &[QueryTokenSpec],
     ) -> Result<HashSet<String>> {
         let mut known = HashSet::new();
-        if query.typo_tolerance == TypoToleranceMode::False || tokens.len() < 2 {
+        if query.typo_tolerance == TypoToleranceMode::False {
             return Ok(known);
         }
         for position in 0..tokens.len() {
@@ -150,7 +151,8 @@ impl Index {
 
     /// Returns whether a term is, starts with, or contains `word`.
     fn is_known(&self, word: &str) -> Result<bool> {
-        if self.lookup_term(word)?.is_some() {
+        // A single kanji is a part of so many words that it is hardly worth a look.
+        if is_single_kanji(word) || self.lookup_term(word)?.is_some() {
             return Ok(true);
         }
         let long_enough = spacing::is_long_enough(word);
