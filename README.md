@@ -47,7 +47,7 @@ flowchart LR
 
 ## Highlights
 
-- **Japanese and English matching**: kana and width folding, matches inside kana compounds, kanji compounds, and English words, the same words with or without spaces, old forms of kanji and other ways to write a word (`渡辺` finds `渡邊`), typo tolerance, and model numbers that stay intact.
+- **Japanese and English matching**: kana and width folding, matches inside kana compounds, kanji compounds, and English words, the same words with or without spaces, old forms of kanji and other ways to write a word (`渡辺` finds `渡邊`), whole words of a longer term (`usb cable` finds `USB-C cable`), typo tolerance, and model numbers that stay intact.
 - **Filters and facets**: boolean filters, numeric ranges, hierarchical facets, geo search, variant grouping, and sorting.
 - **Ranking you can control and explain**: field weights, boosts, pinning, exclusion, diversity, query rules, and a score breakdown per hit.
 - **Algolia InstantSearch compatible**: use the existing `instantsearch.js`, React, and Vue widgets against your own index, over HTTP or entirely in the browser.

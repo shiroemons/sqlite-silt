@@ -114,7 +114,7 @@ Map every column in your source table to one of five roles:
 | `[fields.geo] lat = "latitude", lng = "longitude", store = true` | `{"around_lat_lng": "35.6812, 139.7671", "around_radius": 10000, "get_ranking_info": true}` |
 | `store_positions = true` (or `silt build --positions`) | `{"q": "macbook"}` (also finds [`Mac Book`](query-spec.md#words-that-are-separated-differently-spacing), as `5kg` finds `5 kg`) and `{"q": "\"coffee mug\" -budget", "advanced_syntax": true}` (exact phrase matching) |
 | `kana_infix` (default `true`; `false` or `silt build --no-kana-infix` disables it) | `{"q": "カップ"}` (also finds `マグカップ` and `コーヒーカップ`) |
-| `ascii_infix` (default `true`; `false` or `silt build --no-ascii-infix` disables it) | `{"q": "book"}` (also finds `MacBook` and `Notebook`) |
+| `ascii_infix` (default `true`; `false` or `silt build --no-ascii-infix` disables it) | `{"q": "book"}` (also finds `MacBook` and `Notebook`, as `hdr` finds `4K-HDR`) |
 | `kanji_infix` (default `true`; `false` or `silt build --no-kanji-infix` disables it) | `{"q": "美術館"}` (also finds `国立美術館`) |
 | `attribute_for_distinct = "product_group"` | `{"q": "coffee", "distinct": true}` (variant deduplication with consistent `facets`) |
 | `[search] limit = 24, highlight = true` | `{"q": "coffee"}` (same as `{"q": "coffee", "limit": 24, "highlight": true}`). See [all keys that can have a default](query-spec.md#defaults-of-the-index-search) |
@@ -145,7 +145,7 @@ silt build --config schema.toml --source catalog.jsonl --out catalog.silt --deny
 # [Optional] Match inside kana compounds (`カップ` finds `マグカップ`) via SectionKind::KanaInfix (9). Default: true.
 # Set to false for a smaller file.
 # kana_infix = false
-# [Optional] Match inside ASCII words (`book` finds `MacBook`) via the same section. Default: true.
+# [Optional] Match inside ASCII words (`book` finds `MacBook`, `hdr` finds `4K-HDR`) via the same section. Default: true.
 # Set to false for a smaller file. It adds the most to data with many different English or romanized words.
 # ascii_infix = false
 # [Optional] Match three or more kanji inside kanji compounds (`美術館` finds `国立美術館`) via the same section.
