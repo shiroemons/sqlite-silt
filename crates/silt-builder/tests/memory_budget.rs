@@ -76,6 +76,8 @@ fn only_searches_that_need_much_memory_wait_for_others() -> TestResult {
         json!({ "q": "" }),
         json!({ "q": "ab0042" }),
         json!({ "q": "common ab00", "facets": ["shelf"] }),
+        json!({ "q": "common", "facets": ["code"] }),
+        json!({ "q": "common", "facets": ["code"], "facet_query": "c", "sort_facet_values_by": "alpha" }),
         json!({ "q": "common", "distinct": 1, "attribute_for_distinct": "shelf" }),
         json!({ "q": "", "distinct": 2, "attribute_for_distinct": "code" }),
         json!({ "q": "comon", "sort": ["serial:desc"] }),
@@ -86,7 +88,7 @@ fn only_searches_that_need_much_memory_wait_for_others() -> TestResult {
         json!({ "q": "common a", "query_type": "prefixAll" }),
         json!({ "q": "a", "typo_tolerance": "strict" }),
         json!({ "q": "a common", "remove_words_if_no_results": "lastWords", "query_type": "prefixAll" }),
-        json!({ "q": "common", "facets": ["code"] }),
+        json!({ "q": "common", "facets": ["code"], "facet_limit": 36_000 }),
         json!({ "q": "common", "distinct": 1, "attribute_for_distinct": "serial" }),
         json!({ "q": "", "distinct": 2, "attribute_for_distinct": "batch" }),
     ])?;

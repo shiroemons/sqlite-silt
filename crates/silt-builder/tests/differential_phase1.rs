@@ -116,6 +116,10 @@ fn assert_phase1_agreement(label: &str, actual: &SearchResponse, expected: &Sear
 fn build_10k_pair() -> silt_builder::Result<(Index, ReferenceEngine)> {
     let items: Vec<SyntheticItem> =
         SyntheticCatalogIter::with_default_seed(CatalogPreset::Small10k).collect();
+    build_catalog_pair(&items)
+}
+
+fn build_catalog_pair(items: &[SyntheticItem]) -> silt_builder::Result<(Index, ReferenceEngine)> {
     let reference = ReferenceEngine::new(
         ReferenceSchema::default_ec_catalog(),
         items.iter().map(ReferenceDocument::from_synthetic),
@@ -633,6 +637,34 @@ fn repeated_string_facet_queries_match_reference() -> silt_builder::Result<()> {
 }
 
 #[test]
+fn limited_numeric_facets_match_reference_with_late_winners() -> silt_builder::Result<()> {
+    let mut items: Vec<_> = SyntheticCatalogIter::with_default_seed(CatalogPreset::Small10k)
+        .take(1500)
+        .collect();
+    for item in &mut items {
+        let id = item.doc_id.as_u32();
+        item.brand_id = if id < 1100 { id } else { 1050 + id % 32 };
+    }
+    let (index, reference) = build_catalog_pair(&items)?;
+    for sort_by in [FacetSortOrder::Count, FacetSortOrder::Alpha] {
+        for limit in [1, 5, 70, 500, 1100] {
+            let query = Query {
+                facets: vec!["brand_id".to_owned()],
+                facet_limit: limit,
+                sort_facet_values_by: sort_by,
+                ..Query::default()
+            };
+            assert_phase1_agreement(
+                &format!("numeric facet {sort_by:?} limit {limit}"),
+                &index.search(&query)?,
+                &reference.search(&query)?,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn limited_singleton_facets_match_reference_after_filtering() -> silt_builder::Result<()> {
     let (index, reference) = build_rich_string_facet_pair()?;
     let query = |sort_by, limit, needle: Option<&str>| Query {
@@ -648,7 +680,15 @@ fn limited_singleton_facets_match_reference_after_filtering() -> silt_builder::R
         &index,
         &reference,
         &[
+            (
+                "cold and warm labels",
+                Query {
+                    filters: None,
+                    ..query(count, 3, Some("City"))
+                },
+            ),
             ("count ties", query(count, 3, None)),
+            ("ordered labels", query(alpha, 2, None)),
             ("late labels", query(alpha, 2, Some("CITY-1"))),
             ("one match", query(count, 1, Some("City-157"))),
             ("no labels", query(alpha, 2, Some("missing"))),

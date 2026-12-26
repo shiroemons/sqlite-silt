@@ -122,7 +122,7 @@ pub(crate) enum Ordinals {
 
 impl Ordinals {
     /// Heap bytes per document of a column for `values` values, or `None` if there are too many.
-    const fn width(values: usize) -> Option<u64> {
+    pub(crate) const fn width(values: usize) -> Option<u64> {
         match values {
             0..=0xFF => Some(1),
             0x100..=0xFFFF => Some(2),
@@ -277,6 +277,15 @@ impl FacetStore {
         self.by_field
             .get(&field_id)
             .map_or(&[], |field| field.entries.as_slice())
+    }
+
+    /// A label search can reuse a previous scan without paging in unrelated bitmaps.
+    pub(crate) fn known_singletons(&self, field_id: FieldId) -> bool {
+        self.by_field
+            .get(&field_id)
+            .and_then(|field| field.all_singletons.get())
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Check the payloads on first use so opening an index never touches them.

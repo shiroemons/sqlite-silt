@@ -9,13 +9,14 @@ use std::iter;
 
 use fst::Map;
 
-use super::aggregation::CountedFacetValue;
+use super::aggregation::{CountedFacetValue, facet_buffer_limit};
 use super::{
     Attempt, EarlierAttempts, ExpandedGroup, ExpandedTermItem, Index, ResolvedTextPlan, SearchPlan,
     SearchScratch, TermSource, TextRequest, typo_caps,
 };
 use crate::automaton::{prefix_term_ids, terms_ending_with_kanji, word_start_ids};
 use crate::error::{Result, SiltError};
+use crate::facets::Ordinals;
 use crate::query::{FacetSortOrder, Query, QueryType};
 use crate::text::is_single_kanji;
 use crate::types::{DocId, TermId, to_index};
@@ -189,18 +190,29 @@ impl Index {
     /// Returns the bytes it takes to count the facet of `query` with the most values. Facets are counted
     /// one after another.
     fn facet_bytes(&self, query: &Query) -> usize {
-        // The list of the values that occur grows, so it can get twice as long.
-        const COUNT: usize = size_of::<u64>() + 2 * size_of::<CountedFacetValue<'_>>();
+        // The vector can grow to twice its length before selection trims it.
+        const COUNT: usize = 2 * size_of::<CountedFacetValue<'_>>();
         const COUNT_AND_NAME: usize = COUNT + size_of::<(String, i64, usize)>();
 
+        if query.facet_limit == 0 {
+            return 0;
+        }
         let bytes_per_value = match query.sort_facet_values_by {
             FacetSortOrder::Count => COUNT,
             FacetSortOrder::Alpha => COUNT_AND_NAME,
         };
         let ids = (query.facets.iter()).filter_map(|name| self.facet_name_to_id.get(name));
-        ids.map(|&id| self.facet_store.entries_for_field(id).len())
-            .max()
-            .unwrap_or(0)
-            .saturating_mul(bytes_per_value)
+        let limit = facet_buffer_limit(query.facet_limit);
+        ids.map(|&id| {
+            let values = self.facet_store.entries_for_field(id).len();
+            let counts = if Ordinals::width(values).is_some() {
+                values.saturating_mul(size_of::<u64>())
+            } else {
+                0
+            };
+            counts.saturating_add(values.min(limit).saturating_mul(bytes_per_value))
+        })
+        .max()
+        .unwrap_or(0)
     }
 }

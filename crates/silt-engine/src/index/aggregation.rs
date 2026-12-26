@@ -144,15 +144,19 @@ impl Index {
                 let entries = self.facet_store.entries_for_field(field_id);
                 // A label search may touch only a handful of bitmaps. Do not fault in
                 // every payload just to decide whether the scan can end early.
-                let singletons = norm_fq.is_none()
-                    && self
-                        .facet_store
-                        .all_singletons(facets_sec, field_id, self.header.doc_count);
+                let singletons = if norm_fq.is_some() {
+                    self.facet_store.known_singletons(field_id)
+                } else {
+                    self.facet_store
+                        .all_singletons(facets_sec, field_id, self.header.doc_count)
+                };
                 // All nonzero counts tie for singleton values. The directory's ascending
                 // key order breaks those ties even after filtering by document or label.
-                let in_order = singletons
-                    && (sort_by == FacetSortOrder::Count
-                        || self.labels_in_key_order(field_name, entries));
+                let in_order = match sort_by {
+                    FacetSortOrder::Count => singletons,
+                    FacetSortOrder::Alpha => self.labels_in_key_order(field_name, entries),
+                };
+                let buffer_limit = facet_buffer_limit(facet_limit);
                 let counts = if singletons {
                     None
                 } else {
@@ -188,14 +192,17 @@ impl Index {
                     } else {
                         matched.intersection_len(entry.bitmap(facets_sec)?)
                     };
-                    if count > 0 {
+                    if count > 0 && !(in_order && counted.len() == facet_limit) {
                         counted.push(CountedFacetValue {
                             value: entry.value_key,
                             label,
                             count,
                         });
-                        if in_order && counted.len() == facet_limit {
+                        if singletons && in_order && counted.len() == facet_limit {
                             break;
+                        }
+                        if counted.len() == buffer_limit {
+                            retain_top_values(&mut counted, sort_by, facet_limit);
                         }
                     }
                 }
@@ -356,25 +363,26 @@ pub(super) struct CountedFacetValue<'a> {
     count: u64,
 }
 
-/// Returns the first `limit` of `counted` in the requested order.
-///
-/// Facets such as brands or tags have far more values than a response holds, so only the values that
-/// are returned are sorted by count or copied.
-fn top_facet_buckets(
-    mut counted: Vec<CountedFacetValue<'_>>,
+/// Each batch can drop everything below the current top values. A small minimum
+/// amortizes selection when a query only asks for a handful of buckets.
+pub(super) fn facet_buffer_limit(limit: usize) -> usize {
+    limit.saturating_mul(2).max(128)
+}
+
+fn count_order(a: &CountedFacetValue<'_>, b: &CountedFacetValue<'_>) -> std::cmp::Ordering {
+    b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value))
+}
+
+fn retain_top_values(
+    counted: &mut Vec<CountedFacetValue<'_>>,
     sort_by: FacetSortOrder,
     limit: usize,
-) -> Vec<FacetBucket> {
+) {
     match sort_by {
         FacetSortOrder::Count => {
-            let order = |a: &CountedFacetValue<'_>, b: &CountedFacetValue<'_>| {
-                b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value))
-            };
             if limit < counted.len() {
-                counted.select_nth_unstable_by(limit, order);
-                counted.truncate(limit);
+                counted.select_nth_unstable_by(limit, count_order);
             }
-            counted.sort_unstable_by(order);
         }
         FacetSortOrder::Alpha => {
             counted.sort_by_cached_key(|item| {
@@ -384,8 +392,19 @@ fn top_facet_buckets(
                 );
                 (name, item.value)
             });
-            counted.truncate(limit);
         }
+    }
+    counted.truncate(limit);
+}
+
+fn top_facet_buckets(
+    mut counted: Vec<CountedFacetValue<'_>>,
+    sort_by: FacetSortOrder,
+    limit: usize,
+) -> Vec<FacetBucket> {
+    retain_top_values(&mut counted, sort_by, limit);
+    if sort_by == FacetSortOrder::Count {
+        counted.sort_unstable_by(count_order);
     }
     counted
         .into_iter()
