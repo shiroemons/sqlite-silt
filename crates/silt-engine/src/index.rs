@@ -2430,6 +2430,7 @@ impl Index {
                     term: Some(token.to_owned()),
                     term_id,
                     kind: MatchKind::Exact,
+                    also_synonym: false,
                     matched_chars: None,
                 },
                 entry,
@@ -2518,20 +2519,6 @@ impl Index {
         )?;
         let mut terms = self.scorable_terms(request, matches, &TermSource::Token)?;
 
-        // 語彙展開では同じ語の候補が一つに絞られる。誤字一致が優先されても、
-        // 誤字を許さない列では同義語として検索できるようにする。
-        let own_synonyms = if options.enable_synonyms
-            && options.max_typo_dist > 0
-            && request.scoring_field_mask & request.disable_typo_field_mask != 0
-        {
-            self.metadata.synonyms.get(&token.text)
-        } else {
-            None
-        };
-        if let Some(synonyms) = own_synonyms {
-            terms.extend(self.single_word_synonyms(request, synonyms)?);
-        }
-
         for word in &neighbors.joined {
             let mut matches =
                 self.match_vocabulary(&word.text, word.options, &[], true, query.explain)?;
@@ -2543,7 +2530,7 @@ impl Index {
             terms.extend(self.scorable_terms(request, matches, &TermSource::Joined)?);
         }
         terms.extend(self.single_word_synonyms(request, &neighbors.synonyms)?);
-        if own_synonyms.is_some() || *neighbors != Neighbors::default() {
+        if *neighbors != Neighbors::default() {
             terms.sort_by(|a, b| {
                 let by_decay = b.matched.kind.decay().total_cmp(&a.matched.kind.decay());
                 (a.matched.term_id.cmp(&b.matched.term_id)).then(by_decay)
@@ -2602,6 +2589,7 @@ impl Index {
                         term,
                         term_id,
                         kind: MatchKind::Prefix,
+                        also_synonym: false,
                         matched_chars: None,
                     });
                 }
@@ -2623,6 +2611,7 @@ impl Index {
                 term: resolve_terms.then(|| format!("{first}{word}")),
                 term_id,
                 kind: MatchKind::Infix,
+                also_synonym: false,
                 matched_chars: None,
             }));
             // A character twice in a row also starts with it.
@@ -2639,24 +2628,45 @@ impl Index {
         source: &TermSource,
     ) -> Result<Vec<ExpandedTermItem>> {
         let mut terms = Vec::with_capacity(matches.len());
-        for matched in matches {
+        for mut matched in matches {
             let field_mask = effective_term_field_mask(
                 matched.kind,
                 request.scoring_field_mask,
                 request.disable_typo_field_mask,
             );
-            if field_mask == 0 {
+            let synonym_mask = if matched.also_synonym {
+                request.scoring_field_mask & !field_mask
+            } else {
+                0
+            };
+            if field_mask | synonym_mask == 0 {
                 continue;
             }
             let entry = self.read_term_entry(matched.term_id)?;
-            if entry.df > 0 && entry.block_count > 0 {
+            if entry.df == 0 || entry.block_count == 0 {
+                continue;
+            }
+            if field_mask != 0 && synonym_mask != 0 {
                 terms.push(ExpandedTermItem {
-                    matched,
+                    matched: matched.clone(),
                     entry,
                     field_mask,
                     source: source.clone(),
                 });
             }
+            if synonym_mask != 0 {
+                matched.kind = MatchKind::Synonym;
+            }
+            terms.push(ExpandedTermItem {
+                matched,
+                entry,
+                field_mask: if synonym_mask != 0 {
+                    synonym_mask
+                } else {
+                    field_mask
+                },
+                source: source.clone(),
+            });
         }
         Ok(terms)
     }
@@ -3642,7 +3652,20 @@ impl Index {
 
         let mut group_bm = RoaringBitmap::new();
         let mut short_lists: Vec<u32> = Vec::new();
-        for item in entries {
+        // 得点は一致種別ごとに異なるが、候補の収集では共通の転置リストを一度だけ読む。
+        // 分割語は同じ仮の ID を持っていても転置リストが異なる。
+        let lists = entries.chunk_by(|a, b| {
+            a.matched.term_id == b.matched.term_id
+                && !matches!(a.source, TermSource::Split(_))
+                && !matches!(b.source, TermSource::Split(_))
+        });
+        for list in lists {
+            let Some((item, rest)) = list.split_first() else {
+                continue;
+            };
+            let field_mask = rest
+                .iter()
+                .fold(item.field_mask, |mask, other| mask | other.field_mask);
             let posting_bytes = item.posting_bytes(postings_sec)?;
             scratch.doc_ids.clear();
 
@@ -3671,7 +3694,7 @@ impl Index {
                     header,
                     payload,
                     prev_last,
-                    item.field_mask,
+                    field_mask,
                     &mut scratch.raw_deltas,
                     &mut scratch.mask_scratch,
                     &mut scratch.doc_ids,

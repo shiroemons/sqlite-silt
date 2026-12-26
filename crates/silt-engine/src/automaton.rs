@@ -690,6 +690,8 @@ pub(crate) struct VocabMatch {
     pub(crate) term: Option<String>,
     pub(crate) term_id: TermId,
     pub(crate) kind: MatchKind,
+    /// 同じ語に誤字一致が優先された場合も、誤字を許可しない列では同義語として使える。
+    pub(crate) also_synonym: bool,
     /// See [`ExpandedVocabMatch::matched_chars`]; also `None` when `term` is.
     pub(crate) matched_chars: Option<CharSpan>,
 }
@@ -700,6 +702,7 @@ impl From<ExpandedVocabMatch> for VocabMatch {
             term: Some(resolved.term),
             term_id: resolved.term_id,
             kind: resolved.kind,
+            also_synonym: false,
             matched_chars: resolved.matched_chars,
         }
     }
@@ -819,6 +822,7 @@ pub(crate) fn expand_vocabulary(
             term,
             term_id,
             kind,
+            also_synonym: false,
             matched_chars: None,
         });
     };
@@ -869,7 +873,13 @@ pub(crate) fn expand_vocabulary(
             .cmp(&b.term_id)
             .then_with(|| b.kind.decay().total_cmp(&a.kind.decay()))
     });
-    matches.dedup_by_key(|m| m.term_id);
+    matches.dedup_by(|other, best| {
+        if other.term_id != best.term_id {
+            return false;
+        }
+        best.also_synonym |= other.kind == MatchKind::Synonym;
+        true
+    });
     Ok(matches)
 }
 

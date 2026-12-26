@@ -346,6 +346,35 @@ fn synonyms_survive_typo_restrictions_per_field() -> Result<()> {
 }
 
 #[test]
+fn overlapping_synonym_and_typo_matches_score_each_field_correctly() -> Result<()> {
+    let mut items = catalog(12);
+    for (idx, item) in items.iter_mut().enumerate() {
+        item.title = if idx % 3 == 0 { "color" } else { "colour" }.to_owned();
+        item.brand_name = "colour".to_owned();
+        item.description = "colours".to_owned();
+    }
+    let aliases = BTreeMap::from([(
+        "color".to_owned(),
+        vec!["colour".to_owned(), "colours".to_owned()],
+    )]);
+    let (index, reference) = engines(&items, true, aliases)?;
+    for attr in ["title", "brand_name", "description"] {
+        for mode in [TypoToleranceMode::True, TypoToleranceMode::Strict] {
+            let q = Query {
+                query_type: QueryType::PrefixNone,
+                disable_typo_tolerance_on_attributes: vec![attr.to_owned()],
+                typo_tolerance: mode,
+                ..query("color")
+            };
+            let actual = index.search(&q)?;
+            assert_agreement(attr, &actual, &reference.search(&q)?);
+            assert_same_without_explain(attr, &index, &q, &actual)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn synonyms_match_reference_engine_1_of_4() {
     assert_controls_match_reference(0, true).unwrap();
 }

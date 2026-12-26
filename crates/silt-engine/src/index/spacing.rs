@@ -409,6 +409,7 @@ impl Index {
                     term: None,
                     term_id: id,
                     kind: MatchKind::Prefix,
+                    also_synonym: false,
                     matched_chars: None,
                 },
                 entry: self.read_term_entry(id)?,
@@ -508,6 +509,7 @@ impl<'i> PostingCollector<'i> {
                 // The index has no such term.
                 term_id: TermId(u32::MAX),
                 kind,
+                also_synonym: false,
                 matched_chars: None,
             },
             entry: TermTableEntry {

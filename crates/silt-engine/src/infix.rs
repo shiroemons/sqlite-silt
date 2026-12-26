@@ -629,6 +629,7 @@ impl<'a> KanaInfixDictionary<'a> {
                 term,
                 term_id: candidate.term_id,
                 kind: candidate.kind,
+                also_synonym: false,
                 matched_chars,
             });
         }
