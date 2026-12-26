@@ -39,6 +39,7 @@ Silt separates **offline index compilation** from **online read-only querying** 
 - Run `silt build` and `silt inspect --verify` during CI/CD or a `FROM scratch` Docker build stage.
 - Bundle `app.sqlite` (opened with `file:/data/app.sqlite?mode=ro&immutable=1`), `catalog.silt`, and `libsilt.so` inside a `gcr.io/distroless/cc-debian12:nonroot` image with `0444`/`0555` permissions owned by `0:0`.
 - No external search infrastructure is required. Deployments can roll back atomically by image digest or tag. The cold open target is under 10 ms. Measure it on the deployed catalog, especially when a facet has many distinct values.
+- For metadata of 1 MiB or more, native builds on multiple CPUs can check the schema hash and facet directory on one worker while the caller indexes string labels. Both checks finish before the index becomes available. WebAssembly, single-CPU environments and processes unable to start a worker run the same checks sequentially.
 
 ### Pattern 2: Local Volume + Hot Reload (Recommended for Fly.io Volumes / VPS)
 - Mount a local NVMe volume (e.g., `/data`) and pull new `.silt` snapshots from object storage (GCS / R2 / S3) to a new versioned filename.

@@ -1044,8 +1044,12 @@ impl Index {
             validate_positions_section(range.slice(bytes)?, header.term_count)?;
         }
 
-        let (metadata, mapped_labels) =
-            parse_metadata(meta_range.slice(bytes)?, meta_range.end, &header)?;
+        let (metadata, mapped_labels, facet_store) = parse_metadata_and_facets(
+            meta_range.slice(bytes)?,
+            meta_range.end,
+            &header,
+            facets_range.map_or(Ok(&[][..]), |range| range.slice(bytes))?,
+        )?;
         let defaults = Box::new(IndexDefaults::from_metadata(&metadata.search_defaults));
         let kana_infix = parse_kana_infix_section(
             bytes,
@@ -1079,8 +1083,8 @@ impl Index {
             )));
         }
 
-        let (facet_store, facet_name_to_id, unsorted_facet_labels) =
-            parse_facets_and_labels(bytes, facets_range, &metadata)?;
+        let facet_name_to_id = facet_ids(&metadata)?;
+        let unsorted_facet_labels = index_unsorted_labels(&metadata.facet_dictionaries)?;
 
         let (external_id_range, fast_columns, text_fields) =
             validate_fast_fields(&header, &metadata, fast_fields_range)?;
@@ -4305,21 +4309,7 @@ fn build_fallback_slices(
     slices
 }
 
-type ParsedFacetsIndex = (
-    FacetStore,
-    HashMap<String, FieldId>,
-    HashMap<String, HashMap<String, i64>>,
-);
-
-fn parse_facets_and_labels(
-    bytes: &[u8],
-    facets_range: Option<ByteRange>,
-    metadata: &IndexMetadata,
-) -> Result<ParsedFacetsIndex> {
-    let facet_store = match facets_range {
-        Some(range) => FacetStore::parse(range.slice(bytes)?)?,
-        None => FacetStore::default(),
-    };
+fn facet_ids(metadata: &IndexMetadata) -> Result<HashMap<String, FieldId>> {
     let mut facet_name_to_id = HashMap::with_capacity(metadata.facet_fields.len());
     for ff in &metadata.facet_fields {
         if facet_name_to_id.insert(ff.name.clone(), ff.id).is_some() {
@@ -4329,8 +4319,7 @@ fn parse_facets_and_labels(
             )));
         }
     }
-    let fallback = index_unsorted_labels(&metadata.facet_dictionaries)?;
-    Ok((facet_store, facet_name_to_id, fallback))
+    Ok(facet_name_to_id)
 }
 
 // The builder assigns IDs in lexical order, so a binary search of the metadata usually suffices.
@@ -4637,26 +4626,57 @@ fn require_section(
         .ok_or_else(|| SiltError::InvalidFormat(format!("missing required section: {kind:?}")))
 }
 
-fn parse_metadata(
+type OpenedMetadata = (IndexMetadata, Option<Box<labels::MappedLabels>>, FacetStore);
+
+fn parse_metadata_and_facets(
     bytes: &[u8],
     file_end: usize,
     header: &FileHeader,
-) -> Result<(IndexMetadata, Option<Box<labels::MappedLabels>>)> {
-    if compute_schema_hash(bytes) != header.schema_hash {
-        return Err(SiltError::InvalidFormat(
-            "metadata schema_hash mismatch".to_owned(),
-        ));
+    facets: &[u8],
+) -> Result<OpenedMetadata> {
+    let validate = || {
+        if compute_schema_hash(bytes) != header.schema_hash {
+            return Err(SiltError::InvalidFormat(
+                "metadata schema_hash mismatch".to_owned(),
+            ));
+        }
+        FacetStore::parse(facets)
+    };
+    let compact = || labels::compact_metadata(bytes, file_end);
+    // Only large dictionaries repay thread startup. The worker borrows the
+    // immutable snapshot and must finish validation before any index is exposed.
+    #[cfg(not(target_family = "wasm"))]
+    if bytes.len() >= 1024 * 1024 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    {
+        return std::thread::scope(|scope| {
+            let Ok(check) = std::thread::Builder::new().spawn_scoped(scope, validate) else {
+                // A process limit must not prevent a read-only index from opening.
+                return finish_metadata(bytes, validate()?, compact());
+            };
+            let labels = compact();
+            let store = check.join().map_err(|_| {
+                SiltError::InvalidFormat("facet validation thread panicked".to_owned())
+            })??;
+            finish_metadata(bytes, store, labels)
+        });
     }
-    let (metadata, mapped) =
-        if let Some((metadata, mapped)) = labels::compact_metadata(bytes, file_end) {
-            (metadata, Some(mapped))
-        } else {
-            let metadata: IndexMetadata = serde_json::from_slice(bytes)
-                .map_err(|err| SiltError::InvalidFormat(format!("invalid metadata JSON: {err}")))?;
-            (metadata, None)
-        };
+    finish_metadata(bytes, validate()?, compact())
+}
+
+fn finish_metadata(
+    bytes: &[u8],
+    store: FacetStore,
+    compact: Option<(IndexMetadata, Box<labels::MappedLabels>)>,
+) -> Result<OpenedMetadata> {
+    let (metadata, mapped) = if let Some((metadata, mapped)) = compact {
+        (metadata, Some(mapped))
+    } else {
+        let metadata: IndexMetadata = serde_json::from_slice(bytes)
+            .map_err(|err| SiltError::InvalidFormat(format!("invalid metadata JSON: {err}")))?;
+        (metadata, None)
+    };
     validate_metadata(&metadata)?;
-    Ok((metadata, mapped))
+    Ok((metadata, mapped, store))
 }
 
 fn validate_metadata(metadata: &IndexMetadata) -> Result<()> {
@@ -4881,6 +4901,44 @@ const fn orders_by_score_first(resolved_sorts: &[ResolvedSort]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_dictionaries_require_valid_metadata_and_facet_data()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut metadata: IndexMetadata = serde_json::from_value(serde_json::json!({
+            "tokenizer_preset": "ja_en_default",
+            "bm25_k1": 1.2,
+            "bm25_b": 0.75,
+            "text_fields": [{"id": 0, "name": "title", "weight": 1.0, "avg_length": 1.0}],
+            "facet_fields": [{"id": 0, "name": "code"}],
+            "fast_fields": []
+        }))?;
+        metadata.facet_dictionaries.insert(
+            "code".to_owned(),
+            (0..100_000).map(|i| format!("item-{i:06}")).collect(),
+        );
+        let mut bytes = serde_json::to_vec(&metadata)?;
+        let mut header =
+            FileHeader::new_v1(100_000, 0, ByteOffset(0), 0, compute_schema_hash(&bytes));
+        let (_, mapped, _) = parse_metadata_and_facets(&bytes, bytes.len(), &header, &[])?;
+        assert!(mapped.is_some());
+        assert!(matches!(
+            parse_metadata_and_facets(&bytes, bytes.len(), &header, &[1, 2, 3]),
+            Err(SiltError::InvalidFormat(_))
+        ));
+
+        bytes.pop();
+        assert!(matches!(
+            parse_metadata_and_facets(&bytes, bytes.len(), &header, &[]),
+            Err(SiltError::InvalidFormat(message)) if message.contains("schema_hash")
+        ));
+        header.schema_hash = compute_schema_hash(&bytes);
+        assert!(matches!(
+            parse_metadata_and_facets(&bytes, bytes.len(), &header, &[]),
+            Err(SiltError::InvalidFormat(message)) if message.contains("metadata JSON")
+        ));
+        Ok(())
+    }
 
     #[test]
     fn sorted_facet_dictionaries_need_no_second_copy() -> Result<()> {
