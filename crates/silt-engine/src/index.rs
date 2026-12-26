@@ -4525,6 +4525,8 @@ impl AttributeSelector {
                     excludes.insert(excluded.to_owned());
                 }
             } else if let Some((root, rest)) = item.split_once('.') {
+                // A stored field can have this name itself, such as a column with a path.
+                includes.insert(item.clone());
                 if !root.is_empty() && !rest.is_empty() {
                     nested_includes
                         .entry(root.to_owned())
@@ -4720,6 +4722,7 @@ impl SnippetSelector {
                     excludes.insert(excluded.to_owned());
                 }
             } else if let Some((root, rest)) = attr_part.split_once('.') {
+                includes.insert(attr_part.to_owned(), words);
                 if !root.is_empty() && !rest.is_empty() {
                     nested_includes
                         .entry(root.to_owned())

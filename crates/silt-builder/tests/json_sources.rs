@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Value, json};
 use silt_builder::{CompiledIndex, ImportOptions, SchemaConfig, infer_schema_from_path};
-use silt_engine::{Index, Query, SearchResponse};
+use silt_engine::{Index, Query, SearchPolicy, SearchResponse};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -220,6 +220,38 @@ fn lists_are_returned_and_highlighted_as_they_are() -> TestResult {
     let name = "<em>Book</em> <em>mug</em>";
     assert_eq!(marked["parts.name"][1]["value"], name, "{marked}");
     assert_eq!(marked["parts"][1]["name"]["value"], name, "{marked}");
+    Ok(())
+}
+
+#[test]
+fn a_column_in_a_list_can_be_returned_by_its_name() -> TestResult {
+    let index = index_of(SCHEMA)?;
+    let names = json!(["Mac", "Book mug", "蓋"]);
+    let query = json!({
+        "q": "mug",
+        "highlight": true,
+        "attributes_to_retrieve": ["parts.name"],
+        "attributes_to_snippet": ["parts.name:1"],
+        "filter": { "parts.maker.name": ["Kinto"] }
+    });
+    let query = Query::from_json_str(&query.to_string())?;
+    let name = |entry: &str| vec![entry.to_owned()];
+    let only_names = SearchPolicy::default().with_allowed_attributes(name("parts.name"));
+    let only_names = SearchPolicy {
+        allowed_query_attributes: Some(name("parts.maker.name")),
+        ..only_names
+    };
+    for policy in [SearchPolicy::default(), only_names] {
+        let response = index.search_with_policy(&query, &policy)?;
+        let hit = response.hits.first().ok_or("no hit")?;
+        let fields = hit.fields.as_ref().ok_or("no fields")?;
+        assert_eq!(fields.keys().collect::<Vec<_>>(), ["parts.name"]);
+        assert_eq!(fields["parts.name"], names);
+        let marked = serde_json::to_value(&hit.highlight_result)?;
+        assert_eq!(marked["parts.name"][1]["value"], "Book <em>mug</em>");
+        let snippets = serde_json::to_value(&hit.snippet_result)?;
+        assert_eq!(snippets["parts.name"][1]["value"], "…<em>mug</em>");
+    }
     Ok(())
 }
 
