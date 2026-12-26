@@ -2515,6 +2515,20 @@ impl Index {
         )?;
         let mut terms = self.scorable_terms(request, matches, &TermSource::Token)?;
 
+        // 語彙展開では同じ語の候補が一つに絞られる。誤字一致が優先されても、
+        // 誤字を許さない列では同義語として検索できるようにする。
+        let own_synonyms = if options.enable_synonyms
+            && options.max_typo_dist > 0
+            && request.scoring_field_mask & request.disable_typo_field_mask != 0
+        {
+            self.metadata.synonyms.get(&token.text)
+        } else {
+            None
+        };
+        if let Some(synonyms) = own_synonyms {
+            terms.extend(self.single_word_synonyms(request, synonyms)?);
+        }
+
         for word in &neighbors.joined {
             let mut matches =
                 self.match_vocabulary(&word.text, word.options, &[], true, query.explain)?;
@@ -2526,13 +2540,24 @@ impl Index {
             terms.extend(self.scorable_terms(request, matches, &TermSource::Joined)?);
         }
         terms.extend(self.single_word_synonyms(request, &neighbors.synonyms)?);
-        if *neighbors != Neighbors::default() {
-            // The closest match of each term counts, and the token itself if there are several.
+        if own_synonyms.is_some() || *neighbors != Neighbors::default() {
             terms.sort_by(|a, b| {
                 let by_decay = b.matched.kind.decay().total_cmp(&a.matched.kind.decay());
                 (a.matched.term_id.cmp(&b.matched.term_id)).then(by_decay)
             });
-            terms.dedup_by_key(|item| item.matched.term_id);
+            // 一致の優先順位は列ごとに適用する。同点なら元のトークンを優先する。
+            let mut previous = None;
+            let mut covered = 0;
+            terms.retain_mut(|item| {
+                let id = item.matched.term_id;
+                if previous != Some(id) {
+                    previous = Some(id);
+                    covered = 0;
+                }
+                item.field_mask &= !covered;
+                covered |= item.field_mask;
+                item.field_mask != 0
+            });
         }
 
         let run_synonyms = &neighbors.synonyms;

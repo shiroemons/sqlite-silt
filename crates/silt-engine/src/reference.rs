@@ -1194,9 +1194,11 @@ impl ReferenceEngine {
             }
         }
 
+        let mut synonyms = BTreeSet::new();
         if enable_synonyms && let Some(syns) = self.schema.synonyms.get(token) {
             for syn in syns {
                 if self.doc_freqs.contains_key(syn) {
+                    synonyms.insert(syn.clone());
                     update_best_match(&mut best_by_term, syn, MatchKind::Synonym);
                 }
             }
@@ -1217,33 +1219,17 @@ impl ReferenceEngine {
             if let [word] = tokenize_query(synonym).as_slice()
                 && self.doc_freqs.contains_key(word)
             {
+                synonyms.insert(word.clone());
                 update_best_match(&mut best_by_term, word, MatchKind::Synonym);
             }
         }
 
-        let mut expanded: Vec<ExpandedTerm> = best_by_term
-            .into_iter()
-            .filter_map(|(term, kind)| {
-                let field_mask = match kind {
-                    MatchKind::Typo1 | MatchKind::Typo2 => {
-                        allowed_field_mask & !disable_typo_field_mask
-                    }
-                    MatchKind::Exact
-                    | MatchKind::Spacing
-                    | MatchKind::Prefix
-                    | MatchKind::Synonym
-                    | MatchKind::Infix => allowed_field_mask,
-                };
-                let counted_df = self.doc_freqs.get(&term).copied().unwrap_or(0);
-                (field_mask != 0).then_some(ExpandedTerm {
-                    term,
-                    kind,
-                    counted_df,
-                    field_mask,
-                    split_tfs: None,
-                })
-            })
-            .collect();
+        let mut expanded = self.scorable_matches(
+            best_by_term,
+            &synonyms,
+            allowed_field_mask,
+            disable_typo_field_mask,
+        );
 
         if may_be_split {
             expanded.extend(self.expand_split(token, allow_prefix, allowed_field_mask));
@@ -1269,6 +1255,46 @@ impl ReferenceEngine {
                 if comparable && kind.decay() > item.kind.decay() {
                     item.counted_df = item.counted_df.max(df);
                 }
+            }
+        }
+        expanded
+    }
+
+    fn scorable_matches(
+        &self,
+        matches: BTreeMap<String, MatchKind>,
+        synonyms: &BTreeSet<String>,
+        allowed: u16,
+        disable_typos: u16,
+    ) -> Vec<ExpandedTerm> {
+        let mut expanded = Vec::with_capacity(matches.len());
+        for (term, kind) in matches {
+            let counted_df = self.doc_freqs.get(&term).copied().unwrap_or(0);
+            let typo = kind.typo_distance() > 0;
+            let field_mask = if typo {
+                allowed & !disable_typos
+            } else {
+                allowed
+            };
+            let alternative = (typo && allowed & disable_typos != 0 && synonyms.contains(&term))
+                .then(|| term.clone());
+            if field_mask != 0 {
+                expanded.push(ExpandedTerm {
+                    term,
+                    kind,
+                    counted_df,
+                    field_mask,
+                    split_tfs: None,
+                });
+            }
+            if let Some(term) = alternative {
+                expanded.push(ExpandedTerm {
+                    term,
+                    kind: MatchKind::Synonym,
+                    counted_df,
+                    field_mask: allowed & disable_typos,
+                    split_tfs: None,
+                });
             }
         }
         expanded

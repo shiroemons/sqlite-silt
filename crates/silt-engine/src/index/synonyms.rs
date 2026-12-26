@@ -74,18 +74,18 @@ impl Index {
         runs
     }
 
-    /// Returns the terms that are a synonym of several words, which `run_synonyms` lists.
+    /// 単語の同義語だけを返す。複数語の同義語には位置の照合が必要になる。
     pub(super) fn single_word_synonyms(
         &self,
         request: &TextRequest<'_>,
-        run_synonyms: &[String],
+        synonyms: &[String],
     ) -> Result<Vec<ExpandedTermItem>> {
         let field_mask = synonym_field_mask(request);
         let mut found = Vec::new();
         if field_mask == 0 {
             return Ok(found);
         }
-        for synonym in run_synonyms {
+        for synonym in synonyms {
             if let [word] = tokenize_query(synonym).as_slice()
                 && let Some(mut item) = self.exact_term(word, field_mask)?
             {

@@ -101,10 +101,14 @@ fn synonyms() -> BTreeMap<String, Vec<String>> {
     synonyms.collect()
 }
 
-fn engines(items: &[SyntheticItem], store_positions: bool) -> Result<(Index, ReferenceEngine)> {
+fn engines(
+    items: &[SyntheticItem],
+    store_positions: bool,
+    synonyms: BTreeMap<String, Vec<String>>,
+) -> Result<(Index, ReferenceEngine)> {
     let schema = BuildSchema {
         store_positions,
-        synonyms: synonyms(),
+        synonyms: synonyms.clone(),
         ..BuildSchema::default_ec_catalog()
     };
     let docs: Vec<BuildDocument> = items.iter().map(BuildDocument::from_synthetic).collect();
@@ -114,7 +118,7 @@ fn engines(items: &[SyntheticItem], store_positions: bool) -> Result<(Index, Ref
 
     let schema = ReferenceSchema {
         store_positions,
-        synonyms: synonyms(),
+        synonyms,
         ..ReferenceSchema::default_ec_catalog()
     };
     let docs = items.iter().map(ReferenceDocument::from_synthetic);
@@ -284,7 +288,7 @@ const CONTROLS: [Control; 16] = [
 /// Compares every search with some of the [`CONTROLS`]. They are split across tests, so that the scans
 /// of the reference engine run at the same time.
 fn assert_controls_match_reference(first: usize, store_positions: bool) -> Result<()> {
-    let (index, reference) = engines(&catalog(300), store_positions)?;
+    let (index, reference) = engines(&catalog(300), store_positions, synonyms())?;
     for (control, make_query) in CONTROLS.iter().skip(first).step_by(4) {
         for search in searches() {
             let label = format!("{control}, {search:?}, positions: {store_positions}");
@@ -293,6 +297,50 @@ fn assert_controls_match_reference(first: usize, store_positions: bool) -> Resul
             assert_agreement(&label, &actual, &reference.search(&q)?);
             assert_same_without_explain(&label, &index, &q, &actual)?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn synonyms_survive_typo_restrictions_per_field() -> Result<()> {
+    let mut items = catalog(2);
+    for (item, (title, brand)) in items.iter_mut().zip([("colour", ""), ("", "colour")]) {
+        item.title = title.to_owned();
+        item.brand_name = brand.to_owned();
+        item.description.clear();
+    }
+    let aliases = BTreeMap::from([
+        ("color".to_owned(), vec!["colour".to_owned()]),
+        ("colours chart".to_owned(), vec!["colour".to_owned()]),
+    ]);
+    let (index, reference) = engines(&items, true, aliases)?;
+    for text in ["color", "colours chart"] {
+        let mut q = Query {
+            query_type: QueryType::PrefixNone,
+            disable_typo_tolerance_on_attributes: vec!["title".to_owned()],
+            ..query(text)
+        };
+        let actual = index.search(&q)?;
+        assert_eq!(actual.total_hits, 2);
+        assert_agreement(text, &actual, &reference.search(&q)?);
+        assert_same_without_explain(text, &index, &q, &actual)?;
+        for hit in &actual.hits {
+            let on_title = items
+                .first()
+                .is_some_and(|item| item.external_id == hit.external_id);
+            let kind = if on_title {
+                MatchKind::Synonym
+            } else {
+                MatchKind::Typo1
+            };
+            assert_eq!(matched_terms(hit).first(), Some(&("colour", kind)));
+        }
+        q.restrict_searchable_attributes = Some(vec!["title".to_owned()]);
+        let restricted = index.search(&q)?;
+        assert_eq!(restricted.total_hits, 1);
+        assert_agreement(text, &restricted, &reference.search(&q)?);
+        q.enable_synonyms = false;
+        assert_eq!(index.search(&q)?.total_hits, 0);
     }
     Ok(())
 }
@@ -325,7 +373,7 @@ fn synonyms_match_reference_engine_without_positions() {
 /// Lists of more than one block have maximum scores to skip by, also those put together by a search.
 #[test]
 fn long_lists_of_synonyms_match_reference_engine() {
-    let (index, reference) = engines(&catalog(4_000), true).unwrap();
+    let (index, reference) = engines(&catalog(4_000), true, synonyms()).unwrap();
     for q in ["tv", "tele vision", "earphone", "coffee maker stand"] {
         let q = query(q);
         let actual = index.search(&q).unwrap();
