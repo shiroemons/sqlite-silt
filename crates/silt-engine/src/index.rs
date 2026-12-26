@@ -466,6 +466,8 @@ struct Neighbors {
 #[derive(Debug, Clone)]
 struct ExpandedGroup {
     query_term: String,
+    /// 引用された語は、前方一致の設定にかかわらず完全一致だけを強調する。
+    exact_only: bool,
     /// Whether the token also matches the start of longer terms ([`TextRequest::expand_options`]).
     allow_prefix: bool,
     /// The token joined with its neighbors.
@@ -2477,6 +2479,7 @@ impl Index {
             if !terms.is_empty() || request.requires(attempt, token) {
                 groups.push(ExpandedGroup {
                     query_term: token.text.clone(),
+                    exact_only: token.exact_only,
                     allow_prefix: options.allow_prefix,
                     joined: neighbors.joined,
                     terms,
@@ -4913,6 +4916,7 @@ fn build_highlight_plan(
         let mut exact_terms = Vec::new();
         let mut has_prefix_match = false;
         let mut partial = PartialMatches {
+            exact_only: group.exact_only,
             only_whole_words: !group.allow_prefix,
             ..PartialMatches::default()
         };

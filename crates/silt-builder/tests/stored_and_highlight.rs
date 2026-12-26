@@ -5,7 +5,10 @@
 use silt_builder::{
     BuildDocument, BuildSchema, SchemaConfig, build_from_jsonl, build_iter_to_bytes,
 };
-use silt_engine::{CatalogPreset, Index, Query, SearchPolicy, SyntheticCatalogIter};
+use silt_engine::{
+    CatalogPreset, HighlightField, HighlightNode, Index, Query, SearchPolicy, SnippetField,
+    SnippetNode, SyntheticCatalogIter,
+};
 
 const STORED_SCHEMA: &str = r#"
 [source]
@@ -258,6 +261,60 @@ fn highlights_only_matched_prefix_and_halfwidth_kana_without_false_substrings() 
 
     let _ = std::fs::remove_file(&jsonl_path);
     let _ = std::fs::remove_file(&silt_path);
+    Ok(())
+}
+
+fn highlight_title(
+    title: &str,
+    q: &str,
+) -> Result<(HighlightField, SnippetField), Box<dyn std::error::Error>> {
+    let documents =
+        SyntheticCatalogIter::with_default_seed(CatalogPreset::Custom(1)).map(|mut item| {
+            title.clone_into(&mut item.title);
+            BuildDocument::from_synthetic_with_stored(&item)
+        });
+    let (bytes, _) =
+        build_iter_to_bytes(&BuildSchema::default_ec_catalog_with_stored(), documents)?;
+    let index = Index::from_bytes(bytes)?;
+    let query = Query {
+        q: q.to_owned(),
+        advanced_syntax: true,
+        highlight: true,
+        attributes_to_highlight: Some(vec!["title".to_owned()]),
+        attributes_to_snippet: Some(vec!["title:10".to_owned()]),
+        ..Query::default()
+    };
+    let hit = index
+        .search(&query)?
+        .hits
+        .into_iter()
+        .next()
+        .ok_or("no hit")?;
+    let Some(HighlightNode::Field(field)) =
+        hit.highlight_result.and_then(|mut map| map.remove("title"))
+    else {
+        return Err("missing title highlight".into());
+    };
+    let Some(SnippetNode::Field(snippet)) =
+        hit.snippet_result.and_then(|mut map| map.remove("title"))
+    else {
+        return Err("missing title snippet".into());
+    };
+    Ok((field, snippet))
+}
+
+#[test]
+fn quoted_single_kanji_highlights_only_standalone_matches() -> Result<(), Box<dyn std::error::Error>>
+{
+    for (q, expected) in [
+        ("\"鍋\"", "<em>鍋</em> 土鍋 鍋物"),
+        ("鍋", "<em>鍋</em> 土<em>鍋</em> <em>鍋</em>物"),
+    ] {
+        let (field, snippet) = highlight_title("鍋 土鍋 鍋物", q)?;
+        assert_eq!(field.value, expected);
+        assert_eq!(snippet.value, expected);
+        assert_eq!(field.matched_words, ["鍋"]);
+    }
     Ok(())
 }
 

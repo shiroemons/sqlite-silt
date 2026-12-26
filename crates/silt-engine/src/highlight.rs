@@ -146,6 +146,8 @@ fn single_kanji_char(term: &str) -> Option<char> {
 /// Terms that matched a query token only in part.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PartialMatches {
+    /// 引用した漢字一文字は複合語内の一致対象に含めない。
+    pub(crate) exact_only: bool,
     /// `Some(allow_prefix)` when the token matched inside compounds as written. The part to highlight
     /// follows from the document text alone, so these terms are not listed one by one.
     pub(crate) infix_prefix: Option<bool>,
@@ -455,12 +457,14 @@ impl HighlightPlan {
                 single_kanji_chars.push(ch);
             }
         };
-        push_kanji(&norm_token);
-        for term in &exact_set {
-            push_kanji(term);
-        }
-        if let Some(ref p) = prefix_entry {
-            push_kanji(&p.term);
+        if !partial.exact_only {
+            push_kanji(&norm_token);
+            for term in &exact_set {
+                push_kanji(term);
+            }
+            if let Some(ref p) = prefix_entry {
+                push_kanji(&p.term);
+            }
         }
         self.groups.push(HighlightGroup {
             query_token: norm_token,
