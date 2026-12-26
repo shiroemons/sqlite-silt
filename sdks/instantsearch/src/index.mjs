@@ -164,6 +164,11 @@ export function parseAlgoliaParams(request) {
   if (typeof rawParams === "string") {
     const sp = new URLSearchParams(rawParams);
     for (const [k, rawVal] of sp.entries()) {
+      // 引用符はフレーズ検索の構文で、true なども検索文字列になり得る。
+      if (k === "query" || k === "facetQuery" || k === "filters") {
+        merged[k] = rawVal;
+        continue;
+      }
       if (
         rawVal.startsWith("[") ||
         rawVal.startsWith("{") ||

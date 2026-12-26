@@ -547,7 +547,10 @@ fn parse_urlencoded_algolia_params(qs: &str) -> Map<String, Value> {
         if key.is_empty() {
             continue;
         }
-        let parsed = if val.starts_with('[')
+        // 引用符はフレーズ検索の構文で、true なども検索文字列になり得る。
+        let parsed = if matches!(key.as_str(), "query" | "facetQuery" | "filters") {
+            Value::String(val)
+        } else if val.starts_with('[')
             || val.starts_with('{')
             || (val.len() >= 2 && val.starts_with('"') && val.ends_with('"'))
         {
@@ -1562,9 +1565,28 @@ fn parse_distinct_param(val: Option<&Value>) -> Option<DistinctConfig> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use silt_engine::unescape_algolia_value;
 
-    use super::highlight_facet_label;
+    use super::{extract_merged_params, highlight_facet_label};
+
+    #[test]
+    fn encoded_search_text_matches_json_params() {
+        let encoded = extract_merged_params(json!({
+            "params": "query=%22cable%20USB-C%22&facetQuery=true&filters=false&advancedSyntax=true&facets=%5B%22brand%22%5D"
+        }));
+        let typed = extract_merged_params(json!({
+            "params": {
+                "query": "\"cable USB-C\"", "facetQuery": "true", "filters": "false",
+                "advancedSyntax": true, "facets": ["brand"]
+            }
+        }));
+        assert_eq!(encoded, typed);
+        for text in ["true", "false", "[1]", "{}"] {
+            let params = extract_merged_params(json!({"params": format!("query={text}")}));
+            assert_eq!(params.get("query"), Some(&json!(text)));
+        }
+    }
 
     #[test]
     fn highlights_facet_labels_with_kana_and_width_folding() {

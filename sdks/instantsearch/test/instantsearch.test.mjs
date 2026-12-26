@@ -163,6 +163,21 @@ test("a batch reads index metadata once and bounds only without statistics", asy
   assert.equal(without.results[0].facets_stats.price.max, 3);
 });
 
+test("encoded search text matches JSON params", () => {
+  for (const query of ['"cable USB-C"', "true", "false", "[1]", "{}"]) {
+    const text = { query, facetQuery: "true", filters: "false" };
+    const params = new URLSearchParams({
+      ...text,
+      advancedSyntax: "true",
+      facets: '["brand"]',
+    }).toString();
+    assert.deepEqual(
+      parseAlgoliaParams({ params }),
+      parseAlgoliaParams({ params: { ...text, advancedSyntax: true, facets: ["brand"] } }),
+    );
+  }
+});
+
 test("parseIndexNameAndSort & translateAlgoliaRequestToSiltQuery", () => {
   assert.deepEqual(parseIndexNameAndSort("places:population:desc"), {
     alias: "places",
