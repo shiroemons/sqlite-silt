@@ -14,17 +14,18 @@ use crate::text::{QueryTokenSpec, tokenize_query};
 /// Neighboring words of a query that have synonyms as a whole.
 #[derive(Debug, Clone)]
 pub(super) struct SynonymRun {
-    words: Vec<String>,
+    /// The words with a space between them.
+    words: String,
+    word_count: usize,
     synonyms: Vec<String>,
 }
 
-impl SynonymRun {
-    /// Returns whether `tokens` start with the words, none of which is quoted.
-    fn starts(&self, tokens: &[QueryTokenSpec]) -> bool {
-        tokens.len() >= self.words.len()
-            && (tokens.iter().zip(&self.words))
-                .all(|(token, word)| !token.exact_only && token.text == *word)
-    }
+/// Returns whether `tokens` start with `words`, which have a space between them, and none is quoted.
+fn starts_with(tokens: &[QueryTokenSpec], words: &str) -> bool {
+    let mut tokens = tokens.iter();
+    words
+        .split(' ')
+        .all(|word| (tokens.next()).is_some_and(|token| !token.exact_only && token.text == word))
 }
 
 impl TextRequest<'_> {
@@ -32,10 +33,10 @@ impl TextRequest<'_> {
     pub(super) fn run_synonyms(&self, attempt: Attempt<'_>, position: usize) -> Vec<String> {
         let mut found: Vec<String> = Vec::new();
         for run in &self.synonym_runs {
-            let first = position.saturating_add(1).saturating_sub(run.words.len());
+            let first = position.saturating_add(1).saturating_sub(run.word_count);
             let is_here = (first..=position)
                 .filter_map(|start| attempt.tokens.get(start..))
-                .any(|tokens| run.starts(tokens));
+                .any(|tokens| starts_with(tokens, &run.words));
             if is_here {
                 found.extend(run.synonyms.iter().cloned());
             }
@@ -45,13 +46,13 @@ impl TextRequest<'_> {
 }
 
 impl Index {
-    /// Returns the neighboring words of `tokens` that have synonyms as a whole.
+    /// Returns the neighboring words of `tokens` that have synonyms as a whole, each only once.
     pub(super) fn synonym_runs(&self, query: &Query, tokens: &[QueryTokenSpec]) -> Vec<SynonymRun> {
         let synonyms = &self.metadata.synonyms;
         if !query.enable_synonyms || synonyms.is_empty() {
             return Vec::new();
         }
-        let mut runs = Vec::new();
+        let mut runs: Vec<SynonymRun> = Vec::new();
         for start in 0..tokens.len().saturating_sub(1) {
             let rest = tokens.get(start..).unwrap_or_default();
             let Some(first) = rest.first() else {
@@ -61,12 +62,12 @@ impl Index {
             let candidates = (synonyms.range(prefix.clone()..))
                 .take_while(|(words, _)| words.starts_with(prefix.as_str()));
             for (words, synonyms) in candidates {
-                let run = SynonymRun {
-                    words: words.split(' ').map(str::to_owned).collect(),
-                    synonyms: synonyms.clone(),
-                };
-                if run.starts(rest) {
-                    runs.push(run);
+                if starts_with(rest, words) && runs.iter().all(|run| run.words != *words) {
+                    runs.push(SynonymRun {
+                        words: words.clone(),
+                        word_count: words.split(' ').count(),
+                        synonyms: synonyms.clone(),
+                    });
                 }
             }
         }
