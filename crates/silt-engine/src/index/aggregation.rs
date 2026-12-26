@@ -8,7 +8,7 @@ use roaring::RoaringBitmap;
 
 use super::{Index, MatchSummary, RuntimeFastColumn};
 use crate::error::Result;
-use crate::facets::FacetEntry;
+use crate::facets::FacetValues;
 use crate::filter::visit_elements;
 use crate::format::FastFieldKind;
 use crate::query::{FacetBucket, FacetSortOrder, FacetStats, Query, RatingFacetSpec};
@@ -100,13 +100,16 @@ impl Index {
 
     /// Numeric keys sort differently from their decimal strings. Older dictionaries
     /// can also use non-lexical IDs, and missing labels fall back to decimal strings.
-    fn labels_in_key_order(&self, field: &str, entries: &[FacetEntry]) -> bool {
+    fn labels_in_key_order(&self, field: &str, entries: &FacetValues) -> bool {
         let Some(labels) = self.metadata.facet_dictionaries.get(field) else {
             return false;
         };
         !self.unsorted_facet_labels.contains_key(field)
-            && entries.first().is_some_and(|first| first.value_key >= 0)
-            && entries.last().is_some_and(|last| {
+            && entries
+                .iter()
+                .next()
+                .is_some_and(|first| first.value_key >= 0)
+            && entries.iter().next_back().is_some_and(|last| {
                 usize::try_from(last.value_key).is_ok_and(|key| key < labels.len())
             })
     }
@@ -140,8 +143,9 @@ impl Index {
             }
             let mut counted = Vec::new();
             let dict = self.metadata.facet_dictionaries.get(field_name);
-            if let Some(&field_id) = self.facet_name_to_id.get(field_name) {
-                let entries = self.facet_store.entries_for_field(field_id);
+            if let Some(&field_id) = self.facet_name_to_id.get(field_name)
+                && let Some(entries) = self.facet_store.values(field_id)
+            {
                 // A label search may touch only a handful of bitmaps. Do not fault in
                 // every payload just to decide whether the scan can end early.
                 let singletons = if norm_fq.is_some() {

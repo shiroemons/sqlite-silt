@@ -43,35 +43,12 @@ pub struct FacetEntry {
 }
 
 impl FacetEntry {
-    /// The portable no-run encoding of one document has one array container,
-    /// cardinality minus one of zero and an offset of 16. Leave all other
-    /// encodings, including malformed ones, to the checked bitmap decoder.
-    pub(crate) fn singleton_doc(&self, section: &[u8]) -> Option<DocId> {
-        let bytes = section.get(bitmap_range(section, self.directory_index).ok()?)?;
-        let [
-            0x3a,
-            0x30,
-            0,
-            0,
-            1,
-            0,
-            0,
-            0,
-            hi0,
-            hi1,
-            0,
-            0,
-            16,
-            0,
-            0,
-            0,
-            lo0,
-            lo1,
-        ] = bytes
-        else {
-            return None;
-        };
-        Some(DocId(u32::from_le_bytes([*lo0, *lo1, *hi0, *hi1])))
+    const fn view(&self) -> FacetValue<'_> {
+        FacetValue {
+            value_key: self.value_key,
+            directory_index: self.directory_index,
+            page: &self.page,
+        }
     }
 
     /// Returns the deserialized [`RoaringBitmap`] for this facet value, caching it lazily.
@@ -79,6 +56,37 @@ impl FacetEntry {
     /// # Errors
     /// Returns [`SiltError::InvalidFormat`] if the serialized Roaring bytes are corrupted.
     pub fn bitmap(&self, section_bytes: &[u8]) -> Result<&RoaringBitmap> {
+        self.view().bitmap(section_bytes)
+    }
+}
+
+/// A scan borrows the cache page without cloning an `Arc` for each key.
+pub(crate) struct FacetValue<'a> {
+    pub(crate) value_key: i64,
+    directory_index: usize,
+    page: &'a Arc<BitmapPage>,
+}
+
+impl<'a> FacetValue<'a> {
+    /// The portable no-run encoding of one document has one array container,
+    /// cardinality minus one of zero and an offset of 16. Leave all other
+    /// encodings, including malformed ones, to the checked bitmap decoder.
+    pub(crate) fn singleton_doc(&self, section: &[u8]) -> Option<DocId> {
+        let bytes = section.get(bitmap_range(section, self.directory_index).ok()?)?;
+        let ([cookie, containers, high, offset], [lo0, lo1]) = bytes.as_chunks::<4>() else {
+            return None;
+        };
+        let [hi0, hi1, 0, 0] = high else { return None };
+        if u32::from_le_bytes(*cookie) != 12_346
+            || u32::from_le_bytes(*containers) != 1
+            || u32::from_le_bytes(*offset) != 16
+        {
+            return None;
+        }
+        Some(DocId(u32::from_le_bytes([*lo0, *lo1, *hi0, *hi1])))
+    }
+
+    pub(crate) fn bitmap(&self, section_bytes: &[u8]) -> Result<&'a RoaringBitmap> {
         let page = self
             .page
             .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
@@ -102,9 +110,16 @@ impl FacetEntry {
 
 fn bitmap_range(section: &[u8], index: usize) -> Result<Range<usize>> {
     let base = FACET_HEADER_SIZE.saturating_add(index.saturating_mul(FACET_ENTRY_SIZE));
-    let len = usize::try_from(read_u32_le(section, base.saturating_add(4))?)
+    let record = section
+        .get(base..base.saturating_add(FACET_ENTRY_SIZE))
+        .ok_or_else(|| SiltError::InvalidFormat("truncated facet record".to_owned()))?;
+    record_range(record)
+}
+
+fn record_range(record: &[u8]) -> Result<Range<usize>> {
+    let len = usize::try_from(read_u32_le(record, 4)?)
         .map_err(|_| SiltError::InvalidFormat("facet bitmap len exceeds usize".to_owned()))?;
-    let start = usize::try_from(read_u64_le(section, base.saturating_add(16))?)
+    let start = usize::try_from(read_u64_le(record, 16)?)
         .map_err(|_| SiltError::InvalidFormat("facet bitmap offset exceeds usize".to_owned()))?;
     let end = start
         .checked_add(len)
@@ -173,10 +188,93 @@ const MAX_ORDINAL_BYTES: u64 = 32 * 1_024 * 1_024;
 /// Cost of building an ordinal column, in document reads per document.
 const ORDINAL_BUILD_READS_PER_DOC: u64 = 2;
 
+/// Dictionary IDs usually form a consecutive run. Its keys and record numbers
+/// can be recovered from two starting values without copying the directory.
+#[derive(Debug)]
+pub(crate) struct DenseValues {
+    first_key: i64,
+    first_record: usize,
+    len: usize,
+    pages: Vec<Arc<BitmapPage>>,
+    // Only callers of the slice API need an owned entry per value.
+    entries: OnceLock<Vec<FacetEntry>>,
+}
+
+impl DenseValues {
+    fn get(&self, index: usize) -> Option<FacetValue<'_>> {
+        if index >= self.len {
+            return None;
+        }
+        Some(FacetValue {
+            value_key: self.first_key.checked_add(i64::try_from(index).ok()?)?,
+            directory_index: self.first_record.checked_add(index)?,
+            page: self.pages.get(index / CACHE_PAGE_SIZE)?,
+        })
+    }
+
+    fn materialize(&self) -> Vec<FacetEntry> {
+        (0..self.len)
+            .filter_map(|i| self.get(i))
+            .map(|value| FacetEntry {
+                value_key: value.value_key,
+                directory_index: value.directory_index,
+                page: Arc::clone(value.page),
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum FacetValues {
+    Explicit(Vec<FacetEntry>),
+    Dense(Box<DenseValues>),
+}
+
+impl Default for FacetValues {
+    fn default() -> Self {
+        Self::Explicit(Vec::new())
+    }
+}
+
+impl FacetValues {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Explicit(entries) => entries.len(),
+            Self::Dense(run) => run.len,
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<FacetValue<'_>> {
+        match self {
+            Self::Explicit(entries) => entries.get(index).map(FacetEntry::view),
+            Self::Dense(run) => run.get(index),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = FacetValue<'_>> {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+
+    fn as_slice(&self) -> &[FacetEntry] {
+        match self {
+            Self::Explicit(entries) => entries,
+            Self::Dense(run) => run.entries.get_or_init(|| run.materialize()),
+        }
+    }
+
+    fn find(&self, key: i64) -> Option<FacetValue<'_>> {
+        let index = match self {
+            Self::Explicit(entries) => entries.binary_search_by_key(&key, |e| e.value_key).ok()?,
+            Self::Dense(run) => usize::try_from(key.checked_sub(run.first_key)?).ok()?,
+        };
+        self.get(index)
+    }
+}
+
 /// Facet values of one field.
 #[derive(Debug, Default)]
 struct FieldFacets {
-    entries: Vec<FacetEntry>,
+    entries: FacetValues,
     // A unique label per document needs neither a bitmap cache nor an ordinal column.
     all_singletons: OnceLock<bool>,
     // All-document counts are independent of the maximum rating requested by a query.
@@ -185,6 +283,74 @@ struct FieldFacets {
     ordinals: OnceLock<Option<Ordinals>>,
     /// Document reads that an ordinal column would have saved so far.
     missed_savings: AtomicU64,
+}
+
+impl FieldFacets {
+    fn append(
+        &mut self,
+        records: &[[u8; FACET_ENTRY_SIZE]],
+        first_record: usize,
+        payload: Range<usize>,
+    ) -> Result<()> {
+        let mut previous = self.entries.iter().next_back().map(|entry| entry.value_key);
+        let mut dense = previous.is_none() && records.len() >= CACHE_PAGE_SIZE;
+        for record in records {
+            let reserved = read_u16_le(record, 2)?;
+            if reserved != 0 {
+                return Err(SiltError::InvalidFormat(format!(
+                    "non-zero facet directory reserved field: {reserved:#x}"
+                )));
+            }
+            let Range { start, end } = record_range(record)?;
+            if start < payload.start || end > payload.end {
+                return Err(SiltError::InvalidFormat(format!(
+                    "facet bitmap range {start}..{end} out of bounds ({payload:?})"
+                )));
+            }
+            let key = read_i64_le(record, 8)?;
+            if let Some(prev) = previous {
+                if key <= prev {
+                    return Err(SiltError::InvalidFormat(
+                        "facet directory keys are not strictly ascending per field".to_owned(),
+                    ));
+                }
+                dense &= prev.checked_add(1) == Some(key);
+            }
+            previous = Some(key);
+        }
+        if dense && let Some(first) = records.first() {
+            self.entries = FacetValues::Dense(Box::new(DenseValues {
+                first_key: read_i64_le(first, 8)?,
+                first_record,
+                len: records.len(),
+                pages: (0..records.len().div_ceil(CACHE_PAGE_SIZE))
+                    .map(|_| Arc::new(BitmapPage::new()))
+                    .collect(),
+                entries: OnceLock::new(),
+            }));
+            return Ok(());
+        }
+        // Older directories may split a field over several runs. Keep their
+        // original record numbers even when the value keys are consecutive.
+        let mut entries = match std::mem::take(&mut self.entries) {
+            FacetValues::Explicit(entries) => entries,
+            FacetValues::Dense(run) => run.materialize(),
+        };
+        entries.reserve(records.len());
+        for (group, chunk) in records.chunks(CACHE_PAGE_SIZE).enumerate() {
+            let page = Arc::new(BitmapPage::new());
+            let start = first_record.saturating_add(group.saturating_mul(CACHE_PAGE_SIZE));
+            for (i, record) in chunk.iter().enumerate() {
+                entries.push(FacetEntry {
+                    value_key: read_i64_le(record, 8)?,
+                    directory_index: start.saturating_add(i),
+                    page: Arc::clone(&page),
+                });
+            }
+        }
+        self.entries = FacetValues::Explicit(entries);
+        Ok(())
+    }
 }
 
 /// Validated directory of portable Roaring Bitmaps grouped by [`FieldId`].
@@ -221,48 +387,20 @@ impl FacetStore {
         let dir_end = FACET_HEADER_SIZE
             .checked_add(dir_bytes)
             .ok_or_else(|| SiltError::InvalidFormat("facet directory end overflow".to_owned()))?;
-        if dir_end > section_bytes.len() {
-            return Err(SiltError::InvalidFormat(
-                "truncated RoaringFacets directory".to_owned(),
-            ));
-        }
-
+        let directory = section_bytes
+            .get(FACET_HEADER_SIZE..dir_end)
+            .ok_or_else(|| {
+                SiltError::InvalidFormat("truncated RoaringFacets directory".to_owned())
+            })?;
+        let (records, _) = directory.as_chunks::<FACET_ENTRY_SIZE>();
         let mut by_field: BTreeMap<FieldId, FieldFacets> = BTreeMap::new();
-        let mut page = Arc::new(BitmapPage::new());
-        for idx in 0..entry_count {
-            let base = FACET_HEADER_SIZE.saturating_add(idx.saturating_mul(FACET_ENTRY_SIZE));
-            let field_id = FieldId(read_u16_le(section_bytes, base)?);
-            let reserved = read_u16_le(section_bytes, base.saturating_add(2))?;
-            if reserved != 0 {
-                return Err(SiltError::InvalidFormat(format!(
-                    "non-zero facet directory reserved field: {reserved:#x}"
-                )));
-            }
-            let value_key = read_i64_le(section_bytes, base.saturating_add(8))?;
-            let Range { start, end } = bitmap_range(section_bytes, idx)?;
-            if start < dir_end || end > section_bytes.len() {
-                return Err(SiltError::InvalidFormat(format!(
-                    "facet bitmap range {start}..{end} out of bounds ({dir_end}..{})",
-                    section_bytes.len()
-                )));
-            }
-
-            let list = &mut by_field.entry(field_id).or_default().entries;
-            if let Some(prev) = list.last()
-                && value_key <= prev.value_key
-            {
-                return Err(SiltError::InvalidFormat(
-                    "facet directory keys are not strictly ascending per field".to_owned(),
-                ));
-            }
-            if idx != 0 && idx.is_multiple_of(CACHE_PAGE_SIZE) {
-                page = Arc::new(BitmapPage::new());
-            }
-            list.push(FacetEntry {
-                value_key,
-                directory_index: idx,
-                page: Arc::clone(&page),
-            });
+        let mut first_record = 0_usize;
+        for group in records.chunk_by(|a, b| a.get(..2) == b.get(..2)) {
+            let Some(first) = group.first() else { continue };
+            let field_id = FieldId(read_u16_le(first, 0)?);
+            let field = by_field.entry(field_id).or_default();
+            field.append(group, first_record, dir_end..section_bytes.len())?;
+            first_record = first_record.saturating_add(group.len());
         }
 
         Ok(Self {
@@ -277,6 +415,10 @@ impl FacetStore {
         self.by_field
             .get(&field_id)
             .map_or(&[], |field| field.entries.as_slice())
+    }
+
+    pub(crate) fn values(&self, field_id: FieldId) -> Option<&FacetValues> {
+        self.by_field.get(&field_id).map(|field| &field.entries)
     }
 
     /// A label search can reuse a previous scan without paging in unrelated bitmaps.
@@ -374,10 +516,10 @@ impl FacetStore {
                 let built = if used.saturating_add(bytes) > MAX_ORDINAL_BYTES {
                     None
                 } else if width == 1 {
-                    build_ordinals(&field.entries, section_bytes, doc_count, u8::MAX)
+                    build_ordinals(field.entries.as_slice(), section_bytes, doc_count, u8::MAX)
                         .map(Ordinals::Narrow)
                 } else {
-                    build_ordinals(&field.entries, section_bytes, doc_count, u16::MAX)
+                    build_ordinals(field.entries.as_slice(), section_bytes, doc_count, u16::MAX)
                         .map(Ordinals::Wide)
                 };
                 if built.is_none() {
@@ -398,11 +540,10 @@ impl FacetStore {
         field_id: FieldId,
         value_key: i64,
     ) -> Result<Option<&RoaringBitmap>> {
-        let entries = self.entries_for_field(field_id);
-        let Ok(idx) = entries.binary_search_by_key(&value_key, |entry| entry.value_key) else {
-            return Ok(None);
-        };
-        let Some(entry) = entries.get(idx) else {
+        let Some(entry) = self
+            .values(field_id)
+            .and_then(|values| values.find(value_key))
+        else {
             return Ok(None);
         };
         entry.bitmap(section_bytes).map(Some)
@@ -536,6 +677,71 @@ mod tests {
     }
 
     #[test]
+    fn dense_keys_keep_bitmap_identity_across_pages_and_the_slice_api() -> Result<()> {
+        let values = (0..300_u32)
+            .map(|id| (i64::from(id) - 150, RoaringBitmap::from_iter([id])))
+            .collect();
+        let first = BTreeMap::from([(1, RoaringBitmap::from_iter([900]))]);
+        let bytes =
+            encode_facet_store(&BTreeMap::from([(FieldId(0), first), (FieldId(1), values)]))?;
+        let store = FacetStore::parse(&bytes)?;
+        let field = FieldId(1);
+        for key in [i64::MIN, -151, 150, i64::MAX] {
+            assert!(store.get_bitmap(&bytes, field, key)?.is_none());
+        }
+        for (id, entry) in (0..300_u32).zip(store.entries_for_field(field)) {
+            assert_eq!(entry.value_key, i64::from(id) - 150);
+            let bitmap = store.get_bitmap(&bytes, field, entry.value_key)?;
+            assert_eq!(bitmap, Some(&RoaringBitmap::from_iter([id])));
+            assert!(bitmap.is_some_and(|b| {
+                entry
+                    .bitmap(&bytes)
+                    .is_ok_and(|other| std::ptr::eq(b, other))
+            }));
+        }
+        assert_eq!(store.entries_for_field(field).len(), 300);
+        Ok(())
+    }
+
+    #[test]
+    fn late_gaps_and_interleaved_fields_preserve_the_directory_order() -> Result<()> {
+        let values = (0..300_u32)
+            .map(|id| {
+                (
+                    i64::from(id) + i64::from(id > 260),
+                    RoaringBitmap::from_iter([id]),
+                )
+            })
+            .collect();
+        let mut bytes = encode_facet_store(&BTreeMap::from([(FieldId(0), values)]))?;
+        let store = FacetStore::parse(&bytes)?;
+        assert!(store.get_bitmap(&bytes, FieldId(0), 261)?.is_none());
+        assert_eq!(
+            store.get_bitmap(&bytes, FieldId(0), 262)?,
+            Some(&RoaringBitmap::from_iter([261]))
+        );
+        let split = FACET_HEADER_SIZE + 150 * FACET_ENTRY_SIZE;
+        if let Some(id) = bytes.get_mut(split) {
+            *id = 1;
+        }
+        let store = FacetStore::parse(&bytes)?;
+        assert_eq!(store.entries_for_field(FieldId(0)).len(), 299);
+        assert_eq!(
+            store.get_bitmap(&bytes, FieldId(1), 150)?,
+            Some(&RoaringBitmap::from_iter([150]))
+        );
+        assert_eq!(
+            store.get_bitmap(&bytes, FieldId(0), 151)?,
+            Some(&RoaringBitmap::from_iter([151]))
+        );
+        if let Some(reserved) = bytes.get_mut(FACET_HEADER_SIZE + 299 * FACET_ENTRY_SIZE + 2) {
+            *reserved = 1;
+        }
+        assert!(FacetStore::parse(&bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_corrupt_facet_directory() {
         assert!(FacetStore::parse(&[1, 2, 3]).is_err());
         let mut bad = vec![0_u8; FACET_HEADER_SIZE + FACET_ENTRY_SIZE];
@@ -565,7 +771,7 @@ mod tests {
         ]);
         assert!(store.all_singletons(&bytes, FieldId(0), u32::MAX));
         for (entry, id) in store.entries_for_field(FieldId(0)).iter().zip(ids) {
-            assert_eq!(entry.singleton_doc(&bytes), Some(DocId(id)));
+            assert_eq!(entry.view().singleton_doc(&bytes), Some(DocId(id)));
         }
     }
 

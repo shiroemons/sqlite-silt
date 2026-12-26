@@ -203,16 +203,17 @@ impl Index {
         };
         let ids = (query.facets.iter()).filter_map(|name| self.facet_name_to_id.get(name));
         let limit = facet_buffer_limit(query.facet_limit);
-        ids.map(|&id| {
-            let values = self.facet_store.entries_for_field(id).len();
-            let counts = if Ordinals::width(values).is_some() {
-                values.saturating_mul(size_of::<u64>())
-            } else {
-                0
-            };
-            counts.saturating_add(values.min(limit).saturating_mul(bytes_per_value))
-        })
-        .max()
-        .unwrap_or(0)
+        ids.filter_map(|&id| self.facet_store.values(id))
+            .map(|entries| {
+                let values = entries.len();
+                let counts = if Ordinals::width(values).is_some() {
+                    values.saturating_mul(size_of::<u64>())
+                } else {
+                    0
+                };
+                counts.saturating_add(values.min(limit).saturating_mul(bytes_per_value))
+            })
+            .max()
+            .unwrap_or(0)
     }
 }
