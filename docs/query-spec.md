@@ -141,6 +141,9 @@ A query that has a key replaces the default as a whole. `boost`, for example, is
 - In Go, `Query` cannot say `false`, `0`, or an empty list. Use `SearchJSON` or `HitsJSON` to replace a default by one of them.
 
 ### Filter Predicates, Boolean AST, Optional Filters & Dynamic Facet Stats
+
+Unknown keys in numeric ranges reject the entire query, including when a valid bound is also present. For equality, use `"filters": "price = 100"` or `"filter": {"price": {"gte": 100, "lte": 100}}`. The range object does not accept `eq`.
+
 - **Integer facets (`u32`, `i64`, `u32[]`, `i64[]`)**: Pass an integer array (e.g. `"category_id": [10, 12]`).
 - **String facets (`string`, `string[]`)**: Pass a string array (e.g. `"tags": ["gift", "sale"]`). Dictionary-encoded string buckets include `"label"` alongside `"value"` and `"count"` in `response.facets`.
 - **Numeric ranges**: Pass `{ "gte", "gt", "lte", "lt", "ne" }` against any Fast Field. `i64` and `u32` columns are compared exactly, also for IDs of more than 53 bits. JavaScript rounds such integers, so a bound can be a string (`{ "gte": "9007199254740993" }`). The range types of the Go and Swift SDKs have `f64` bounds, which round them too: use `filters` there (`"product_id = 9007199254740993"`).

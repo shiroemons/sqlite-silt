@@ -349,6 +349,7 @@ pub enum RemoveWordsIfNoResults {
 
 /// Numeric range filter predicate on a Fast Field.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NumericRange {
     /// Inclusive lower bound (`>=`).
     #[serde(default)]
@@ -2377,6 +2378,17 @@ pub(crate) fn relevancy_score_threshold(max_text_score: f64, strictness: u32) ->
 mod tests {
     use super::*;
     use crate::filter::NumericOp;
+
+    #[test]
+    fn unknown_range_operators_cannot_silently_widen_a_filter() {
+        for raw in [
+            r#"{"filter":{"price":{"eq":100}}}"#,
+            r#"{"filter":{"price":{"gte":20,"let":100}}}"#,
+        ] {
+            assert!(Query::from_json_str(raw).is_err(), "{raw}");
+        }
+        assert!(Query::from_json_str(r#"{"filter":{"price":{"gte":100,"lte":100}}}"#).is_ok());
+    }
 
     #[test]
     fn parses_spec_example_query_json() {
