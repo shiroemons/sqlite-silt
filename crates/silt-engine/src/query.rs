@@ -2337,10 +2337,30 @@ pub struct FacetStats {
     pub sum: f64,
 }
 
+// Keep the numeric ID for existing clients and add its exact spelling when JavaScript could round it.
+fn serialize_hits<S: serde::Serializer>(
+    hits: &[SearchHit],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct ResponseHit<'a> {
+        #[serde(flatten)]
+        hit: &'a SearchHit,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        external_id_str: Option<String>,
+    }
+    serializer.collect_seq(hits.iter().map(|hit| ResponseHit {
+        hit,
+        external_id_str:
+            (hit.external_id.unsigned_abs() >= 1 << 53).then(|| hit.external_id.to_string()),
+    }))
+}
+
 /// Full search response returned by the engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResponse {
     /// Paginated, ranked hits.
+    #[serde(serialize_with = "serialize_hits")]
     pub hits: Vec<SearchHit>,
     /// Total number of eligible matching documents before pagination.
     pub total_hits: u64,

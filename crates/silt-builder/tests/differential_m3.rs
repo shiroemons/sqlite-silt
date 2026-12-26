@@ -311,7 +311,32 @@ fn external_id_validation_preserves_signed_ids_and_original_row_numbers()
         pin: vec![-17, i64::MIN, i64::MAX],
         ..Query::default()
     };
-    let hits = index.search(&query)?.hits;
+    let response = index.search(&query)?;
+    let json = serde_json::to_value(&response)?;
+    let wire_hits = json
+        .get("hits")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("missing hits")?;
+    for (hit, wire) in response.hits.iter().zip(wire_hits) {
+        let id = hit.external_id;
+        assert_eq!(
+            wire.get("external_id").and_then(serde_json::Value::as_i64),
+            Some(id)
+        );
+        let exact_id = wire
+            .get("external_id_str")
+            .and_then(serde_json::Value::as_str);
+        if matches!(id, i64::MAX | i64::MIN) {
+            assert_eq!(exact_id, Some(id.to_string().as_str()));
+        } else {
+            assert!(exact_id.is_none());
+        }
+    }
+    assert_eq!(
+        serde_json::from_value::<silt_engine::SearchResponse>(json)?,
+        response
+    );
+    let hits = response.hits;
     let ids: Vec<_> = hits
         .iter()
         .map(|hit| (hit.external_id, hit.doc_id.as_u32()))

@@ -170,6 +170,9 @@ Unknown keys in numeric ranges reject the entire query, including when a valid b
   - `enable_synonyms`: Set to `false` to disable [index synonyms](#synonyms-synonym) for a query (default `true`).
 
 ### Rules Response, Ranking Diagnostics, Click Analytics & Log Records
+
+JSON hits retain the numeric `external_id` and include an exact decimal `external_id_str` for IDs outside JavaScript's safe integer range (±9,007,199,254,740,991). Use `hit.external_id_str ?? String(hit.external_id)` for stable object keys. InstantSearch clients do this for `objectID`.
+
 - **`enable_rules` & `rule_contexts`**: Index rules (`[[rules]]` in `schema.toml`) support optional `id`, `contexts`, `action` (`boost` / `demote` / `exclude` / `none`), and arbitrary JSON `user_data`. Rules declaring `contexts` fire only when at least one context matches `query.rule_contexts`. Setting `enable_rules: false` skips all index rules (still respecting `query.exclude`).
 - **Response `user_data` & `applied_rules`**: Matching rules return their `user_data` payloads in `response.user_data` (Algolia `userData` for `queryRuleCustomData`) and rule identifiers in `response.applied_rules` (Algolia `appliedRules: [{ objectID }]`).
 - **`get_ranking_info` (`_rankingInfo`)**: When `true` (requires `SearchPolicy::allow_explain`), populates `hit.ranking_info` (`nbTypos`, `firstMatchedWord`, `nbExactWords`, `words`, `filters`, `promoted`, `score`, plus `geoDistance`, `geoPrecision`, and `matchedGeoLocation` when geographic query parameters are active).

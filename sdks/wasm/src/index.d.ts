@@ -246,6 +246,8 @@ export interface FacetStats {
 export interface SearchHit {
   doc_id: number;
   external_id: number;
+  /** Exact decimal ID when external_id is outside JavaScript's safe integer range. */
+  external_id_str?: string;
   score: number;
   pinned: boolean;
   explain?: ScoreExplain;

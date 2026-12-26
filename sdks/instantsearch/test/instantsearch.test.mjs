@@ -840,7 +840,6 @@ test("Phase 1 tri-mode parity: HTTP (silt serve), Wasm (SiltWasm), and Local (Si
             : `${brand} Gadget ${id}`;
 
     const record = JSON.stringify({
-      id,
       title,
       brand,
       status,
@@ -857,7 +856,8 @@ test("Phase 1 tri-mode parity: HTTP (silt serve), Wasm (SiltWasm), and Local (Si
     });
     // Only a `BigInt` holds these exactly, and `JSON.stringify` does not take one.
     const itemNo = 2n ** 53n + BigInt(i);
-    lines.push(`{"item_no":${itemNo},${record.slice(1)}`);
+    const exactId = i === 130 || i === 131 ? 2n ** 53n + BigInt(i - 130) : BigInt(id);
+    lines.push(`{"id":${exactId},"item_no":${itemNo},${record.slice(1)}`);
   }
   fs.writeFileSync(jsonlPath, `${lines.join("\n")}\n`, "utf8");
   fs.writeFileSync(
@@ -988,6 +988,18 @@ stored = ["brand", "status", "tags", "author", "secret", "price_yen"]
     const snapshots = {};
 
     for (const { name, client } of clients) {
+      const exactIds = await client.search([
+        {
+          indexName: "catalog",
+          params: { numericFilters: ["price_yen>=13100", "price_yen<=13200"] },
+        },
+      ]);
+      assert.deepEqual(
+        exactIds.results[0].hits.map((hit) => hit.objectID).sort(),
+        ["9007199254740992", "9007199254740993"],
+        `${name}: adjacent 64-bit IDs must remain distinct`,
+      );
+
       // A) Conjunctive AND + NOT `facetFilters`, `numericFilters` (`!=` + nested OR),
       //    Algolia `filters` boolean AST, `tagFilters`, and dynamic `facets_stats`.
       const batchA = await client.search({

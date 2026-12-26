@@ -1231,7 +1231,7 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
     /** @type {Record<string, any>} */
     const out = {
       ...fields,
-      objectID: String(hit.external_id),
+      objectID: hit.external_id_str ?? String(hit.external_id),
       id: hit.external_id,
     };
 
