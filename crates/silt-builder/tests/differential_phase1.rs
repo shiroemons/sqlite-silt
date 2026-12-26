@@ -698,6 +698,16 @@ fn repeated_distinct_and_diversity_queries_match_reference() -> silt_builder::Re
         &reference,
         &[
             ("unique values", distinct("", "city", 1)),
+            (
+                "filtered unique values",
+                Query {
+                    filters: Some("NOT status:sold".to_owned()),
+                    facets: vec!["brand".to_owned(), "_tags".to_owned()],
+                    facet_stats: vec!["price".to_owned()],
+                    offset: 7,
+                    ..distinct("product", "city", 2)
+                },
+            ),
             ("few values", distinct("product", "brand", 2)),
             ("several values", distinct("", "_tags", 1)),
             ("diverse labels", diverse("product", "status")),

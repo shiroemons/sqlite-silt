@@ -1826,6 +1826,17 @@ impl Index {
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
     ) -> Result<(MatchSummary, Vec<Candidate>)> {
+        // A positive group cap cannot discard a document when no value is shared.
+        // Documents without a value also remain independent, even on multi-valued fields.
+        if let Some(&field_id) = self.facet_name_to_id.get(field)
+            && self.facet_store.all_singletons(
+                self.facets_section_slice()?,
+                field_id,
+                self.header.doc_count,
+            )
+        {
+            return self.retrieve_ranked(plan, scratch, stats);
+        }
         let has_text = !plan.text.active_tokens.is_empty();
         let matched = if has_text {
             self.matched_docs(plan, scratch)?

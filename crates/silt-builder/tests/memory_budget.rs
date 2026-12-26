@@ -26,6 +26,10 @@ name = "code"
 type = "string"
 
 [[fields.facet]]
+name = "batch"
+type = "string"
+
+[[fields.facet]]
 name = "shelf"
 type = "string"
 
@@ -35,14 +39,15 @@ type = "i64"
 "#;
 
 /// `common` is in all documents, and `ab` is the start of one of 9,000 other words in each. Every `code`
-/// and `serial` occurs once, but there are only 20 shelves.
+/// and `serial` occurs once. Each batch contains three items and there are only 20 shelves.
 fn build_index() -> Result<Index, Box<dyn Error>> {
     let mut items = String::new();
     for id in 0..36_000_u32 {
         let word = id.wrapping_mul(7_919) % 9_000;
         writeln!(
             items,
-            r#"{{"id":{id},"title":"common ab{word:04}","code":"c{id}","shelf":"s{}","serial":{}}}"#,
+            r#"{{"id":{id},"title":"common ab{word:04}","code":"c{id}","batch":"b{}","shelf":"s{}","serial":{}}}"#,
+            id / 3,
             id % 20,
             u64::from(id) + 1_000_000
         )?;
@@ -72,6 +77,7 @@ fn only_searches_that_need_much_memory_wait_for_others() -> TestResult {
         json!({ "q": "ab0042" }),
         json!({ "q": "common ab00", "facets": ["shelf"] }),
         json!({ "q": "common", "distinct": 1, "attribute_for_distinct": "shelf" }),
+        json!({ "q": "", "distinct": 2, "attribute_for_distinct": "code" }),
         json!({ "q": "comon", "sort": ["serial:desc"] }),
     ])?;
     let large = queries(&[
@@ -82,7 +88,7 @@ fn only_searches_that_need_much_memory_wait_for_others() -> TestResult {
         json!({ "q": "a common", "remove_words_if_no_results": "lastWords", "query_type": "prefixAll" }),
         json!({ "q": "common", "facets": ["code"] }),
         json!({ "q": "common", "distinct": 1, "attribute_for_distinct": "serial" }),
-        json!({ "q": "", "distinct": 2, "attribute_for_distinct": "code" }),
+        json!({ "q": "", "distinct": 2, "attribute_for_distinct": "batch" }),
     ])?;
 
     // Nobody waits while there are no others, no matter how little memory they would share.
