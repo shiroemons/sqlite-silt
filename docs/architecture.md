@@ -38,7 +38,7 @@ Silt separates **offline index compilation** from **online read-only querying** 
 ### Pattern 1: Immutable Image-Baked (Recommended for Cloud Run / Scale-to-Zero)
 - Run `silt build` and `silt inspect --verify` during CI/CD or a `FROM scratch` Docker build stage.
 - Bundle `app.sqlite` (opened with `file:/data/app.sqlite?mode=ro&immutable=1`), `catalog.silt`, and `libsilt.so` inside a `gcr.io/distroless/cc-debian12:nonroot` image with `0444`/`0555` permissions owned by `0:0`.
-- Zero external search infrastructure, sub-10ms cold open, atomic rollback via image digest/tag.
+- No external search infrastructure is required. Deployments can roll back atomically by image digest or tag. The cold open target is under 10 ms. Measure it on the deployed catalog, especially when a facet has many distinct values.
 
 ### Pattern 2: Local Volume + Hot Reload (Recommended for Fly.io Volumes / VPS)
 - Mount a local NVMe volume (e.g., `/data`) and pull new `.silt` snapshots from object storage (GCS / R2 / S3) to a new versioned filename.
@@ -59,4 +59,4 @@ Silt separates **offline index compilation** from **online read-only querying** 
 - `crates/silt-ffi` compiles to both `staticlib` (`libsilt_ffi.a` for Apple `SiltFFI.xcframework` via `scripts/build-xcframework.sh`) and `cdylib` (`libsilt_ffi.so` for Android `arm64-v8a` / `armeabi-v7a` / `x86_64` with 16 KB ELF page alignment via `scripts/build-android.sh`).
 - Core logic (`silt-ffi/src/core.rs`) enforces `#![forbid(unsafe_code)]` and reuses thread-local `SearchScratch` buffers over thread-safe `Arc<Index>` snapshots.
 - Thin `cabi.rs` (`include/silt.h`) and zero-dependency `jni.rs` (`io.siltsearch.SiltNative`, passing standard UTF-8 `ByteArray`s to avoid ART CheckJNI Modified UTF-8 aborts) trap all panics via `std::panic::catch_unwind`.
-- Both `sdks/swift` (iOS 15+, iPadOS 15+, macOS 13+) and `sdks/android` (Android API 24+) support O(1) `mmap` file opening as well as in-memory `Data`/`ByteArray` opening for encrypted-at-rest snapshots decrypted via Keychain/CryptoKit or Android Keystore. See [`docs/security.md`](security.md) for data-protection guidance.
+- Both `sdks/swift` (iOS 15+, iPadOS 15+, macOS 13+) and `sdks/android` (Android API 24+) support `mmap` file opening as well as in-memory `Data`/`ByteArray` opening for encrypted-at-rest snapshots decrypted via Keychain/CryptoKit or Android Keystore. See [`docs/security.md`](security.md) for data-protection guidance.

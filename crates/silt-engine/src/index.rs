@@ -147,8 +147,7 @@ impl ByteRange {
 
 /// Optional [`SectionKind::KanaInfix`] section.
 ///
-/// Its checksum is computed on first use instead of on open, so cold opens stay O(1) and queries
-/// that never need the dictionary never pay for it.
+/// Verify the checksum on first use so an index can open without reading the infix dictionary.
 #[derive(Debug)]
 struct KanaInfixSection {
     range: ByteRange,
@@ -935,7 +934,8 @@ pub struct Index {
 }
 
 impl Index {
-    /// Opens an immutable `.silt` file via `mmap` and performs O(1) structural validation.
+    /// Maps an immutable `.silt` file and validates the header and TOC in constant time.
+    /// Opening also reads the metadata and validates one directory entry per facet value.
     ///
     /// Returns [`SiltError::EncryptionKeyRequired`] if the file is an encrypted `SILTENC\0`
     /// envelope (use [`Index::open_with_key`] instead).

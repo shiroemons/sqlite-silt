@@ -10,8 +10,9 @@
 //!   - Serialized portable [`RoaringBitmap`] payloads at each `(offset, len)`.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use roaring::RoaringBitmap;
 
@@ -27,14 +28,18 @@ pub const FACET_HEADER_SIZE: usize = 8;
 /// Fixed byte length of a single facet directory entry.
 pub const FACET_ENTRY_SIZE: usize = 24;
 
-/// Single validated facet value entry with lazy, lock-free cached bitmap deserialization.
+// A million rarely queried labels should not reserve a million bitmap slots on open.
+// Keep neighboring slots together so scanning a facet still needs few allocations.
+const CACHE_PAGE_SIZE: usize = 128;
+type BitmapPage = OnceLock<Box<[OnceLock<RoaringBitmap>; CACHE_PAGE_SIZE]>>;
+
+/// A validated facet value with a bitmap cached on first use.
 #[derive(Debug)]
 pub struct FacetEntry {
     /// Categorical value key (e.g., `category_id = 10`).
     pub value_key: i64,
-    rel_start: usize,
-    rel_end: usize,
-    cached: OnceLock<RoaringBitmap>,
+    directory_index: usize,
+    page: Arc<BitmapPage>,
 }
 
 impl FacetEntry {
@@ -43,22 +48,37 @@ impl FacetEntry {
     /// # Errors
     /// Returns [`SiltError::InvalidFormat`] if the serialized Roaring bytes are corrupted.
     pub fn bitmap(&self, section_bytes: &[u8]) -> Result<&RoaringBitmap> {
-        if let Some(bm) = self.cached.get() {
+        let page = self
+            .page
+            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        let cached = page
+            .get(self.directory_index % CACHE_PAGE_SIZE)
+            .ok_or_else(|| SiltError::InvalidFormat("missing facet cache slot".to_owned()))?;
+        if let Some(bm) = cached.get() {
             return Ok(bm);
         }
         let slice = section_bytes
-            .get(self.rel_start..self.rel_end)
+            .get(bitmap_range(section_bytes, self.directory_index)?)
             .ok_or_else(|| {
                 SiltError::InvalidFormat("facet bitmap range out of bounds".to_owned())
             })?;
         let deserialized = RoaringBitmap::deserialize_from(slice).map_err(|err| {
             SiltError::InvalidFormat(format!("invalid serialized RoaringBitmap: {err}"))
         })?;
-        let _ = self.cached.set(deserialized);
-        self.cached
-            .get()
-            .ok_or_else(|| SiltError::InvalidFormat("facet bitmap cache unavailable".to_owned()))
+        Ok(cached.get_or_init(|| deserialized))
     }
+}
+
+fn bitmap_range(section: &[u8], index: usize) -> Result<Range<usize>> {
+    let base = FACET_HEADER_SIZE.saturating_add(index.saturating_mul(FACET_ENTRY_SIZE));
+    let len = usize::try_from(read_u32_le(section, base.saturating_add(4))?)
+        .map_err(|_| SiltError::InvalidFormat("facet bitmap len exceeds usize".to_owned()))?;
+    let start = usize::try_from(read_u64_le(section, base.saturating_add(16))?)
+        .map_err(|_| SiltError::InvalidFormat("facet bitmap offset exceeds usize".to_owned()))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| SiltError::InvalidFormat("facet bitmap end overflow".to_owned()))?;
+    Ok(start..end)
 }
 
 /// Facet entry index of every document of a field with at most one value per document.
@@ -126,7 +146,7 @@ const ORDINAL_BUILD_READS_PER_DOC: u64 = 2;
 #[derive(Debug, Default)]
 struct FieldFacets {
     entries: Vec<FacetEntry>,
-    // 全件一致なら、クエリの max によらず列ごとに一組だけ保持すればよい。
+    // All-document counts are independent of the maximum rating requested by a query.
     rating_counts: OnceLock<Box<[u64]>>,
     /// Entry index per document, or `None` when the field cannot have such a column.
     ordinals: OnceLock<Option<Ordinals>>,
@@ -142,8 +162,8 @@ pub struct FacetStore {
 }
 
 impl FacetStore {
-    /// Validates the `RoaringFacets` section header and directory in `O(entry_count)` without
-    /// eagerly deserializing bitmaps (preserving sub-10ms cold open).
+    /// Validates the `RoaringFacets` header and directory in `O(entry_count)`.
+    /// Bitmap cache pages are allocated only when a query uses a value on that page.
     ///
     /// # Errors
     /// Returns [`SiltError::InvalidFormat`] on truncation, out-of-bounds offsets, duplicate keys,
@@ -175,6 +195,7 @@ impl FacetStore {
         }
 
         let mut by_field: BTreeMap<FieldId, FieldFacets> = BTreeMap::new();
+        let mut page = Arc::new(BitmapPage::new());
         for idx in 0..entry_count {
             let base = FACET_HEADER_SIZE.saturating_add(idx.saturating_mul(FACET_ENTRY_SIZE));
             let field_id = FieldId(read_u16_le(section_bytes, base)?);
@@ -184,18 +205,8 @@ impl FacetStore {
                     "non-zero facet directory reserved field: {reserved:#x}"
                 )));
             }
-            let len = usize::try_from(read_u32_le(section_bytes, base.saturating_add(4))?)
-                .map_err(|_| {
-                    SiltError::InvalidFormat("facet bitmap len exceeds usize".to_owned())
-                })?;
             let value_key = read_i64_le(section_bytes, base.saturating_add(8))?;
-            let start = usize::try_from(read_u64_le(section_bytes, base.saturating_add(16))?)
-                .map_err(|_| {
-                    SiltError::InvalidFormat("facet bitmap offset exceeds usize".to_owned())
-                })?;
-            let end = start
-                .checked_add(len)
-                .ok_or_else(|| SiltError::InvalidFormat("facet bitmap end overflow".to_owned()))?;
+            let Range { start, end } = bitmap_range(section_bytes, idx)?;
             if start < dir_end || end > section_bytes.len() {
                 return Err(SiltError::InvalidFormat(format!(
                     "facet bitmap range {start}..{end} out of bounds ({dir_end}..{})",
@@ -211,11 +222,13 @@ impl FacetStore {
                     "facet directory keys are not strictly ascending per field".to_owned(),
                 ));
             }
+            if idx != 0 && idx.is_multiple_of(CACHE_PAGE_SIZE) {
+                page = Arc::new(BitmapPage::new());
+            }
             list.push(FacetEntry {
                 value_key,
-                rel_start: start,
-                rel_end: end,
-                cached: OnceLock::new(),
+                directory_index: idx,
+                page: Arc::clone(&page),
             });
         }
 
@@ -245,7 +258,7 @@ impl FacetStore {
             return Ok(());
         };
         let count = |slots: &mut [u64]| -> Result<()> {
-            // 高い評価から文書を取り除けば、複数の値を持つ文書も最高値で一度だけ数えられる。
+            // Removing documents in descending order counts each document only at its highest rating.
             let mut remaining = matched.clone();
             let mut entries = field.entries.iter().rev().peekable();
             for (index, slot) in slots.iter_mut().enumerate().rev() {
@@ -450,6 +463,20 @@ mod tests {
         let matched = RoaringBitmap::from_iter([2, 3, 4, 7]);
         assert_eq!(matched.intersection_len(bm10), 2);
         assert_eq!(matched.intersection_len(bm20), 2);
+    }
+
+    #[test]
+    fn facet_cache_pages_keep_distinct_values_across_boundaries() -> Result<()> {
+        let values = (0..300_u32)
+            .map(|id| (i64::from(id), RoaringBitmap::from_iter([id])))
+            .collect();
+        let bytes = encode_facet_store(&BTreeMap::from([(FieldId(3), values)]))?;
+        let store = FacetStore::parse(&bytes)?;
+        for id in [128_u32, 0, 256, 299, 127, 128, 255] {
+            let bitmap = store.get_bitmap(&bytes, FieldId(3), i64::from(id))?;
+            assert_eq!(bitmap, Some(&RoaringBitmap::from_iter([id])));
+        }
+        Ok(())
     }
 
     #[test]

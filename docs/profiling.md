@@ -138,7 +138,21 @@ awk -v RS= -v ORS='\n\n' '/ \* [^\n]*parse_algolia_filters \[/' /work/calls.txt
 
 On ARM64, Callgrind takes many returns for recursive calls and adds `'2` to the names. The counts of the callers are still useful, but ignore the instruction totals of such entries. Remove the volume with `docker volume rm silt-callgrind` when you are done.
 
-## 6. Prove That a Change Helps
+## 6. Measure the cost of distinct facet values
+
+The number of unique labels matters even when a query never filters on that field. Opening a v1 index reads the JSON dictionaries and checks each bitmap directory entry. Sorted dictionaries double as the label lookup table. The bitmap cache allocates pages of 128 slots on demand and decodes each bitmap separately.
+
+To isolate this cost, generate the SQLite sample with `silt sample --preset 1m --sqlite items.sqlite --out sample.silt`. Build two unencrypted indexes with a single text field `title`, integer facets `category_id`, `brand_id` and `color_id`, an `i64` fast field `price_yen`, and a string facet `code`. Use `id` as the primary key and this source query for the first build.
+
+```sql
+SELECT id, title, CAST(id % 10 AS TEXT) AS code,
+       category_id, brand_id, color_id, price_yen
+FROM items
+```
+
+For the second build, replace `id % 10` with `id`. This changes the number of labels from ten to one million. Compare `cold_open_ms` and `process_rss_mb` from `silt bench --index <file> --iterations 300` across fresh processes. RSS includes mapped pages touched by the benchmark queries. The standard queries leave `code` unused. Measure a separate query with `"facets": ["code"]` to include the cost of counting all its values.
+
+## 7. Prove That a Change Helps
 
 1. **Compare release builds of both versions.** Build the old one in its own worktree with `git worktree add --detach ../silt-before <commit>`, and use the same index file for both.
 2. **Alternate between them.** Other programs and the temperature of the machine change the speed over time. Running one version first and the other one later measures that as well:
