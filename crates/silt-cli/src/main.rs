@@ -25,8 +25,7 @@ use serde_json::json;
 use silt_builder::{
     BuildDocument, BuildSchema, CompiledIndex, ImportOptions, SchemaConfig, SchemaTemplate,
     SourceFormat, build_iter_to_file, default_key_path_for, encrypt_silt_file_atomically,
-    export_synthetic_dataset_with_options, infer_schema_from_path, parse_delimiter_str,
-    write_key_file_restricted,
+    export_synthetic_dataset_with_encryption, infer_schema_from_path, parse_delimiter_str,
 };
 use silt_engine::types::u64_to_f64;
 use silt_engine::{
@@ -833,24 +832,29 @@ fn cmd_sample(
 ) -> Result<()> {
     let start = Instant::now();
     let preset = CatalogPreset::parse(preset_raw)?;
-    let explicit_key = key_args.resolve_optional()?;
-    let mut stats =
-        export_synthetic_dataset_with_options(preset, sqlite_path, dest, include_stored)?;
-
-    let (encrypted, key_file_written) = if encrypt || explicit_key.is_some() {
-        let (enc_key, written) = if let Some(k) = explicit_key {
-            (k, None)
-        } else {
-            let generated = SiltKey::generate_random()?;
-            let key_dest = default_key_path_for(dest);
-            write_key_file_restricted(&key_dest, &generated)?;
-            (generated, Some(key_dest))
-        };
-        stats.file_bytes = encrypt_silt_file_atomically(dest, &enc_key)?;
-        (true, written.map(|p| p.display().to_string()))
+    let mut key = key_args.resolve_optional()?;
+    if let Some(input) = &key_args.key_file {
+        let input = fs::canonicalize(input)?;
+        for path in std::iter::once(dest).chain(sqlite_path) {
+            if path.try_exists()? && fs::canonicalize(path)? == input {
+                anyhow::bail!("sample output would replace the input key file");
+            }
+        }
+    }
+    let key_file_written = if encrypt && key.is_none() {
+        key = Some(SiltKey::generate_random()?);
+        Some(default_key_path_for(dest))
     } else {
-        (false, None)
+        None
     };
+    let encrypted = key.is_some();
+    let stats = export_synthetic_dataset_with_encryption(
+        preset,
+        sqlite_path,
+        dest,
+        include_stored,
+        key.as_ref().map(|key| (key, key_file_written.as_deref())),
+    )?;
 
     let elapsed_ms = elapsed_ms(start);
     let sqlite_bytes = sqlite_path

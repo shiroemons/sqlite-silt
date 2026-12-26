@@ -2150,6 +2150,10 @@ impl<'a> StagedFile<'a> {
         Ok(staged)
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.tmp_path
+    }
+
     /// Replaces the destination in one step.
     pub(crate) fn commit(self) -> Result<()> {
         fs::rename(&self.tmp_path, self.dest)?;

@@ -12,6 +12,7 @@ Understanding where the `.silt` file lives determines what an attacker can extra
 Starting with encrypted-by-default `silt build`, every generated `.silt` file is wrapped in an authenticated **`XChaCha20-Poly1305` (64 KiB STREAM)** envelope (`SILTENC\0` v1):
 - **32-byte raw key mode (default, HKDF-SHA256)**: `silt build` automatically generates a fresh CSPRNG 256-bit key into `<out>.key` (`0600` permissions) unless `--key-file` / `--key-hex` / `SILT_KEY` is provided.
 - **Rebuilding**: Generated keys require a new file. Reuse a saved key with `--key-file` or choose a fresh `--key-out` path. If replacing the index fails, the builder removes the newly generated key.
+- **Sample data**: Use distinct paths for `sample --sqlite`, `--out`, and the key. With `sample --encrypt`, the index is encrypted in memory and a generated `<out>.key` must be new. The optional SQLite database contains plaintext sample records.
 - **Passphrase mode (Argon2id)**: `silt build --passphrase ...` derives the key using OWASP baseline Argon2id (`m = 19 MiB, t = 2, p = 1`).
 - **No plaintext on disk during the build**: `silt build` encrypts in memory and writes only the encrypted file. It replaces an existing index in one step, after everything has succeeded, so a failed build or a wrong key leaves the old file in place.
 - **Plaintext opt-out**: Pass `--no-encrypt` to emit a plaintext `SILTIDX\0` v1 file for large server-side `mmap` deployments where OS-level disk encryption (LUKS / Cloud KMS) is used.

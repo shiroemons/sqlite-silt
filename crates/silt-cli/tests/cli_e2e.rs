@@ -608,6 +608,65 @@ fn cli_zero_config_build_and_init_for_csv_and_tsv() {
 }
 
 #[test]
+fn sample_keeps_existing_files_when_outputs_collide() -> anyhow::Result<()> {
+    let dir = temp_path("sample", "d");
+    fs::create_dir(&dir)?;
+    let index = dir.join("catalog.silt");
+    let database = dir.join("items.sqlite");
+    let key = dir.join("catalog.silt.key");
+    let sample = |db: &std::path::Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_silt"));
+        cmd.env_remove("SILT_KEY")
+            .env_remove("SILT_PASSPHRASE")
+            .args(["sample", "--preset", "10", "--encrypt", "--out"])
+            .arg(&index)
+            .arg("--sqlite")
+            .arg(db);
+        cmd
+    };
+    for path in [dir.join("./catalog.silt"), key.clone()] {
+        assert!(!sample(&path).output()?.status.success());
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+    }
+    let created = sample(&database).output()?;
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let original = (fs::read(&database)?, fs::read(&index)?, fs::read(&key)?);
+    assert!(original.0.starts_with(b"SQLite format 3"));
+    assert!(original.1.starts_with(b"SILTENC\0"));
+    assert!(!sample(&database).output()?.status.success());
+    assert!(
+        !sample(&key)
+            .arg("--key-file")
+            .arg(&key)
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(
+        (fs::read(&database)?, fs::read(&index)?, fs::read(&key)?),
+        original
+    );
+    assert!(
+        sample(&database)
+            .arg("--key-file")
+            .arg(&key)
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&key)?, original.2);
+    fs::remove_file(index)?;
+    fs::remove_file(database)?;
+    fs::remove_file(key)?;
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[test]
 fn bench_never_encrypts_an_input_or_saves_an_unrecoverable_index() -> anyhow::Result<()> {
     let index = temp_path("bench", "silt");
     let bench = || {

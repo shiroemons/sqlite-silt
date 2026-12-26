@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
 use silt_engine::{
     BoostNorm, CatalogPreset, DEFAULT_HIERARCHICAL_SEPARATOR, FastFieldKind, GeoPoint,
-    MerchandisingRule, RenderingContent, SearchDefaults, SyntheticCatalogIter,
+    MerchandisingRule, RenderingContent, SearchDefaults, SiltKey, SyntheticCatalogIter,
 };
 use thiserror::Error;
 
@@ -1124,34 +1124,93 @@ pub fn export_synthetic_dataset_with_options(
     silt_out_path: impl AsRef<Path>,
     include_stored: bool,
 ) -> Result<BuildStats> {
-    if let Some(db_path) = sqlite_out_path {
-        write_synthetic_sqlite(preset, db_path)?;
-    }
-    if include_stored {
-        let docs_iter = SyntheticCatalogIter::with_default_seed(preset)
-            .map(|item| BuildDocument::from_synthetic_with_stored(&item));
-        build_iter_to_file(
-            &BuildSchema::default_ec_catalog_with_stored(),
-            docs_iter,
-            silt_out_path,
-        )
+    export_synthetic_dataset_with_encryption(
+        preset,
+        sqlite_out_path,
+        silt_out_path.as_ref(),
+        include_stored,
+        None,
+    )
+}
+
+/// サンプル索引と任意の SQLite データベースを生成する。
+/// 暗号化する場合は鍵と、生成鍵を保存する場合だけ新規ファイルのパスを渡す。
+///
+/// # Errors
+/// 出力先の衝突、データ生成、暗号化、書き込みに失敗するとエラーを返す。
+pub fn export_synthetic_dataset_with_encryption(
+    preset: CatalogPreset,
+    sqlite_out_path: Option<&Path>,
+    silt_out_path: &Path,
+    include_stored: bool,
+    encryption: Option<(&SiltKey, Option<&Path>)>,
+) -> Result<BuildStats> {
+    let key_out = encryption.and_then(|(_, path)| path);
+    let database = sqlite_out_path
+        .map(|path| {
+            let staged = writer::StagedFile::write(path, &[])?;
+            check_sample_paths(path, silt_out_path, key_out)?;
+            write_synthetic_sqlite(preset, staged.path())?;
+            Ok::<_, BuildError>(staged)
+        })
+        .transpose()?;
+    let schema = if include_stored {
+        BuildSchema::default_ec_catalog_with_stored()
     } else {
-        let docs_iter = SyntheticCatalogIter::with_default_seed(preset)
-            .map(|item| BuildDocument::from_synthetic(&item));
-        build_iter_to_file(&BuildSchema::default_ec_catalog(), docs_iter, silt_out_path)
+        BuildSchema::default_ec_catalog()
+    };
+    let documents = SyntheticCatalogIter::with_default_seed(preset).map(|item| {
+        if include_stored {
+            BuildDocument::from_synthetic_with_stored(&item)
+        } else {
+            BuildDocument::from_synthetic(&item)
+        }
+    });
+    let (bytes, stats) = if let Some((key, _)) = encryption {
+        build_iter_to_bytes_encrypted(&schema, documents, key)?
+    } else {
+        build_iter_to_bytes(&schema, documents)?
+    };
+    let staged = writer::StagedFile::write(silt_out_path, &bytes)?;
+    if let Some((key, Some(path))) = encryption {
+        staged.commit_with_key(path, key)?;
+    } else {
+        staged.commit()?;
     }
+    if let Some(database) = database {
+        database.commit()?;
+    }
+    Ok(stats)
+}
+
+fn check_sample_paths(database: &Path, index: &Path, key: Option<&Path>) -> Result<()> {
+    use std::fs;
+
+    // 新しいファイルも一時的に名前を確保し、大文字小文字や親ディレクトリの別名を
+    // ファイルシステム自身に解決させる。既存のデータベースは変更しない。
+    let reserved = match fs::File::create_new(database) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && database.is_file() => false,
+        Err(err) => return Err(err.into()),
+    };
+    let result = (|| {
+        let db = fs::canonicalize(database)?;
+        for path in std::iter::once(index).chain(key) {
+            if path.try_exists()? && fs::canonicalize(path)? == db {
+                return Err(BuildError::InvalidSchema(
+                    "SQLite, index and key paths must be distinct".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    })();
+    if reserved {
+        fs::remove_file(database)?;
+    }
+    result
 }
 
 fn write_synthetic_sqlite(preset: CatalogPreset, db_path: &Path) -> Result<()> {
-    if let Some(parent) = db_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    if db_path.exists() {
-        std::fs::remove_file(db_path)?;
-    }
-
     let mut conn = Connection::open(db_path)?;
     conn.execute_batch(
         "PRAGMA synchronous = OFF;
