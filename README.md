@@ -254,18 +254,18 @@ If the page comes from another origin, start `silt serve` with `--cors-origin`. 
 
 ## Performance
 
-Measured with v0.15.0 on Apple silicon, using a synthetic Japanese and English product catalog of about 450 bytes per document and a warm page cache. Query and build times are medians of repeated runs. Other apps were using the CPU at the same time, so expect slightly shorter times on an idle machine. In runs that alternated between the two versions, v0.10.0 was equally fast.
+Measured with v0.24.1 on Apple silicon, using a synthetic Japanese and English product catalog of about 450 bytes per document and a warm page cache. Query and build times are medians of repeated runs. Other apps were using the CPU at the same time, so expect slightly shorter times on an idle machine. In runs that alternated between the two versions, queries took about the same time as with v0.15.0 or slightly less, and building the index took about 15% longer.
 
 | | Target (1M) | 1M plaintext | 1M encrypted | 5M plaintext |
 | :--- | ---: | ---: | ---: | ---: |
-| Query with filter and 3 facets, p99 | < 10 ms | **1.60 ms** | **1.45 ms** | **8.20 ms** |
-| Query with 1–2 typos, p99 | < 15 ms | **0.96 ms** | **0.98 ms** | **4.59 ms** |
-| Opening the file | < 10 ms ⁵ | **0.11 ms** | **109 ms** | **0.09 ms** |
-| Memory while querying ⁶ | ≤ 128 MB | **8.2 MB** | **74.4 MB** | **30.5 MB** |
-| Building the index | ≤ 30 s | **3.55 s** | **3.66 s** | **16.82 s** |
-| File size ⁷ | ≤ 1.5x source | **66.1 MB** (0.15x) | **66.2 MB** (0.15x) | **330.4 MB** (0.15x) |
+| Query with filter and 3 facets, p99 | < 10 ms | **1.27 ms** | **1.26 ms** | **8.39 ms** |
+| Query with 1–2 typos, p99 | < 15 ms | **0.85 ms** | **0.85 ms** | **4.94 ms** |
+| Opening the file | < 10 ms ⁵ | **0.11 ms** | **103 ms** | **0.09 ms** |
+| Memory while querying ⁶ | ≤ 128 MB | **8.2 MB** | **74.9 MB** | **30.2 MB** |
+| Building the index | ≤ 30 s | **3.77 s** | **3.87 s** | **20.46 s** |
+| File size ⁷ | ≤ 1.5x source | **66.6 MB** (0.15x) | **66.6 MB** (0.15x) | **332.8 MB** (0.15x) |
 
-- ⁵ For plaintext files. Encrypted files are decrypted into memory when they are opened, so the time grows with file size: 10.7 ms at 100K documents. The 5M time is from a process that only opens and queries the file. In the process that has just built the index, it is 0.1–1.9 ms.
+- ⁵ For plaintext files. Encrypted files are decrypted into memory when they are opened, so the time grows with file size: 10.5 ms at 100K documents. The 5M time is from a process that only opens and queries the file. In the process that has just built the index, it is 0.1–1.8 ms.
 - ⁶ Peak private memory of a process that only opens and queries the file. Plaintext files also use the operating system's page cache.
 - ⁷ Without stored fields. The synthetic catalog has a small vocabulary, so expect a larger file for real data.
 
