@@ -150,13 +150,25 @@ fn the_reference_in_the_guide_is_right() -> TestResult {
         .skip(1)
         .filter_map(|rest| rest.split("```").next())
         .collect();
-    let [editor_line, schema] = blocks.as_slice() else {
+    let [editor_line, sku_example, schema] = blocks.as_slice() else {
         return Err(format!("{} TOML blocks", blocks.len()).into());
     };
     let file = editor_line
         .strip_prefix("#:schema https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/")
         .ok_or("no link to the JSON Schema")?;
     assert!(repository_file(file.trim_end()).is_file(), "{file}");
+
+    let config = SchemaConfig::from_toml_str(&format!("{MINIMAL}{sku_example}"))?;
+    let [title, sku] = config.fields.text.as_slice() else {
+        return Err("expected the example to add one SKU column".into());
+    };
+    assert!(!title.sku_infix);
+    assert_eq!(sku.name, "sku");
+    assert!(sku.sku_infix && sku.store);
+    assert_eq!(
+        config.search.disable_typo_tolerance_on_attributes,
+        Some(vec![sku.name.clone()])
+    );
 
     let config = SchemaConfig::from_toml_str(schema)?;
     let rule = config.rules.first().ok_or("no rule")?;

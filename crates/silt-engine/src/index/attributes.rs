@@ -75,11 +75,22 @@ impl Index {
             .map(SnippetSelector::parse)
             .filter(|spec| !spec.is_empty_explicit());
 
-        let highlight_plan = if query.highlight || snippet_spec.is_some() {
-            build_highlight_plan(query_tokens, expanded_groups)
-        } else {
-            HighlightPlan::new()
-        };
+        let mut plans = HighlightPlans::default();
+        if query.highlight || snippet_spec.is_some() {
+            plans.general = build_highlight_plan(query_tokens, expanded_groups, None);
+            for field in self
+                .metadata
+                .text_fields
+                .iter()
+                .filter(|field| field.sku_infix)
+            {
+                let mask = 1_u16 << field.id.as_u16();
+                plans.sku.insert(
+                    &field.name,
+                    build_highlight_plan(query_tokens, expanded_groups, Some(mask)),
+                );
+            }
+        }
 
         let retrieve_spec = query
             .attributes_to_retrieve
@@ -115,7 +126,7 @@ impl Index {
             if query.highlight {
                 let (highlighted, highlight_result) = build_hit_highlights(
                     &doc_map,
-                    &highlight_plan,
+                    &plans,
                     highlight_spec.as_ref(),
                     pre_tag,
                     post_tag,
@@ -125,12 +136,7 @@ impl Index {
             }
             if let Some(ref spec) = snippet_spec {
                 hit.snippet_result = Some(build_hit_snippets(
-                    &doc_map,
-                    &highlight_plan,
-                    spec,
-                    pre_tag,
-                    post_tag,
-                    ellipsis,
+                    &doc_map, &plans, spec, pre_tag, post_tag, ellipsis,
                 ));
             }
             if retrieve_spec.is_some() {
@@ -230,9 +236,15 @@ impl AttributeSelector {
     }
 }
 
+#[derive(Default)]
+struct HighlightPlans<'a> {
+    general: HighlightPlan,
+    sku: BTreeMap<&'a str, HighlightPlan>,
+}
+
 fn build_hit_highlights(
     doc_map: &BTreeMap<String, serde_json::Value>,
-    highlight_plan: &HighlightPlan,
+    plans: &HighlightPlans<'_>,
     highlight_spec: Option<&AttributeSelector>,
     pre_tag: &str,
     post_tag: &str,
@@ -240,6 +252,7 @@ fn build_hit_highlights(
     let mut highlighted = BTreeMap::new();
     let mut highlight_result = BTreeMap::new();
     for (field, val) in doc_map {
+        let highlight_plan = plans.sku.get(field.as_str()).unwrap_or(&plans.general);
         if let Some(spec) = highlight_spec {
             if spec.is_empty_explicit() {
                 continue;
@@ -274,7 +287,7 @@ fn build_hit_highlights(
 
 fn build_hit_snippets(
     doc_map: &BTreeMap<String, serde_json::Value>,
-    highlight_plan: &HighlightPlan,
+    plans: &HighlightPlans<'_>,
     spec: &SnippetSelector,
     pre_tag: &str,
     post_tag: &str,
@@ -282,6 +295,7 @@ fn build_hit_snippets(
 ) -> BTreeMap<String, SnippetNode> {
     let mut snippet_result = BTreeMap::new();
     for (field, val) in doc_map {
+        let highlight_plan = plans.sku.get(field.as_str()).unwrap_or(&plans.general);
         if let Some(sub_paths) = spec.nested_paths_for(field) {
             if let Some(node) = select_nested(
                 val,
@@ -431,6 +445,7 @@ impl SnippetSelector {
 fn build_highlight_plan(
     query_tokens: &[String],
     expanded_groups: &[ExpandedGroup],
+    sku_field: Option<u16>,
 ) -> HighlightPlan {
     let unique_query_tokens: BTreeSet<&str> = query_tokens.iter().map(String::as_str).collect();
     let mut plan = HighlightPlan::with_total_query_tokens(unique_query_tokens.len());
@@ -444,7 +459,14 @@ fn build_highlight_plan(
             ..PartialMatches::default()
         };
         for item in &group.terms {
+            if sku_field.is_some_and(|mask| mask & item.field_mask == 0) {
+                continue;
+            }
             match &item.source {
+                TermSource::Sku => {
+                    partial.sku_infix = sku_field.is_some();
+                    continue;
+                }
                 TermSource::Token => {}
                 // The joined token itself tells what to highlight, like a prefix does.
                 TermSource::Joined => continue,

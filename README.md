@@ -67,6 +67,8 @@ These queries run against the 12 sample products used in the quick start:
 | `mabcook` | MacBook Pro 14インチ M4 | One typo |
 | `WH-1000XM5` | ソニー WH-1000XM5 | Model numbers stay intact |
 
+To find `WH-1000XM5` by `XM5`, `00XM`, or `1000`, set `sku_infix = true` in the model number column's `[[fields.text]]` entry and rebuild. The [schema guide][schema-guide] shows how to keep this matching limited to that column.
+
 ### Is Silt a good fit?
 
 | You need | Fit | Notes |
@@ -296,6 +298,7 @@ New versions open indexes built by older ones. An older version rejects a file t
 | Matching inside kana compounds | ✅ | v0.7.0 | `--no-kana-infix` |
 | Matching inside English words | ✅ | v0.7.0 ⁸ | `--no-ascii-infix` |
 | Matching inside kanji compounds | ✅ | v0.7.0 ⁹ | `--no-kanji-infix` |
+| Matching inside model numbers | – | Unreleased | Omit `sku_infix` on all fields |
 | Positions for exact phrases and split words | – | v0.5.0 ¹⁰ | Leave out `--positions` |
 | Encryption | ✅ | v0.3.0 | `--no-encrypt` |
 

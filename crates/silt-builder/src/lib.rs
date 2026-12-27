@@ -343,6 +343,9 @@ pub struct TextFieldConfig {
     /// Whether hits can return this column, with highlights.
     #[serde(default)]
     pub store: bool,
+    /// Match fragments of at least three ASCII characters inside model numbers in this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sku_infix: bool,
 }
 
 /// Configuration for a typed facet or fast field.

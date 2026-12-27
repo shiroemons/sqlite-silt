@@ -210,6 +210,8 @@ pub enum SectionKind {
     KanaInfix = 9,
     /// Optional stored document fields in LZ4 blocks; replaces `StoredDocs` when compression is on.
     CompressedStoredDocs = 10,
+    /// Optional map from field and SKU trigram to vocabulary term IDs.
+    SkuInfix = 11,
 }
 
 // Leave the full scan to explicit verification so opening only needs to check the boundaries.
@@ -259,6 +261,7 @@ impl SectionKind {
             8 => Ok(Self::Positions),
             9 => Ok(Self::KanaInfix),
             10 => Ok(Self::CompressedStoredDocs),
+            11 => Ok(Self::SkuInfix),
             other => Err(SiltError::InvalidFormat(format!(
                 "unknown TOC section kind: {other}"
             ))),
@@ -615,6 +618,9 @@ pub struct TextFieldMeta {
     pub weight: f64,
     /// Average token length of this field across all documents.
     pub avg_length: f64,
+    /// Omitted for ordinary fields to preserve the existing index format.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sku_infix: bool,
 }
 
 /// Metadata for a single columnar Fast Field array inside the `FastFields` section.
