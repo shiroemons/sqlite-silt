@@ -82,7 +82,7 @@ use crate::wand::{
 use crate::{FOOTER_SIZE, HEADER_SIZE};
 use candidates::{
     Candidate, CandidateOrder, ColumnValues, DistinctGroups, FirstCandidates, FirstPerGroup,
-    SortValue, ValueNumbers,
+    RoomPerGroup, SortValue, ValueNumbers,
 };
 use memory::relevancy_bytes;
 use once::TryOnceLock;
@@ -1894,6 +1894,18 @@ impl Index {
         }
         // How many groups there are is only known in the end. Often they are few.
         let mut bytes_for_all = Some(bytes_for(&groups, match_count));
+        let on_many_groups =
+            || (bytes_for_all.take()).map_or(Ok(()), |bytes| scratch.reserve(bytes));
+        if let Some(first) = self.retrieve_first_distinct(
+            plan,
+            &matched,
+            &mut groups,
+            max_per_value,
+            on_many_groups,
+            stats,
+        )? {
+            return Ok(first);
+        }
         let mut first_per_group = FirstPerGroup::new(plan.order, max_per_value);
         let mut first = FirstCandidates::new(plan.order, plan.organic_window);
         let mut docs = RoaringBitmap::new();
@@ -1934,6 +1946,82 @@ impl Index {
             return Ok((MatchSummary::empty(plan.query), Vec::new()));
         }
         Ok((self.summarize(&docs, plan.query)?, first.into_sorted()))
+    }
+
+    /// Returns what [`Self::retrieve_distinct`] does without scoring all of the `matched` documents, or
+    /// `None` if that takes all of them.
+    ///
+    /// The first candidates of a search without groups also come first here, except for those that their
+    /// group has no room for. How many hits there are only depends on the sizes of the groups.
+    /// `on_many_groups` is called before these take much memory.
+    fn retrieve_first_distinct(
+        &self,
+        plan: &SearchPlan<'_>,
+        matched: &RoaringBitmap,
+        groups: &mut DistinctGroups<'_>,
+        max_per_value: usize,
+        on_many_groups: impl FnMut() -> Result<()>,
+        stats: &mut WandStats,
+    ) -> Result<Option<(MatchSummary, Vec<Candidate>)>> {
+        /// Share of the matches from which on it is less work to score all of them in one pass.
+        const MAX_SHARE: usize = 8;
+        /// Matches that are few enough to score all of them in about the same time.
+        const FEW_MATCHES: usize = 32_768;
+        /// Most documents per group to expect among the first ones without having seen them.
+        const MAX_DOCS_PER_HIT: usize = 16;
+
+        let query = plan.query;
+        let counts_values = !query.facets.is_empty()
+            || !query.facet_stats.is_empty()
+            || !query.rating_facets.is_empty();
+        let match_count = usize::try_from(matched.len()).unwrap_or(usize::MAX);
+        let wanted = plan.organic_window;
+        let max_candidates = match_count / MAX_SHARE;
+        if plan.text.active_tokens.is_empty()
+            || plan.relevancy_strictness > 0
+            || plan.modifies_scores
+            || counts_values
+            || match_count <= FEW_MATCHES
+            || max_candidates < wanted
+        {
+            return Ok(None);
+        }
+
+        let total_hits = groups.kept_count(matched, max_per_value, on_many_groups)?;
+        let hits = usize::try_from(total_hits).unwrap_or(usize::MAX);
+        if hits < wanted {
+            return Ok(None);
+        }
+        let summary = MatchSummary {
+            total_hits,
+            ..MatchSummary::empty(query)
+        };
+
+        if wanted == 0 {
+            return Ok(Some((summary, Vec::new())));
+        }
+
+        // The documents of a group are often much alike, and then come one after another.
+        let docs_per_hit = match_count.div_ceil(hits.max(1));
+        let mut top_k = wanted.saturating_mul(docs_per_hit.min(MAX_DOCS_PER_HIT));
+        while top_k <= max_candidates {
+            let mut first = FirstCandidates::new(plan.order, top_k);
+            self.visit_first_matches(plan, Some(matched), top_k, stats, |doc_id, score| {
+                first.push(self.rank_candidate(plan, doc_id, score)?);
+                Ok(())
+            })?;
+            let mut first = first.into_sorted();
+            let mut room = RoomPerGroup::new(max_per_value);
+            first.retain(|candidate| room.take(groups.group_of(candidate.doc_id)));
+            if first.len() >= wanted {
+                first.truncate(wanted);
+                return Ok(Some((summary, first)));
+            }
+            // Twice as many as it takes if the next ones have as many hits among them.
+            let growth = wanted.saturating_mul(2).div_ceil(first.len().max(1));
+            top_k = top_k.saturating_mul(growth);
+        }
+        Ok(None)
     }
 
     /// Finds out how to look up by which value of `field` documents are grouped, for a search with `docs`
@@ -2745,24 +2833,10 @@ impl Index {
         plan: &SearchPlan<'_>,
         scratch: &mut SearchScratch,
         stats: &mut WandStats,
-        mut visit: impl FnMut(DocId, f64) -> Result<()>,
+        visit: impl FnMut(DocId, f64) -> Result<()>,
     ) -> Result<MatchSummary> {
-        let SearchPlan {
-            query,
-            text,
-            filters,
-            sorts,
-            ..
-        } = *plan;
-        let restricts_candidates = text.precomputed_eligible.is_some()
-            || text.uses_field_mask
-            || filters.facet_allowed.is_some()
-            || !filters.column_tests.is_empty()
-            || filters.filter_expr.is_some()
-            || filters.geo_filter.is_some()
-            || !plan.excluded.is_empty()
-            || !orders_by_score_first(sorts);
-        let need_matched_bitmap = restricts_candidates
+        let SearchPlan { query, text, .. } = *plan;
+        let need_matched_bitmap = restricts_matches(plan)
             || !query.facets.is_empty()
             || !query.facet_stats.is_empty()
             || !query.rating_facets.is_empty()
@@ -2786,9 +2860,29 @@ impl Index {
         if top_k == 0 {
             return Ok(summary);
         }
-        let cursors = self.build_group_cursors(&text.expanded_groups)?;
-        let selected = match &matched {
-            Some(matched) if selects_all(top_k, &summary) => Some(Cow::Borrowed(matched.as_ref())),
+        self.visit_first_matches(plan, matched.as_deref(), top_k, stats, visit)?;
+        Ok(summary)
+    }
+
+    /// Passes the first `top_k` of the matches in sort order to `visit`, with the scores of their text, and
+    /// maybe some that are tied with the last one.
+    ///
+    /// `matched` has all of them. A search can only go without it if nothing [restricts](restricts_matches)
+    /// them.
+    fn visit_first_matches(
+        &self,
+        plan: &SearchPlan<'_>,
+        matched: Option<&RoaringBitmap>,
+        top_k: usize,
+        stats: &mut WandStats,
+        mut visit: impl FnMut(DocId, f64) -> Result<()>,
+    ) -> Result<()> {
+        let sorts = plan.sorts;
+        let cursors = self.build_group_cursors(&plan.text.expanded_groups)?;
+        let selected = match matched {
+            Some(matched) if usize::try_from(matched.len()).is_ok_and(|count| count <= top_k) => {
+                Some(Cow::Borrowed(matched))
+            }
             Some(matched) if !orders_by_score_first(sorts) => {
                 Some(Cow::Owned(self.first_in_sort_order(plan, matched, top_k)?))
             }
@@ -2800,13 +2894,13 @@ impl Index {
             visit_scored_docs(cursors, selected, self, false, stats, |hit| {
                 visit(hit.doc_id, hit.score)
             })?;
-            return Ok(summary);
+            return Ok(());
         }
 
         let doc_filter = BitmapFilter {
             // Without restrictions this is the union of the very posting lists that are scored, so
             // testing candidates against it could never reject one.
-            allowed_bitmap: matched.as_deref().filter(|_| restricts_candidates),
+            allowed_bitmap: matched.filter(|_| restricts_matches(plan)),
         };
         let wanted = FirstByScore {
             order: match sorts {
@@ -2826,7 +2920,7 @@ impl Index {
         for candidate in first.into_unsorted() {
             visit(candidate.doc_id, candidate.score)?;
         }
-        Ok(summary)
+        Ok(())
     }
 
     /// Like [`Self::visit_text_candidates`], but drops documents that are not relevant enough compared
@@ -4518,6 +4612,19 @@ fn organic_window(query: &Query, apply_diversity: bool) -> usize {
         0 => wanted,
         limit => wanted.min(limit),
     }
+}
+
+/// Returns whether documents can have a term for every token and still not match.
+fn restricts_matches(plan: &SearchPlan<'_>) -> bool {
+    let filters = plan.filters;
+    plan.text.precomputed_eligible.is_some()
+        || plan.text.uses_field_mask
+        || filters.facet_allowed.is_some()
+        || !filters.column_tests.is_empty()
+        || filters.filter_expr.is_some()
+        || filters.geo_filter.is_some()
+        || !plan.excluded.is_empty()
+        || !orders_by_score_first(plan.sorts)
 }
 
 /// Returns how many of the `total_hits` matches have to be retrieved to find those that end up first.

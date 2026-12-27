@@ -6,7 +6,11 @@
 
 use std::cmp::Ordering;
 
+use roaring::RoaringBitmap;
+
+use crate::error::Result;
 use crate::facets::{FacetEntry, Ordinals};
+use crate::filter::visit_docs;
 use crate::format::FastFieldKind;
 use crate::query::SortOrder;
 use crate::types::{DocId, to_index};
@@ -222,6 +226,11 @@ pub(super) enum DistinctGroups<'a> {
 }
 
 impl DistinctGroups<'_> {
+    #[expect(
+        clippy::inline_always,
+        reason = "runs for every match, and a call for each makes browsing by group a tenth slower"
+    )]
+    #[inline(always)]
     pub(super) fn group_of(&mut self, doc_id: DocId) -> Option<u32> {
         match self {
             Self::Ordinals(ordinals, values) => {
@@ -231,6 +240,32 @@ impl DistinctGroups<'_> {
             Self::Listed(_, groups) => groups.get(doc_id.as_usize())?.checked_sub(1),
             Self::Numbered(column, numbers) => Some(numbers.number_of(column.key(doc_id))),
         }
+    }
+
+    /// Returns how many of `docs` a search keeps that has room for `max` of them per group.
+    /// `on_many_groups` is called before their number takes much memory.
+    pub(super) fn kept_count(
+        &mut self,
+        docs: &RoaringBitmap,
+        max: usize,
+        mut on_many_groups: impl FnMut() -> Result<()>,
+    ) -> Result<u64> {
+        if let Self::Ordinals(ordinals, values) = self {
+            let max = u32::try_from(max).unwrap_or(u32::MAX);
+            let sizes = ordinals.count(docs, *values)?;
+            let late = sizes.iter().map(|size| u64::from(size.saturating_sub(max)));
+            return Ok(docs.len().saturating_sub(late.sum()));
+        }
+        let mut room = RoomPerGroup::new(max);
+        let mut kept = 0_u64;
+        visit_docs(docs, |raw_id| {
+            if room.is_large() {
+                on_many_groups()?;
+            }
+            kept = kept.saturating_add(room.take(self.group_of(DocId(raw_id))).into());
+            Ok(())
+        })?;
+        Ok(kept)
     }
 
     /// Returns at most how many bytes it takes to group `candidates` of `docs` documents and to keep the
@@ -243,6 +278,46 @@ impl DistinctGroups<'_> {
             Self::Numbered(..) => (candidates, ValueNumbers::max_bytes(candidates)),
         };
         own.saturating_add(FirstPerGroup::max_bytes(candidates, groups, max))
+    }
+}
+
+/// How many more documents every group of a `distinct` search has room for.
+#[derive(Debug)]
+pub(super) struct RoomPerGroup {
+    max: usize,
+    /// Documents that a group has so far, up to `max`.
+    sizes: Vec<u32>,
+}
+
+impl RoomPerGroup {
+    pub(super) const fn new(max: usize) -> Self {
+        Self {
+            max,
+            sizes: Vec::new(),
+        }
+    }
+
+    /// Returns whether this knows so many groups that their memory matters.
+    pub(super) const fn is_large(&self) -> bool {
+        self.sizes.len() >= MIN_GROUP_BUFFER
+    }
+
+    /// Returns whether `group` has room for another document, which takes it. Documents without a group
+    /// do not stand for each other.
+    pub(super) fn take(&mut self, group: Option<u32>) -> bool {
+        let Some(idx) = group.map(to_index) else {
+            return true;
+        };
+        if idx >= self.sizes.len() {
+            self.sizes.resize(idx.saturating_add(1), 0);
+        }
+        match self.sizes.get_mut(idx) {
+            Some(size) if to_index(*size) < self.max => {
+                *size = size.saturating_add(1);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -274,6 +349,11 @@ impl ValueNumbers {
         grown_bytes::<u64>(count).saturating_add(places)
     }
 
+    #[expect(
+        clippy::inline_always,
+        reason = "same as for `DistinctGroups::group_of`, which calls this for every match"
+    )]
+    #[inline(always)]
     fn number_of(&mut self, value: u64) -> u32 {
         if self.values.len().saturating_mul(2) >= self.places.len() {
             self.places = vec![0; (self.places.len().saturating_mul(2)).max(MIN_PLACES)];
