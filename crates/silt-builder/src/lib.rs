@@ -1172,11 +1172,12 @@ pub fn export_synthetic_dataset_with_options(
     )
 }
 
-/// サンプル索引と任意の SQLite データベースを生成する。
-/// 暗号化する場合は鍵と、生成鍵を保存する場合だけ新規ファイルのパスを渡す。
+/// Writes a sample index and, optionally, a SQLite database with the same records.
+///
+/// `encryption` holds the key and, for a generated key that has to be saved, the path of a new file for it.
 ///
 /// # Errors
-/// 出力先の衝突、データ生成、暗号化、書き込みに失敗するとエラーを返す。
+/// Returns an error if output paths collide, or if generating, encrypting, or writing the data fails.
 pub fn export_synthetic_dataset_with_encryption(
     preset: CatalogPreset,
     sqlite_out_path: Option<&Path>,

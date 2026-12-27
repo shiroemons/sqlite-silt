@@ -883,7 +883,7 @@ struct BenchArgs {
     /// Synthetic dataset preset (e.g., `10k`, `100k`, `1m`, `5m`).
     #[arg(long, default_value = "10k")]
     preset: String,
-    /// 測定する既存索引。暗号化済みなら復号鍵を指定する。
+    /// Existing `.silt` file to benchmark read-only. An encrypted file also needs its key or passphrase.
     #[arg(long)]
     index: Option<PathBuf>,
     /// Optional path to keep the generated index. Encryption requires an explicit key.
