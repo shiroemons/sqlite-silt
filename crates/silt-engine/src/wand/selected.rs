@@ -9,9 +9,11 @@
 
 use std::iter::repeat_n;
 
+use roaring::RoaringBitmap;
+
 use super::{
-    DocFilter, FirstHits, GroupCursor, PostingScorer, RetrievalContext, TermCursor, WAND_EPS,
-    WIDE_GROUP_TERMS, WandStats, windows,
+    DocFilter, FirstHits, GroupCursor, MIN_WINDOW_DOCS, PostingScorer, RetrievalContext,
+    TermCursor, WAND_EPS, WIDE_GROUP_TERMS, WandStats, windows,
 };
 use crate::error::{Result, SiltError};
 use crate::postings::{
@@ -44,6 +46,37 @@ pub(super) fn offer_allowed<S: PostingScorer, F: DocFilter>(
     }
     let docs: Vec<DocId> = allowed.iter().map(DocId).collect();
     tokens.offer(&docs, first, None, ctx.scorer, stats)?;
+    Ok(true)
+}
+
+/// Passes the scores of all `matched` documents to `visit` in `doc_id` order if that is less work than to
+/// go through windows. Returns `false` without doing anything otherwise.
+pub(super) fn visit_matched<S: PostingScorer>(
+    groups: &[GroupCursor<'_>],
+    matched: &RoaringBitmap,
+    scorer: &S,
+    stats: &mut WandStats,
+    mut visit: impl FnMut(DocId, f64) -> Result<()>,
+) -> Result<bool> {
+    let tokens = Tokens::new(groups, scorer.doc_count());
+    if !tokens.fit_into_memory(matched.len()) || !tokens.beat_seeking(groups, matched.len()) {
+        return Ok(false);
+    }
+    let docs: Vec<DocId> = matched.iter().map(DocId).collect();
+    tokens.check_range(&docs)?;
+    let mut scorer = DocScorer::new(scorer);
+    let mut rest = docs.as_slice();
+    while let Some((batch, later)) = tokens.split_batch(rest, usize::MAX) {
+        for (doc_id, total) in tokens
+            .score_batch(batch, 0.0, &mut scorer, stats)?
+            .into_totals()
+        {
+            if total > 0.0 {
+                visit(doc_id, total)?;
+            }
+        }
+        rest = later;
+    }
     Ok(true)
 }
 
@@ -188,9 +221,34 @@ impl<'g, 'a> Tokens<'g, 'a> {
 
     /// Returns `true` if it is less work to read all posting lists once and to score `docs` documents than
     /// to find those that score at least `floor` in windows.
-    ///
-    /// Windows decode a block of a wide group again for each of them that it reaches into.
     fn beat_windows(&self, docs: u64, floor: f64) -> bool {
+        let (once, again) = self.work(docs, floor);
+        once < again
+    }
+
+    /// Same as [`Self::beat_windows`] if exactly `docs` documents have to be scored, for which windows may
+    /// not be worth it either. Wide groups are then read in windows of their own around each document.
+    fn beat_seeking(&self, groups: &[GroupCursor<'_>], docs: u64) -> bool {
+        /// Work per posting in such a window, as the number of postings that are decoded meanwhile.
+        const POSTING: u64 = 3;
+
+        let (once, mut again) = self.work(docs, 0.0);
+        if !windows::pays_off(groups, self.doc_count, docs) {
+            let doc_count = u64::from(self.doc_count);
+            let nearby = docs
+                .saturating_mul(u64::from(MIN_WINDOW_DOCS))
+                .min(doc_count);
+            let wide = self.by_postings.iter().filter(|token| is_wide(token.group));
+            let postings: u64 = wide.map(|token| token.postings).sum();
+            let read = postings.saturating_mul(nearby).checked_div(doc_count);
+            again = again.saturating_add(read.unwrap_or(0).saturating_mul(POSTING));
+        }
+        once < again
+    }
+
+    /// Returns the work to read all posting lists once and to score `docs` documents, and what windows need
+    /// to decode the blocks of wide groups again for each of them that a block reaches into.
+    fn work(&self, docs: u64, floor: f64) -> (u64, u64) {
         /// Work that a block takes, and a document, as the number of postings that are decoded meanwhile.
         const BLOCK: u64 = 32;
         const DOC: u64 = 10;
@@ -214,7 +272,7 @@ impl<'g, 'a> Tokens<'g, 'a> {
                 }
             }
         }
-        once < again
+        (once, again)
     }
 
     /// Returns `true` if it is certain that all of this needs no more memory than windows may take, which
@@ -230,6 +288,15 @@ impl<'g, 'a> Tokens<'g, 'a> {
         windows::max_score_bytes(self.by_postings.len(), true, self.doc_count)
     }
 
+    fn check_range(&self, docs: &[DocId]) -> Result<()> {
+        if docs.last().is_some_and(|id| id.as_u32() >= self.doc_count) {
+            return Err(SiltError::InvalidFormat(
+                "posting list continues past doc_count".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Scores `docs`, which have to ascend, and offers those that match to `first`.
     ///
     /// With `needed`, this is only worth the effort if as many of them as `first` keeps score higher than
@@ -242,15 +309,8 @@ impl<'g, 'a> Tokens<'g, 'a> {
         scorer: &S,
         stats: &mut WandStats,
     ) -> Result<bool> {
-        if docs.last().is_some_and(|id| id.as_u32() >= self.doc_count) {
-            return Err(SiltError::InvalidFormat(
-                "posting list continues past doc_count".to_owned(),
-            ));
-        }
-        let mut scorer = DocScorer {
-            scorer,
-            decoded: DecodedBlock::default(),
-        };
+        self.check_range(docs)?;
+        let mut scorer = DocScorer::new(scorer);
         let mut rest = if first.floor <= 0.0
             && docs.len() > FIRST_DOCS.saturating_mul(2)
             && let Some((batch, later)) = self.split_batch(docs, FIRST_DOCS)
@@ -302,26 +362,7 @@ impl<'g, 'a> Tokens<'g, 'a> {
         scorer: &mut DocScorer<'_, S>,
         stats: &mut WandStats,
     ) -> Result<usize> {
-        let count = u64::try_from(docs.len()).unwrap_or(u64::MAX);
-        stats.docs_scored = stats.docs_scored.saturating_add(count);
-        let mut batch = Batch::new(docs.to_vec(), self.by_postings.len());
-        let mut remaining = self.by_postings.as_slice();
-        // The rarest token first, so that few documents are left for those that take the most work
-        while let Some((token, later)) = remaining.split_first() {
-            if batch.docs.is_empty() {
-                return Ok(0);
-            }
-            let min_score = first.floor - batch.best_total - upper_bound(later);
-            for term in &token.group.terms {
-                if term.term_upper_bound() + WAND_EPS >= min_score {
-                    scorer.score_term(term, min_score, &mut batch, token.place, stats)?;
-                }
-            }
-            if first.floor > 0.0 {
-                batch.add_up(first.floor - upper_bound(later));
-            }
-            remaining = later;
-        }
+        let batch = self.score_batch(docs, first.floor, scorer, stats)?;
         let mut enough = 0_usize;
         for (doc_id, total) in batch.into_totals() {
             if total > 0.0 && (first.floor..=first.ceiling).contains(&total) {
@@ -331,6 +372,37 @@ impl<'g, 'a> Tokens<'g, 'a> {
                 enough.saturating_add(usize::from(needed.is_some_and(|needed| total > needed)));
         }
         Ok(enough)
+    }
+
+    /// Scores `docs` except for some of those that score less than `floor`.
+    fn score_batch<S: PostingScorer>(
+        &self,
+        docs: &[DocId],
+        floor: f64,
+        scorer: &mut DocScorer<'_, S>,
+        stats: &mut WandStats,
+    ) -> Result<Batch> {
+        let count = u64::try_from(docs.len()).unwrap_or(u64::MAX);
+        stats.docs_scored = stats.docs_scored.saturating_add(count);
+        let mut batch = Batch::new(docs.to_vec(), self.by_postings.len());
+        let mut remaining = self.by_postings.as_slice();
+        // The rarest token first, so that few documents are left for those that take the most work
+        while let Some((token, later)) = remaining.split_first() {
+            if batch.docs.is_empty() {
+                break;
+            }
+            let min_score = floor - batch.best_total - upper_bound(later);
+            for term in &token.group.terms {
+                if term.term_upper_bound() + WAND_EPS >= min_score {
+                    scorer.score_term(term, min_score, &mut batch, token.place, stats)?;
+                }
+            }
+            if floor > 0.0 {
+                batch.add_up(floor - upper_bound(later));
+            }
+            remaining = later;
+        }
+        Ok(batch)
     }
 }
 
@@ -445,7 +517,14 @@ struct DocScorer<'s, S> {
     decoded: DecodedBlock,
 }
 
-impl<S: PostingScorer> DocScorer<'_, S> {
+impl<'s, S: PostingScorer> DocScorer<'s, S> {
+    fn new(scorer: &'s S) -> Self {
+        Self {
+            scorer,
+            decoded: DecodedBlock::default(),
+        }
+    }
+
     /// Raises the score at `place` of each document of `batch` to the one that `term` gives it. Blocks that
     /// cannot give any `min_score` stay compressed.
     fn score_term(
@@ -584,7 +663,7 @@ mod tests {
     use roaring::RoaringBitmap;
 
     use super::super::testing::{TestTerm, TfScorer, cursors, scan};
-    use super::super::{BitmapFilter, FirstByScore, retrieve_first};
+    use super::super::{BitmapFilter, FirstByScore, retrieve_first, visit_scored_docs};
     use super::*;
     use crate::query::MatchKind;
 
@@ -896,6 +975,50 @@ mod tests {
             let everything: RoaringBitmap = (0..DOC_COUNT).collect();
             let (hits, _) = retrieve(&groups, wanted, None);
             assert_eq!(hits, first_of(&scan(&groups, &everything), wanted));
+        }
+    }
+
+    /// Few documents of all of them are left if a sort has selected them. No matter how they are scored,
+    /// each has to get the score that it has in a scan.
+    #[test]
+    fn preselected_documents_are_scored_like_in_a_scan_of_all_postings() {
+        for (step, single_pass) in [(97, true), (3, false)] {
+            let matched: RoaringBitmap = (5..DOC_COUNT).step_by(step).collect();
+            for Scenario { name, groups, .. } in &scenarios() {
+                let scorer = &TfScorer(DOC_COUNT);
+                let (mut hits, mut stats) = (Vec::new(), WandStats::default());
+                let used = visit_matched(
+                    &cursors(groups),
+                    &matched,
+                    scorer,
+                    &mut stats,
+                    |doc_id, score| {
+                        hits.push((doc_id.as_u32(), score));
+                        Ok(())
+                    },
+                );
+                assert_eq!(used.unwrap(), single_pass, "{name}: every {step}");
+                let expected: Vec<(u32, f64)> = scan(groups, &matched).into_iter().collect();
+                if single_pass {
+                    assert_eq!(hits, expected, "{name}: every {step}");
+                    assert_eq!(stats.docs_scored, matched.len());
+                }
+
+                let mut hits = Vec::new();
+                visit_scored_docs(
+                    cursors(groups),
+                    &matched,
+                    scorer,
+                    false,
+                    &mut stats,
+                    |hit| {
+                        hits.push((hit.doc_id.as_u32(), hit.score));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(hits, expected, "{name}: every {step}");
+            }
         }
     }
 }

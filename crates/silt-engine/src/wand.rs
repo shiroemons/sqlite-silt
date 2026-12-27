@@ -1495,6 +1495,18 @@ pub(crate) fn visit_scored_docs<S: PostingScorer>(
         scorer,
         filter: &filter,
     };
+    if !want_explain {
+        let hit = |doc_id, score| WandHit {
+            doc_id,
+            score,
+            terms: Vec::new(),
+        };
+        if selected::visit_matched(&groups, matched, scorer, stats, |doc_id, score| {
+            visit(hit(doc_id, score))
+        })? {
+            return Ok(());
+        }
+    }
     if !want_explain && windows::pays_off(&groups, scorer.doc_count(), matched.len()) {
         return windows::visit_all_hits(groups, &ctx, stats, visit);
     }

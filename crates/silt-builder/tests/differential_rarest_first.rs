@@ -116,6 +116,14 @@ fn cases() -> Result<Vec<(&'static str, bool, Query)>> {
                 ..query("市ヶ谷駅")
             },
         ),
+        (
+            "lowest price first",
+            false,
+            Query {
+                sort: vec![SortSpec::parse("price_yen:asc")?],
+                ..query("市ヶ谷駅")
+            },
+        ),
         ("rarest token is not enough", false, query("岳 市 ヶ")),
     ])
 }
