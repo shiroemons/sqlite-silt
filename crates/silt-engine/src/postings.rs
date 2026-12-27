@@ -636,14 +636,19 @@ fn unpack(packed: &[u8], bit_width: u8, out: &mut [u32]) {
         6 => unpack_groups::<6>(packed, out),
         7 => unpack_groups::<7>(packed, out),
         8 => unpack_groups::<8>(packed, out),
-        _ => {
-            let width = usize::from(bit_width);
-            let mask = u64::MAX >> 64_u32.saturating_sub(u32::from(bit_width));
-            for (idx, slot) in out.iter_mut().enumerate() {
-                let bit = idx.saturating_mul(width);
-                *slot = masked_u32(load_u64_padded(packed, bit >> 3) >> (bit & 7), mask);
-            }
-        }
+        9 => unpack_wide_groups::<9>(packed, out),
+        10 => unpack_wide_groups::<10>(packed, out),
+        11 => unpack_wide_groups::<11>(packed, out),
+        12 => unpack_wide_groups::<12>(packed, out),
+        13 => unpack_wide_groups::<13>(packed, out),
+        14 => unpack_wide_groups::<14>(packed, out),
+        15 => unpack_wide_groups::<15>(packed, out),
+        16 => unpack_wide_groups::<16>(packed, out),
+        17 => unpack_wide_groups::<17>(packed, out),
+        18 => unpack_wide_groups::<18>(packed, out),
+        19 => unpack_wide_groups::<19>(packed, out),
+        20 => unpack_wide_groups::<20>(packed, out),
+        _ => unpack_each(packed, bit_width, out),
     }
 }
 
@@ -663,6 +668,41 @@ fn unpack_groups<const WIDTH: usize>(packed: &[u8], out: &mut [u32]) {
     let word = load_u64_padded(packed, offset);
     for (idx, slot) in rest.iter_mut().enumerate() {
         *slot = masked_u32(word >> idx.saturating_mul(WIDTH), mask);
+    }
+}
+
+/// Unpacks values of more than eight bits, of which a 64-bit load covers one at least. Eight of them span
+/// exactly `WIDTH` bytes, so that a width known at compile time leaves no shift or offset to calculate.
+fn unpack_wide_groups<const WIDTH: usize>(packed: &[u8], out: &mut [u32]) {
+    /// Bytes that the loads for a group of the widest values reach into.
+    const GROUP_BYTES: usize = 40;
+
+    let mask = (1_u64 << WIDTH).saturating_sub(1);
+    let bit_width = u8::try_from(WIDTH).unwrap_or(u8::MAX);
+    let (groups, rest) = out.as_chunks_mut::<8>();
+    let mut packed = packed;
+    for slots in groups {
+        if let Some(bytes) = packed.first_chunk::<GROUP_BYTES>() {
+            for (idx, slot) in slots.iter_mut().enumerate() {
+                let bit = idx.saturating_mul(WIDTH);
+                *slot = masked_u32(load_u64_padded(bytes, bit >> 3) >> (bit & 7), mask);
+            }
+        } else {
+            // The end of the stream is too short for whole loads.
+            unpack_each(packed, bit_width, slots);
+        }
+        packed = packed.get(WIDTH..).unwrap_or(&[]);
+    }
+    unpack_each(packed, bit_width, rest);
+}
+
+/// Unpacks values of any width up to 32 bits, one at a time.
+fn unpack_each(packed: &[u8], bit_width: u8, out: &mut [u32]) {
+    let width = usize::from(bit_width);
+    let mask = u64::MAX >> 64_u32.saturating_sub(u32::from(bit_width));
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let bit = idx.saturating_mul(width);
+        *slot = masked_u32(load_u64_padded(packed, bit >> 3) >> (bit & 7), mask);
     }
 }
 
