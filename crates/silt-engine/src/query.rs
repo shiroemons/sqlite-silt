@@ -113,7 +113,7 @@ pub enum MatchKind {
     Typo2,
     /// Configured synonym expansion (`decay = 0.60`).
     Synonym,
-    /// Match inside a kana or kanji compound, ASCII word, or model number via an infix dictionary
+    /// Match inside a kana or kanji compound or an ASCII term, including field-specific substrings
     /// (`decay = 0.75`).
     Infix,
 }

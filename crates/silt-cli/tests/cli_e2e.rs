@@ -230,11 +230,11 @@ fn cli_kana_infix_matches_inside_compounds_unless_disabled() -> anyhow::Result<(
 }
 
 #[test]
-fn cli_sku_fragments_are_field_specific_in_an_encrypted_index() -> anyhow::Result<()> {
+fn cli_ascii_substrings_are_field_specific_in_an_encrypted_index() -> anyhow::Result<()> {
     let bin = env!("CARGO_BIN_EXE_silt");
-    let schema = temp_path("sku", "toml");
-    let source = temp_path("sku", "jsonl");
-    let index = temp_path("sku", "silt");
+    let schema = temp_path("substring", "toml");
+    let source = temp_path("substring", "jsonl");
+    let index = temp_path("substring", "silt");
     fs::write(
         &schema,
         r#"
@@ -246,17 +246,17 @@ name = "title"
 weight = 3.0
 
 [[fields.text]]
-name = "sku"
+name = "product_code"
 weight = 1.0
 store = true
-sku_infix = true
+ascii_substring = true
 "#,
     )?;
     fs::write(
         &source,
-        r#"{"id":106,"title":"ソニー","sku":"WH-1000XM5"}
-{"id":107,"title":"WH-1000XM5","sku":"WH-1000XM4"}
-{"id":108,"title":"other","sku":["XABC","XBCD"]}
+        r#"{"id":106,"title":"ソニー","product_code":"WH-1000XM5"}
+{"id":107,"title":"WH-1000XM5","product_code":"WH-1000XM4"}
+{"id":108,"title":"other","product_code":["XABC","XBCD"]}
 "#,
     )?;
     let path = index.to_str().unwrap_or("");
@@ -277,13 +277,13 @@ sku_infix = true
     let inspected = run_silt_json(bin, &["inspect", path, "--verify", "--key-file", key])?;
     assert_eq!(inspected["verified"], true);
     assert_eq!(inspected["info"]["has_ascii_infix"], false);
-    assert_eq!(inspected["info"]["text_fields"][1]["sku_infix"], true);
+    assert_eq!(inspected["info"]["text_fields"][1]["ascii_substring"], true);
     let query = |json: &str| run_silt_json(bin, &["query", path, json, "--key-file", key]);
     let result = query(r#"{"q":"Ｘｍ５","highlight":true}"#)?;
     assert_eq!(result["total_hits"], 1);
     assert_eq!(result["hits"][0]["external_id"], 106);
     assert_eq!(
-        result["hits"][0]["highlights"]["sku"],
+        result["hits"][0]["highlights"]["product_code"],
         "WH-1000<em>XM5</em>"
     );
     assert_eq!(query(r#"{"q":"1000"}"#)?["total_hits"], 2);

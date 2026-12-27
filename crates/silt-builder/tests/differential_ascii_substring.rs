@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Check field-specific model number matching against a scan of the original vocabulary.
+//! Check field-specific ASCII substring matching against a scan of the original vocabulary.
 
 use std::collections::BTreeMap;
 
@@ -31,7 +31,7 @@ store = true
 name = "sku"
 weight = 1.0
 store = true
-sku_infix = true
+ascii_substring = true
 "#;
 
 fn build(config: &str, rows: &[(&str, &str)]) -> Result<Vec<u8>> {
@@ -152,7 +152,7 @@ fn empty_zero_weight_and_restricted_fields_do_not_leak_matches() -> Result<()> {
             .info_with_policy(&public)
             .text_fields
             .iter()
-            .all(|field| !field.sku_infix)
+            .all(|field| !field.ascii_substring)
     );
     let search_sku = Query {
         restrict_searchable_attributes: Some(vec!["sku".to_owned()]),
@@ -232,15 +232,27 @@ fn highlights_and_snippets_preserve_original_width_and_field_boundaries() -> Res
 }
 
 #[test]
+fn arbitrary_text_fields_support_alphabetic_and_numeric_substrings() -> Result<()> {
+    let config = SCHEMA
+        .replace("sku", "reference")
+        .replace("store = true", "store = false");
+    let rows = [("carton", "R-007529"), ("R-007529", "carton")];
+    let index = Index::from_bytes(build(&config, &rows)?)?;
+    assert_eq!(ids(&index, &query("007"))?, [1]);
+    assert_eq!(ids(&index, &query("ART"))?, [2]);
+    Ok(())
+}
+
+#[test]
 fn disabled_is_byte_identical_and_enabling_does_not_change_existing_matches() -> Result<()> {
     let rows = [("WH-1000XM5", "WH-1000XM5"), ("", "WH-1000XM4")];
     let disabled = build(
-        &SCHEMA.replace("sku_infix = true", "sku_infix = false"),
+        &SCHEMA.replace("ascii_substring = true", "ascii_substring = false"),
         &rows,
     )?;
     assert_eq!(
         disabled,
-        build(&SCHEMA.replace("sku_infix = true", ""), &rows)?
+        build(&SCHEMA.replace("ascii_substring = true", ""), &rows)?
     );
     let old = Index::from_bytes(disabled)?;
     let new = Index::from_bytes(build(SCHEMA, &rows)?)?;
@@ -249,13 +261,13 @@ fn disabled_is_byte_identical_and_enabling_does_not_change_existing_matches() ->
         old.info()
             .sections
             .iter()
-            .all(|s| s.kind != SectionKind::SkuInfix)
+            .all(|s| s.kind != SectionKind::AsciiSubstring)
     );
     assert!(
         new.info()
             .text_fields
             .iter()
-            .all(|f| f.sku_infix == (f.name == "sku"))
+            .all(|f| f.ascii_substring == (f.name == "sku"))
     );
     assert_eq!(ids(&old, &query("XM5"))?, NO_HITS);
     for q in ["WH-1000XM5", "WH-1000", "XM", ""] {
@@ -265,13 +277,13 @@ fn disabled_is_byte_identical_and_enabling_does_not_change_existing_matches() ->
 }
 
 #[test]
-fn verifies_the_sku_checksum_only_when_needed() -> Result<()> {
+fn verifies_the_substring_checksum_only_when_needed() -> Result<()> {
     let mut bytes = build(SCHEMA, &[("ソニー", "WH-1000XM5")])?;
     let section = Index::from_bytes(bytes.clone())?
         .info()
         .sections
         .into_iter()
-        .find(|s| s.kind == SectionKind::SkuInfix)
+        .find(|s| s.kind == SectionKind::AsciiSubstring)
         .unwrap();
     let last = usize::try_from(section.offset.0 + section.len - 1).unwrap();
     *bytes.get_mut(last).unwrap() ^= 1;
@@ -350,10 +362,10 @@ fn scores_and_facets_match_a_full_scan_with_overlapping_fields_and_match_kinds()
     let mut schema = BuildSchema::default_ec_catalog();
     let mut scan = ReferenceSchema::default_ec_catalog();
     for field in &mut schema.text_fields {
-        field.sku_infix = field.name != "title";
+        field.ascii_substring = field.name != "title";
     }
     for field in &mut scan.text_fields {
-        field.sku_infix = field.name != "title";
+        field.ascii_substring = field.name != "title";
     }
     let docs: Vec<_> = items.iter().map(BuildDocument::from_synthetic).collect();
     let index = Index::from_bytes(build_to_bytes(&schema, &docs)?.0)?;

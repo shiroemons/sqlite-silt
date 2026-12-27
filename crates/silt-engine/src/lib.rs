@@ -3,6 +3,7 @@
 //! `unsafe` is strictly isolated to `mmap` (enabled by default on non-Wasm targets); all other
 //! modules enforce `#![forbid(unsafe_code)]`.
 
+pub mod ascii_substring;
 pub mod automaton;
 pub mod budget;
 pub mod crypto;
@@ -26,7 +27,6 @@ pub mod postings;
 pub mod query;
 pub mod reference;
 pub mod search_log;
-pub mod sku;
 pub mod spacing;
 pub mod spelling;
 pub mod stored;

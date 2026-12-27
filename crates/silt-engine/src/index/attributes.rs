@@ -82,10 +82,10 @@ impl Index {
                 .metadata
                 .text_fields
                 .iter()
-                .filter(|field| field.sku_infix)
+                .filter(|field| field.ascii_substring)
             {
                 let mask = 1_u16 << field.id.as_u16();
-                plans.sku.insert(
+                plans.by_field.insert(
                     &field.name,
                     build_highlight_plan(query_tokens, expanded_groups, Some(mask)),
                 );
@@ -239,7 +239,7 @@ impl AttributeSelector {
 #[derive(Default)]
 struct HighlightPlans<'a> {
     general: HighlightPlan,
-    sku: BTreeMap<&'a str, HighlightPlan>,
+    by_field: BTreeMap<&'a str, HighlightPlan>,
 }
 
 fn build_hit_highlights(
@@ -252,7 +252,7 @@ fn build_hit_highlights(
     let mut highlighted = BTreeMap::new();
     let mut highlight_result = BTreeMap::new();
     for (field, val) in doc_map {
-        let highlight_plan = plans.sku.get(field.as_str()).unwrap_or(&plans.general);
+        let highlight_plan = plans.by_field.get(field.as_str()).unwrap_or(&plans.general);
         if let Some(spec) = highlight_spec {
             if spec.is_empty_explicit() {
                 continue;
@@ -295,7 +295,7 @@ fn build_hit_snippets(
 ) -> BTreeMap<String, SnippetNode> {
     let mut snippet_result = BTreeMap::new();
     for (field, val) in doc_map {
-        let highlight_plan = plans.sku.get(field.as_str()).unwrap_or(&plans.general);
+        let highlight_plan = plans.by_field.get(field.as_str()).unwrap_or(&plans.general);
         if let Some(sub_paths) = spec.nested_paths_for(field) {
             if let Some(node) = select_nested(
                 val,
@@ -445,7 +445,7 @@ impl SnippetSelector {
 fn build_highlight_plan(
     query_tokens: &[String],
     expanded_groups: &[ExpandedGroup],
-    sku_field: Option<u16>,
+    substring_field: Option<u16>,
 ) -> HighlightPlan {
     let unique_query_tokens: BTreeSet<&str> = query_tokens.iter().map(String::as_str).collect();
     let mut plan = HighlightPlan::with_total_query_tokens(unique_query_tokens.len());
@@ -459,12 +459,12 @@ fn build_highlight_plan(
             ..PartialMatches::default()
         };
         for item in &group.terms {
-            if sku_field.is_some_and(|mask| mask & item.field_mask == 0) {
+            if substring_field.is_some_and(|mask| mask & item.field_mask == 0) {
                 continue;
             }
             match &item.source {
-                TermSource::Sku => {
-                    partial.sku_infix = sku_field.is_some();
+                TermSource::AsciiSubstring => {
+                    partial.ascii_substring = substring_field.is_some();
                     continue;
                 }
                 TermSource::Token => {}

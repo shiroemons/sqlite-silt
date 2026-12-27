@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Field-specific substring search for model numbers. Map trigrams to existing term IDs
+//! Field-specific substring search within ASCII terms. Map trigrams to existing term IDs
 //! so fragments do not affect field lengths, document frequencies, or normal ranking.
 
 use std::collections::BTreeMap;
@@ -24,14 +24,14 @@ fn fields(mask: u16) -> impl Iterator<Item = u8> {
     (0_u8..16).filter(move |bit| mask & (1_u16 << bit) != 0)
 }
 
-/// Select the same SKU fields at build and query time despite the shared vocabulary.
+/// Select the same fields at build and query time despite the shared vocabulary.
 ///
 /// # Errors
 /// Returns an error if a field ID exceeds the width of posting masks.
 pub fn field_mask(fields: &[TextFieldMeta]) -> Result<u16> {
     fields
         .iter()
-        .filter(|f| f.sku_infix)
+        .filter(|f| f.ascii_substring)
         .try_fold(0_u16, |mask, f| {
             let bit = 1_u16
                 .checked_shl(u32::from(f.id.as_u16()))
@@ -63,7 +63,7 @@ struct TermList {
     bytes: Vec<u8>,
 }
 
-/// Encode all terms in ID order, each with the mask of SKU fields it occurs in.
+/// Encode all terms in ID order, each with the mask of enabled fields it occurs in.
 ///
 /// # Errors
 /// Returns an error if a term ID, term length or offset exceeds the format limits.
@@ -74,7 +74,9 @@ pub fn encode<'a>(terms: impl Iterator<Item = (&'a str, u16)>) -> Result<Vec<u8>
             continue;
         }
         if term.len() > MAX_TERM_BYTES {
-            return Err(SiltError::InvalidFormat("SKU term too long".to_owned()));
+            return Err(SiltError::InvalidFormat(format!(
+                "ASCII term exceeds the {MAX_TERM_BYTES}-byte limit for substring search"
+            )));
         }
         let id = u32::try_from(idx).map_err(|_| invalid())?;
         for bit in fields(mask) {
@@ -110,7 +112,7 @@ pub fn encode<'a>(terms: impl Iterator<Item = (&'a str, u16)>) -> Result<Vec<u8>
 }
 
 fn invalid() -> SiltError {
-    SiltError::InvalidFormat("invalid SKU infix dictionary".to_owned())
+    SiltError::InvalidFormat("invalid ASCII substring dictionary".to_owned())
 }
 
 struct List<'a> {
@@ -252,7 +254,7 @@ impl<'a> Dictionary<'a> {
                 if span(reader.read_str(id)?, token).is_some() {
                     if found.len() >= MAX_MATCHES {
                         return Err(SiltError::InvalidQuery(
-                            "too many SKU infix matches, enter a longer fragment".to_owned(),
+                            "too many ASCII substring matches, enter a longer fragment".to_owned(),
                         ));
                     }
                     found.push((id, 1_u16 << bit));

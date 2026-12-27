@@ -28,6 +28,7 @@ use fst::Map;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
+use crate::ascii_substring;
 use crate::automaton::{
     TokenExpandOptions, VocabMatch, expand_vocabulary, terms_ending_with_kanji, word_start_ids,
 };
@@ -68,7 +69,6 @@ use crate::query::{
     SortOrder, TermExplain, TypoToleranceMode, attach_geo_ranking_info, build_ranking_info,
     generate_query_id, relevancy_score_threshold,
 };
-use crate::sku;
 use crate::stored::{StoredDocsReader, any_stored_text};
 use crate::text::{
     DEFAULT_MIN_WORD_SIZE_1_TYPO, DEFAULT_MIN_WORD_SIZE_2_TYPOS, ParsedAdvancedQuery,
@@ -452,8 +452,8 @@ impl MatchSummary {
 enum TermSource {
     /// The token matches the term itself.
     Token,
-    /// Only highlight the fragment in fields that opted into SKU matching.
-    Sku,
+    /// Only highlight the fragment in fields that opted into ASCII substring matching.
+    AsciiSubstring,
     /// The token matches it together with its neighbors, see [`JoinedToken`].
     Joined,
     /// Documents have the token, or a synonym of it, as several words. This is not a term of the index.
@@ -954,7 +954,7 @@ pub struct Index {
     stored_docs: Option<StoredSection>,
     positions_range: Option<ByteRange>,
     kana_infix: Option<InfixSection<InfixScripts>>,
-    sku_infix: Option<InfixSection<u16>>,
+    ascii_substring: Option<InfixSection<u16>>,
     facet_store: FacetStore,
     facet_name_to_id: HashMap<String, FieldId>,
     unsorted_facet_labels: HashMap<String, HashMap<String, i64>>,
@@ -1083,7 +1083,7 @@ impl Index {
             facets_range.map_or(Ok(&[][..]), |range| range.slice(bytes))?,
         )?;
         let defaults = Box::new(IndexDefaults::from_metadata(&metadata.search_defaults));
-        let (kana_infix, sku_infix) =
+        let (kana_infix, ascii_substring) =
             parse_infix_sections(bytes, &toc, &sections, header.term_count, &metadata)?;
 
         let vocab_bytes = vocab_range.slice(bytes)?;
@@ -1133,7 +1133,7 @@ impl Index {
             stored_docs,
             positions_range,
             kana_infix,
-            sku_infix,
+            ascii_substring,
             facet_store,
             facet_name_to_id,
             unsorted_facet_labels,
@@ -1175,9 +1175,9 @@ impl Index {
                 });
             }
             match entry.kind {
-                SectionKind::SkuInfix => {
-                    sku::Dictionary::parse(section, self.header.term_count)?
-                        .verify(sku::field_mask(&self.metadata.text_fields)?)?;
+                SectionKind::AsciiSubstring => {
+                    ascii_substring::Dictionary::parse(section, self.header.term_count)?
+                        .verify(ascii_substring::field_mask(&self.metadata.text_fields)?)?;
                 }
                 SectionKind::StoredDocs => {
                     crate::format::verify_offsets(entry.kind, section, self.header.doc_count)?;
@@ -2259,9 +2259,9 @@ impl Index {
                 any_token: true,
             };
             let expanded = self.expand_query_groups(request, attempt, Vec::new(), scratch)?;
-            // A SKU match can use just one field of a posting shared with other fields.
+            // A substring match can use just one field of a posting shared with other fields.
             let uses_field_mask = request.uses_field_mask
-                || (self.sku_infix.is_some()
+                || (self.ascii_substring.is_some()
                     && expanded
                         .groups
                         .iter()
@@ -2698,7 +2698,7 @@ impl Index {
         } else {
             Vec::new()
         };
-        let sku_terms = self.sku_terms(request, token)?;
+        let substring_terms = self.substring_terms(request, token)?;
         let matches = self.match_vocabulary(
             &token.text,
             options,
@@ -2707,8 +2707,8 @@ impl Index {
             query.explain,
         )?;
         let mut terms = self.scorable_terms(request, matches, &TermSource::Token)?;
-        let has_sku = !sku_terms.is_empty();
-        terms.extend(sku_terms);
+        let has_substrings = !substring_terms.is_empty();
+        terms.extend(substring_terms);
 
         for word in &neighbors.joined {
             let mut matches =
@@ -2721,7 +2721,7 @@ impl Index {
             terms.extend(self.scorable_terms(request, matches, &TermSource::Joined)?);
         }
         terms.extend(self.single_word_synonyms(request, &neighbors.synonyms)?);
-        if has_sku || *neighbors != Neighbors::default() {
+        if has_substrings || *neighbors != Neighbors::default() {
             terms.sort_by(|a, b| {
                 let by_decay = b.matched.kind.decay().total_cmp(&a.matched.kind.decay());
                 (a.matched.term_id.cmp(&b.matched.term_id)).then(by_decay)
@@ -2747,29 +2747,31 @@ impl Index {
         Ok(terms)
     }
 
-    fn sku_dictionary_for_token(
+    fn substring_dictionary_for_token(
         &self,
         request: &TextRequest<'_>,
         token: &QueryTokenSpec,
-    ) -> Result<Option<(sku::Dictionary<'_>, u16)>> {
-        let Some(section) = &self.sku_infix else {
+    ) -> Result<Option<(ascii_substring::Dictionary<'_>, u16)>> {
+        let Some(section) = &self.ascii_substring else {
             return Ok(None);
         };
         let mask = section.enabled & request.scoring_field_mask;
-        if mask == 0 || token.exact_only || !sku::eligible(&token.text) {
+        if mask == 0 || token.exact_only || !ascii_substring::eligible(&token.text) {
             return Ok(None);
         }
-        let dict =
-            sku::Dictionary::parse(section.verified(&self.backing)?, self.header.term_count)?;
+        let dict = ascii_substring::Dictionary::parse(
+            section.verified(&self.backing)?,
+            self.header.term_count,
+        )?;
         Ok(Some((dict, mask)))
     }
 
-    fn sku_terms(
+    fn substring_terms(
         &self,
         request: &TextRequest<'_>,
         token: &QueryTokenSpec,
     ) -> Result<Vec<ExpandedTermItem>> {
-        let Some((dict, mask)) = self.sku_dictionary_for_token(request, token)? else {
+        let Some((dict, mask)) = self.substring_dictionary_for_token(request, token)? else {
             return Ok(Vec::new());
         };
         let vocab = Map::new(self.vocab_range.slice(self.backing.as_bytes())?)
@@ -2792,7 +2794,7 @@ impl Index {
                     },
                     entry: self.read_term_entry(term_id)?,
                     field_mask,
-                    source: TermSource::Sku,
+                    source: TermSource::AsciiSubstring,
                 })
             })
             .collect()
@@ -4437,17 +4439,17 @@ fn parse_infix_sections(
     if let Some(section) = &kana {
         KanaInfixDictionary::parse(section.range.slice(bytes)?, term_count)?;
     }
-    let mask = sku::field_mask(&metadata.text_fields)?;
-    let sku = InfixSection::new(toc, sections, SectionKind::SkuInfix, mask);
-    if sku.is_some() != (mask != 0) {
+    let mask = ascii_substring::field_mask(&metadata.text_fields)?;
+    let substring = InfixSection::new(toc, sections, SectionKind::AsciiSubstring, mask);
+    if substring.is_some() != (mask != 0) {
         return Err(SiltError::InvalidFormat(
-            "SKU infix section and fields disagree".to_owned(),
+            "ASCII substring section and fields disagree".to_owned(),
         ));
     }
-    if let Some(section) = &sku {
-        sku::Dictionary::parse(section.range.slice(bytes)?, term_count)?;
+    if let Some(section) = &substring {
+        ascii_substring::Dictionary::parse(section.range.slice(bytes)?, term_count)?;
     }
-    Ok((kana, sku))
+    Ok((kana, substring))
 }
 
 /// Orders `matches` by term, and keeps the closest one of each.

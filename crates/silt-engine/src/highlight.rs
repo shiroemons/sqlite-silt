@@ -15,9 +15,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ascii_substring;
 use crate::infix::infix_span;
 use crate::parts::starts_with_word;
-use crate::sku;
 use crate::spelling::spellings_at;
 use crate::text::{
     SpannedTokens, TokenRun, is_kanji_char, normalize_text, normalize_with_char_spans,
@@ -152,8 +152,8 @@ pub(crate) struct PartialMatches {
     /// `Some(allow_prefix)` when the token matched inside compounds as written. The part to highlight
     /// follows from the document text alone, so these terms are not listed one by one.
     pub(crate) infix_prefix: Option<bool>,
-    /// Highlight short or purely numeric fragments only in opted-in SKU fields.
-    pub(crate) sku_infix: bool,
+    /// Highlight short or purely numeric fragments only in fields that opt in.
+    pub(crate) ascii_substring: bool,
     /// Whether a longer term that starts with the token has to end a word behind it.
     pub(crate) only_whole_words: bool,
     /// Matched characters per compound that matched with typos.
@@ -262,8 +262,8 @@ impl HighlightGroup {
         let span = typo_span
             .or_else(|| {
                 self.partial
-                    .sku_infix
-                    .then(|| sku::span(&run.text, &self.query_token))
+                    .ascii_substring
+                    .then(|| ascii_substring::span(&run.text, &self.query_token))
                     .flatten()
             })
             .or_else(|| infix_span(&run.text, &self.query_token, self.partial.infix_prefix?))?;
@@ -454,7 +454,7 @@ impl HighlightPlan {
             }
         });
         let has_partial = partial.infix_prefix.is_some()
-            || partial.sku_infix
+            || partial.ascii_substring
             || !partial.typo_terms.is_empty()
             || !partial.joined.is_empty()
             || !partial.split.is_empty();

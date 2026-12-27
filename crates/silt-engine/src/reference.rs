@@ -58,8 +58,8 @@ pub struct ReferenceTextField {
     pub name: String,
     /// Relative BM25F field weight.
     pub weight: f64,
-    /// Whether model number fragments can match inside terms in this field.
-    pub sku_infix: bool,
+    /// Whether substrings can match inside normalized ASCII terms in this field.
+    pub ascii_substring: bool,
 }
 
 /// Schema and ranking parameters for [`ReferenceEngine`].
@@ -116,19 +116,19 @@ impl ReferenceSchema {
                     id: FieldId(0),
                     name: "title".to_owned(),
                     weight: 3.0,
-                    sku_infix: false,
+                    ascii_substring: false,
                 },
                 ReferenceTextField {
                     id: FieldId(1),
                     name: "brand_name".to_owned(),
                     weight: 2.0,
-                    sku_infix: false,
+                    ascii_substring: false,
                 },
                 ReferenceTextField {
                     id: FieldId(2),
                     name: "description".to_owned(),
                     weight: 1.0,
-                    sku_infix: false,
+                    ascii_substring: false,
                 },
             ],
             fast_field_norms,
@@ -354,7 +354,7 @@ pub struct ReferenceEngine {
     external_to_idx: HashMap<i64, usize>,
     avg_field_lengths: BTreeMap<FieldId, f64>,
     doc_freqs: BTreeMap<String, u32>,
-    sku_fields: BTreeMap<String, u16>,
+    substring_fields: BTreeMap<String, u16>,
     string_facet_dicts: BTreeMap<String, Vec<String>>,
     string_facet_label_to_id: BTreeMap<String, HashMap<String, i64>>,
 }
@@ -370,7 +370,7 @@ impl ReferenceEngine {
         let mut external_to_idx = HashMap::new();
         let mut field_len_totals: BTreeMap<FieldId, u64> = BTreeMap::new();
         let mut doc_freqs: BTreeMap<String, u32> = BTreeMap::new();
-        let mut sku_fields = BTreeMap::new();
+        let mut substring_fields = BTreeMap::new();
         let mut string_vocab: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for doc in documents {
@@ -396,9 +396,9 @@ impl ReferenceEngine {
                 let mut tf_map: HashMap<String, u32> = HashMap::new();
                 let mut pos_map: HashMap<String, Vec<u32>> = HashMap::new();
                 for (token, pos) in text.tokens {
-                    if field.sku_infix && field.weight > 0.0 && token.is_ascii() {
+                    if field.ascii_substring && field.weight > 0.0 && token.is_ascii() {
                         let mask = 1_u16.checked_shl(u32::from(field.id.as_u16())).unwrap_or(0);
-                        *sku_fields.entry(token.clone()).or_insert(0) |= mask;
+                        *substring_fields.entry(token.clone()).or_insert(0) |= mask;
                     }
                     let count = tf_map.entry(token.clone()).or_insert(0);
                     *count = count.saturating_add(1);
@@ -459,7 +459,7 @@ impl ReferenceEngine {
             external_to_idx,
             avg_field_lengths,
             doc_freqs,
-            sku_fields,
+            substring_fields,
             string_facet_dicts,
             string_facet_label_to_id,
         }
@@ -1250,12 +1250,12 @@ impl ReferenceEngine {
             allowed_field_mask,
             disable_typo_field_mask,
         );
-        if !self.sku_fields.is_empty()
+        if !self.substring_fields.is_empty()
             && !token_spec.exact_only
             && token.is_ascii()
             && token.len() >= 3
         {
-            self.expand_sku(&mut expanded, token, allowed_field_mask);
+            self.expand_substrings(&mut expanded, token, allowed_field_mask);
         }
 
         if may_be_split {
@@ -1288,9 +1288,9 @@ impl ReferenceEngine {
     }
 
     // Scan all terms in opted-in fields independently of the trigram dictionary.
-    fn expand_sku(&self, expanded: &mut Vec<ExpandedTerm>, token: &str, allowed: u16) {
+    fn expand_substrings(&self, expanded: &mut Vec<ExpandedTerm>, token: &str, allowed: u16) {
         let mut extra = Vec::new();
-        for (term, &fields) in &self.sku_fields {
+        for (term, &fields) in &self.substring_fields {
             let mut mask = allowed & fields;
             if mask == 0 || !term.get(1..).is_some_and(|rest| rest.contains(token)) {
                 continue;

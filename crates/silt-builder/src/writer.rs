@@ -14,6 +14,7 @@ use fst::MapBuilder;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use silt_engine::ascii_substring;
 use silt_engine::crypto::{SiltKey, encrypt_silt_bytes};
 use silt_engine::facets::encode_facet_store;
 use silt_engine::format::{
@@ -28,7 +29,6 @@ use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
 use silt_engine::positions::{TermPositions, encode_positions_section};
 use silt_engine::postings::{PostingInput, encode_posting_list};
 use silt_engine::reference::{DEFAULT_BM25_B, DEFAULT_BM25_K1};
-use silt_engine::sku;
 use silt_engine::text::{normalize_text, tokenize_document_field, tokenize_query};
 use silt_engine::types::{i64_to_f64, u64_to_f64};
 use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SearchDefaults, SyntheticItem};
@@ -51,8 +51,8 @@ pub struct BuildTextField {
     pub name: String,
     /// Relative BM25F field weight.
     pub weight: f64,
-    /// Whether to index model number fragments in this field.
-    pub sku_infix: bool,
+    /// Whether to index substrings of ASCII terms in this field.
+    pub ascii_substring: bool,
 }
 
 /// Facet column value kind configured in `[[fields.facet]]`.
@@ -473,7 +473,7 @@ impl BuildSchema {
                 id: FieldId(id_u16),
                 name: tf.name.clone(),
                 weight,
-                sku_infix: tf.sku_infix,
+                ascii_substring: tf.ascii_substring,
             });
         }
 
@@ -572,19 +572,19 @@ impl BuildSchema {
                     id: FieldId(0),
                     name: "title".to_owned(),
                     weight: 3.0,
-                    sku_infix: false,
+                    ascii_substring: false,
                 },
                 BuildTextField {
                     id: FieldId(1),
                     name: "brand_name".to_owned(),
                     weight: 2.0,
-                    sku_infix: false,
+                    ascii_substring: false,
                 },
                 BuildTextField {
                     id: FieldId(2),
                     name: "description".to_owned(),
                     weight: 1.0,
-                    sku_infix: false,
+                    ascii_substring: false,
                 },
             ],
             facet_fields: vec![
@@ -1177,7 +1177,11 @@ pub(crate) fn compile_documents(
     sections.extend(stored_docs);
     sections.extend(vocab.positions.map(|data| (SectionKind::Positions, data)));
     sections.extend(vocab.infix.map(|(_, data)| (SectionKind::KanaInfix, data)));
-    sections.extend(vocab.sku_infix.map(|data| (SectionKind::SkuInfix, data)));
+    sections.extend(
+        vocab
+            .ascii_substring
+            .map(|data| (SectionKind::AsciiSubstring, data)),
+    );
     let buf = assemble_file_image(doc_count, term_count, schema_hash, sections)?;
 
     let file_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
@@ -1357,7 +1361,7 @@ fn build_text_field_metas(
                 name: tf.name.clone(),
                 weight: tf.weight,
                 avg_length: u64_to_f64(total) / doc_count_f64,
-                sku_infix: tf.sku_infix,
+                ascii_substring: tf.ascii_substring,
             }
         })
         .collect()
@@ -1904,7 +1908,7 @@ struct VocabPostingsOutput {
     postings: Vec<u8>,
     positions: Option<Vec<u8>>,
     infix: Option<(InfixScripts, Vec<u8>)>,
-    sku_infix: Option<Vec<u8>>,
+    ascii_substring: Option<Vec<u8>>,
 }
 
 fn encode_vocab_and_postings_parallel(
@@ -1918,8 +1922,8 @@ fn encode_vocab_and_postings_parallel(
     sorted_terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     // The field masks are still available in vocabulary order before posting compression.
-    let sku_mask = sku::field_mask(text_field_metas)?;
-    let sku_infix = if sku_mask == 0 {
+    let substring_mask = ascii_substring::field_mask(text_field_metas)?;
+    let ascii_substring = if substring_mask == 0 {
         None
     } else {
         let terms = sorted_terms.iter().map(|(term, postings)| {
@@ -1927,9 +1931,9 @@ fn encode_vocab_and_postings_parallel(
                 .field_masks
                 .iter()
                 .fold(0_u16, |acc, mask| acc | mask);
-            (term.as_str(), mask & sku_mask)
+            (term.as_str(), mask & substring_mask)
         });
-        Some(sku::encode(terms)?)
+        Some(ascii_substring::encode(terms)?)
     };
 
     let n = f64::from(doc_count);
@@ -2012,7 +2016,7 @@ fn encode_vocab_and_postings_parallel(
         postings: postings.bytes,
         positions: positions_bytes,
         infix,
-        sku_infix,
+        ascii_substring,
     })
 }
 

@@ -192,13 +192,13 @@
             "additionalProperties": false,
             "description": "Configuration for a searchable text field.",
             "properties": {
+              "ascii_substring": {
+                "description": "Match contiguous fragments of at least three characters inside normalized ASCII terms in this field.",
+                "type": "boolean"
+              },
               "name": {
                 "description": "Column name.",
                 "type": "string"
-              },
-              "sku_infix": {
-                "description": "Match fragments of at least three ASCII characters inside model numbers in this field.",
-                "type": "boolean"
               },
               "store": {
                 "default": false,

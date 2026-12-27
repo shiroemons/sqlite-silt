@@ -67,7 +67,7 @@ These queries run against the 12 sample products used in the quick start:
 | `mabcook` | MacBook Pro 14インチ M4 | One typo |
 | `WH-1000XM5` | ソニー WH-1000XM5 | Model numbers stay intact |
 
-To find `WH-1000XM5` by `XM5`, `00XM`, or `1000`, set `sku_infix = true` in the model number column's `[[fields.text]]` entry and rebuild. The [schema guide][schema-guide] shows how to keep this matching limited to that column.
+To search within product codes, order numbers, or other ASCII terms, set `ascii_substring = true` in the column's `[[fields.text]]` entry and rebuild. For example, `XM5`, `00XM`, and `1000` all find `WH-1000XM5`. The [schema guide][schema-guide] shows how to limit this matching to selected columns.
 
 ### Is Silt a good fit?
 
@@ -298,7 +298,7 @@ New versions open indexes built by older ones. An older version rejects a file t
 | Matching inside kana compounds | ✅ | v0.7.0 | `--no-kana-infix` |
 | Matching inside English words | ✅ | v0.7.0 ⁸ | `--no-ascii-infix` |
 | Matching inside kanji compounds | ✅ | v0.7.0 ⁹ | `--no-kanji-infix` |
-| Matching inside model numbers | – | Unreleased | Omit `sku_infix` on all fields |
+| ASCII substring matching by field | – | Unreleased | Omit `ascii_substring` on all fields |
 | Positions for exact phrases and split words | – | v0.5.0 ¹⁰ | Leave out `--positions` |
 | Encryption | ✅ | v0.3.0 | `--no-encrypt` |
 

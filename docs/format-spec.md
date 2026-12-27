@@ -22,7 +22,7 @@
 | aligned | **Positions (Optional, Kind `8`)** | Omitted unless `store_positions = true` or `silt build --positions` is enabled. Contains `(term_count + 1) * 8` LE `u64` byte offsets into per-`TermId` bitpacked `(doc_id_deltas, field_ids, pos_counts_minus_one, pos_deltas)` streams for exact phrase matching |
 | aligned | **KanaInfix (Optional, Kind `9`)** | Written by default when the vocabulary contains kana compounds, ASCII words, or kanji compounds with an inner part to match; omitted when all three are off (`kana_infix = false` / `silt build --no-kana-infix`, `ascii_infix = false` / `silt build --no-ascii-infix`, and `kanji_infix = false` / `silt build --no-kanji-infix`). Contains `fst_len: u64`, an `fst::Map` of `fst_len` bytes mapping keys to byte offsets, then the term lists those offsets point into: LEB128 `count` (`>= 1`) followed by `count` LEB128 values (first `TermId` absolute, later ones strictly positive deltas) |
 | aligned | **CompressedStoredDocs (Optional, Kind `10`)** | Default form of stored fields, written instead of `StoredDocs`; omitted unless `store = true` or `fields.stored` is configured. Contains `block_count: u32`, `dictionary_len: u32`, `block_count` entries of 16 bytes `(first_doc: u32, raw_len: u32, payload_end: u64)`, a dictionary of `dictionary_len` bytes shared by all blocks, then the blocks. `payload_end` is the exclusive end of the block, counted from the end of the dictionary. Each block is a raw LZ4 block that decodes to `raw_len` bytes: one LEB128 JSON length per document, then the compact JSON objects. A block stored in exactly `raw_len` bytes is not compressed |
-| aligned | **SkuInfix (Optional, Kind `11`)** | Present exactly when a text field has `sku_infix = true`. Contains a little-endian `u64` key count, 16 bytes per key, then delta-encoded lists of vocabulary term IDs. |
+| aligned | **AsciiSubstring (Optional, Kind `11`)** | Present exactly when a text field has `ascii_substring = true`. Contains a little-endian `u64` key count, 16 bytes per key, then delta-encoded lists of vocabulary term IDs. |
 | aligned | **TOC** | Section directory table listing `(section_kind, offset, len, crc32c)` |
 | EOF-16 | **Footer (16 bytes)** | `payload_crc32c: u32`, `toc_offset: u64`, `magic_end: [u8; 4]` (`"TLIS"`) |
 
@@ -55,7 +55,7 @@
 
 ---
 
-## Model number dictionary (section kind `11`)
+## ASCII substring dictionary (section kind `11`)
 
 Each directory entry has the following fields in order.
 

@@ -71,7 +71,7 @@ fn write_silt_with_defaults(
             name: "title".to_owned(),
             weight: 3.0,
             avg_length: avg_len,
-            sku_infix: false,
+            ascii_substring: false,
         }],
         facet_fields: Vec::new(),
         facet_dictionaries: BTreeMap::new(),

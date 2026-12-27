@@ -65,7 +65,7 @@ impl Index {
             if token.exact_only {
                 continue;
             }
-            if let Some((dictionary, mask)) = self.sku_dictionary_for_token(request, token)? {
+            if let Some((dictionary, mask)) = self.substring_dictionary_for_token(request, token)? {
                 let matches = dictionary.max_matches(mask, &token.text)?;
                 let bytes =
                     size_of::<(TermId, u16)>().saturating_add(size_of::<ExpandedTermItem>());
@@ -127,7 +127,7 @@ impl Index {
         let split = (groups.iter().flat_map(|group| &group.terms))
             .map(|term| match &term.source {
                 TermSource::Split(word) => word.postings.len(),
-                TermSource::Token | TermSource::Sku | TermSource::Joined => 0,
+                TermSource::Token | TermSource::AsciiSubstring | TermSource::Joined => 0,
             })
             .sum::<usize>();
         let frequencies = groups

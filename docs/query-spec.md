@@ -356,9 +356,9 @@ Closed and hyphenated compounds such as `MacBook` and `T-shirt` are one term as 
 - Quoted tokens and `-term` exclusions stay exact, `highlight` marks only the matched part (`Mac<em>Book</em>`), and scores of documents matched in other ways do not change.
 - The settings for kana, ASCII, and kanji are independent. Indexes built with v0.8.0 or older need to be rebuilt to match inside ASCII words.
 
-### Matching Inside Model Numbers
+### ASCII Substring Search
 
-Set [`sku_infix = true` on a text field](schema-guide.md#searching-by-part-of-a-model-number) and rebuild to match contiguous fragments inside its normalized ASCII terms. This is off by default and independent of `ascii_infix` and `--no-ascii-infix`.
+Set [`ascii_substring = true` on a text field](schema-guide.md#ascii-substring-search) and rebuild to match contiguous fragments inside its normalized ASCII terms. This is off by default and independent of `ascii_infix` and `--no-ascii-infix`. It applies to ordinary words such as `carton` (matched by `art`) as well as codes such as `R-007529` (matched by `007`).
 
 - Each unquoted positive token of at least three normalized ASCII characters can match after the first character of a term, including at the end. `XM5`, `Ｘｍ５`, `00XM`, `1000`, and `H-10` all find `WH-1000XM5`. The rule applies to every token, even with `"query_type": "prefixNone"`.
 - Exact matches, matches at the start, and shorter inputs such as `XM` keep their usual rules. Quoted terms and exclusions in advanced syntax stay exact. No typo variants of a fragment are generated. Whole terms still have their configured typo tolerance.
