@@ -295,11 +295,13 @@ fn build_fixture() -> silt_builder::Result<(Index, ReferenceEngine)> {
                 id: FieldId(0),
                 name: "title".to_owned(),
                 weight: 3.0,
+                ascii_substring: false,
             },
             ReferenceTextField {
                 id: FieldId(1),
                 name: "description".to_owned(),
                 weight: 1.0,
+                ascii_substring: false,
             },
         ],
         fast_field_norms: BTreeMap::new(),

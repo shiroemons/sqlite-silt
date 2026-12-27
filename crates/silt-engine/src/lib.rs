@@ -3,6 +3,7 @@
 //! `unsafe` is strictly isolated to `mmap` (enabled by default on non-Wasm targets); all other
 //! modules enforce `#![forbid(unsafe_code)]`.
 
+pub mod ascii_substring;
 pub mod automaton;
 pub mod budget;
 pub mod crypto;

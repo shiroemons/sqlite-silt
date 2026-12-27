@@ -14,6 +14,7 @@ use fst::MapBuilder;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+use silt_engine::ascii_substring;
 use silt_engine::crypto::{SiltKey, encrypt_silt_bytes};
 use silt_engine::facets::encode_facet_store;
 use silt_engine::format::{
@@ -50,6 +51,8 @@ pub struct BuildTextField {
     pub name: String,
     /// Relative BM25F field weight.
     pub weight: f64,
+    /// Whether to index substrings of ASCII terms in this field.
+    pub ascii_substring: bool,
 }
 
 /// Facet column value kind configured in `[[fields.facet]]`.
@@ -470,6 +473,7 @@ impl BuildSchema {
                 id: FieldId(id_u16),
                 name: tf.name.clone(),
                 weight,
+                ascii_substring: tf.ascii_substring,
             });
         }
 
@@ -568,16 +572,19 @@ impl BuildSchema {
                     id: FieldId(0),
                     name: "title".to_owned(),
                     weight: 3.0,
+                    ascii_substring: false,
                 },
                 BuildTextField {
                     id: FieldId(1),
                     name: "brand_name".to_owned(),
                     weight: 2.0,
+                    ascii_substring: false,
                 },
                 BuildTextField {
                     id: FieldId(2),
                     name: "description".to_owned(),
                     weight: 1.0,
+                    ascii_substring: false,
                 },
             ],
             facet_fields: vec![
@@ -1119,14 +1126,13 @@ pub(crate) fn compile_documents(
 
     let term_count = u32::try_from(acc.inverted.len())
         .map_err(|_| BuildError::InvalidSchema("vocabulary exceeds u32::MAX".to_owned()))?;
-    let (vocab_bytes, term_table_bytes, postings_bytes, positions_bytes, infix) =
-        encode_vocab_and_postings_parallel(
-            schema,
-            &text_field_metas,
-            &acc.field_lengths,
-            acc.inverted,
-            doc_count,
-        )?;
+    let vocab = encode_vocab_and_postings_parallel(
+        schema,
+        &text_field_metas,
+        &acc.field_lengths,
+        acc.inverted,
+        doc_count,
+    )?;
 
     let normalized_synonyms = normalize_synonym_map(&schema.synonyms);
     for rule in &schema.rules {
@@ -1150,7 +1156,8 @@ pub(crate) fn compile_documents(
         attribute_for_distinct: schema.attribute_for_distinct.clone(),
         rendering_content: schema.rendering_content.clone(),
         // Kana is implied, so indexes with only kana suffixes keep the metadata of older versions.
-        infix_scripts: infix
+        infix_scripts: vocab
+            .infix
             .as_ref()
             .map(|(scripts, _)| *scripts)
             .filter(|scripts| *scripts != InfixScripts::KANA),
@@ -1161,15 +1168,20 @@ pub(crate) fn compile_documents(
 
     let mut sections = vec![
         (SectionKind::Metadata, metadata_bytes),
-        (SectionKind::Vocabulary, vocab_bytes),
-        (SectionKind::TermTable, term_table_bytes),
-        (SectionKind::Postings, postings_bytes),
+        (SectionKind::Vocabulary, vocab.dictionary),
+        (SectionKind::TermTable, vocab.term_table),
+        (SectionKind::Postings, vocab.postings),
         (SectionKind::RoaringFacets, facets_bytes),
         (SectionKind::FastFields, fast_fields_bytes),
     ];
     sections.extend(stored_docs);
-    sections.extend(positions_bytes.map(|bytes| (SectionKind::Positions, bytes)));
-    sections.extend(infix.map(|(_, bytes)| (SectionKind::KanaInfix, bytes)));
+    sections.extend(vocab.positions.map(|data| (SectionKind::Positions, data)));
+    sections.extend(vocab.infix.map(|(_, data)| (SectionKind::KanaInfix, data)));
+    sections.extend(
+        vocab
+            .ascii_substring
+            .map(|data| (SectionKind::AsciiSubstring, data)),
+    );
     let buf = assemble_file_image(doc_count, term_count, schema_hash, sections)?;
 
     let file_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
@@ -1349,6 +1361,7 @@ fn build_text_field_metas(
                 name: tf.name.clone(),
                 weight: tf.weight,
                 avg_length: u64_to_f64(total) / doc_count_f64,
+                ascii_substring: tf.ascii_substring,
             }
         })
         .collect()
@@ -1889,13 +1902,14 @@ impl SharedPostings {
     }
 }
 
-type VocabPostingsOutput = (
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Option<Vec<u8>>,
-    Option<(InfixScripts, Vec<u8>)>,
-);
+struct VocabPostingsOutput {
+    dictionary: Vec<u8>,
+    term_table: Vec<u8>,
+    postings: Vec<u8>,
+    positions: Option<Vec<u8>>,
+    infix: Option<(InfixScripts, Vec<u8>)>,
+    ascii_substring: Option<Vec<u8>>,
+}
 
 fn encode_vocab_and_postings_parallel(
     schema: &BuildSchema,
@@ -1906,6 +1920,21 @@ fn encode_vocab_and_postings_parallel(
 ) -> Result<VocabPostingsOutput> {
     let mut sorted_terms: Vec<(String, TermPostingsAcc)> = inverted.into_iter().collect();
     sorted_terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    // The field masks are still available in vocabulary order before posting compression.
+    let substring_mask = ascii_substring::field_mask(text_field_metas)?;
+    let ascii_substring = if substring_mask == 0 {
+        None
+    } else {
+        let terms = sorted_terms.iter().map(|(term, postings)| {
+            let mask = postings
+                .field_masks
+                .iter()
+                .fold(0_u16, |acc, mask| acc | mask);
+            (term.as_str(), mask & substring_mask)
+        });
+        Some(ascii_substring::encode(terms)?)
+    };
 
     let n = f64::from(doc_count);
     let k1 = schema.bm25_k1;
@@ -1981,13 +2010,14 @@ fn encode_vocab_and_postings_parallel(
     } else {
         None
     };
-    Ok((
-        vocab_bytes,
-        term_table_bytes,
-        postings.bytes,
-        positions_bytes,
+    Ok(VocabPostingsOutput {
+        dictionary: vocab_bytes,
+        term_table: term_table_bytes,
+        postings: postings.bytes,
+        positions: positions_bytes,
         infix,
-    ))
+        ascii_substring,
+    })
 }
 
 fn encode_terms_parallel(

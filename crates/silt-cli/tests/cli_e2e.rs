@@ -230,6 +230,79 @@ fn cli_kana_infix_matches_inside_compounds_unless_disabled() -> anyhow::Result<(
 }
 
 #[test]
+fn cli_ascii_substrings_are_field_specific_in_an_encrypted_index() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_silt");
+    let schema = temp_path("substring", "toml");
+    let source = temp_path("substring", "jsonl");
+    let index = temp_path("substring", "silt");
+    fs::write(
+        &schema,
+        r#"
+source.id_column = "id"
+tokenizer.preset = "ja_en_default"
+
+[[fields.text]]
+name = "title"
+weight = 3.0
+
+[[fields.text]]
+name = "product_code"
+weight = 1.0
+store = true
+ascii_substring = true
+"#,
+    )?;
+    fs::write(
+        &source,
+        r#"{"id":106,"title":"ソニー","product_code":"WH-1000XM5"}
+{"id":107,"title":"WH-1000XM5","product_code":"WH-1000XM4"}
+{"id":108,"title":"other","product_code":["XABC","XBCD"]}
+"#,
+    )?;
+    let path = index.to_str().unwrap_or("");
+    let built = run_silt_json(
+        bin,
+        &[
+            "build",
+            "--no-ascii-infix",
+            "--config",
+            schema.to_str().unwrap_or(""),
+            "--source",
+            source.to_str().unwrap_or(""),
+            "--out",
+            path,
+        ],
+    )?;
+    let key = built["key_file"].as_str().unwrap();
+    let inspected = run_silt_json(bin, &["inspect", path, "--verify", "--key-file", key])?;
+    assert_eq!(inspected["verified"], true);
+    assert_eq!(inspected["info"]["has_ascii_infix"], false);
+    assert_eq!(inspected["info"]["text_fields"][1]["ascii_substring"], true);
+    let query = |json: &str| run_silt_json(bin, &["query", path, json, "--key-file", key]);
+    let result = query(r#"{"q":"Ｘｍ５","highlight":true}"#)?;
+    assert_eq!(result["total_hits"], 1);
+    assert_eq!(result["hits"][0]["external_id"], 106);
+    assert_eq!(
+        result["hits"][0]["highlights"]["product_code"],
+        "WH-1000<em>XM5</em>"
+    );
+    assert_eq!(query(r#"{"q":"1000"}"#)?["total_hits"], 2);
+    assert_eq!(
+        query(r#"{"q":"ABCD","typo_tolerance":false}"#)?["total_hits"],
+        0
+    );
+    for file in [
+        schema.as_path(),
+        source.as_path(),
+        index.as_path(),
+        std::path::Path::new(key),
+    ] {
+        fs::remove_file(file)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_ascii_infix_matches_inside_words_unless_disabled() -> anyhow::Result<()> {
     let bin = env!("CARGO_BIN_EXE_silt");
     let jsonl_path = temp_path("ascii_items", "jsonl");

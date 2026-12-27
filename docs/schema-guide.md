@@ -100,6 +100,27 @@ Map every column in your source table to one of five roles:
 >
 > Stored fields are compressed by default, which has made real catalogs 35-40% smaller. Set `compress_stored = false` (or pass `silt build --no-compress-stored`) when Silt v0.7.1 or older must open the file.
 
+### ASCII substring search
+
+Enable `ascii_substring` on any text field where a fragment of three or more characters should match inside a normalized ASCII term. It works for product codes, order numbers, and ordinary words. For example, `ART` finds `carton`. Choose fields carefully to avoid unintended matches in titles and prices.
+
+For a column named `product_code`, include it in the source query and keep the values as text to preserve leading zeros.
+
+```toml
+[[fields.text]]
+name = "product_code"
+weight = 1.0
+ascii_substring = true
+store = true
+
+[search]
+disable_typo_tolerance_on_attributes = ["product_code"]
+```
+
+The field setting works independently of the top-level `ascii_infix` rules for English words. `store` is optional and lets you display highlights. The optional `[search]` entry prevents a one-digit difference in a whole code from matching as a typo. If you already have a `[search]` table, add the key there.
+
+Upgrade readers before rebuilding. Readers up to v0.24.1 reject the new section. After rebuilding, `silt inspect --verify` shows `"ascii_substring": true` on the selected field. Existing query JSON works unchanged. For example, `{"q":"00XM","highlight":true}` highlights `WH-10<em>00XM</em>5`. See the [matching rules and limits](query-spec.md#ascii-substring-search).
+
 ---
 
 ## 4. Mapping `schema.toml` to Query JSON
@@ -107,6 +128,7 @@ Map every column in your source table to one of five roles:
 | Definition in `schema.toml` | How You Use It in Query JSON |
 | :--- | :--- |
 | `[[fields.text]] name = "title", weight = 3.0, store = true` | `{"q": "まぐかっぷ", "attributes_to_retrieve": ["title"], "highlight": true}` |
+| `ascii_substring = true` in the `product_code` text field (default `false`) | `{"q": "XM5", "restrict_searchable_attributes": ["product_code"]}` finds `WH-1000XM5` |
 | `[[fields.facet]] name = "category_id", type = "u32"` | `{"filter": {"category_id": [10, 20]}, "facets": ["category_id"]}` |
 | `[[fields.facet]] name = "tags", type = "string[]"` | `{"filter": {"tags": ["gift", "sale"]}, "facets": ["tags"]}` |
 | `[[fields.hierarchical]] name = "area", columns = ["region", "prefecture", "category"]` | `{"filter": {"area.lvl1": ["関東 > 東京都"]}, "facets": ["area.lvl0", "area.lvl1", "area.lvl2"]}` (and InstantSearch `hierarchicalMenu`) |

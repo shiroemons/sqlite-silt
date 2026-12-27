@@ -210,6 +210,8 @@ pub enum SectionKind {
     KanaInfix = 9,
     /// Optional stored document fields in LZ4 blocks; replaces `StoredDocs` when compression is on.
     CompressedStoredDocs = 10,
+    /// Optional map from field and ASCII trigram to vocabulary term IDs.
+    AsciiSubstring = 11,
 }
 
 // Leave the full scan to explicit verification so opening only needs to check the boundaries.
@@ -259,6 +261,7 @@ impl SectionKind {
             8 => Ok(Self::Positions),
             9 => Ok(Self::KanaInfix),
             10 => Ok(Self::CompressedStoredDocs),
+            11 => Ok(Self::AsciiSubstring),
             other => Err(SiltError::InvalidFormat(format!(
                 "unknown TOC section kind: {other}"
             ))),
@@ -615,6 +618,14 @@ pub struct TextFieldMeta {
     pub weight: f64,
     /// Average token length of this field across all documents.
     pub avg_length: f64,
+    /// Whether to match substrings inside normalized ASCII terms in this field.
+    // Keep indexes built under the original field name readable.
+    #[serde(
+        default,
+        alias = "sku_infix",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub ascii_substring: bool,
 }
 
 /// Metadata for a single columnar Fast Field array inside the `FastFields` section.
@@ -889,6 +900,18 @@ pub fn read_f32_le(buf: &[u8], offset: usize) -> Result<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earlier_substring_metadata_reads_back_with_the_current_key() -> serde_json::Result<()> {
+        let field: TextFieldMeta = serde_json::from_str(
+            r#"{"id":0,"name":"code","weight":1.0,"avg_length":1.0,"sku_infix":true}"#,
+        )?;
+        assert!(field.ascii_substring);
+        let current = serde_json::to_value(field)?;
+        assert_eq!(current["ascii_substring"], true);
+        assert!(current.get("sku_infix").is_none());
+        Ok(())
+    }
 
     #[test]
     fn crc32c_matches_rfc3720_test_vector() {

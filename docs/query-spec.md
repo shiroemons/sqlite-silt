@@ -356,6 +356,17 @@ Closed and hyphenated compounds such as `MacBook` and `T-shirt` are one term as 
 - Quoted tokens and `-term` exclusions stay exact, `highlight` marks only the matched part (`Mac<em>Book</em>`), and scores of documents matched in other ways do not change.
 - The settings for kana, ASCII, and kanji are independent. Indexes built with v0.8.0 or older need to be rebuilt to match inside ASCII words.
 
+### ASCII Substring Search
+
+Set [`ascii_substring = true` on a text field](schema-guide.md#ascii-substring-search) and rebuild to match contiguous fragments inside its normalized ASCII terms. This is off by default and independent of `ascii_infix` and `--no-ascii-infix`. It applies to ordinary words such as `carton` (matched by `art`) as well as codes such as `R-007529` (matched by `007`).
+
+- Each unquoted positive token of at least three normalized ASCII characters can match after the first character of a term, including at the end. `XM5`, `Ｘｍ５`, `00XM`, `1000`, and `H-10` all find `WH-1000XM5`. The rule applies to every token, even with `"query_type": "prefixNone"`.
+- Exact matches, matches at the start, and shorter inputs such as `XM` keep their usual rules. Quoted terms and exclusions in advanced syntax stay exact. No typo variants of a fragment are generated. Whole terms still have their configured typo tolerance.
+- The usual tokenizer keeps internal `-` and `_`. A fragment must occur in a single indexed term. It cannot join separate tokens or array elements. Removing the hyphen from a query does not remove it from the indexed model number.
+- `restrict_searchable_attributes` and zero field weights still apply. A term in an ordinary field can match by the ordinary rules only. Repeated occurrences of a fragment do not multiply the score. The closest match wins per term and field, using the existing [rarity adjustment](#rarity-of-partial-matches). `explain` reports `infix` with the full term and a multiplier of 0.75. Highlights and snippets mark the matching part in the original spelling.
+- A query token can expand to at most 32,768 matching (field, term) pairs through this dictionary, counted before document filtering or pagination. Above that, the query returns an error asking for a longer fragment. Specifying fewer fields also helps. One term appearing in many documents counts once per field.
+- Building fails if an ASCII term in an enabled field exceeds 65,535 bytes after normalization.
+
 ### Matching Inside Kanji Compounds (`Infix`)
 Kanji runs have no word boundaries either. A run of 3 or more kanji is indexed as a whole and as 2-grams, so one or two kanji match anywhere inside it (`財布` -> `本革長財布`, `鍋` -> `土鍋`). Indexes match longer tokens inside a run as well (`美術館` -> `国立美術館`, `長財布` -> `本革長財布`) unless they are built with `kanji_infix = false` (or `silt build --no-kanji-infix`):
 - The setting applies to query tokens of 3 or more characters that are all kanji. In runs longer than 64 characters, they match only at the start. Suffixes starting with `々` are not covered.

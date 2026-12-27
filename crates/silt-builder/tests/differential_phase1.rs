@@ -326,6 +326,7 @@ fn build_city_pair(suffix: &str) -> silt_builder::Result<(Index, ReferenceEngine
             id: FieldId(0),
             name: "title".to_owned(),
             weight: 2.0,
+            ascii_substring: false,
         }],
         fast_field_norms: BTreeMap::new(),
         bm25_k1: 1.2,

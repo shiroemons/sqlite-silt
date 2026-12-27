@@ -343,6 +343,9 @@ pub struct TextFieldConfig {
     /// Whether hits can return this column, with highlights.
     #[serde(default)]
     pub store: bool,
+    /// Match contiguous fragments of at least three characters inside normalized ASCII terms in this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ascii_substring: bool,
 }
 
 /// Configuration for a typed facet or fast field.

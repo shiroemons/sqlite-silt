@@ -143,6 +143,10 @@ impl InferredSchema {
             out,
             "# --- 1. Full-text searchable columns (keyword & typo search) ---"
         );
+        let _ = writeln!(
+            out,
+            "# Add ascii_substring = true to a field to match fragments like XM5 in WH-1000XM5."
+        );
         for (name, weight) in &self.text_fields {
             let _ = writeln!(out, "[[fields.text]]");
             let _ = writeln!(out, "name = \"{}\"", escape_toml_str(name));
@@ -1137,6 +1141,7 @@ id_column = "id"
 preset = "ja_en_default"
 
 # --- 1. Full-text searchable columns (keyword + typo search) ---
+# Add ascii_substring = true to a field to match fragments like XM5 in WH-1000XM5.
 [[fields.text]]
 name = "title"
 weight = 3.0

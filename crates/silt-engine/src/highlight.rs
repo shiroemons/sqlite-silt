@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ascii_substring;
 use crate::infix::infix_span;
 use crate::parts::starts_with_word;
 use crate::spelling::spellings_at;
@@ -151,6 +152,8 @@ pub(crate) struct PartialMatches {
     /// `Some(allow_prefix)` when the token matched inside compounds as written. The part to highlight
     /// follows from the document text alone, so these terms are not listed one by one.
     pub(crate) infix_prefix: Option<bool>,
+    /// Highlight short or purely numeric fragments only in fields that opt in.
+    pub(crate) ascii_substring: bool,
     /// Whether a longer term that starts with the token has to end a word behind it.
     pub(crate) only_whole_words: bool,
     /// Matched characters per compound that matched with typos.
@@ -257,6 +260,12 @@ impl HighlightGroup {
     fn partial_match_span(&self, run: &TokenRun) -> Option<(usize, usize)> {
         let typo_span = self.partial.typo_terms.get(run.text.as_str()).copied();
         let span = typo_span
+            .or_else(|| {
+                self.partial
+                    .ascii_substring
+                    .then(|| ascii_substring::span(&run.text, &self.query_token))
+                    .flatten()
+            })
             .or_else(|| infix_span(&run.text, &self.query_token, self.partial.infix_prefix?))?;
         byte_span(run, span.start, span.len)
     }
@@ -397,6 +406,7 @@ type SpanAnalysis = (Vec<(usize, usize)>, Vec<String>, bool);
 
 impl HighlightPlan {
     /// Creates an empty highlight plan.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
@@ -444,6 +454,7 @@ impl HighlightPlan {
             }
         });
         let has_partial = partial.infix_prefix.is_some()
+            || partial.ascii_substring
             || !partial.typo_terms.is_empty()
             || !partial.joined.is_empty()
             || !partial.split.is_empty();

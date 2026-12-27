@@ -192,6 +192,10 @@
             "additionalProperties": false,
             "description": "Configuration for a searchable text field.",
             "properties": {
+              "ascii_substring": {
+                "description": "Match contiguous fragments of at least three characters inside normalized ASCII terms in this field.",
+                "type": "boolean"
+              },
               "name": {
                 "description": "Column name.",
                 "type": "string"

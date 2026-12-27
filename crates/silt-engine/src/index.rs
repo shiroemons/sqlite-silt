@@ -28,6 +28,7 @@ use fst::Map;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
+use crate::ascii_substring;
 use crate::automaton::{
     TokenExpandOptions, VocabMatch, expand_vocabulary, terms_ending_with_kanji, word_start_ids,
 };
@@ -146,15 +147,41 @@ impl ByteRange {
     }
 }
 
-/// Optional [`SectionKind::KanaInfix`] section.
-///
-/// Verify the checksum on first use so an index can open without reading the infix dictionary.
+/// Defer checksum verification until first use so a large dictionary does not slow down open.
 #[derive(Debug)]
-struct KanaInfixSection {
+struct InfixSection<T> {
     range: ByteRange,
-    scripts: InfixScripts,
+    enabled: T,
     expected_crc32c: u32,
     actual_crc32c: OnceLock<u32>,
+}
+
+impl<T> InfixSection<T> {
+    fn new(
+        toc: &[TocEntry],
+        sections: &BTreeMap<SectionKind, ByteRange>,
+        kind: SectionKind,
+        enabled: T,
+    ) -> Option<Self> {
+        Some(Self {
+            range: *sections.get(&kind)?,
+            enabled,
+            expected_crc32c: toc.iter().find(|e| e.kind == kind)?.crc32c,
+            actual_crc32c: OnceLock::new(),
+        })
+    }
+
+    fn verified<'a>(&self, backing: &'a IndexBacking) -> Result<&'a [u8]> {
+        let bytes = self.range.slice(backing.as_bytes())?;
+        let actual = *self.actual_crc32c.get_or_init(|| crc32c(bytes));
+        if actual != self.expected_crc32c {
+            return Err(SiltError::ChecksumMismatch {
+                expected: self.expected_crc32c,
+                actual,
+            });
+        }
+        Ok(bytes)
+    }
 }
 
 /// Optional stored documents, in whichever of the two section kinds the index carries.
@@ -425,6 +452,8 @@ impl MatchSummary {
 enum TermSource {
     /// The token matches the term itself.
     Token,
+    /// Only highlight the fragment in fields that opted into ASCII substring matching.
+    AsciiSubstring,
     /// The token matches it together with its neighbors, see [`JoinedToken`].
     Joined,
     /// Documents have the token, or a synonym of it, as several words. This is not a term of the index.
@@ -924,7 +953,8 @@ pub struct Index {
     facets_range: Option<ByteRange>,
     stored_docs: Option<StoredSection>,
     positions_range: Option<ByteRange>,
-    kana_infix: Option<KanaInfixSection>,
+    kana_infix: Option<InfixSection<InfixScripts>>,
+    ascii_substring: Option<InfixSection<u16>>,
     facet_store: FacetStore,
     facet_name_to_id: HashMap<String, FieldId>,
     unsorted_facet_labels: HashMap<String, HashMap<String, i64>>,
@@ -1053,13 +1083,8 @@ impl Index {
             facets_range.map_or(Ok(&[][..]), |range| range.slice(bytes))?,
         )?;
         let defaults = Box::new(IndexDefaults::from_metadata(&metadata.search_defaults));
-        let kana_infix = parse_kana_infix_section(
-            bytes,
-            &toc,
-            &sections,
-            header.term_count,
-            metadata.infix_scripts.unwrap_or(InfixScripts::KANA),
-        )?;
+        let (kana_infix, ascii_substring) =
+            parse_infix_sections(bytes, &toc, &sections, header.term_count, &metadata)?;
 
         let vocab_bytes = vocab_range.slice(bytes)?;
         if let Some(vocab_entry) = toc.iter().find(|e| e.kind == SectionKind::Vocabulary) {
@@ -1108,6 +1133,7 @@ impl Index {
             stored_docs,
             positions_range,
             kana_infix,
+            ascii_substring,
             facet_store,
             facet_name_to_id,
             unsorted_facet_labels,
@@ -1149,6 +1175,10 @@ impl Index {
                 });
             }
             match entry.kind {
+                SectionKind::AsciiSubstring => {
+                    ascii_substring::Dictionary::parse(section, self.header.term_count)?
+                        .verify(ascii_substring::field_mask(&self.metadata.text_fields)?)?;
+                }
                 SectionKind::StoredDocs => {
                     crate::format::verify_offsets(entry.kind, section, self.header.doc_count)?;
                 }
@@ -1272,7 +1302,7 @@ impl Index {
     #[must_use]
     pub const fn has_kana_infix(&self) -> bool {
         match &self.kana_infix {
-            Some(section) => section.scripts.kana,
+            Some(section) => section.enabled.kana,
             None => false,
         }
     }
@@ -1282,7 +1312,7 @@ impl Index {
     #[must_use]
     pub const fn has_ascii_infix(&self) -> bool {
         match &self.kana_infix {
-            Some(section) => section.scripts.ascii,
+            Some(section) => section.enabled.ascii,
             None => false,
         }
     }
@@ -1292,7 +1322,7 @@ impl Index {
     #[must_use]
     pub const fn has_kanji_infix(&self) -> bool {
         match &self.kana_infix {
-            Some(section) => section.scripts.kanji,
+            Some(section) => section.enabled.kanji,
             None => false,
         }
     }
@@ -1304,17 +1334,10 @@ impl Index {
         let Some(section) = &self.kana_infix else {
             return Ok(None);
         };
-        if !section.scripts.match_token(token) {
+        if !section.enabled.match_token(token) {
             return Ok(None);
         }
-        let bytes = section.range.slice(self.backing.as_bytes())?;
-        let actual = *section.actual_crc32c.get_or_init(|| crc32c(bytes));
-        if actual != section.expected_crc32c {
-            return Err(SiltError::ChecksumMismatch {
-                expected: section.expected_crc32c,
-                actual,
-            });
-        }
+        let bytes = section.verified(&self.backing)?;
         KanaInfixDictionary::parse(bytes, self.header.term_count).map(Some)
     }
 
@@ -2191,7 +2214,7 @@ impl Index {
             known_joined_words: self.known_joined_words(query, &parsed.positive_tokens)?,
             synonym_runs: self.synonym_runs(query, &parsed.positive_tokens),
             infix_scripts: (self.kana_infix.as_ref())
-                .map_or(InfixScripts::NONE, |section| section.scripts),
+                .map_or(InfixScripts::NONE, |section| section.enabled),
         })
     }
 
@@ -2236,7 +2259,16 @@ impl Index {
                 any_token: true,
             };
             let expanded = self.expand_query_groups(request, attempt, Vec::new(), scratch)?;
+            // A substring match can use just one field of a posting shared with other fields.
+            let uses_field_mask = request.uses_field_mask
+                || (self.ascii_substring.is_some()
+                    && expanded
+                        .groups
+                        .iter()
+                        .flat_map(|g| &g.terms)
+                        .any(|t| t.field_mask != u16::MAX));
             let mut plan = ResolvedTextPlan {
+                uses_field_mask,
                 expanded_groups: expanded.groups,
                 total_expanded_terms: expanded.total_terms,
                 ..request.plan(query_tokens)
@@ -2666,6 +2698,7 @@ impl Index {
         } else {
             Vec::new()
         };
+        let substring_terms = self.substring_terms(request, token)?;
         let matches = self.match_vocabulary(
             &token.text,
             options,
@@ -2674,6 +2707,8 @@ impl Index {
             query.explain,
         )?;
         let mut terms = self.scorable_terms(request, matches, &TermSource::Token)?;
+        let has_substrings = !substring_terms.is_empty();
+        terms.extend(substring_terms);
 
         for word in &neighbors.joined {
             let mut matches =
@@ -2686,12 +2721,12 @@ impl Index {
             terms.extend(self.scorable_terms(request, matches, &TermSource::Joined)?);
         }
         terms.extend(self.single_word_synonyms(request, &neighbors.synonyms)?);
-        if *neighbors != Neighbors::default() {
+        if has_substrings || *neighbors != Neighbors::default() {
             terms.sort_by(|a, b| {
                 let by_decay = b.matched.kind.decay().total_cmp(&a.matched.kind.decay());
                 (a.matched.term_id.cmp(&b.matched.term_id)).then(by_decay)
             });
-            // 一致の優先順位は列ごとに適用する。同点なら元のトークンを優先する。
+            // Resolve overlaps per field, preferring the original token on ties.
             let mut previous = None;
             let mut covered = 0;
             terms.retain_mut(|item| {
@@ -2710,6 +2745,59 @@ impl Index {
         terms.extend(self.phrase_synonyms(request, token, options, run_synonyms)?);
         terms.extend(self.split_token(request, token, options, scratch)?);
         Ok(terms)
+    }
+
+    fn substring_dictionary_for_token(
+        &self,
+        request: &TextRequest<'_>,
+        token: &QueryTokenSpec,
+    ) -> Result<Option<(ascii_substring::Dictionary<'_>, u16)>> {
+        let Some(section) = &self.ascii_substring else {
+            return Ok(None);
+        };
+        let mask = section.enabled & request.scoring_field_mask;
+        if mask == 0 || token.exact_only || !ascii_substring::eligible(&token.text) {
+            return Ok(None);
+        }
+        let dict = ascii_substring::Dictionary::parse(
+            section.verified(&self.backing)?,
+            self.header.term_count,
+        )?;
+        Ok(Some((dict, mask)))
+    }
+
+    fn substring_terms(
+        &self,
+        request: &TextRequest<'_>,
+        token: &QueryTokenSpec,
+    ) -> Result<Vec<ExpandedTermItem>> {
+        let Some((dict, mask)) = self.substring_dictionary_for_token(request, token)? else {
+            return Ok(Vec::new());
+        };
+        let vocab = Map::new(self.vocab_range.slice(self.backing.as_bytes())?)
+            .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
+        let mut reader = TermReader::new(vocab.as_fst(), self.header.term_count)?;
+        dict.matches(mask, &token.text, &mut reader)?
+            .into_iter()
+            .map(|(term_id, field_mask)| {
+                Ok(ExpandedTermItem {
+                    matched: VocabMatch {
+                        term: request
+                            .query
+                            .explain
+                            .then(|| reader.read(term_id))
+                            .transpose()?,
+                        term_id,
+                        kind: MatchKind::Infix,
+                        also_synonym: false,
+                        matched_chars: None,
+                    },
+                    entry: self.read_term_entry(term_id)?,
+                    field_mask,
+                    source: TermSource::AsciiSubstring,
+                })
+            })
+            .collect()
     }
 
     /// Looks up the terms that `word` matches, also inside of them if `may_be_inside`.
@@ -2737,7 +2825,7 @@ impl Index {
             return Ok(matches);
         }
         if !options.allow_prefix {
-            let mut terms = TermReader::new(fst_map.as_fst(), self.header.term_count);
+            let mut terms = TermReader::new(fst_map.as_fst(), self.header.term_count)?;
             for ids in word_start_ids(fst_map.as_fst(), word, self.header.term_count)? {
                 for term_id in ids.map(TermId) {
                     let term = resolve_terms.then(|| terms.read(term_id)).transpose()?;
@@ -4334,26 +4422,34 @@ impl PostingScorer for Index {
     }
 }
 
-fn parse_kana_infix_section(
+type InfixSections = (
+    Option<InfixSection<InfixScripts>>,
+    Option<InfixSection<u16>>,
+);
+
+fn parse_infix_sections(
     bytes: &[u8],
     toc: &[TocEntry],
     sections: &BTreeMap<SectionKind, ByteRange>,
     term_count: u32,
-    scripts: InfixScripts,
-) -> Result<Option<KanaInfixSection>> {
-    let Some((&range, entry)) = sections
-        .get(&SectionKind::KanaInfix)
-        .zip(toc.iter().find(|e| e.kind == SectionKind::KanaInfix))
-    else {
-        return Ok(None);
-    };
-    KanaInfixDictionary::parse(range.slice(bytes)?, term_count)?;
-    Ok(Some(KanaInfixSection {
-        range,
-        scripts,
-        expected_crc32c: entry.crc32c,
-        actual_crc32c: OnceLock::new(),
-    }))
+    metadata: &IndexMetadata,
+) -> Result<InfixSections> {
+    let scripts = metadata.infix_scripts.unwrap_or(InfixScripts::KANA);
+    let kana = InfixSection::new(toc, sections, SectionKind::KanaInfix, scripts);
+    if let Some(section) = &kana {
+        KanaInfixDictionary::parse(section.range.slice(bytes)?, term_count)?;
+    }
+    let mask = ascii_substring::field_mask(&metadata.text_fields)?;
+    let substring = InfixSection::new(toc, sections, SectionKind::AsciiSubstring, mask);
+    if substring.is_some() != (mask != 0) {
+        return Err(SiltError::InvalidFormat(
+            "ASCII substring section and fields disagree".to_owned(),
+        ));
+    }
+    if let Some(section) = &substring {
+        ascii_substring::Dictionary::parse(section.range.slice(bytes)?, term_count)?;
+    }
+    Ok((kana, substring))
 }
 
 /// Orders `matches` by term, and keeps the closest one of each.

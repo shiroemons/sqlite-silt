@@ -122,7 +122,7 @@ const MAX_BUCKET_TERMS: usize = 128;
 const FST_LEN_BYTES: usize = 8;
 
 /// Longest term the reader follows, bounding the traversal of corrupted FST nodes.
-const MAX_TERM_BYTES: usize = 65_535;
+pub(crate) const MAX_TERM_BYTES: usize = 65_535;
 
 /// Scripts whose terms can be matched from the middle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,7 +549,7 @@ impl<'a> KanaInfixDictionary<'a> {
         let is_kana = is_kana_infix_token(token);
         let token_chars = token.chars().count();
         let allow_prefix = options.allow_prefix;
-        let mut terms = TermReader::new(vocabulary.as_fst(), self.term_count);
+        let mut terms = TermReader::new(vocabulary.as_fst(), self.term_count)?;
         let mut candidates = Vec::new();
 
         if is_kana {
@@ -835,20 +835,25 @@ struct PathNode<'f> {
 }
 
 impl<'f> TermReader<'f> {
-    pub(crate) fn new(fst: &'f Fst<&'f [u8]>, term_count: u32) -> Self {
+    pub(crate) fn new(fst: &'f Fst<&'f [u8]>, term_count: u32) -> Result<Self> {
         let root = PathNode {
-            node: fst.root(),
+            node: guard_fst(|| fst.root())?,
             first_id: 0,
             end_id: u64::from(term_count),
         };
-        Self {
+        Ok(Self {
             fst,
             path: vec![root],
             key: Vec::new(),
-        }
+        })
     }
 
     pub(crate) fn read(&mut self, term_id: TermId) -> Result<String> {
+        self.read_str(term_id).map(str::to_owned)
+    }
+
+    /// Reuse the key buffer when checking candidates for a contiguous match.
+    pub(crate) fn read_str(&mut self, term_id: TermId) -> Result<&str> {
         let id = u64::from(term_id.as_u32());
         while self.path.len() > 1
             && self
@@ -861,7 +866,7 @@ impl<'f> TermReader<'f> {
         self.key.truncate(self.path.len().saturating_sub(1));
         guard_fst(|| self.descend(id))?
             .ok_or_else(|| SiltError::InvalidFormat("infix TermId has no term".to_owned()))?;
-        utf8_key(&self.key).map(str::to_owned)
+        utf8_key(&self.key)
     }
 
     /// Walks from the last kept node to the term `id`, extending `path` and `key`.
@@ -1427,7 +1432,7 @@ mod tests {
             .into_fst()
             .into_inner();
         let vocabulary = Map::new(bytes.as_slice()).unwrap();
-        let mut reader = TermReader::new(vocabulary.as_fst(), 10);
+        let mut reader = TermReader::new(vocabulary.as_fst(), 10).unwrap();
         let ids = (0..10_u32).chain((0..10).rev()).chain([7, 0, 7, 3, 9, 5]);
         for id in ids {
             let expected = words[usize::try_from(id).unwrap()];
