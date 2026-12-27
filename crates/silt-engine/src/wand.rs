@@ -726,7 +726,11 @@ pub(crate) fn max_scoring_bytes(
         }
     }
     let shared_window = windows::max_score_bytes(group_count, any_wide, doc_count);
-    cursors.saturating_add(shared_window.max(own_windows))
+    let sets = match (group_count, any_wide) {
+        (2.., true) => selected::max_set_bytes(doc_count),
+        _ => 0,
+    };
+    (cursors.saturating_add(shared_window.max(own_windows))).saturating_add(sets)
 }
 
 /// Scorer and document filter shared by every cursor movement of one retrieval.
@@ -1169,7 +1173,7 @@ fn retrieve_first<S: PostingScorer, F: DocFilter>(
         groups.sort_by_key(GroupCursor::query_pos);
         let mut first = FirstHits::new(wanted);
         if selected::offer_allowed(&groups, &mut first, ctx, stats)?
-            || selected::offer_rarest(&groups, &mut first, ctx, stats)?
+            || selected::offer_best(&groups, wanted, &mut first, ctx, stats)?
         {
             return first.into_hits(|()| Vec::new()).try_for_each(visit);
         }
