@@ -14,7 +14,7 @@ use crate::filter::visit_elements;
 use crate::format::FastFieldKind;
 use crate::query::{FacetBucket, FacetSortOrder, FacetStats, Query, RatingFacetSpec};
 use crate::text::{normalize_into, normalize_text};
-use crate::types::{DocId, FieldId, i64_to_f64, u64_to_f64};
+use crate::types::{DocId, FieldId, i64_to_f64, to_index, u64_to_f64};
 
 struct FacetQuery {
     needle: String,
@@ -49,6 +49,43 @@ impl FacetQuery {
             }
         };
         Ok(haystack.contains(&self.needle))
+    }
+}
+
+/// Matching documents that are counted for one facet value after another.
+struct MatchedDocs<'a> {
+    docs: &'a RoaringBitmap,
+    doc_count: u32,
+    /// One bit per document, set up for the first value that needs them.
+    bits: Option<Vec<u64>>,
+}
+
+impl MatchedDocs<'_> {
+    /// Returns how many of the documents have the facet value of `value`, which is one of `values`.
+    fn count_in(&mut self, value: &RoaringBitmap, values: usize) -> u64 {
+        // Two lists have to be compared in full, no matter how short one of them is. The bitmap of many
+        // documents needs no such comparison, but takes time to find for every 65,536 of them.
+        let docs = u64::from(self.doc_count);
+        let short = value.len() < self.docs.len() / 4;
+        let sparse = self.docs.len() < docs / 16 || value.len() < docs / 4_096;
+        // Setting up the bits takes about as long as this many comparisons.
+        let many = u64::try_from(values).unwrap_or(u64::MAX) > self.docs.len() / 128;
+        if !(short && sparse && many) {
+            return self.docs.intersection_len(value);
+        }
+        let bits = self.bits.get_or_insert_with(|| {
+            let mut bits = vec![0_u64; to_index(self.doc_count.div_ceil(64))];
+            self.docs.iter().for_each(|raw_id| {
+                if let Some(word) = bits.get_mut(to_index(raw_id >> 6)) {
+                    *word |= 1 << (raw_id & 63);
+                }
+            });
+            bits
+        });
+        value.iter().fold(0, |count: u64, raw_id| {
+            let word = bits.get(to_index(raw_id >> 6)).copied().unwrap_or(0);
+            count.saturating_add((word >> (raw_id & 63)) & 1)
+        })
     }
 }
 
@@ -118,7 +155,7 @@ impl Index {
         matched: &RoaringBitmap,
         field_id: FieldId,
         values: usize,
-    ) -> Result<Option<Vec<u64>>> {
+    ) -> Result<Option<Vec<u32>>> {
         let saving = self
             .bitmap_intersection_cost(matched.len(), values)
             .saturating_sub(matched.len());
@@ -166,6 +203,11 @@ impl Index {
         let facets_sec = self.facets_section_slice()?;
         let matches_all_docs = matched.len() == u64::from(self.header.doc_count);
         let mut label_filter = facet_query.and_then(FacetQuery::new);
+        let mut matched_docs = MatchedDocs {
+            docs: matched,
+            doc_count: self.header.doc_count,
+            bits: None,
+        };
 
         for field_name in requested {
             if out.contains_key(field_name) {
@@ -215,7 +257,7 @@ impl Index {
                     {
                         continue;
                     }
-                    let count = if let Some(count) = known_count {
+                    let count = if let Some(count) = known_count.map(u64::from) {
                         count
                     } else if singletons && matches_all_docs {
                         1
@@ -224,7 +266,7 @@ impl Index {
                     } else if matches_all_docs {
                         entry.bitmap(facets_sec)?.len()
                     } else {
-                        matched.intersection_len(entry.bitmap(facets_sec)?)
+                        matched_docs.count_in(entry.bitmap(facets_sec)?, entries.len())
                     };
                     if count > 0 && !(in_order && counted.len() == facet_limit) {
                         counted.push(CountedFacetValue {

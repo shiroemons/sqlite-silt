@@ -16,7 +16,6 @@ use super::{
 };
 use crate::automaton::{prefix_term_ids, terms_ending_with_kanji, word_start_ids};
 use crate::error::{Result, SiltError};
-use crate::facets::Ordinals;
 use crate::query::{FacetSortOrder, Query, QueryType};
 use crate::text::is_single_kanji;
 use crate::types::{DocId, TermId, to_index};
@@ -203,13 +202,18 @@ impl Index {
         };
         let ids = (query.facets.iter()).filter_map(|name| self.facet_name_to_id.get(name));
         let limit = facet_buffer_limit(query.facet_limit);
-        ids.filter_map(|&id| self.facet_store.values(id))
-            .map(|entries| {
+        ids.filter_map(|&id| Some((id, self.facet_store.values(id)?)))
+            .map(|(id, entries)| {
                 let values = entries.len();
-                let counts = if Ordinals::width(values).is_some() {
-                    values.saturating_mul(size_of::<u64>())
-                } else {
+                // Values that occur once each are not counted. Otherwise there is a count per value, or a
+                // bit per document as long as no column tells their values.
+                let counts = if self.facet_store.known_singletons(id) {
                     0
+                } else if self.facet_store.has_ordinals(id) {
+                    values.saturating_mul(size_of::<u32>())
+                } else {
+                    let bits = to_index(self.header.doc_count) / 8;
+                    bits.max(values.saturating_mul(size_of::<u32>()))
                 };
                 counts.saturating_add(values.min(limit).saturating_mul(bytes_per_value))
             })
