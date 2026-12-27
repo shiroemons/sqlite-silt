@@ -240,24 +240,51 @@ pub fn decode_block(
     prev_last_doc_id: Option<DocId>,
     out: &mut DecodedBlock,
 ) -> Result<()> {
-    check_payload_len(header, payload)?;
+    let start = decode_doc_ids(header, payload, prev_last_doc_id, out)?;
+    decode_frequencies(header, payload, start, out)
+}
 
+/// Decodes only the [`DocId`]s of a block into `out`, and returns where in `payload` the part for
+/// [`decode_frequencies`] starts.
+///
+/// # Errors
+/// See [`decode_block`].
+#[inline]
+pub(crate) fn decode_doc_ids(
+    header: BlockHeader,
+    payload: &[u8],
+    prev_last_doc_id: Option<DocId>,
+    out: &mut DecodedBlock,
+) -> Result<usize> {
+    check_payload_len(header, payload)?;
     out.clear();
     let count = usize::from(header.doc_count);
-
-    let truncated = |stream: &str| SiltError::InvalidFormat(format!("truncated {stream} stream"));
-
-    // 1. Decode doc_id deltas
-    let mut cursor = unpack_u32_stream(payload, count, &mut out.raw_scratch)?;
+    let consumed = unpack_u32_stream(payload, count, &mut out.raw_scratch)?;
     deltas_to_doc_ids(&mut out.raw_scratch, prev_last_doc_id, header.last_doc_id)?;
     out.doc_ids
         .extend(out.raw_scratch.iter().map(|&doc_id| DocId(doc_id)));
+    Ok(consumed)
+}
 
-    // 2. Decode field_masks. Checks are folded over the block to keep the loops free of branches.
+/// Decodes the field masks and term frequencies of the block whose [`DocId`]s are in `out` already.
+///
+/// # Errors
+/// See [`decode_block`].
+#[inline]
+pub(crate) fn decode_frequencies(
+    header: BlockHeader,
+    payload: &[u8],
+    start: usize,
+    out: &mut DecodedBlock,
+) -> Result<()> {
+    let count = usize::from(header.doc_count);
+    let truncated = |stream: &str| SiltError::InvalidFormat(format!("truncated {stream} stream"));
+
+    // Checks are folded over the block to keep the loops free of branches.
     let rest = payload
-        .get(cursor..)
+        .get(start..)
         .ok_or_else(|| truncated("field_mask"))?;
-    cursor = cursor.saturating_add(unpack_u32_stream(rest, count, &mut out.raw_scratch)?);
+    let mut cursor = start.saturating_add(unpack_u32_stream(rest, count, &mut out.raw_scratch)?);
     let mut all_bits = 0_u32;
     let mut has_empty_mask = false;
     let mut total_tf_entries = 0_u32;
@@ -282,7 +309,7 @@ pub fn decode_block(
             .map(|&raw_mask| u16::try_from(raw_mask).unwrap_or(u16::MAX)),
     );
 
-    // 3. Decode field_tfs (stored as tf - 1)
+    // Stored as tf - 1
     let rest = payload.get(cursor..).ok_or_else(|| truncated("field_tf"))?;
     let tf_entries = usize::try_from(total_tf_entries).unwrap_or(usize::MAX);
     cursor = cursor.saturating_add(unpack_u32_stream(rest, tf_entries, &mut out.field_tfs)?);

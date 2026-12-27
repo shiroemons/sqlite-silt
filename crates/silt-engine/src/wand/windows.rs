@@ -616,7 +616,7 @@ impl<'r, 'a, S: PostingScorer, F: DocFilter> WindowScorer<'r, 'a, S, F> {
 
 impl TermCursor<'_> {
     /// Postings from the current block on, assuming that every later block is full.
-    fn remaining_postings(&self) -> u64 {
+    pub(super) fn remaining_postings(&self) -> u64 {
         let later = self.block_count.saturating_sub(self.cur_block_idx);
         self.cur_header.map_or(0, |header| {
             u64::from(later.saturating_sub(1))
@@ -635,7 +635,7 @@ impl TermCursor<'_> {
         Ok(())
     }
 
-    fn block_upper_bound(&self, header: BlockHeader) -> f64 {
+    pub(super) fn block_upper_bound(&self, header: BlockHeader) -> f64 {
         f64::from(header.max_block_score) * self.bound_weight
     }
 
@@ -812,6 +812,18 @@ fn max_span(group_count: usize, any_wide: bool, doc_count: u32) -> u32 {
         .clamp(FIRST_SPAN, WIDE_SPAN)
 }
 
+/// Returns about how many windows of a query with a wide group end before `doc_id`.
+pub(super) const fn ends_before(doc_id: u32) -> u32 {
+    /// Documents in the windows that are still growing.
+    const GROWING: u32 = WIDE_SPAN - FIRST_SPAN;
+
+    if doc_id < GROWING {
+        return (doc_id / FIRST_SPAN).saturating_add(1).ilog2();
+    }
+    let full = doc_id.saturating_sub(GROWING) / WIDE_SPAN;
+    (WIDE_SPAN / FIRST_SPAN).ilog2().saturating_add(full)
+}
+
 /// Returns at most how many bytes the scores of a window take for `group_count` groups.
 pub(super) fn max_score_bytes(group_count: usize, any_wide: bool, doc_count: u32) -> usize {
     to_index(max_span(group_count, any_wide, doc_count))
@@ -851,9 +863,10 @@ mod tests {
 
     use roaring::RoaringBitmap;
 
-    use super::super::{AllowAllFilter, BitmapFilter, FirstByScore, Rarity};
+    use super::super::testing::{TestTerm, TfScorer, cursors, limited_to, scan};
+    use super::super::{AllowAllFilter, BitmapFilter, FirstByScore};
     use super::*;
-    use crate::format::{TermTableEntry, quantize_max_score_q16};
+    use crate::format::TermTableEntry;
     use crate::postings::{PostingInput, encode_posting_list};
     use crate::query::{MatchKind, SortOrder};
     use crate::types::ByteOffset;
@@ -905,24 +918,6 @@ mod tests {
         assert_eq!(max_span(1, true, 1), FIRST_SPAN);
     }
 
-    /// Scores every posting by its term frequency in an index of the given size, as if the terms
-    /// had an idf of one before their rarity was limited.
-    struct TfScorer(u32);
-
-    impl PostingScorer for TfScorer {
-        fn score_posting(&self, _: DocId, _: u16, tfs: &[u32], idf: f64) -> Result<f64> {
-            Ok(tfs.iter().copied().map(f64::from).sum::<f64>() * idf)
-        }
-
-        fn doc_count(&self) -> u32 {
-            self.0
-        }
-    }
-
-    const fn limited_to(share: f64) -> Rarity {
-        Rarity { idf: share, share }
-    }
-
     fn best_of_every_document(bytes: &[u8], block_count: u32, doc_count: u32) -> Result<Vec<u32>> {
         let entry = TermTableEntry {
             posting_offset: ByteOffset(0),
@@ -961,82 +956,6 @@ mod tests {
         let mut hits: Vec<_> = hits.map(|hit| (hit.doc_id.as_u32(), hit.score)).collect();
         hits.sort_by_key(|&(doc_id, _)| doc_id);
         Ok(hits)
-    }
-
-    /// A posting list with the kind its term matched by.
-    struct TestTerm {
-        kind: MatchKind,
-        /// Part of its rarity that counts.
-        share: f64,
-        bytes: Vec<u8>,
-        entry: TermTableEntry,
-        /// Score before decay per document.
-        scores: BTreeMap<u32, f64>,
-    }
-
-    impl TestTerm {
-        fn new(kind: MatchKind, share: f64, frequencies: BTreeMap<u32, u32>) -> Self {
-            let postings: Vec<PostingInput> = frequencies
-                .iter()
-                .map(|(&doc_id, &tf)| PostingInput {
-                    doc_id: DocId(doc_id),
-                    field_mask: 1,
-                    field_tfs: vec![tf],
-                    score: f64::from(tf),
-                })
-                .collect();
-            let (bytes, block_count, max_score) = encode_posting_list(&postings).unwrap();
-            let entry = TermTableEntry {
-                posting_offset: ByteOffset(0),
-                posting_len: 0,
-                df: u32::try_from(postings.len()).unwrap(),
-                block_count,
-                max_score_q16: quantize_max_score_q16(max_score),
-                reserved: 0,
-            };
-            let frequencies = frequencies.into_iter();
-            let scores = frequencies.map(|(doc, tf)| (doc, f64::from(tf) * share));
-            Self {
-                kind,
-                share,
-                bytes,
-                entry,
-                scores: scores.collect(),
-            }
-        }
-    }
-
-    fn cursors<'a>(groups: &'a [Vec<TestTerm>]) -> Vec<GroupCursor<'a>> {
-        let open = |term: &'a TestTerm| {
-            let rarity = limited_to(term.share);
-            TermCursor::open("".into(), term.kind, term.entry, &term.bytes, rarity).unwrap()
-        };
-        (0..)
-            .zip(groups)
-            .map(|(pos, terms)| {
-                GroupCursor::new(pos, String::new(), terms.iter().map(open).collect())
-            })
-            .collect()
-    }
-
-    /// Adds up the best term of every group for each allowed document.
-    fn scan(groups: &[Vec<TestTerm>], allowed: &RoaringBitmap) -> BTreeMap<u32, f64> {
-        let mut totals = BTreeMap::new();
-        for terms in groups {
-            let mut best: BTreeMap<u32, f64> = BTreeMap::new();
-            for term in terms {
-                for (&doc_id, score) in &term.scores {
-                    let slot = best.entry(doc_id).or_default();
-                    *slot = slot.max(score * term.kind.decay());
-                }
-            }
-            for (doc_id, score) in best {
-                if allowed.contains(doc_id) {
-                    *totals.entry(doc_id).or_default() += score;
-                }
-            }
-        }
-        totals
     }
 
     /// Most terms of a broad token wait for the window that holds their first document. Whatever the

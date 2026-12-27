@@ -4,6 +4,9 @@
 //! Skips entire 128-doc blocks whose `max_block_score` upper bound cannot beat the current K-th
 //! threshold while preserving 100% exact Top-K hits and tie-breaking (`score DESC, DocId ASC`).
 
+mod selected;
+#[cfg(test)]
+mod testing;
 mod windows;
 
 use std::borrow::Cow;
@@ -112,6 +115,12 @@ pub trait DocFilter {
     fn fill_window(&self, _base: u32, words: &mut [u64]) {
         words.fill(u64::MAX);
     }
+
+    /// Returns the allowed documents if that is all there is to know about them.
+    #[must_use]
+    fn allowed_docs(&self) -> Option<&RoaringBitmap> {
+        None
+    }
 }
 
 fn fill_window_from_bitmap(bitmap: Option<&RoaringBitmap>, base: u32, words: &mut [u64]) {
@@ -168,6 +177,10 @@ impl DocFilter for BitmapFilter<'_> {
 
     fn fill_window(&self, base: u32, words: &mut [u64]) {
         fill_window_from_bitmap(self.allowed_bitmap, base, words);
+    }
+
+    fn allowed_docs(&self) -> Option<&RoaringBitmap> {
+        self.allowed_bitmap
     }
 }
 
@@ -1141,7 +1154,7 @@ pub(crate) fn visit_first_by_score<S: PostingScorer, F: DocFilter>(
 /// Passes the documents that are `wanted` to `visit`, in no particular order. Pruning never skips a
 /// document that can reach the threshold, so none is missed.
 fn retrieve_first<S: PostingScorer, F: DocFilter>(
-    groups: Vec<GroupCursor<'_>>,
+    mut groups: Vec<GroupCursor<'_>>,
     wanted: FirstByScore,
     ctx: &RetrievalContext<'_, S, F>,
     want_explain: bool,
@@ -1151,13 +1164,23 @@ fn retrieve_first<S: PostingScorer, F: DocFilter>(
     if wanted.top_k == 0 {
         return Ok(());
     }
-    if !want_explain && windows::pays_off(&groups, ctx.scorer.doc_count(), ctx.filter.max_allowed())
-    {
+    let mut floor = 0.0;
+    if !want_explain {
+        groups.sort_by_key(GroupCursor::query_pos);
         let mut first = FirstHits::new(wanted);
-        windows::offer_first(groups, &mut first, ctx, stats)?;
-        return first.into_hits(|()| Vec::new()).try_for_each(visit);
+        if selected::offer_allowed(&groups, &mut first, ctx, stats)?
+            || selected::offer_rarest(&groups, &mut first, ctx, stats)?
+        {
+            return first.into_hits(|()| Vec::new()).try_for_each(visit);
+        }
+        floor = first.lowest_kept();
+        if windows::pays_off(&groups, ctx.scorer.doc_count(), ctx.filter.max_allowed()) {
+            let mut first = FirstHits::restart(wanted, floor);
+            windows::offer_first(groups, &mut first, ctx, stats)?;
+            return first.into_hits(|()| Vec::new()).try_for_each(visit);
+        }
     }
-    let first = FirstHits::new(wanted);
+    let first = FirstHits::restart(wanted, floor);
     let first = visit_documents(groups, first, ctx, want_explain, stats)?;
     first.into_hits(|terms| terms).try_for_each(visit)
 }
@@ -1627,6 +1650,23 @@ impl<T> FirstHits<T> {
             tied: wanted.keep_ties.then(Vec::new),
             floor: 0.0,
             ceiling: f64::INFINITY,
+        }
+    }
+
+    /// Returns the lowest score of the first `top_k` hits, or zero as long as there are fewer.
+    fn lowest_kept(&self) -> f64 {
+        if self.heap.is_empty() && self.filling.len() == self.top_k {
+            let scores = self.filling.iter().map(|hit| self.score(hit.rank));
+            return scores.fold(f64::INFINITY, f64::min);
+        }
+        self.floor
+    }
+
+    /// Starts over without the hits so far, and leaves out everything that scores less than the last one.
+    fn restart(wanted: FirstByScore, floor: f64) -> Self {
+        Self {
+            floor,
+            ..Self::new(wanted)
         }
     }
 
