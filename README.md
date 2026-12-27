@@ -164,7 +164,7 @@ For your own data, run `silt init --source app.sqlite --out schema.toml` to get 
 - **Install script**: set `SILT_INSTALL_EXT=1` for `install.sh` to install the SQLite extension as well. `install.ps1` always installs it.
 - **Archives**: download them with SHA-256 checksums from [GitHub Releases][releases].
 - **Cargo**: `cargo install silt-cli` (Rust 1.100.1 or later).
-- **Container image**: copy the binaries from `ghcr.io/shiroemons/sqlite-silt:0.24` into your own image. See [Deploy in a container](#deploy-in-a-container).
+- **Container image**: copy the binaries from `ghcr.io/shiroemons/sqlite-silt:0.25` into your own image. See [Deploy in a container](#deploy-in-a-container).
 
 ## Use it from your app
 
@@ -298,7 +298,7 @@ New versions open indexes built by older ones. An older version rejects a file t
 | Matching inside kana compounds | ✅ | v0.7.0 | `--no-kana-infix` |
 | Matching inside English words | ✅ | v0.7.0 ⁸ | `--no-ascii-infix` |
 | Matching inside kanji compounds | ✅ | v0.7.0 ⁹ | `--no-kanji-infix` |
-| ASCII substring matching by field | – | Unreleased | Omit `ascii_substring` on all fields |
+| ASCII substring matching by field | – | v0.25.0 | Omit `ascii_substring` on all fields |
 | Positions for exact phrases and split words | – | v0.5.0 ¹⁰ | Leave out `--positions` |
 | Encryption | ✅ | v0.3.0 | `--no-encrypt` |
 
@@ -314,8 +314,8 @@ The image `ghcr.io/shiroemons/sqlite-silt` holds only the static CLI and the SQL
 
 ```dockerfile
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=ghcr.io/shiroemons/sqlite-silt:0.24 /usr/local/bin/silt /usr/local/bin/silt
-COPY --from=ghcr.io/shiroemons/sqlite-silt:0.24 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.25 /usr/local/bin/silt /usr/local/bin/silt
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.25 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
 ```
 
 The [deployment guide][deployment] shows how to build the index in the same Dockerfile and run with a read-only file system.

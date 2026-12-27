@@ -166,7 +166,7 @@ PowerShell と `cmd.exe` では、コマンドに直接書いた JSON の引用�
 - **インストールスクリプト**: `install.sh` で SQLite 拡張も入れるには、`SILT_INSTALL_EXT=1` を設定します。`install.ps1` は常に SQLite 拡張も入れます。
 - **アーカイブ**: [GitHub Releases][releases] から、SHA-256 チェックサムとともにダウンロードできます。
 - **Cargo**: `cargo install silt-cli` を実行します（Rust 1.100.1 以降）。
-- **コンテナイメージ**: `ghcr.io/shiroemons/sqlite-silt:0.24` から自分のイメージへバイナリをコピーします。手順は[コンテナへのデプロイ](#コンテナへのデプロイ)にあります。
+- **コンテナイメージ**: `ghcr.io/shiroemons/sqlite-silt:0.25` から自分のイメージへバイナリをコピーします。手順は[コンテナへのデプロイ](#コンテナへのデプロイ)にあります。
 
 ## アプリから使う
 
@@ -300,7 +300,7 @@ flowchart LR
 | かな複合語の中間一致 | ✅ | v0.7.0 | `--no-kana-infix` |
 | 英単語の中間一致 | ✅ | v0.7.0 ⁸ | `--no-ascii-infix` |
 | 漢字複合語の中間一致 | ✅ | v0.7.0 ⁹ | `--no-kanji-infix` |
-| 列ごとの ASCII 途中一致 | – | 未リリース | すべての列で `ascii_substring` を省略 |
+| 列ごとの ASCII 途中一致 | – | v0.25.0 | すべての列で `ascii_substring` を省略 |
 | フレーズの完全一致と、分かれた語の検索に使う位置情報 | – | v0.5.0 ¹⁰ | `--positions` を付けない |
 | 暗号化 | ✅ | v0.3.0 | `--no-encrypt` |
 
@@ -316,8 +316,8 @@ flowchart LR
 
 ```dockerfile
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=ghcr.io/shiroemons/sqlite-silt:0.24 /usr/local/bin/silt /usr/local/bin/silt
-COPY --from=ghcr.io/shiroemons/sqlite-silt:0.24 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.25 /usr/local/bin/silt /usr/local/bin/silt
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.25 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
 ```
 
 同じ Dockerfile でインデックスを作る方法と、読み取り専用のファイルシステムで動かす方法は、[デプロイガイド][deployment]にあります。
