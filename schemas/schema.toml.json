@@ -12,6 +12,11 @@
       "description": "Facet or fast field with the groups of which `distinct` keeps only some hits.",
       "type": "string"
     },
+    "compact": {
+      "default": false,
+      "description": "語の管理表と整数列を、値が収まる短い固定幅で保存する。v0.25.0 以前の読み取り側には非対応。",
+      "type": "boolean"
+    },
     "compress_stored": {
       "default": true,
       "description": "Whether to compress stored fields. Set this to `false` if Silt v0.7.1 or older has to open the\nfile.",

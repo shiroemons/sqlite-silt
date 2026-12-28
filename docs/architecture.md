@@ -6,6 +6,8 @@ Silt separates **offline index compilation** from **online read-only querying** 
 1. **Build Phase (`silt build`)**: Reads source rows from SQLite, JSON, JSONL, CSV, TSV, or Excel/OpenDocument (`.xlsx`/`.xls`/`.ods`) via `schema.toml` (or auto-inferred schema), builds normalized tokens, FST vocabulary, block-compressed postings, Roaring bitmaps, Fast Fields, and default rules, and writes a single immutable `.silt` file atomically.
 2. **Query Phase (`silt-sqlite` / `silt-engine`)**: Maps `.silt` read-only via `mmap`, executes typo-tolerant search + facet counts + merchandising in milliseconds, and optionally joins top-K `doc_id`s with live SQLite tables for dynamic fields (stock, live price, visibility).
 
+With [compact tables](format-spec.md#compact-tables), the builder can shrink the per-term records and choose a smaller width for each integer column. The reader resolves those widths when opening the file. It reads a field length by document ID in both layouts. For a term occurring once in a field, it precomputes that field's normalized, weighted frequency for lengths 0 through 63. This costs 512 bytes per field. Longer fields and repeated occurrences use the same formula at query time.
+
 ## Non-Goals (v1)
 - Real-time SQLite `INSERT`/`UPDATE`/`DELETE` transactional synchronization or WAL integration.
 - Long-document full-text snippet/highlighting optimization (tens of KB per document).

@@ -77,6 +77,7 @@ fn assert_full_m3_agreement(
 
 fn build_10k_with_rules(
     rules: Vec<MerchandisingRule>,
+    compact: bool,
 ) -> silt_builder::Result<(Index, ReferenceEngine)> {
     let items: Vec<SyntheticItem> =
         SyntheticCatalogIter::with_default_seed(CatalogPreset::Small10k).collect();
@@ -89,6 +90,7 @@ fn build_10k_with_rules(
     );
 
     let mut build_schema = BuildSchema::default_ec_catalog();
+    build_schema.compact = compact;
     build_schema.rules = rules;
     let build_docs: Vec<BuildDocument> = items.iter().map(BuildDocument::from_synthetic).collect();
     let (bytes, _) = build_to_bytes(&build_schema, &build_docs)?;
@@ -98,23 +100,27 @@ fn build_10k_with_rules(
 }
 
 #[test]
-fn golden_query_suite_100_percent_matches_reference_engine_on_10k() {
-    let (index, reference) = build_10k_with_rules(Vec::new()).unwrap();
+fn golden_query_suite_100_percent_matches_reference_engine_on_10k() -> silt_builder::Result<()> {
+    check_golden_queries(false)?;
+    check_golden_queries(true)
+}
+
+fn check_golden_queries(compact: bool) -> silt_builder::Result<()> {
+    let (index, reference) = build_10k_with_rules(Vec::new(), compact)?;
     let raw = include_str!("../../../benchmarks/golden_queries.jsonl");
     let mut scratch = SearchScratch::new();
     let mut count = 0_usize;
 
     for line in raw.lines().filter(|line| !line.trim().is_empty()) {
-        let case: GoldenCase = serde_json::from_str(line).unwrap();
-        let actual = index
-            .search_with_scratch(&case.query, &mut scratch)
-            .unwrap();
-        let expected = reference.search(&case.query).unwrap();
+        let case: GoldenCase = serde_json::from_str(line)?;
+        let actual = index.search_with_scratch(&case.query, &mut scratch)?;
+        let expected = reference.search(&case.query)?;
         assert_full_m3_agreement(&case.name, &actual, &expected);
         count = count.saturating_add(1);
     }
 
     assert!(count >= 10);
+    Ok(())
 }
 
 #[test]
@@ -145,7 +151,7 @@ fn merchandising_rules_boost_affinity_diversity_and_pin_match_reference() {
             user_data: None,
         },
     ];
-    let (index, reference) = build_10k_with_rules(rules).unwrap();
+    let (index, reference) = build_10k_with_rules(rules, false).unwrap();
     let mut scratch = SearchScratch::new();
 
     let mut boost = BTreeMap::new();
@@ -183,7 +189,7 @@ fn merchandising_rules_boost_affinity_diversity_and_pin_match_reference() {
 
 #[test]
 fn synonyms_and_pin_ignore_filters_match_reference() {
-    let (index, reference) = build_10k_with_rules(Vec::new()).unwrap();
+    let (index, reference) = build_10k_with_rules(Vec::new(), false).unwrap();
     let mut scratch = SearchScratch::new();
 
     // 1. Synonym expansion (`ノートパソコン` -> `macbook` with decay 0.60)

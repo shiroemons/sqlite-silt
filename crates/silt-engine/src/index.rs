@@ -41,11 +41,12 @@ use crate::filter::{
     ColumnTest, FilterExpr, FilterValue, OptionalFilterGroup, ValueTest, doc_id_bitmap,
     filter_docs, subtract_docs, visit_docs,
 };
+use crate::format::terms::Layout as TermTableLayout;
 use crate::format::{
-    EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
-    HierarchicalFacetMeta, IndexMetadata, RenderingContent, SectionKind, TERM_ENTRY_SIZE,
-    TOC_ENTRY_SIZE, TermTableEntry, TextFieldMeta, TocEntry, compute_schema_hash, crc32c,
-    field_length_column_name, read_f32_le, read_i64_le, read_u32_le, read_u64_le,
+    ColumnKind, EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
+    HierarchicalFacetMeta, IndexMetadata, RenderingContent, SectionKind, TOC_ENTRY_SIZE,
+    TermTableEntry, TextFieldMeta, TocEntry, compute_schema_hash, crc32c, field_length_column_name,
+    read_f32_le, read_i64_le, read_u16_le, read_u32_le, read_u64_le,
 };
 use crate::geo::{
     AroundPrecision, AroundRadius, BoundedPolygon, GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoBoundingBox,
@@ -224,20 +225,70 @@ impl StoredSection {
     }
 }
 
+type ScoringFields = Vec<Option<RuntimeTextField>>;
+
+#[derive(Debug, Clone, Copy)]
+enum FieldLengths {
+    U8(usize),
+    U16(usize),
+    U32(usize),
+}
+
 /// Validated per-text-field runtime descriptor for fast BM25F scoring.
 #[derive(Debug, Clone)]
 struct RuntimeTextField {
-    id: FieldId,
     weight: f64,
     avg_length: f64,
-    dl_range: ByteRange,
+    lengths: FieldLengths,
+    // 短い商品名や説明で繰り返す除算を避ける。最大 16 列でも合計 8 KiB。
+    single_tf: [f64; 64],
+}
+
+impl RuntimeTextField {
+    fn weighted_tf(&self, dl: u32, tf: u32, b: f64) -> f64 {
+        let norm = b.mul_add(f64::from(dl) / self.avg_length, 1.0 - b);
+        if norm > 0.0 {
+            self.weight * f64::from(tf) / norm
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn length(&self, bytes: &[u8], doc_id: DocId) -> Result<u32> {
+        // 全列が 8 バイト境界で始まるため、ファイル先頭からの要素番号で参照できる。
+        let row = doc_id.as_usize();
+        match self.lengths {
+            FieldLengths::U8(first) => bytes.get(first.saturating_add(row)).copied().map(u32::from),
+            FieldLengths::U16(first) => bytes
+                .as_chunks::<2>()
+                .0
+                .get(first.saturating_add(row))
+                .map(|&v| u32::from(u16::from_le_bytes(v))),
+            FieldLengths::U32(first) => bytes
+                .as_chunks::<4>()
+                .0
+                .get(first.saturating_add(row))
+                .copied()
+                .map(u32::from_le_bytes),
+        }
+        .ok_or_else(|| SiltError::InvalidFormat("truncated field length column".to_owned()))
+    }
 }
 
 /// Validated numeric Fast Field column descriptor.
 #[derive(Debug, Clone, Copy)]
 struct RuntimeFastColumn {
-    kind: FastFieldKind,
+    declared: FastFieldKind,
+    kind: ColumnKind,
     range: ByteRange,
+}
+
+fn read_byte(column: &[u8], offset: usize) -> Result<u8> {
+    column
+        .get(offset)
+        .copied()
+        .ok_or_else(|| SiltError::InvalidFormat("truncated byte column".to_owned()))
 }
 
 /// Resolved explicit sort clause.
@@ -949,6 +1000,7 @@ pub struct Index {
     rule_triggers: RuleTriggers,
     vocab_range: ByteRange,
     term_table_range: ByteRange,
+    term_table_layout: TermTableLayout,
     postings_range: ByteRange,
     facets_range: Option<ByteRange>,
     stored_docs: Option<StoredSection>,
@@ -958,13 +1010,13 @@ pub struct Index {
     facet_store: FacetStore,
     facet_name_to_id: HashMap<String, FieldId>,
     unsorted_facet_labels: HashMap<String, HashMap<String, i64>>,
-    external_id_range: ByteRange,
+    external_ids: RuntimeFastColumn,
     external_id_fallback: TryOnceLock<ExternalIds>,
     fast_field_bounds: OnceLock<BTreeMap<String, (f64, f64)>>,
     fast_columns: HashMap<String, RuntimeFastColumn>,
     /// Latitudes and longitudes, both `F64`.
     geo_columns: Option<(RuntimeFastColumn, RuntimeFastColumn)>,
-    text_fields: Vec<RuntimeTextField>,
+    text_fields: ScoringFields,
 }
 
 impl Index {
@@ -1066,9 +1118,22 @@ impl Index {
         let (toc, sections) = parse_and_validate_toc(bytes, &header, payload_end)?;
         let meta_range = require_section(&sections, SectionKind::Metadata)?;
         let vocab_range = require_section(&sections, SectionKind::Vocabulary)?;
-        let term_table_range = require_section(&sections, SectionKind::TermTable)?;
+        let (term_table_range, compact_terms) = require_one_of(
+            &sections,
+            SectionKind::TermTable,
+            SectionKind::CompactTermTable,
+        )?;
+        let term_table_layout = TermTableLayout::parse(
+            compact_terms,
+            term_table_range.slice(bytes)?.len(),
+            header.term_count,
+        )?;
         let postings_range = require_section(&sections, SectionKind::Postings)?;
-        let fast_fields_range = require_section(&sections, SectionKind::FastFields)?;
+        let (fast_fields_range, compact_fields) = require_one_of(
+            &sections,
+            SectionKind::FastFields,
+            SectionKind::CompactFastFields,
+        )?;
         let facets_range = sections.get(&SectionKind::RoaringFacets).copied();
         let stored_docs = StoredSection::parse(bytes, &sections, header.doc_count)?;
         let positions_range = sections.get(&SectionKind::Positions).copied();
@@ -1099,22 +1164,11 @@ impl Index {
         let _fst = Map::new(vocab_bytes)
             .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
 
-        let expected_term_bytes = u64::from(header.term_count)
-            .checked_mul(u64::try_from(TERM_ENTRY_SIZE).unwrap_or(24))
-            .ok_or_else(|| SiltError::InvalidFormat("term table size overflow".to_owned()))?;
-        let actual_term_bytes =
-            u64::try_from(term_table_range.end.saturating_sub(term_table_range.start)).unwrap_or(0);
-        if actual_term_bytes != expected_term_bytes {
-            return Err(SiltError::InvalidFormat(format!(
-                "term table length mismatch: got {actual_term_bytes}, expected {expected_term_bytes}"
-            )));
-        }
-
         let facet_name_to_id = facet_ids(&metadata)?;
         let unsorted_facet_labels = index_unsorted_labels(&metadata.facet_dictionaries)?;
 
-        let (external_id_range, fast_columns, text_fields) =
-            validate_fast_fields(&header, &metadata, fast_fields_range)?;
+        let (external_ids, fast_columns, text_fields) =
+            validate_fast_fields(&header, &metadata, fast_fields_range, compact_fields)?;
         let geo_columns = detect_geo_columns(&fast_columns);
 
         Ok(Self {
@@ -1128,6 +1182,7 @@ impl Index {
             defaults,
             vocab_range,
             term_table_range,
+            term_table_layout,
             postings_range,
             facets_range,
             stored_docs,
@@ -1137,7 +1192,7 @@ impl Index {
             facet_store,
             facet_name_to_id,
             unsorted_facet_labels,
-            external_id_range,
+            external_ids,
             external_id_fallback: TryOnceLock::new(),
             fast_field_bounds: OnceLock::new(),
             fast_columns,
@@ -1175,6 +1230,11 @@ impl Index {
                 });
             }
             match entry.kind {
+                SectionKind::CompactTermTable => {
+                    for id in 0..self.header.term_count {
+                        self.read_term_entry(TermId(id))?;
+                    }
+                }
                 SectionKind::AsciiSubstring => {
                     ascii_substring::Dictionary::parse(section, self.header.term_count)?
                         .verify(ascii_substring::field_mask(&self.metadata.text_fields)?)?;
@@ -1437,22 +1497,32 @@ impl Index {
                 }
             };
             match col.kind {
-                FastFieldKind::I64 => {
+                ColumnKind::I64 => {
                     for &arr in slice.as_chunks::<8>().0 {
                         record(i64_to_f64(i64::from_le_bytes(arr)));
                     }
                 }
-                FastFieldKind::U32 => {
+                ColumnKind::U32 => {
                     for &arr in slice.as_chunks::<4>().0 {
                         record(f64::from(u32::from_le_bytes(arr)));
                     }
                 }
-                FastFieldKind::F32 => {
+                ColumnKind::U16 => {
+                    for &arr in slice.as_chunks::<2>().0 {
+                        record(f64::from(u16::from_le_bytes(arr)));
+                    }
+                }
+                ColumnKind::U8 => {
+                    for &v in slice {
+                        record(f64::from(v));
+                    }
+                }
+                ColumnKind::F32 => {
                     for &arr in slice.as_chunks::<4>().0 {
                         record(f64::from(f32::from_le_bytes(arr)));
                     }
                 }
-                FastFieldKind::F64 => {
+                ColumnKind::F64 => {
                     for &arr in slice.as_chunks::<8>().0 {
                         record(f64::from_bits(u64::from_le_bytes(arr)));
                     }
@@ -4096,31 +4166,29 @@ impl Index {
     fn read_term_entry(&self, term_id: TermId) -> Result<TermTableEntry> {
         let bytes = self.backing.as_bytes();
         let table = self.term_table_range.slice(bytes)?;
-        let offset = usize::try_from(term_id.as_u32())
-            .ok()
-            .and_then(|idx| idx.checked_mul(TERM_ENTRY_SIZE))
-            .ok_or_else(|| SiltError::InvalidFormat("term table offset overflow".to_owned()))?;
-        let slice = table
-            .get(offset..offset.saturating_add(TERM_ENTRY_SIZE))
-            .ok_or_else(|| SiltError::InvalidFormat("term table entry out of bounds".to_owned()))?;
-        TermTableEntry::decode(slice)
+        let entry = self.term_table_layout.read(table, term_id)?;
+        if matches!(self.term_table_layout, TermTableLayout::Compact { .. }) {
+            if entry.df > self.header.doc_count {
+                return Err(SiltError::InvalidFormat(
+                    "term df exceeds doc_count".to_owned(),
+                ));
+            }
+            ByteRange::from_offset_len(
+                entry.posting_offset,
+                u64::from(entry.posting_len),
+                self.postings_range.slice(bytes)?.len(),
+            )?;
+        }
+        Ok(entry)
     }
 
     fn read_external_id(&self, doc_id: DocId) -> Result<i64> {
-        if doc_id.as_u32() >= self.header.doc_count {
-            return Err(SiltError::InvalidFormat(format!(
-                "doc_id {} out of bounds (doc_count={})",
-                doc_id.as_u32(),
-                self.header.doc_count
-            )));
+        match self.read_number(self.external_ids, doc_id)? {
+            Number::Int(id) => Ok(id),
+            Number::Float(_) => Err(SiltError::InvalidFormat(
+                "non-integer external ID".to_owned(),
+            )),
         }
-        let bytes = self.backing.as_bytes();
-        let col = self.external_id_range.slice(bytes)?;
-        let offset = doc_id
-            .as_usize()
-            .checked_mul(8)
-            .ok_or_else(|| SiltError::InvalidFormat("external_id offset overflow".to_owned()))?;
-        read_i64_le(col, offset)
     }
 
     fn resolve_sort_specs(&self, query: &Query) -> Result<Vec<ResolvedSort>> {
@@ -4265,29 +4333,34 @@ impl Index {
     ) -> Result<SortSelection> {
         match spec {
             ResolvedSort::FastField(col, order) => {
-                let column = col.range.slice(self.backing.as_bytes())?;
                 let descending = matches!(order, SortOrder::Desc);
                 let directed = |key: u64| if descending { !key } else { key };
-                let offset = |raw_id: u32, size: usize| {
-                    usize::try_from(raw_id)
-                        .unwrap_or(usize::MAX)
-                        .saturating_mul(size)
-                };
-                match col.kind {
-                    FastFieldKind::I64 => select_top_k(matched, top_k, collect_ties, |raw_id| {
-                        let value = read_i64_le(column, offset(raw_id, 8))?;
-                        Ok(directed(i64_order_key(value)))
+                match self.column_values(col)? {
+                    ColumnValues::I64(values) => select_top_k(matched, top_k, collect_ties, |id| {
+                        Ok(directed(i64_order_key(i64::from_le_bytes(sort_value(
+                            values, id,
+                        )?))))
                     }),
-                    FastFieldKind::U32 => select_top_k(matched, top_k, collect_ties, |raw_id| {
-                        let value = read_u32_le(column, offset(raw_id, 4))?;
+                    ColumnValues::U32(values) => select_top_k(matched, top_k, collect_ties, |id| {
+                        Ok(directed(u64::from(u32::from_le_bytes(sort_value(
+                            values, id,
+                        )?))))
+                    }),
+                    ColumnValues::U16(values) => select_top_k(matched, top_k, collect_ties, |id| {
+                        Ok(directed(u64::from(u16::from_le_bytes(sort_value(
+                            values, id,
+                        )?))))
+                    }),
+                    ColumnValues::U8(values) => select_top_k(matched, top_k, collect_ties, |id| {
+                        let [value] = sort_value(values, id)?;
                         Ok(directed(u64::from(value)))
                     }),
-                    FastFieldKind::F32 => select_top_k(matched, top_k, collect_ties, |raw_id| {
-                        let value = read_f32_le(column, offset(raw_id, 4))?;
+                    ColumnValues::F32(values) => select_top_k(matched, top_k, collect_ties, |id| {
+                        let value = f32::from_le_bytes(sort_value(values, id)?);
                         Ok(directed(f64_order_key(f64::from(value))))
                     }),
-                    FastFieldKind::F64 => select_top_k(matched, top_k, collect_ties, |raw_id| {
-                        let value = f64::from_bits(read_u64_le(column, offset(raw_id, 8))?);
+                    ColumnValues::F64(values) => select_top_k(matched, top_k, collect_ties, |id| {
+                        let value = f64::from_le_bytes(sort_value(values, id)?);
                         Ok(directed(f64_order_key(value)))
                     }),
                 }
@@ -4320,27 +4393,19 @@ impl Index {
             )));
         }
         let slice = col.range.slice(self.backing.as_bytes())?;
-        let elem = usize::try_from(col.kind.element_size()).unwrap_or(8);
+        let elem = col.kind.element_size();
         let offset = doc_id
             .as_usize()
             .checked_mul(elem)
             .ok_or_else(|| SiltError::InvalidFormat("fast field offset overflow".to_owned()))?;
         Ok(match col.kind {
-            FastFieldKind::I64 => read_i64_le(slice, offset)?.into(),
-            FastFieldKind::U32 => read_u32_le(slice, offset)?.into(),
-            FastFieldKind::F32 => f64::from(read_f32_le(slice, offset)?).into(),
-            FastFieldKind::F64 => f64::from_bits(read_u64_le(slice, offset)?).into(),
+            ColumnKind::I64 => read_i64_le(slice, offset)?.into(),
+            ColumnKind::U32 => read_u32_le(slice, offset)?.into(),
+            ColumnKind::U16 => u32::from(read_u16_le(slice, offset)?).into(),
+            ColumnKind::U8 => u32::from(read_byte(slice, offset)?).into(),
+            ColumnKind::F32 => f64::from(read_f32_le(slice, offset)?).into(),
+            ColumnKind::F64 => f64::from_bits(read_u64_le(slice, offset)?).into(),
         })
-    }
-
-    fn find_text_field(&self, field_id: FieldId) -> Option<&RuntimeTextField> {
-        let idx = usize::from(field_id.as_u16());
-        if let Some(field) = self.text_fields.get(idx)
-            && field.id == field_id
-        {
-            return Some(field);
-        }
-        self.text_fields.iter().find(|f| f.id == field_id)
     }
 }
 
@@ -4377,15 +4442,10 @@ impl PostingScorer for Index {
                 self.header.doc_count
             )));
         }
+
         let k1 = self.metadata.bm25_k1;
         let b = self.metadata.bm25_b;
-        let one_minus_b = 1.0 - b;
         let bytes = self.backing.as_bytes();
-        let doc_offset = doc_id
-            .as_usize()
-            .checked_mul(4)
-            .ok_or_else(|| SiltError::InvalidFormat("field length offset overflow".to_owned()))?;
-
         let mut weighted_tf = 0.0_f64;
         let mut remaining = field_mask;
         let mut tf_idx = 0_usize;
@@ -4401,23 +4461,25 @@ impl PostingScorer for Index {
             if (allowed_field_mask & (1_u16 << bit)) == 0 {
                 continue;
             }
-            if let Some(field) = self.find_text_field(FieldId(bit))
+            if let Some(Some(field)) = self.text_fields.get(usize::from(bit))
                 && field.avg_length > 0.0
             {
-                let col = field.dl_range.slice(bytes)?;
-                let dl = f64::from(read_u32_le(col, doc_offset)?);
-                let norm = b.mul_add(dl / field.avg_length, one_minus_b);
-                if norm > 0.0 {
-                    weighted_tf += field.weight * f64::from(tf) / norm;
-                }
+                let dl = field.length(bytes, doc_id)?;
+                // 同じ語が複数列にあっても列ごとに使える。頻度を後から掛けると丸めが変わる。
+                weighted_tf += if tf == 1
+                    && let Some(&value) = field.single_tf.get(to_index(dl))
+                {
+                    value
+                } else {
+                    field.weighted_tf(dl, tf, b)
+                };
             }
         }
 
         if weighted_tf <= 0.0 {
             return Ok(0.0);
         }
-        // With a `k1` of 0, the division gives exactly 1. In another order, rounding errors would put
-        // documents with the same score in an order.
+        // k1 = 0 で正確に 1 になるよう、IDF を掛ける前に除算する。
         Ok(idf * ((weighted_tf * (k1 + 1.0)) / (weighted_tf + k1)))
     }
 }
@@ -4560,6 +4622,12 @@ fn index_unsorted_labels(
     Ok(facet_label_to_id)
 }
 
+fn sort_value<const N: usize>(values: &[[u8; N]], id: u32) -> Result<[u8; N]> {
+    values.get(to_index(id)).copied().ok_or_else(|| {
+        SiltError::InvalidFormat(format!("sort column has no value for document {id}"))
+    })
+}
+
 /// Maps an `i64` to a `u64` with the same order.
 const fn i64_order_key(value: i64) -> u64 {
     value.cast_unsigned() ^ (1 << 63)
@@ -4601,26 +4669,24 @@ fn select_top_k(
     let trim_len = top_k.saturating_mul(2).max(MIN_TOP_K_BUFFER);
     let total = usize::try_from(matched.len()).unwrap_or(usize::MAX);
     let mut kept: Vec<(u64, u32)> = Vec::with_capacity(trim_len.min(total));
-    let mut worst: Option<(u64, u32)> = None;
-    let mut best_rejected = u64::MAX;
+    let mut best_rejected = None;
     visit_docs(matched, |raw_id| {
         let entry = (key(raw_id)?, raw_id);
-        if worst.is_some_and(|bound| entry >= bound) {
-            best_rejected = best_rejected.min(entry.0);
+        // 昇順の文書 ID を走査するため、境界と同値なら必ず後順位になる。
+        if best_rejected.is_some_and(|bound| entry.0 >= bound) {
             return Ok(());
         }
         kept.push(entry);
         if kept.len() >= trim_len {
             let (_, bound, _) = kept.select_nth_unstable(top_k);
-            best_rejected = best_rejected.min(bound.0);
-            worst = Some(*bound);
+            best_rejected = Some(bound.0);
             kept.truncate(top_k);
         }
         Ok(())
     })?;
     kept.sort_unstable();
     if let Some(&(rejected, _)) = kept.get(top_k) {
-        best_rejected = best_rejected.min(rejected);
+        best_rejected = Some(rejected);
     }
     kept.truncate(top_k);
 
@@ -4630,7 +4696,7 @@ fn select_top_k(
     let mut tied = Vec::new();
     if let Some(&(last_key, last_id)) = kept.last()
         && collect_ties
-        && best_rejected == last_key
+        && best_rejected == Some(last_key)
     {
         for raw_id in matched.range((Bound::Excluded(last_id), Bound::Unbounded)) {
             if key(raw_id)? == last_key {
@@ -4845,6 +4911,20 @@ fn parse_and_validate_toc(
     Ok((toc, sections))
 }
 
+fn require_one_of(
+    sections: &BTreeMap<SectionKind, ByteRange>,
+    plain: SectionKind,
+    compact: SectionKind,
+) -> Result<(ByteRange, bool)> {
+    match (sections.get(&plain), sections.get(&compact)) {
+        (Some(&range), None) => Ok((range, false)),
+        (None, Some(&range)) => Ok((range, true)),
+        _ => Err(SiltError::InvalidFormat(format!(
+            "expected exactly one of {plain:?} and {compact:?}"
+        ))),
+    }
+}
+
 fn require_section(
     sections: &BTreeMap<SectionKind, ByteRange>,
     kind: SectionKind,
@@ -5000,10 +5080,11 @@ fn validate_fast_fields(
     header: &FileHeader,
     metadata: &IndexMetadata,
     fast_fields_range: ByteRange,
+    compact: bool,
 ) -> Result<(
-    ByteRange,
+    RuntimeFastColumn,
     HashMap<String, RuntimeFastColumn>,
-    Vec<RuntimeTextField>,
+    ScoringFields,
 )> {
     let section_len = fast_fields_range
         .end
@@ -5018,15 +5099,7 @@ fn validate_fast_fields(
                 col.name
             )));
         }
-        let expected_len = u64::from(header.doc_count)
-            .checked_mul(col.kind.element_size())
-            .ok_or_else(|| SiltError::InvalidFormat("fast field length overflow".to_owned()))?;
-        if col.len != expected_len {
-            return Err(SiltError::InvalidFormat(format!(
-                "fast field `{}` byte length {} != doc_count * element_size ({expected_len})",
-                col.name, col.len
-            )));
-        }
+        let kind = ColumnKind::resolve(col, header.doc_count, compact)?;
         let rel = ByteRange::from_offset_len(col.offset, col.len, section_len)?;
         let abs = ByteRange {
             start: fast_fields_range.start.saturating_add(rel.start),
@@ -5036,7 +5109,8 @@ fn validate_fast_fields(
             .insert(
                 col.name.clone(),
                 RuntimeFastColumn {
-                    kind: col.kind,
+                    declared: col.kind,
+                    kind,
                     range: abs,
                 },
             )
@@ -5054,42 +5128,57 @@ fn validate_fast_fields(
             "missing required fast field `{EXTERNAL_ID_COLUMN}`"
         ))
     })?;
-    if ext_col.kind != FastFieldKind::I64 {
+    if ext_col.declared != FastFieldKind::I64 {
         return Err(SiltError::InvalidFormat(format!(
             "fast field `{EXTERNAL_ID_COLUMN}` must be I64"
         )));
     }
 
-    let mut text_fields = Vec::with_capacity(metadata.text_fields.len());
+    // マスクのビットから直接引けるよう、連番でない FieldId の隙間は空けておく。
+    let count = metadata
+        .text_fields
+        .iter()
+        .map(|tf| usize::from(tf.id.as_u16()).saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let mut text_fields = vec![None; count];
     for tf in &metadata.text_fields {
         let dl_col = field_length_column_name(tf.id);
         let col = columns.get(dl_col.as_str()).copied().ok_or_else(|| {
             SiltError::InvalidFormat(format!("missing field-length fast field `{dl_col}`"))
         })?;
-        if col.kind != FastFieldKind::U32 {
-            return Err(SiltError::InvalidFormat(format!(
-                "field-length fast field `{dl_col}` must be U32"
-            )));
-        }
-        text_fields.push(RuntimeTextField {
-            id: tf.id,
+        let lengths = match (col.declared, col.kind) {
+            (FastFieldKind::U32, ColumnKind::U8) => FieldLengths::U8(col.range.start),
+            (FastFieldKind::U32, ColumnKind::U16) => FieldLengths::U16(col.range.start / 2),
+            (FastFieldKind::U32, ColumnKind::U32) => FieldLengths::U32(col.range.start / 4),
+            _ => {
+                return Err(SiltError::InvalidFormat(format!(
+                    "field-length fast field `{dl_col}` must be U32"
+                )));
+            }
+        };
+        let mut field = RuntimeTextField {
             weight: tf.weight,
             avg_length: tf.avg_length,
-            dl_range: col.range,
-        });
+            lengths,
+            single_tf: [0.0; 64],
+        };
+        if tf.avg_length > 0.0 {
+            field.single_tf = std::array::from_fn(|dl| {
+                field.weighted_tf(u32::try_from(dl).unwrap_or(0), 1, metadata.bm25_b)
+            });
+        }
+        let slot = text_fields
+            .get_mut(usize::from(tf.id.as_u16()))
+            .ok_or_else(|| SiltError::InvalidFormat("invalid text FieldId".to_owned()))?;
+        if slot.replace(field).is_some() {
+            return Err(SiltError::InvalidFormat(
+                "duplicate FieldId in metadata text_fields".to_owned(),
+            ));
+        }
     }
 
-    text_fields.sort_by_key(|field| field.id);
-    if text_fields
-        .windows(2)
-        .any(|pair| pair.first().map(|f| f.id) == pair.get(1).map(|f| f.id))
-    {
-        return Err(SiltError::InvalidFormat(
-            "duplicate FieldId in metadata text_fields".to_owned(),
-        ));
-    }
-
-    Ok((ext_col.range, columns, text_fields))
+    Ok((ext_col, columns, text_fields))
 }
 
 fn detect_geo_columns(
@@ -5097,7 +5186,7 @@ fn detect_geo_columns(
 ) -> Option<(RuntimeFastColumn, RuntimeFastColumn)> {
     let column = |name| {
         let found: Option<&RuntimeFastColumn> = columns.get(name);
-        found.copied().filter(|col| col.kind == FastFieldKind::F64)
+        found.copied().filter(|col| col.kind == ColumnKind::F64)
     };
     column(GEO_LAT_COLUMN).zip(column(GEO_LNG_COLUMN))
 }

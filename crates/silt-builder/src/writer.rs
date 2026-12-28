@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use silt_engine::ascii_substring;
 use silt_engine::crypto::{SiltKey, encrypt_silt_bytes};
 use silt_engine::facets::encode_facet_store;
+use silt_engine::format::terms::TermTableWriter;
 use silt_engine::format::{
-    DEFAULT_HIERARCHICAL_SEPARATOR, EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind,
-    FastFieldMeta, FileFooter, FileHeader, HierarchicalFacetMeta, IndexMetadata, RenderingContent,
-    SectionKind, TermTableEntry, TextFieldMeta, TocEntry, align_up_8, compute_schema_hash, crc32c,
-    field_length_column_name, quantize_max_score_q16,
+    DEFAULT_HIERARCHICAL_SEPARATOR, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
+    HierarchicalFacetMeta, IndexMetadata, RenderingContent, SectionKind, TermTableEntry,
+    TextFieldMeta, TocEntry, align_up_8, compute_schema_hash, crc32c, quantize_max_score_q16,
 };
-use silt_engine::geo::{GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoPoint};
+use silt_engine::geo::GeoPoint;
 use silt_engine::infix::{InfixScripts, encode_infix_section};
 use silt_engine::merchandising::{BoostNorm, MerchandisingRule};
 use silt_engine::positions::{TermPositions, encode_positions_section};
@@ -33,6 +33,7 @@ use silt_engine::text::{normalize_text, tokenize_document_field, tokenize_query}
 use silt_engine::types::{i64_to_f64, u64_to_f64};
 use silt_engine::{ByteOffset, DocId, FieldId, HEADER_SIZE, SearchDefaults, SyntheticItem};
 
+mod columns;
 mod stored;
 
 use self::stored::StoredJson;
@@ -401,6 +402,8 @@ pub struct BuildSchema {
     /// When `true`, emit optional positional postings (`SectionKind::Positions = 8`) for fast
     /// exact `"phrase"` search (`advancedSyntax`).
     pub store_positions: bool,
+    /// 語の管理表と整数列を小さくできる場合に限り、短い固定幅で保存する。
+    pub compact: bool,
     /// When `true`, emit the kana infix dictionary (`SectionKind::KanaInfix = 9`) so queries match
     /// inside kana compounds (`カップ` -> `マグカップ`). Vocabularies without kana compounds omit it.
     pub kana_infix: bool,
@@ -541,6 +544,7 @@ impl BuildSchema {
             search_defaults: config.search.clone(),
             store_positions: config.store_positions,
             kana_infix: config.kana_infix,
+            compact: config.compact,
             ascii_infix: config.ascii_infix,
             kanji_infix: config.kanji_infix,
             compress_stored: config.compress_stored,
@@ -640,6 +644,7 @@ impl BuildSchema {
             search_defaults: SearchDefaults::default(),
             store_positions: false,
             kana_infix: true,
+            compact: false,
             ascii_infix: true,
             kanji_infix: true,
             compress_stored: true,
@@ -1122,7 +1127,7 @@ pub(crate) fn compile_documents(
     let stored_docs = (!schema.stored_fields.is_empty())
         .then(|| std::mem::take(&mut acc.stored).encode(schema.compress_stored))
         .transpose()?;
-    let (fast_fields_bytes, fast_field_metas) = encode_fast_fields(schema, &acc, external_ids)?;
+    let columns = columns::encode(schema, &acc, external_ids)?;
 
     let term_count = u32::try_from(acc.inverted.len())
         .map_err(|_| BuildError::InvalidSchema("vocabulary exceeds u32::MAX".to_owned()))?;
@@ -1147,7 +1152,7 @@ pub(crate) fn compile_documents(
         facet_fields: facet_field_metas,
         facet_dictionaries,
         hierarchical_facets: schema.hierarchical_facets.clone(),
-        fast_fields: fast_field_metas,
+        fast_fields: columns.metas,
         external_ids_sorted,
         fast_field_norms: schema.fast_field_norms.clone(),
         synonyms: normalized_synonyms,
@@ -1169,10 +1174,10 @@ pub(crate) fn compile_documents(
     let mut sections = vec![
         (SectionKind::Metadata, metadata_bytes),
         (SectionKind::Vocabulary, vocab.dictionary),
-        (SectionKind::TermTable, vocab.term_table),
+        vocab.term_table,
         (SectionKind::Postings, vocab.postings),
         (SectionKind::RoaringFacets, facets_bytes),
-        (SectionKind::FastFields, fast_fields_bytes),
+        (columns.kind, columns.bytes),
     ];
     sections.extend(stored_docs);
     sections.extend(vocab.positions.map(|data| (SectionKind::Positions, data)));
@@ -1759,97 +1764,6 @@ fn tokenize_doc(
     }
 }
 
-fn encode_fast_fields(
-    schema: &BuildSchema,
-    acc: &BuildAccumulator,
-    mut bytes: Vec<u8>,
-) -> Result<(Vec<u8>, Vec<FastFieldMeta>)> {
-    let total_cols = schema
-        .text_fields
-        .len()
-        .saturating_add(schema.fast_fields.len())
-        .saturating_add(1);
-    let mut metas = Vec::with_capacity(total_cols);
-
-    // 1. __external_id (i64)
-    metas.push(FastFieldMeta {
-        name: EXTERNAL_ID_COLUMN.to_owned(),
-        kind: FastFieldKind::I64,
-        offset: ByteOffset(0),
-        len: u64::try_from(bytes.len())
-            .map_err(|_| BuildError::InvalidSchema("external ID column exceeds u64".to_owned()))?,
-    });
-
-    // 2. Per-text-field document token lengths (__dl_<field_id>, u32)
-    for (field_idx, tf) in schema.text_fields.iter().enumerate() {
-        let dl_offset = pad_to_8(&mut bytes)?;
-        if let Some(col) = acc.field_lengths.get(field_idx) {
-            for &len in col {
-                bytes.extend_from_slice(&len.to_le_bytes());
-            }
-        }
-        let dl_len = u64::try_from(bytes.len())
-            .unwrap_or(0)
-            .saturating_sub(dl_offset.as_u64());
-        metas.push(FastFieldMeta {
-            name: field_length_column_name(tf.id),
-            kind: FastFieldKind::U32,
-            offset: dl_offset,
-            len: dl_len,
-        });
-    }
-
-    // 3. Schema-declared numeric Fast Fields
-    for (idx, col_spec) in schema.fast_fields.iter().enumerate() {
-        let col_offset = pad_to_8(&mut bytes)?;
-        if let Some(raw) = acc.fast_buffers.get(idx) {
-            bytes.extend_from_slice(raw);
-        }
-        let col_len = u64::try_from(bytes.len())
-            .unwrap_or(0)
-            .saturating_sub(col_offset.as_u64());
-        metas.push(FastFieldMeta {
-            name: col_spec.name.clone(),
-            kind: col_spec.kind,
-            offset: col_offset,
-            len: col_len,
-        });
-    }
-
-    // 4. Optional geographic coordinate columns (`__geo_lat`, `__geo_lng`, IEEE-754 f64 LE)
-    if acc.has_geo {
-        let lat_offset = pad_to_8(&mut bytes)?;
-        for &lat in &acc.geo_lats {
-            bytes.extend_from_slice(&lat.to_le_bytes());
-        }
-        let lat_len = u64::try_from(bytes.len())
-            .unwrap_or(0)
-            .saturating_sub(lat_offset.as_u64());
-        metas.push(FastFieldMeta {
-            name: GEO_LAT_COLUMN.to_owned(),
-            kind: FastFieldKind::F64,
-            offset: lat_offset,
-            len: lat_len,
-        });
-
-        let lng_offset = pad_to_8(&mut bytes)?;
-        for &lng in &acc.geo_lngs {
-            bytes.extend_from_slice(&lng.to_le_bytes());
-        }
-        let lng_len = u64::try_from(bytes.len())
-            .unwrap_or(0)
-            .saturating_sub(lng_offset.as_u64());
-        metas.push(FastFieldMeta {
-            name: GEO_LNG_COLUMN.to_owned(),
-            kind: FastFieldKind::F64,
-            offset: lng_offset,
-            len: lng_len,
-        });
-    }
-
-    Ok((bytes, metas))
-}
-
 struct EncodedTermPostings {
     term: String,
     df: u32,
@@ -1904,7 +1818,7 @@ impl SharedPostings {
 
 struct VocabPostingsOutput {
     dictionary: Vec<u8>,
-    term_table: Vec<u8>,
+    term_table: (SectionKind, Vec<u8>),
     postings: Vec<u8>,
     positions: Option<Vec<u8>>,
     infix: Option<(InfixScripts, Vec<u8>)>,
@@ -1971,7 +1885,11 @@ fn encode_vocab_and_postings_parallel(
     };
 
     let mut fst_builder = MapBuilder::memory();
-    let mut term_table_bytes = Vec::with_capacity(encoded_terms.len().saturating_mul(24));
+    let compact = schema.compact
+        && encoded_terms
+            .iter()
+            .any(|item| u8::try_from(item.df).is_ok() && u8::try_from(item.encoded.len()).is_ok());
+    let mut term_table = TermTableWriter::new(encoded_terms.len(), compact)?;
     let total_posting_bytes: usize = encoded_terms.iter().map(|t| t.encoded.len()).sum();
     let mut postings = SharedPostings::with_capacity(total_posting_bytes);
     let mut per_term_positions = if store_positions {
@@ -2001,7 +1919,7 @@ fn encode_vocab_and_postings_parallel(
             reserved: 0,
             block_count: item.block_count,
         };
-        term_table_bytes.extend_from_slice(&entry.encode());
+        term_table.push(entry)?;
     }
 
     let vocab_bytes = fst_builder.into_inner()?;
@@ -2012,7 +1930,7 @@ fn encode_vocab_and_postings_parallel(
     };
     Ok(VocabPostingsOutput {
         dictionary: vocab_bytes,
-        term_table: term_table_bytes,
+        term_table: term_table.finish(),
         postings: postings.bytes,
         positions: positions_bytes,
         infix,

@@ -19,6 +19,9 @@ just bench-encrypted 100k
 just bench-1m
 just bench-5m
 
+# Compare with compact term tables and integer columns
+cargo run --release -p silt-cli -- bench --preset 1m --compact
+
 # Benchmark an existing encrypted .silt file directly
 cargo run --release -p silt-cli -- bench --index catalog.silt --key-file catalog.silt.key
 
@@ -26,7 +29,9 @@ cargo run --release -p silt-cli -- bench --index catalog.silt --key-file catalog
 just example-scale 100k
 ```
 
-`--index` opens an existing file read-only. It cannot be combined with `--encrypt`, `--save-index`, or `--compare-encrypted`. To keep a generated encrypted index, supply a key or passphrase with `--save-index`. An ephemeral key is only suitable for a temporary benchmark.
+`--index` opens an existing file read-only. It cannot be combined with `--compact`, `--encrypt`, `--save-index`, or `--compare-encrypted`. To keep a generated encrypted index, supply a key or passphrase with `--save-index`. An ephemeral key is only suitable for a temporary benchmark.
+
+See [compact index measurements and reproduction steps (Japanese)](../docs/compact-index.ja.md) for the catalog, model numbers, postal codes and geographic names.
 
 To find out why something is slow, see the [Profiling Guide](../docs/profiling.md).
 

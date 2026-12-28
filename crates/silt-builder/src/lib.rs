@@ -136,6 +136,9 @@ pub struct SchemaConfig {
     /// this.
     #[serde(default)]
     pub store_positions: bool,
+    /// 語の管理表と整数列を、値が収まる短い固定幅で保存する。v0.25.0 以前の読み取り側には非対応。
+    #[serde(default)]
+    pub compact: bool,
     /// Whether words also match inside kana compounds (`カップ` finds `マグカップ`). The file is smaller
     /// without this.
     #[serde(default = "enabled_by_default")]

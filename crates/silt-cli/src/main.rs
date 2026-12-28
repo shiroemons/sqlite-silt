@@ -339,6 +339,12 @@ struct BuildArgs {
     /// and for exact `"phrase"` search.
     #[arg(long)]
     positions: bool,
+    /// 語の管理表と整数列を小さくする。v0.25.0 以前の読み取り側には非対応。
+    #[arg(
+        long,
+        help = "Use compact term tables and integer columns (requires a reader newer than v0.25.0)"
+    )]
+    compact: bool,
     /// Kana infix dictionary override.
     #[command(flatten)]
     kana_infix: KanaInfixArgs,
@@ -632,6 +638,7 @@ fn cmd_build(args: BuildArgs, out: &mut impl Write) -> Result<()> {
     config.ascii_infix = args.ascii_infix.resolve(config.ascii_infix);
     config.kanji_infix = args.kanji_infix.resolve(config.kanji_infix);
     config.compress_stored = args.compress_stored.resolve(config.compress_stored);
+    config.compact |= args.compact;
 
     // `--out` can only be missing with `--check`, which writes nothing.
     let dest = args.out.filter(|_| !args.check);
@@ -889,6 +896,12 @@ struct BenchArgs {
     /// Optional path to keep the generated index. Encryption requires an explicit key.
     #[arg(long, conflicts_with = "index")]
     save_index: Option<PathBuf>,
+    #[arg(
+        long,
+        conflicts_with = "index",
+        help = "Build the benchmark index with compact term tables and integer columns"
+    )]
+    compact: bool,
     /// Number of measured iterations per query class.
     #[arg(long, default_value_t = 100)]
     iterations: usize,
@@ -945,6 +958,7 @@ fn cmd_bench(args: BenchArgs, out: &mut impl Write) -> Result<()> {
             BuildDocument::from_synthetic(&item)
         });
         let mut schema = BuildSchema::default_ec_catalog();
+        schema.compact = args.compact;
         schema.kana_infix = args.kana_infix.resolve(schema.kana_infix);
         schema.ascii_infix = args.ascii_infix.resolve(schema.ascii_infix);
         schema.kanji_infix = args.kanji_infix.resolve(schema.kanji_infix);

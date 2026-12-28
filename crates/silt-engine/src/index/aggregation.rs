@@ -11,7 +11,7 @@ use super::{Index, MatchSummary, RuntimeFastColumn};
 use crate::error::Result;
 use crate::facets::FacetValues;
 use crate::filter::visit_elements;
-use crate::format::FastFieldKind;
+use crate::format::ColumnKind;
 use crate::query::{FacetBucket, FacetSortOrder, FacetStats, Query, RatingFacetSpec};
 use crate::text::{normalize_into, normalize_text};
 use crate::types::{DocId, FieldId, i64_to_f64, to_index, u64_to_f64};
@@ -101,16 +101,22 @@ impl Index {
     ) -> Result<()> {
         let column = col.range.slice(self.backing.as_bytes())?;
         match col.kind {
-            FastFieldKind::I64 => visit_elements(column, docs, |doc_id, raw| {
+            ColumnKind::I64 => visit_elements(column, docs, |doc_id, raw| {
                 visit(doc_id, i64_to_f64(i64::from_le_bytes(raw)));
             }),
-            FastFieldKind::U32 => visit_elements(column, docs, |doc_id, raw| {
+            ColumnKind::U32 => visit_elements(column, docs, |doc_id, raw| {
                 visit(doc_id, f64::from(u32::from_le_bytes(raw)));
             }),
-            FastFieldKind::F32 => visit_elements(column, docs, |doc_id, raw| {
+            ColumnKind::U16 => visit_elements(column, docs, |doc_id, raw| {
+                visit(doc_id, f64::from(u16::from_le_bytes(raw)));
+            }),
+            ColumnKind::U8 => visit_elements(column, docs, |doc_id, [raw]| {
+                visit(doc_id, f64::from(raw));
+            }),
+            ColumnKind::F32 => visit_elements(column, docs, |doc_id, raw| {
                 visit(doc_id, f64::from(f32::from_le_bytes(raw)));
             }),
-            FastFieldKind::F64 => visit_elements(column, docs, |doc_id, raw| {
+            ColumnKind::F64 => visit_elements(column, docs, |doc_id, raw| {
                 visit(doc_id, f64::from_le_bytes(raw));
             }),
         }
