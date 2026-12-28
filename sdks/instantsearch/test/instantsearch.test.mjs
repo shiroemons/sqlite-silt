@@ -1220,6 +1220,49 @@ stored = ["brand", "status", "tags", "author", "secret", "price_yen"]
         "A &amp; &lt;<em>Special</em>&gt; City",
         `${name}: searchForFacetValues must HTML-escape label`,
       );
+      // InstantSearch.js escapes what comes with its own tags, and would show `&amp;` for escaped text.
+      const widgetTags = {
+        highlightPreTag: "__ais-highlight__",
+        highlightPostTag: "__/ais-highlight__",
+      };
+      const mark = (text) => `${widgetTags.highlightPreTag}${text}${widgetTags.highlightPostTag}`;
+      const widgetParams = {
+        query: "apple macbook pro",
+        attributesToHighlight: ["title", "tags", "author.bio"],
+        attributesToSnippet: ["title:10"],
+        ...widgetTags,
+      };
+      const [widgetHits, otherTags] = (
+        await client.search(
+          [widgetParams, { ...widgetParams, highlightPostTag: "</b>" }].map((params) => ({
+            indexName: "catalog",
+            params,
+          })),
+        )
+      ).results.map((result) => result.hits[0]);
+      const plainTitle = `<b>${mark("Apple")} & ${mark("MacBook")}</b> ${mark("Pro")} 14`;
+      assert.equal(widgetHits._highlightResult.title.value, plainTitle, name);
+      assert.equal(widgetHits._snippetResult.title.value, plainTitle, name);
+      assert.equal(widgetHits._highlightResult.tags[0].value, "gift", name);
+      assert.equal(
+        widgetHits._highlightResult.author.bio.value,
+        `${mark("MacBook")} specialist & <reviewer>`,
+        name,
+      );
+      assert.ok(otherTags._highlightResult.title.value.includes(" &amp; "), name);
+      assert.ok(otherTags._snippetResult.title.value.startsWith("&lt;b&gt;"), name);
+      const widgetFacets = await client.searchForFacetValues(
+        ["special", ""].map((facetQuery) => ({
+          indexName: "catalog",
+          params: { facetName: "city", facetQuery, filters: "price_yen=13700", ...widgetTags },
+        })),
+      );
+      assert.deepEqual(
+        widgetFacets.map(({ facetHits }) => facetHits.map((hit) => hit.highlighted)),
+        [[`A & <${mark("Special")}> City`], ["A & <Special> City"]],
+        name,
+      );
+
       const soldTotal = sffv[2].facetHits.reduce((acc, h) => acc + h.count, 0);
       assert.equal(soldTotal, 35, `${name}: searchForFacetValues must respect active filters`);
       assert.deepEqual(sffv[3].facetHits, [], `${name}: maxFacetHits=0 returns empty facetHits`);
@@ -2504,8 +2547,17 @@ const POLICIES = [
   [["--allowed-attributes", "price"], { allowed_attributes: ["price"] }],
 ];
 
+// What InstantSearch.js sends unless `escapeHTML` is off.
+const WIDGET_TAGS = {
+  highlightPreTag: "__ais-highlight__",
+  highlightPostTag: "__/ais-highlight__",
+};
+
 // Requests that a policy limits, changes, or refuses.
 const POLICY_REQUESTS = [
+  { query: "mug", ...WIDGET_TAGS },
+  { query: "mug", attributesToSnippet: ["title:2"], ...WIDGET_TAGS },
+  { query: "mug", ...WIDGET_TAGS, highlightPostTag: "</b>" },
   { query: "mug" },
   { query: "" },
   { query: "mug", hitsPerPage: 2, page: 1 },
@@ -2540,6 +2592,7 @@ const POLICY_REQUESTS = [
 const POLICY_FACET_REQUESTS = [
   { facetName: "brand", facetQuery: "" },
   { facetName: "brand", facetQuery: "ki" },
+  { facetName: "brand", facetQuery: "ki", ...WIDGET_TAGS },
   { facetName: "brand", facetQuery: "ki", highlightPreTag: "<b>", highlightPostTag: "</b>" },
   { facetName: "brand", facetQuery: "ki", highlightPreTag: "<".repeat(5000) },
   { facetName: "brand", facetQuery: "", maxFacetHits: 5000 },
@@ -2554,7 +2607,7 @@ test("a policy means the same as the options of `silt serve`: HTTP, Wasm, and Lo
   const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "silt-is-policy-")));
   const rows = Array.from({ length: 12 }, (_, i) => ({
     id: i + 1,
-    title: `mug number ${i + 1}`,
+    title: `mug & lid ${i + 1}`,
     note: `internal note ${i + 1}`,
     brand: ["Kinto", "Hario", "Arita"][i % 3],
     supplier: ["acme", "apex"][i % 2],
@@ -2640,6 +2693,15 @@ test("a policy means the same as the options of `silt serve`: HTTP, Wasm, and Lo
       for (const { facetName, ...params } of POLICY_FACET_REQUESTS) {
         const request = { indexName: "shop", params: { facetName, ...params } };
         reasons.push(await assertSame(request, async (client) => (await client.searchForFacetValues([request]))[0]));
+      }
+      // Widgets show their matches even if the policy keeps the tags of requests from the engine.
+      if (policy.allowed_attributes?.includes("title") ?? true) {
+        const params = { query: "mug", attributesToSnippet: ["title:5"], ...WIDGET_TAGS };
+        const { results } = await clients.http.search([{ indexName: "shop", params }]);
+        const [hit] = results[0].hits;
+        const expected = `__ais-highlight__mug__/ais-highlight__ & lid ${hit.objectID}`;
+        assert.equal(hit._highlightResult.title.value, expected, args.join(" "));
+        assert.equal(hit._snippetResult.title.value, expected, args.join(" "));
       }
       const refusals = reasons.filter(Boolean).length;
       assert.ok(refusals > 0 && refusals < reasons.length, `${refusals} refusals`);

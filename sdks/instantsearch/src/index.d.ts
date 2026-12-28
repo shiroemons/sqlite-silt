@@ -335,6 +335,8 @@ export function formatSiltResponseForAlgolia(
     maxTotalWindow?: number;
     processingTimeMS: number;
     preTag: string;
+    /** With `__ais-highlight__` and `__/ais-highlight__` as tags, highlights and snippets are plain text. Otherwise they are HTML-escaped. */
+    postTag?: string;
     requestedFacets?: string[];
     fastFieldBounds?: Record<string, { min: number; max: number }>;
     transformHit?: (hit: AlgoliaHit, rawSiltHit: Record<string, unknown>) => AlgoliaHit;

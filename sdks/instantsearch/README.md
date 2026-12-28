@@ -216,6 +216,10 @@ const crumbs = getHierarchicalBreadcrumb("関東 > 東京都 > 施設・駅・�
 
 Requests leave out most parameters. Set your own defaults in `[search]` of `schema.toml`, for example `limit = 24` for `hitsPerPage`. They apply in all three modes. The [query specification](../../docs/query-spec.md#defaults-of-the-index-search) lists the keys. Without them, a request gets 20 hits per page, 20 values per facet, only hits that have all words, and all stored attributes with highlights.
 
+### HTML in Highlights
+
+Highlights and snippets come HTML-escaped, so you can insert them into a page as they are. InstantSearch widgets escape them on their own by default (`escapeHTML`), and ask for that with the tags `__ais-highlight__` and `__/ais-highlight__`. Only for these two tags, the values are plain text. Escape them if you send these tags yourself. A policy that refuses custom tags, such as `--strict-public`, still allows these two.
+
 ### Limits for the Requests of Clients
 
 `silt serve` limits requests with its options, such as `--strict-public`. If your own server answers InstantSearch with one of the other two clients, pass a `policy` instead. It refuses the same requests, and answers all others in the same way:

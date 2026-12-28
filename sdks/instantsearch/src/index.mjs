@@ -66,6 +66,56 @@ function escapeHtml(input) {
     .replace(/'/g, "&#39;");
 }
 
+const WIDGET_PRE_TAG = "__ais-highlight__";
+const WIDGET_POST_TAG = "__/ais-highlight__";
+
+/**
+ * Returns whether the tags are those of InstantSearch widgets that escape highlighted text themselves
+ * (`escapeHTML`, which is on by default). They would show `&` as `&amp;` if it came escaped.
+ * @param {unknown} preTag
+ * @param {unknown} postTag
+ * @returns {boolean}
+ */
+function widgetEscapesHtml(preTag, postTag) {
+  return preTag === WIDGET_PRE_TAG && postTag === WIDGET_POST_TAG;
+}
+
+/**
+ * Turns escaped text with highlights into what these widgets expect: plain text with their tags.
+ * @param {string} input
+ * @returns {string}
+ */
+function toWidgetText(input) {
+  return (
+    input
+      // A policy can keep the tags of requests from the engine, which then uses these. Escaped text has
+      // no `<`, so they cannot be part of it.
+      .replaceAll("<em>", WIDGET_PRE_TAG)
+      .replaceAll("</em>", WIDGET_POST_TAG)
+      .replaceAll("&lt;", "<")
+      .replaceAll("&gt;", ">")
+      .replaceAll("&quot;", '"')
+      .replaceAll("&#39;", "'")
+      // Comes last. Otherwise the text `&lt;`, escaped as `&amp;lt;`, would become `<`.
+      .replaceAll("&amp;", "&")
+  );
+}
+
+/**
+ * Copies a tree of `highlight_result` or `snippet_result` with `toWidgetText` applied to its values.
+ * @param {any} node
+ * @returns {any}
+ */
+function toWidgetNode(node) {
+  if (Array.isArray(node)) return node.map(toWidgetNode);
+  if (!node || typeof node !== "object") return node;
+  // A stored object can have an attribute `value`, too, but that one is not a string here.
+  if (typeof node.value === "string") return { ...node, value: toWidgetText(node.value) };
+  return Object.fromEntries(
+    Object.entries(node).map(([key, child]) => [key, toWidgetNode(child)]),
+  );
+}
+
 /**
  * Parses a string list parameter (`string[]` or comma-separated string).
  * @param {unknown} val
@@ -1162,11 +1212,12 @@ export function translateAlgoliaRequestToSiltQuery(request, context = {}) {
  * @param {string | undefined} flatHl
  * @param {string} preTag
  * @param {string[]} queryWords
+ * @param {boolean} [plainText] whether the caller escapes the values
  * @returns {any}
  */
-function buildFallbackHighlightNode(val, flatHl, preTag, queryWords) {
+function buildFallbackHighlightNode(val, flatHl, preTag, queryWords, plainText = false) {
   if (typeof val === "string") {
-    const hlVal = typeof flatHl === "string" ? flatHl : escapeHtml(val);
+    const hlVal = typeof flatHl === "string" ? flatHl : plainText ? val : escapeHtml(val);
     const matched = Boolean(preTag) && hlVal.includes(preTag);
     const normVal = normalizeJapaneseFacetText(val);
     const matchedWords = matched
@@ -1186,7 +1237,7 @@ function buildFallbackHighlightNode(val, flatHl, preTag, queryWords) {
   }
   if (Array.isArray(val)) {
     const items = val
-      .map((item) => buildFallbackHighlightNode(item, undefined, preTag, queryWords))
+      .map((item) => buildFallbackHighlightNode(item, undefined, preTag, queryWords, plainText))
       .filter((node) => node != null);
     return items.length > 0 ? items : null;
   }
@@ -1194,7 +1245,7 @@ function buildFallbackHighlightNode(val, flatHl, preTag, queryWords) {
     /** @type {Record<string, any>} */
     const obj = {};
     for (const [k, v] of Object.entries(val)) {
-      const node = buildFallbackHighlightNode(v, undefined, preTag, queryWords);
+      const node = buildFallbackHighlightNode(v, undefined, preTag, queryWords, plainText);
       if (node != null) obj[k] = node;
     }
     return Object.keys(obj).length > 0 ? obj : null;
@@ -1216,6 +1267,7 @@ function buildFallbackHighlightNode(val, flatHl, preTag, queryWords) {
  *   maxTotalWindow?: number;
  *   processingTimeMS: number;
  *   preTag: string;
+ *   postTag?: string;
  *   requestedFacets?: string[];
  *   fastFieldBounds?: Record<string, { min: number; max: number }>;
  *   transformHit?: (hit: Record<string, any>, rawSiltHit: Record<string, any>) => Record<string, any>;
@@ -1225,6 +1277,8 @@ function buildFallbackHighlightNode(val, flatHl, preTag, queryWords) {
 export function formatSiltResponseForAlgolia(siltResponse, meta) {
   const queryWords = meta.query.trim() ? meta.query.trim().split(/\s+/) : [];
   const rawHits = Array.isArray(siltResponse?.hits) ? siltResponse.hits : [];
+  const plainText = widgetEscapesHtml(meta.preTag, meta.postTag);
+  const asRequested = plainText ? toWidgetNode : (/** @type {any} */ node) => node;
 
   const hits = rawHits.map((hit) => {
     const fields = hit.fields && typeof hit.fields === "object" ? hit.fields : null;
@@ -1243,14 +1297,20 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
         typeof hit.highlight_result === "object" &&
         Object.keys(hit.highlight_result).length > 0
       ) {
-        out._highlightResult = hit.highlight_result;
+        out._highlightResult = asRequested(hit.highlight_result);
       }
     } else if (!meta.disableHighlight && fields) {
       const highlights = hit.highlights && typeof hit.highlights === "object" ? hit.highlights : null;
       /** @type {Record<string, any>} */
       const highlightResult = {};
       for (const [key, val] of Object.entries(fields)) {
-        const node = buildFallbackHighlightNode(val, highlights?.[key], meta.preTag, queryWords);
+        const node = buildFallbackHighlightNode(
+          val,
+          highlights?.[key],
+          meta.preTag,
+          queryWords,
+          plainText,
+        );
         if (node != null) {
           highlightResult[key] = node;
         }
@@ -1265,7 +1325,7 @@ export function formatSiltResponseForAlgolia(siltResponse, meta) {
       typeof hit.snippet_result === "object" &&
       Object.keys(hit.snippet_result).length > 0
     ) {
-      out._snippetResult = hit.snippet_result;
+      out._snippetResult = asRequested(hit.snippet_result);
     }
 
     if (hit.ranking_info && typeof hit.ranking_info === "object") {
@@ -2125,6 +2185,7 @@ function createInProcessSearchClient(driver, options = {}) {
       tag != null && policy?.allow_custom_highlight_tags !== false ? String(tag) : undefined;
     const customPreTag = customTag(params.highlightPreTag);
     const customPostTag = customTag(params.highlightPostTag);
+    const forWidget = widgetEscapesHtml(params.highlightPreTag, params.highlightPostTag);
 
     const translated = translateAlgoliaRequestToSiltQuery(req, { indexInfo, policy, sort });
     /** @type {Record<string, any>} */
@@ -2168,14 +2229,15 @@ function createInProcessSearchClient(driver, options = {}) {
       if (normQ && !normalizeJapaneseFacetText(label).includes(normQ)) {
         continue;
       }
+      const highlighted = highlightFacetValue(
+        label,
+        facetQuery,
+        customPreTag ?? "<em>",
+        customPostTag ?? "</em>",
+      );
       facetHits.push({
         value: label,
-        highlighted: highlightFacetValue(
-          label,
-          facetQuery,
-          customPreTag ?? "<em>",
-          customPostTag ?? "</em>",
-        ),
+        highlighted: forWidget ? toWidgetText(highlighted) : highlighted,
         count: Number(bucket.count),
       });
     }
@@ -2253,6 +2315,7 @@ function createInProcessSearchClient(driver, options = {}) {
           maxTotalWindow,
           processingTimeMS: elapsedMs,
           preTag: translated.preTag,
+          postTag: translated.postTag,
           requestedFacets: translated.requestedFacets,
           explicitSortFacets: translated.explicitSortFacets,
           indexInfo,

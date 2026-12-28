@@ -15,13 +15,14 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use silt_engine::{
-    AroundPrecision, AroundRadius, DistinctConfig, FacetBucket, FacetOrderingFacets,
-    FacetSortOrder, FilterExpr, FilterValue, GeoPoint, Index, LanguageOption, OptionalFilter,
-    OptionalFilterGroup, Query, QueryType, RatingFacetSpec, RemoveWordsIfNoResults,
-    RenderingContent, SearchDefaults, SearchHit, SearchResponse, SearchScratch, SortSpec,
-    TypoToleranceMode, escape_html, highlight_text_escaped, parse_facet_filter_atom,
-    parse_inside_bounding_box_value, parse_inside_polygon_value, parse_numeric_filter_atom,
-    parse_optional_filter_atom, parse_tag_filter_atom,
+    AroundPrecision, AroundRadius, DEFAULT_HIGHLIGHT_POST_TAG, DEFAULT_HIGHLIGHT_PRE_TAG,
+    DistinctConfig, FacetBucket, FacetOrderingFacets, FacetSortOrder, FilterExpr, FilterValue,
+    GeoPoint, Index, LanguageOption, OptionalFilter, OptionalFilterGroup, Query, QueryType,
+    RatingFacetSpec, RemoveWordsIfNoResults, RenderingContent, SearchDefaults, SearchHit,
+    SearchResponse, SearchScratch, SortSpec, TypoToleranceMode, escape_html,
+    highlight_text_escaped, parse_facet_filter_atom, parse_inside_bounding_box_value,
+    parse_inside_polygon_value, parse_numeric_filter_atom, parse_optional_filter_atom,
+    parse_tag_filter_atom,
 };
 
 use crate::search_log::RequestLog;
@@ -31,6 +32,8 @@ use crate::serve::{
 };
 
 const MAX_ALGOLIA_BATCH_REQUESTS: usize = 32;
+const WIDGET_PRE_TAG: &str = "__ais-highlight__";
+const WIDGET_POST_TAG: &str = "__/ais-highlight__";
 
 /// JSON object wrapper preserving exact key insertion order without requiring `serde_json/preserve_order`.
 struct OrderedCountMap(Vec<(String, u64)>);
@@ -311,8 +314,15 @@ fn execute_algolia_facet_request(
         .search_with_policy_and_scratch(&silt_query, &facet_policy, scratch)
         .map_err(|err| search_error(&err))?;
 
-    let pre_tag = silt_query.highlight_pre_tag.as_deref().unwrap_or("<em>");
-    let post_tag = silt_query.highlight_post_tag.as_deref().unwrap_or("</em>");
+    let pre_tag = silt_query
+        .highlight_pre_tag
+        .as_deref()
+        .unwrap_or(DEFAULT_HIGHLIGHT_PRE_TAG);
+    let post_tag = silt_query
+        .highlight_post_tag
+        .as_deref()
+        .unwrap_or(DEFAULT_HIGHLIGHT_POST_TAG);
+    let for_widget = widget_escapes_html(params);
     let mut facet_hits = Vec::new();
     if let Some(buckets) = resp.facets.get(facet_name) {
         for bucket in buckets {
@@ -320,7 +330,11 @@ fn execute_algolia_facet_request(
                 .label
                 .clone()
                 .unwrap_or_else(|| bucket.value.to_string());
-            let highlighted = highlight_facet_label(&value_str, &facet_query, pre_tag, post_tag);
+            let mut highlighted =
+                highlight_facet_label(&value_str, &facet_query, pre_tag, post_tag);
+            if for_widget {
+                highlighted = to_widget_text(&highlighted);
+            }
             facet_hits.push(json!({
                 "value": value_str,
                 "highlighted": highlighted,
@@ -415,6 +429,7 @@ fn execute_single_algolia_request(
         u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         &search.index,
         explicit_sort_facets.then_some(query.sort_facet_values_by),
+        widget_escapes_html(&params),
         search_resp,
     );
 
@@ -1228,9 +1243,14 @@ fn format_algolia_response(
     processing_ms: u64,
     idx: &Index,
     explicit_sort_facets: Option<FacetSortOrder>,
+    for_widget: bool,
     resp: SearchResponse,
 ) -> AlgoliaSearchPayload {
-    let hits: Vec<Value> = resp.hits.into_iter().map(format_algolia_hit).collect();
+    let hits: Vec<Value> = resp
+        .hits
+        .into_iter()
+        .map(|hit| format_algolia_hit(hit, for_widget))
+        .collect();
 
     let mut facets: BTreeMap<String, OrderedCountMap> = BTreeMap::new();
     for (facet_field, buckets) in &resp.facets {
@@ -1442,7 +1462,41 @@ fn parse_rating_facets_param(val: &Value) -> Result<Vec<RatingFacetSpec>, String
     }
 }
 
-fn format_algolia_hit(hit: SearchHit) -> Value {
+/// Returns whether the request has the tags of `InstantSearch` widgets that escape highlighted text
+/// themselves (`escapeHTML`, which is on by default). They would show `&` as `&amp;` if it came escaped.
+fn widget_escapes_html(params: &Map<String, Value>) -> bool {
+    let has_tag = |key, tag| params.get(key).and_then(Value::as_str) == Some(tag);
+    has_tag("highlightPreTag", WIDGET_PRE_TAG) && has_tag("highlightPostTag", WIDGET_POST_TAG)
+}
+
+/// Turns escaped text with highlights into what these widgets expect: plain text with their tags.
+fn to_widget_text(text: &str) -> String {
+    // A policy can keep the tags of requests from the engine, which then uses its default. Escaped text
+    // has no `<`, so the default tags cannot be part of it.
+    text.replace(DEFAULT_HIGHLIGHT_PRE_TAG, WIDGET_PRE_TAG)
+        .replace(DEFAULT_HIGHLIGHT_POST_TAG, WIDGET_POST_TAG)
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        // Comes last. Otherwise the text `&lt;`, escaped as `&amp;lt;`, would become `<`.
+        .replace("&amp;", "&")
+}
+
+/// Applies [`to_widget_text`] to the values in a tree of `_highlightResult` or `_snippetResult`.
+fn convert_for_widget(node: &mut Value) {
+    match node {
+        Value::Array(nodes) => nodes.iter_mut().for_each(convert_for_widget),
+        // A stored object can have an attribute `value`, too, but that one is not a string here.
+        Value::Object(fields) => match fields.get_mut("value") {
+            Some(Value::String(text)) => *text = to_widget_text(text),
+            _ => fields.values_mut().for_each(convert_for_widget),
+        },
+        _ => {}
+    }
+}
+
+fn format_algolia_hit(hit: SearchHit, for_widget: bool) -> Value {
     let mut obj = Map::new();
     if let Some(fields) = hit.fields {
         obj.extend(fields);
@@ -1457,14 +1511,20 @@ fn format_algolia_hit(hit: SearchHit) -> Value {
     obj.insert("_pinned".to_owned(), Value::Bool(hit.pinned));
     if let Some(hl_map) = &hit.highlight_result
         && !hl_map.is_empty()
-        && let Ok(hl_val) = serde_json::to_value(hl_map)
+        && let Ok(mut hl_val) = serde_json::to_value(hl_map)
     {
+        if for_widget {
+            convert_for_widget(&mut hl_val);
+        }
         obj.insert("_highlightResult".to_owned(), hl_val);
     }
     if let Some(snip_map) = &hit.snippet_result
         && !snip_map.is_empty()
-        && let Ok(snip_val) = serde_json::to_value(snip_map)
+        && let Ok(mut snip_val) = serde_json::to_value(snip_map)
     {
+        if for_widget {
+            convert_for_widget(&mut snip_val);
+        }
         obj.insert("_snippetResult".to_owned(), snip_val);
     }
     if let Some(ranking_info) = &hit.ranking_info
@@ -1554,19 +1614,60 @@ fn parse_distinct_param(val: Option<&Value>) -> Option<DistinctConfig> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use silt_engine::unescape_algolia_value;
+    use silt_engine::{escape_html, unescape_algolia_value};
 
-    use super::{extract_merged_params, format_algolia_hit, highlight_facet_label};
+    use super::{extract_merged_params, format_algolia_hit, highlight_facet_label, to_widget_text};
 
     #[test]
     fn stored_fields_cannot_replace_the_hit_identity() -> serde_json::Result<()> {
-        let hit = format_algolia_hit(serde_json::from_value(json!({
+        let hit = serde_json::from_value(json!({
             "external_id": 101, "doc_id": 0, "score": 1.0, "pinned": false,
             "fields": {"objectID": "shared", "id": 42, "name": "富士山"}
-        }))?);
+        }))?;
+        let hit = format_algolia_hit(hit, false);
         assert_eq!(hit.get("objectID"), Some(&json!("101")));
         assert_eq!(hit.get("id"), Some(&json!(101)));
         assert_eq!(hit.get("name"), Some(&json!("富士山")));
+        Ok(())
+    }
+
+    #[test]
+    fn widgets_get_the_text_before_escaping() {
+        for text in [
+            "Cafe & Bar",
+            "<em>\"it's\"</em>",
+            "&lt;em&gt; &amp;amp; &#39;",
+            "",
+        ] {
+            assert_eq!(to_widget_text(&escape_html(text)), text);
+        }
+        assert_eq!(
+            to_widget_text("<em>Cafe</em> &amp; &lt;em&gt;"),
+            "__ais-highlight__Cafe__/ais-highlight__ & <em>"
+        );
+    }
+
+    #[test]
+    fn widgets_get_plain_text_on_every_level() -> serde_json::Result<()> {
+        let highlights = |and: &str| {
+            let leaf = json!({
+                "value": format!("Q{and}A"), "matchLevel": "none", "matchedWords": []
+            });
+            json!({"title": leaf, "tags": [leaf], "price": {"value": leaf}})
+        };
+        let snippets = |and: &str| {
+            let leaf = json!({"value": format!("Q{and}A"), "matchLevel": "none"});
+            json!({"title": leaf, "tags": [leaf], "price": {"value": leaf}})
+        };
+        for (for_widget, and) in [(false, "&amp;"), (true, "&")] {
+            let hit = serde_json::from_value(json!({
+                "external_id": 1, "doc_id": 0, "score": 1.0, "pinned": false,
+                "highlight_result": highlights("&amp;"), "snippet_result": snippets("&amp;")
+            }))?;
+            let hit = format_algolia_hit(hit, for_widget);
+            assert_eq!(hit.get("_highlightResult"), Some(&highlights(and)));
+            assert_eq!(hit.get("_snippetResult"), Some(&snippets(and)));
+        }
         Ok(())
     }
 
