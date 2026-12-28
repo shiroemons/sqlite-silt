@@ -240,6 +240,8 @@ struct RuntimeTextField {
     weight: f64,
     avg_length: f64,
     lengths: FieldLengths,
+    // 短い商品名や説明で繰り返す除算を避ける。最大 16 列でも合計 8 KiB。
+    single_tf: [f64; 64],
 }
 
 impl RuntimeTextField {
@@ -4463,7 +4465,14 @@ impl PostingScorer for Index {
                 && field.avg_length > 0.0
             {
                 let dl = field.length(bytes, doc_id)?;
-                weighted_tf += field.weighted_tf(dl, tf, b);
+                // 同じ語が複数列にあっても列ごとに使える。頻度を後から掛けると丸めが変わる。
+                weighted_tf += if tf == 1
+                    && let Some(&value) = field.single_tf.get(to_index(dl))
+                {
+                    value
+                } else {
+                    field.weighted_tf(dl, tf, b)
+                };
             }
         }
 
@@ -5150,11 +5159,17 @@ fn validate_fast_fields(
                 )));
             }
         };
-        let field = RuntimeTextField {
+        let mut field = RuntimeTextField {
             weight: tf.weight,
             avg_length: tf.avg_length,
             lengths,
+            single_tf: [0.0; 64],
         };
+        if tf.avg_length > 0.0 {
+            field.single_tf = std::array::from_fn(|dl| {
+                field.weighted_tf(u32::try_from(dl).unwrap_or(0), 1, metadata.bm25_b)
+            });
+        }
         let slot = text_fields
             .get_mut(usize::from(tf.id.as_u16()))
             .ok_or_else(|| SiltError::InvalidFormat("invalid text FieldId".to_owned()))?;
