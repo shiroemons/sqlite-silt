@@ -290,11 +290,14 @@ A `.silt` file is the same on every platform: an index built on an Arm Mac opens
 
 ### File compatibility
 
+To shrink the index, update all readers and rebuild with `silt build --compact` or set `compact = true` at the top of the schema. This reduced the [1 million item benchmark](docs/compact-index.ja.md) from 66.6 MB to 46.6 MB with the same search results. Savings depend on the vocabulary and the range of integer values.
+
 New versions open indexes built by older ones. An older version rejects a file that uses a feature it does not know, so upgrade readers before you rebuild, or turn the feature off:
 
 | Feature | On by default | Oldest version that can read it | Turn it off with |
 | :--- | :---: | :--- | :--- |
 | Compressed stored fields | ✅ | v0.8.0 | `--no-compress-stored` |
+| [Compact term tables and integer columns](docs/format-spec.md#compact-tables) | – | Unreleased | Omit `--compact` and leave `compact = false` |
 | Matching inside kana compounds | ✅ | v0.7.0 | `--no-kana-infix` |
 | Matching inside English words | ✅ | v0.7.0 ⁸ | `--no-ascii-infix` |
 | Matching inside kanji compounds | ✅ | v0.7.0 ⁹ | `--no-kanji-infix` |

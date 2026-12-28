@@ -148,6 +148,8 @@ Upgrade readers before rebuilding. Readers up to v0.24.1 reject the new section.
 
 ## 5. Full `schema.toml` Reference
 
+To reduce the file size, set `compact = true` above the first table or pass `silt build --compact`. Update every reader first. Versions through v0.25.0 reject the [compact sections](format-spec.md#compact-tables). The option keeps all search features and numeric precision. It saves the most space when many words occur in few documents or integer columns contain small nonnegative values. It works independently of `compress_stored` and encryption. Compare the sizes in `silt inspect --verify` and the latencies of your own queries before deploying.
+
 A key that does not exist stops the build. The error shows its line and the keys that exist there.
 
 `silt build` also compares the schema with the data. It stops if a column or a preset can never work, and prints a warning for what may be a mistake, such as a column that no row has or a price that is not a number:
@@ -167,6 +169,7 @@ For array facets, a `u32[]` value of `[1, "bad", 3.5]` indexes only `1`. The sam
 ```toml
 # [Optional] Default grouping attribute for `distinct: true | N` deduplication
 # attribute_for_distinct = "product_group"
+# compact = true
 # [Optional] Emit SectionKind::Positions (8) so that `macbook` finds `Mac Book`, and for fast exact `"phrase search"`
 # (`advanced_syntax`). Default: false. The file gets larger.
 # store_positions = true

@@ -14,10 +14,10 @@
 | `0x0000` | **Header (64 bytes)** | Magic, version, flags, doc_count, term_count, toc_offset, header_crc32c |
 | aligned | **Metadata & Schema** | Canonical JSON schema, field definitions, avg field lengths, optional `facet_dictionaries` (string facets), optional `hierarchical_facets` (`name`, `attributes`, `separator`), optional `stored_fields`, default rules/synonyms, optional `search_defaults` (values for what queries leave out, by the names of the query JSON) |
 | aligned | **Vocabulary (FST)** | `fst::Map` mapping normalized UTF-8 term -> `u64` `TermId`. Ids are `0..term_count` in ascending byte order of the terms, so every prefix covers one contiguous id range. Terms include a [common form](query-spec.md#words-that-are-written-differently-spacing) of words that are written with other characters; these have postings and positions, but do not count in `__dl_<field_id>` |
-| aligned | **Term Table** | Fixed-size array indexed by `TermId(u32)`: `(df, posting_offset, posting_len, max_score_q16)`. Terms with identical posting lists may reference the same range |
+| aligned | **Term Table** | Either 24-byte records (kind `3`) or [compact records](#compact-tables) (kind `12`) indexed by `TermId(u32)`. Terms with identical posting lists may reference the same range |
 | aligned | **Postings Section** | 128-doc blocks: block header `(last_doc_id, max_tf, max_block_score, byte_len)` + delta/bitpacked `(doc_id_delta, tf, field_mask)` |
 | aligned | **Roaring Facet Store** | Directory `(field_id, value_key) -> (offset, len)` + serialized portable Roaring Bitmaps (integer facets, dictionary-encoded string facets, and multi-value array facets) |
-| aligned | **Fast Fields (Columnar)** | Fixed-width dense arrays indexed by internal `DocId(0..doc_count)`: `external_id: i64`, field-length columns `__dl_<field_id>: u32`, optional geo columns `__geo_lat: f64` / `__geo_lng: f64` (`NaN` when absent), and user numeric/enum attributes |
+| aligned | **Fast Fields (Columnar)** | Fixed-width arrays indexed by internal `DocId(0..doc_count)`, using the declared width (kind `6`) or [compact integer widths](#compact-tables) (kind `13`). Columns include `__external_id: i64`, field lengths `__dl_<field_id>: u32`, optional geo columns `__geo_lat: f64` / `__geo_lng: f64` (`NaN` when absent), and user numeric attributes |
 | aligned | **StoredDocs (Optional, Kind `7`)** | Stored fields of indexes built with `compress_stored = false`, `silt build --no-compress-stored`, or v0.7.1 and older. Contains `(doc_count + 1) * 8` LE `u64` byte offsets into concatenated compact UTF-8 JSON payloads (one object per `DocId`) |
 | aligned | **Positions (Optional, Kind `8`)** | Omitted unless `store_positions = true` or `silt build --positions` is enabled. Contains `(term_count + 1) * 8` LE `u64` byte offsets into per-`TermId` bitpacked `(doc_id_deltas, field_ids, pos_counts_minus_one, pos_deltas)` streams for exact phrase matching |
 | aligned | **KanaInfix (Optional, Kind `9`)** | Written by default when the vocabulary contains kana compounds, ASCII words, or kanji compounds with an inner part to match; omitted when all three are off (`kana_infix = false` / `silt build --no-kana-infix`, `ascii_infix = false` / `silt build --no-ascii-infix`, and `kanji_infix = false` / `silt build --no-kanji-infix`). Contains `fst_len: u64`, an `fst::Map` of `fst_len` bytes mapping keys to byte offsets, then the term lists those offsets point into: LEB128 `count` (`>= 1`) followed by `count` LEB128 values (first `TermId` absolute, later ones strictly positive deltas) |
@@ -45,7 +45,7 @@
 3. `format_major == 1` (reject unsupported major versions cleanly).
 4. `header_crc32c` matches bytes `0..60`.
 5. Every TOC section `(offset, len)` is 8-byte aligned and `offset.checked_add(len) <= Some(file_len - 16)`.
-6. Fast Field array byte lengths strictly equal `doc_count * element_size`.
+6. Fast Field array byte lengths strictly equal `doc_count * stored_width`. Only kind `13` permits a smaller integer width than the declared type.
 7. The `StoredDocs` offset table has `doc_count + 1` entries. The `Positions` table has `term_count + 1`. Each table starts at zero and contains non-decreasing little-endian `u64` offsets through the exact end of its payload. Both sections are optional. Without `Positions`, phrase queries use the fallback path.
 8. Opening checks table sizes and payload bounds in constant time. Reads check the requested slices. In addition to the payload and section checksums, `silt inspect --verify` and `Index::verify_payload` check every offset in both tables. For compressed documents they decode each block once and verify that the document lengths cover it exactly.
 9. When `KanaInfix` (section kind `9`) is present, the section is at least 8 bytes long. To keep opening O(1), its CRC32C is verified once on first use, and FST offsets, list lengths, and `TermId` bounds are checked on every read. A kana key is a proper suffix (3+ characters) of an all-kana term. An ASCII key covers the proper suffixes of ASCII terms (up to 31 characters) that start with it, where a suffix must start with 4 letters, or with a `-` or `_` in front of 2 or more characters with a letter among them (`-hdr` of `4k-hdr`): it is the shortest head of 4+ characters that at most 128 suffixes share, or a whole suffix followed by `NUL` when more terms than that end with it, or when it is shorter than 4 characters (`-tv`). Kanji keys follow the same rule for the proper suffixes (3+ characters) of all-kanji terms (up to 64 characters) that do not start with `々`, with a shortest head of 3 characters. No ASCII or kanji key is a prefix of another. Readers compare the token with the terms of a key that is shorter than the token. The metadata field `infix_scripts` (`{"kana": bool, "ascii": bool, "kanji": bool}`) names the scripts in the section. It is omitted for kana only, and `kanji` is omitted when `false`. Readers v0.7.0 to v0.8.0 ignore the field and the ASCII keys, readers up to v0.17.0 ignore the kanji keys, and readers up to v0.22.0 ignore the keys that start with `-` or `_`. Suffixes are never stored as vocabulary terms, so `df`, postings, and field lengths are identical with and without the section. Readers up to v0.6.0 reject indexes containing it as an unknown section kind; turn off `kana_infix`, `ascii_infix`, and `kanji_infix` when such readers must open the file. Indexes whose vocabulary has nothing to match inside never contain the section.
@@ -54,6 +54,35 @@
 12. When `CompressedStoredDocs` (section kind `10`) is present, `StoredDocs` (section kind `7`) is not. Opening checks in constant time that the block table and the dictionary (at most 64 KiB) fit, that the first block starts at `DocId` `0`, and that the last block ends with the section. Block order, bounds, and document lengths are checked on read, and a compressed block may decode to at most 1 MiB, so corrupt data cannot trigger large allocations; longer blocks are stored uncompressed. Readers up to v0.7.1 reject indexes containing it as an unknown section kind; build with `compress_stored = false` (or `silt build --no-compress-stored`) when such readers must open the file.
 
 ---
+
+## Compact tables
+
+`silt build --compact` or top-level `compact = true` lets the builder choose the representation of each table independently. The default is off. An index has exactly one of kinds `3` and `12`, and exactly one of kinds `6` and `13`. Readers through v0.25.0 reject the new kinds. The vocabulary, posting blocks, positions, score bounds, and document order are unchanged.
+
+### CompactTermTable (kind `12`)
+
+The first `8 * term_count` bytes contain one slot per term in vocabulary order. The rest consists of at most `term_count` records of 16 bytes each. Open checks these lengths without scanning the terms.
+
+| Byte range in a slot | Direct entry | Extended entry |
+| --- | --- | --- |
+| 0–3 | Byte offset in Postings, `u32` | Zero-based record number in the trailing table, `u32` |
+| 4 | Document frequency, `1..=255` | Zero |
+| 5 | Posting length in bytes, `u8` | Zero |
+| 6–7 | `max_score_q16`, `u16` | Same |
+
+When any direct field overflows, the trailing record stores `df: u32`, `posting_len: u32`, `posting_offset: u64` in that order. Each posting block except the last covers exactly 128 documents, so the block count is `ceil(df / 128)`. The reserved field is zero. Reads check the record index, document frequency, space for block headers and posting range. Full verification checks all slots.
+
+### CompactFastFields (kind `13`)
+
+Metadata retains the declared `kind`, actual byte `len`, and 8-byte aligned `offset` relative to the section. For a nonempty index, `len` must be exactly the document count times one of the following widths.
+
+| Declared kind | Allowed physical representations |
+| --- | --- |
+| `u32` | `u8`, `u16`, `u32` |
+| `i64` | `u8`, `u16`, `u32`, `i64` |
+| `f32`, `f64` | Declared type only |
+
+The builder picks the smallest width that fits every value, including external IDs and field lengths. A negative value keeps an entire signed column at 8 bytes. Empty columns have zero length. The reader resolves the width once at open. An element starts at `offset + DocId * stored_width`. A geo coordinate column can reuse an identical `f64` byte range, including the sign of zero and the representation of missing coordinates.
 
 ## ASCII substring dictionary (section kind `11`)
 
