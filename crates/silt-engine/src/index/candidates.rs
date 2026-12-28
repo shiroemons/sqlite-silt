@@ -11,7 +11,7 @@ use roaring::RoaringBitmap;
 use crate::error::Result;
 use crate::facets::{FacetEntry, Ordinals};
 use crate::filter::visit_docs;
-use crate::format::FastFieldKind;
+use crate::format::ColumnKind;
 use crate::query::SortOrder;
 use crate::types::{DocId, to_index};
 
@@ -53,17 +53,21 @@ impl Candidate {
 pub(super) enum ColumnValues<'a> {
     I64(&'a [[u8; 8]]),
     U32(&'a [[u8; 4]]),
+    U16(&'a [[u8; 2]]),
+    U8(&'a [[u8; 1]]),
     F32(&'a [[u8; 4]]),
     F64(&'a [[u8; 8]]),
 }
 
 impl<'a> ColumnValues<'a> {
-    pub(super) const fn new(kind: FastFieldKind, column: &'a [u8]) -> Self {
+    pub(super) const fn new(kind: ColumnKind, column: &'a [u8]) -> Self {
         match kind {
-            FastFieldKind::I64 => Self::I64(column.as_chunks().0),
-            FastFieldKind::U32 => Self::U32(column.as_chunks().0),
-            FastFieldKind::F32 => Self::F32(column.as_chunks().0),
-            FastFieldKind::F64 => Self::F64(column.as_chunks().0),
+            ColumnKind::I64 => Self::I64(column.as_chunks().0),
+            ColumnKind::U32 => Self::U32(column.as_chunks().0),
+            ColumnKind::U16 => Self::U16(column.as_chunks().0),
+            ColumnKind::U8 => Self::U8(column.as_chunks().0),
+            ColumnKind::F32 => Self::F32(column.as_chunks().0),
+            ColumnKind::F64 => Self::F64(column.as_chunks().0),
         }
     }
 
@@ -77,6 +81,11 @@ impl<'a> ColumnValues<'a> {
                 let value = |doc_id| u32::from_le_bytes(value_at(values, doc_id));
                 value(a).cmp(&value(b))
             }
+            Self::U16(values) => {
+                let value = |doc_id| u16::from_le_bytes(value_at(values, doc_id));
+                value(a).cmp(&value(b))
+            }
+            Self::U8(values) => value_at(values, a).cmp(&value_at(values, b)),
             Self::F32(values) => {
                 let value = |doc_id| f64::from(f32::from_le_bytes(value_at(values, doc_id)));
                 value(a).total_cmp(&value(b))
@@ -93,6 +102,8 @@ impl<'a> ColumnValues<'a> {
         match self {
             Self::I64(values) => u64::from_le_bytes(value_at(values, doc_id)),
             Self::U32(values) => u32::from_le_bytes(value_at(values, doc_id)).into(),
+            Self::U16(values) => u16::from_le_bytes(value_at(values, doc_id)).into(),
+            Self::U8(values) => u8::from_le_bytes(value_at(values, doc_id)).into(),
             Self::F32(values) => {
                 canonical_f64_bits(f32::from_le_bytes(value_at(values, doc_id)).into())
             }
@@ -584,7 +595,7 @@ mod tests {
     }
 
     fn orders(column: &[u8]) -> Vec<CandidateOrder<'_>> {
-        let by_column = SortValue::Column(ColumnValues::new(FastFieldKind::I64, column));
+        let by_column = SortValue::Column(ColumnValues::new(ColumnKind::I64, column));
         vec![
             CandidateOrder(Vec::new()),
             CandidateOrder(vec![(SortValue::Score, SortOrder::Asc)]),
@@ -633,10 +644,15 @@ mod tests {
         let singles = [-0.5_f32, 2.5, 2.5, -9.0].map(f32::to_le_bytes).concat();
         let doubles = [-0.5_f64, 2.5, 2.5, -9.0].map(f64::to_le_bytes).concat();
         for (kind, column) in [
-            (FastFieldKind::I64, &integers),
-            (FastFieldKind::U32, &numbers),
-            (FastFieldKind::F32, &singles),
-            (FastFieldKind::F64, &doubles),
+            (ColumnKind::I64, &integers),
+            (ColumnKind::U32, &numbers),
+            (
+                ColumnKind::U16,
+                &[3_u16, 256, 256, 0].map(u16::to_le_bytes).concat(),
+            ),
+            (ColumnKind::U8, &vec![3, 255, 255, 0]),
+            (ColumnKind::F32, &singles),
+            (ColumnKind::F64, &doubles),
         ] {
             let values = ColumnValues::new(kind, column);
             assert!(values.compare(DocId(0), DocId(1)).is_lt(), "{kind:?}");
@@ -722,7 +738,7 @@ mod tests {
         let column = [0.0_f64, 2.5, -0.0, f64::NAN, 2.5]
             .map(f64::to_le_bytes)
             .concat();
-        let values = ColumnValues::new(FastFieldKind::F64, &column);
+        let values = ColumnValues::new(ColumnKind::F64, &column);
         let mut groups = DistinctGroups::Numbered(values, ValueNumbers::default());
         let numbers = [0, 1, 2, 3, 4].map(|doc_id| groups.group_of(DocId(doc_id)));
         assert_eq!(numbers, [0, 1, 0, 2, 1].map(Some));

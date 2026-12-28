@@ -12,7 +12,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SiltError};
-use crate::format::FastFieldKind;
+use crate::format::ColumnKind;
 use crate::query::NumericRange;
 use crate::types::{DocId, Number, f64_to_i128, to_index};
 
@@ -1095,6 +1095,8 @@ impl ValueRange<f64> {
 pub(crate) enum ColumnTest {
     I64(ValueTest<i64>),
     U32(ValueTest<u32>),
+    U16(ValueTest<u16>),
+    U8(ValueTest<u8>),
     F32(ValueTest<f64>),
     F64(ValueTest<f64>),
 }
@@ -1104,7 +1106,7 @@ impl ColumnTest {
     /// does. There is at least one unless `range` has no bounds.
     pub(crate) fn of_range(
         range: &NumericRange,
-        kind: FastFieldKind,
+        kind: ColumnKind,
     ) -> impl Iterator<Item = Self> + use<> {
         Self::of_bounds(range, kind, ValueTest::NotOutside)
     }
@@ -1112,31 +1114,35 @@ impl ColumnTest {
     /// Like [`Self::of_range`] for the range of a [`FilterExpr`], in which NaN never is.
     pub(crate) fn of_predicate(
         range: &NumericRange,
-        kind: FastFieldKind,
+        kind: ColumnKind,
     ) -> impl Iterator<Item = Self> + use<> {
         Self::of_bounds(range, kind, ValueTest::Within)
     }
 
     fn of_bounds(
         range: &NumericRange,
-        kind: FastFieldKind,
+        kind: ColumnKind,
         within: fn(ValueRange<f64>) -> ValueTest<f64>,
     ) -> impl Iterator<Item = Self> + use<> {
         let tests = match kind {
-            FastFieldKind::I64 => {
+            ColumnKind::I64 => {
                 let all = ValueRange::new(i64::MIN, i64::MAX);
                 ValueTest::of_integers(range, all).map(|test| test.map(Self::I64))
             }
-            FastFieldKind::U32 => {
+            ColumnKind::U32 => {
                 let all = ValueRange::new(u32::MIN, u32::MAX);
                 ValueTest::of_integers(range, all).map(|test| test.map(Self::U32))
             }
-            FastFieldKind::F32 => {
-                ValueTest::of_floats(range, within).map(|test| test.map(Self::F32))
+            ColumnKind::U16 => {
+                let all = ValueRange::new(u16::MIN, u16::MAX);
+                ValueTest::of_integers(range, all).map(|test| test.map(Self::U16))
             }
-            FastFieldKind::F64 => {
-                ValueTest::of_floats(range, within).map(|test| test.map(Self::F64))
+            ColumnKind::U8 => {
+                let all = ValueRange::new(u8::MIN, u8::MAX);
+                ValueTest::of_integers(range, all).map(|test| test.map(Self::U8))
             }
+            ColumnKind::F32 => ValueTest::of_floats(range, within).map(|test| test.map(Self::F32)),
+            ColumnKind::F64 => ValueTest::of_floats(range, within).map(|test| test.map(Self::F64)),
         };
         tests.into_iter().flatten()
     }
@@ -1146,6 +1152,8 @@ impl ColumnTest {
         match (self, other) {
             (Self::I64(a), Self::I64(b)) => a.merge(b).map(Self::I64),
             (Self::U32(a), Self::U32(b)) => a.merge(b).map(Self::U32),
+            (Self::U16(a), Self::U16(b)) => a.merge(b).map(Self::U16),
+            (Self::U8(a), Self::U8(b)) => a.merge(b).map(Self::U8),
             (Self::F32(a), Self::F32(b)) => a.merge(b).map(Self::F32),
             (Self::F64(a), Self::F64(b)) => a.merge(b).map(Self::F64),
             _ => None,
@@ -1159,6 +1167,12 @@ impl ColumnTest {
             (Self::U32(test), Number::Int(value)) => {
                 u32::try_from(value).is_ok_and(|value| test.accepts(value))
             }
+            (Self::U16(test), Number::Int(value)) => {
+                u16::try_from(value).is_ok_and(|value| test.accepts(value))
+            }
+            (Self::U8(test), Number::Int(value)) => {
+                u8::try_from(value).is_ok_and(|value| test.accepts(value))
+            }
             (Self::F32(test) | Self::F64(test), Number::Float(value)) => test.accepts(value),
             _ => false,
         }
@@ -1169,6 +1183,8 @@ impl ColumnTest {
         match self {
             Self::I64(test) => test.retain(column, bits, i64::from_le_bytes),
             Self::U32(test) => test.retain(column, bits, u32::from_le_bytes),
+            Self::U16(test) => test.retain(column, bits, u16::from_le_bytes),
+            Self::U8(test) => test.retain(column, bits, u8::from_le_bytes),
             Self::F32(test) => test.retain(column, bits, |raw| f32::from_le_bytes(raw).into()),
             Self::F64(test) => test.retain(column, bits, f64::from_le_bytes),
         }
@@ -1179,6 +1195,8 @@ impl ColumnTest {
         match self {
             Self::I64(test) => test.select(column, docs, i64::from_le_bytes),
             Self::U32(test) => test.select(column, docs, u32::from_le_bytes),
+            Self::U16(test) => test.select(column, docs, u16::from_le_bytes),
+            Self::U8(test) => test.select(column, docs, u8::from_le_bytes),
             Self::F32(test) => test.select(column, docs, |raw| f32::from_le_bytes(raw).into()),
             Self::F64(test) => test.select(column, docs, f64::from_le_bytes),
         }
@@ -1656,15 +1674,17 @@ mod tests {
 mod column_tests {
     use super::*;
 
-    const KINDS: [FastFieldKind; 4] = [
-        FastFieldKind::I64,
-        FastFieldKind::U32,
-        FastFieldKind::F32,
-        FastFieldKind::F64,
+    const KINDS: [ColumnKind; 6] = [
+        ColumnKind::I64,
+        ColumnKind::U32,
+        ColumnKind::U16,
+        ColumnKind::U8,
+        ColumnKind::F32,
+        ColumnKind::F64,
     ];
 
     /// Integers at the limits of the column types and of what an `f64` can tell apart.
-    const INTEGERS: [i64; 16] = [
+    const INTEGERS: [i64; 20] = [
         i64::MIN,
         i64::MIN + 1,
         -(1 << 53) - 1,
@@ -1674,6 +1694,10 @@ mod column_tests {
         0,
         1,
         7,
+        255,
+        256,
+        65_535,
+        65_536,
         (1 << 32) - 1,
         1 << 32,
         1 << 53,
@@ -1712,22 +1736,32 @@ mod column_tests {
     ];
 
     /// Returns values of a column of `kind` and how it stores them.
-    fn elements(kind: FastFieldKind) -> Vec<(Number, Vec<u8>)> {
+    fn elements(kind: ColumnKind) -> Vec<(Number, Vec<u8>)> {
         match kind {
-            FastFieldKind::I64 => INTEGERS
+            ColumnKind::I64 => INTEGERS
                 .iter()
                 .map(|&value| (value.into(), value.to_le_bytes().to_vec()))
                 .collect(),
-            FastFieldKind::U32 => INTEGERS
+            ColumnKind::U32 => INTEGERS
                 .iter()
                 .filter_map(|&value| u32::try_from(value).ok())
                 .map(|value| (value.into(), value.to_le_bytes().to_vec()))
                 .collect(),
-            FastFieldKind::F32 => SMALL_FLOATS
+            ColumnKind::U16 => INTEGERS
+                .iter()
+                .filter_map(|&value| u16::try_from(value).ok())
+                .map(|value| (u32::from(value).into(), value.to_le_bytes().to_vec()))
+                .collect(),
+            ColumnKind::U8 => INTEGERS
+                .iter()
+                .filter_map(|&value| u8::try_from(value).ok())
+                .map(|value| (u32::from(value).into(), vec![value]))
+                .collect(),
+            ColumnKind::F32 => SMALL_FLOATS
                 .iter()
                 .map(|&value| (f64::from(value).into(), value.to_le_bytes().to_vec()))
                 .collect(),
-            FastFieldKind::F64 => FLOATS
+            ColumnKind::F64 => FLOATS
                 .iter()
                 .map(|&value| (value.into(), value.to_le_bytes().to_vec()))
                 .collect(),

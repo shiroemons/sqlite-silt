@@ -216,6 +216,8 @@ pub enum SectionKind {
     AsciiSubstring = 11,
     /// 短い転置リストが多い語彙向けの固定長表。通常の語の表と排他。
     CompactTermTable = 12,
+    /// 宣言型を保ったまま、整数を列ごとに幅を選んで格納する。通常の数値列と排他。
+    CompactFastFields = 13,
 }
 
 // Leave the full scan to explicit verification so opening only needs to check the boundaries.
@@ -267,6 +269,7 @@ impl SectionKind {
             10 => Ok(Self::CompressedStoredDocs),
             11 => Ok(Self::AsciiSubstring),
             12 => Ok(Self::CompactTermTable),
+            13 => Ok(Self::CompactFastFields),
             other => Err(SiltError::InvalidFormat(format!(
                 "unknown TOC section kind: {other}"
             ))),
@@ -633,7 +636,7 @@ pub struct TextFieldMeta {
     pub ascii_substring: bool,
 }
 
-/// Metadata for a single columnar Fast Field array inside the `FastFields` section.
+/// 通常と軽量のどちらの形式でも列名と宣言型は共通。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FastFieldMeta {
     /// Column name (e.g., `"__external_id"`, `"__dl_0"`, `"price_yen"`).
@@ -642,8 +645,57 @@ pub struct FastFieldMeta {
     pub kind: FastFieldKind,
     /// 8-byte aligned offset relative to the start of the `FastFields` section.
     pub offset: ByteOffset,
-    /// Exact byte length (MUST equal `doc_count * kind.element_size()`).
+    /// 実際のバイト数。短縮した整数列では宣言型から計算した長さより短くなる。
     pub len: u64,
+}
+
+/// 宣言型はメタデータに残し、検索で使う幅はオープン時に一度だけ解決する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColumnKind {
+    I64,
+    U32,
+    U16,
+    U8,
+    F32,
+    F64,
+}
+
+impl ColumnKind {
+    pub(crate) fn resolve(col: &FastFieldMeta, docs: u32, compact: bool) -> Result<Self> {
+        let n = u64::from(docs);
+        if col.len == n.saturating_mul(col.kind.element_size()) {
+            return Ok(match col.kind {
+                FastFieldKind::I64 => Self::I64,
+                FastFieldKind::U32 => Self::U32,
+                FastFieldKind::F32 => Self::F32,
+                FastFieldKind::F64 => Self::F64,
+            });
+        }
+        if compact && n != 0 && matches!(col.kind, FastFieldKind::I64 | FastFieldKind::U32) {
+            if col.len == n {
+                return Ok(Self::U8);
+            }
+            if col.len == n.saturating_mul(2) {
+                return Ok(Self::U16);
+            }
+            if col.len == n.saturating_mul(4) {
+                return Ok(Self::U32);
+            }
+        }
+        Err(SiltError::InvalidFormat(format!(
+            "fast field `{}` has invalid byte length {} for {docs} documents",
+            col.name, col.len
+        )))
+    }
+
+    pub(crate) const fn element_size(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 | Self::F32 => 4,
+            Self::I64 | Self::F64 => 8,
+        }
+    }
 }
 
 /// Metadata for a single categorical facet field stored in [`SectionKind::RoaringFacets`].
@@ -905,6 +957,30 @@ pub fn read_f32_le(buf: &[u8], offset: usize) -> Result<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_compact_integers_accept_narrower_columns() {
+        let width = |kind, len, compact| {
+            let col = FastFieldMeta {
+                name: "value".to_owned(),
+                kind,
+                offset: ByteOffset(0),
+                len,
+            };
+            ColumnKind::resolve(&col, 3, compact)
+        };
+        for len in [3, 6, 12] {
+            assert!(width(FastFieldKind::I64, len, true).is_ok());
+            assert!(width(FastFieldKind::I64, len, false).is_err());
+            assert!(width(FastFieldKind::F64, len, true).is_err());
+        }
+        for len in [0, 2, 4, 5, 8, 9, 13, u64::MAX] {
+            assert!(width(FastFieldKind::U32, len, true).is_err());
+            assert!(width(FastFieldKind::I64, len, true).is_err());
+        }
+        assert!(width(FastFieldKind::U32, 24, true).is_err());
+        assert!(width(FastFieldKind::F32, 6, true).is_err());
+    }
 
     #[test]
     fn earlier_substring_metadata_reads_back_with_the_current_key() -> serde_json::Result<()> {
