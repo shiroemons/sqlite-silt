@@ -4669,26 +4669,24 @@ fn select_top_k(
     let trim_len = top_k.saturating_mul(2).max(MIN_TOP_K_BUFFER);
     let total = usize::try_from(matched.len()).unwrap_or(usize::MAX);
     let mut kept: Vec<(u64, u32)> = Vec::with_capacity(trim_len.min(total));
-    let mut worst: Option<(u64, u32)> = None;
-    let mut best_rejected = u64::MAX;
+    let mut best_rejected = None;
     visit_docs(matched, |raw_id| {
         let entry = (key(raw_id)?, raw_id);
-        if worst.is_some_and(|bound| entry >= bound) {
-            best_rejected = best_rejected.min(entry.0);
+        // 昇順の文書 ID を走査するため、境界と同値なら必ず後順位になる。
+        if best_rejected.is_some_and(|bound| entry.0 >= bound) {
             return Ok(());
         }
         kept.push(entry);
         if kept.len() >= trim_len {
             let (_, bound, _) = kept.select_nth_unstable(top_k);
-            best_rejected = best_rejected.min(bound.0);
-            worst = Some(*bound);
+            best_rejected = Some(bound.0);
             kept.truncate(top_k);
         }
         Ok(())
     })?;
     kept.sort_unstable();
     if let Some(&(rejected, _)) = kept.get(top_k) {
-        best_rejected = best_rejected.min(rejected);
+        best_rejected = Some(rejected);
     }
     kept.truncate(top_k);
 
@@ -4698,7 +4696,7 @@ fn select_top_k(
     let mut tied = Vec::new();
     if let Some(&(last_key, last_id)) = kept.last()
         && collect_ties
-        && best_rejected == last_key
+        && best_rejected == Some(last_key)
     {
         for raw_id in matched.range((Bound::Excluded(last_id), Bound::Unbounded)) {
             if key(raw_id)? == last_key {
