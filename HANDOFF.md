@@ -104,12 +104,12 @@ just bench-5m     # 5M stretch benchmark
 ## Release & Post-v1 Verification
 
 - **Latest Release (`v0.26.1`)**: Published on **crates.io** (`silt-engine`, `silt-builder`, `silt-cli`, `silt-rusqlite`, `silt-sqlite`, `silt-ffi`, `silt-wasm`), **npm** (`@shiroemons/silt`, `@shiroemons/silt-wasm`, `@shiroemons/silt-instantsearch`), **RubyGems** (`silt-search`), and **GitHub Releases / GHCR** (prebuilt Linux/macOS/Windows CLI & SQLite extensions, `ghcr.io/shiroemons/sqlite-silt`). Remember the **English GitHub Release Notes** rule in `AGENTS.md` after every tagged release.
-- **5M-Document Stretch Benchmark (All Targets Passed, measured with `v0.24.1`)**:
-  - `silt build` (5M docs): **`20.46s`** (`<= 3m`)
+- **5M-Document Stretch Benchmark (All Targets Passed, measured with `v0.26.1`)**:
+  - `silt build` (5M docs): **`20.90s`** (`<= 3m`)
   - `.silt` file size: **`332.8 MB`** vs raw `2.26 GB` (**`0.147x`** `<= 1.5x`)
-  - Cold `silt_open`: **`0.09ms`** (`< 20ms`)
-  - Simple query + filter + 3 facets: p50 **`7.03ms`**, p99 **`8.39ms`** (`< 20ms`)
-  - Typo query (dist 1–2): p50 **`3.08ms`**, p99 **`4.94ms`** (`< 25ms`)
-  - Query-only peak memory footprint: **`30.2 MB`** (`<= 256MB`)
+  - Cold `silt_open`: **`0.10ms`** (`< 20ms`)
+  - Simple query + filter + 3 facets: p50 **`7.36ms`**, p99 **`7.87ms`** (`< 20ms`)
+  - Typo query (dist 1–2): p50 **`2.90ms`**, p99 **`4.38ms`** (`< 25ms`)
+  - Query-only peak memory footprint: **`30.3 MB`** (`<= 256MB`)
 - **Fuzzing Harness (`fuzz/` & `crates/silt-builder/tests/fuzz_regression.rs`)**:
   - `cargo-fuzz` targets `silt_binary_open` and `query_json_decode` (`just fuzz-binary`, `just fuzz-query`) plus stable-Rust deterministic mutation & `proptest` regression suite running under `just check`.

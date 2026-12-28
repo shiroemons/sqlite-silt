@@ -55,28 +55,28 @@ The first rows give the hit counts and warm each query. Each timed row reports a
 
 ## Measured Encryption Overhead (Apple Silicon, `--release`)
 
-Comparing plaintext `mmap` (`--no-encrypt`) against default **XChaCha20-Poly1305** 64 KiB STREAM encryption with both **HKDF-SHA256** (32-byte key / Keychain & Android Keystore) and **Argon2id** (`m=19 MiB, t=2, p=1` passphrase). Measured with `v0.24.1`; times are medians of 7 runs with 100 measured queries per class. Other apps were using the CPU at the same time, so expect slightly shorter times on an idle machine. In runs that alternated between the two versions, queries took about the same time as with `v0.15.0` or slightly less, and `silt build` took about 15% longer.
+Comparing plaintext `mmap` (`--no-encrypt`) against default **XChaCha20-Poly1305** 64 KiB STREAM encryption with both **HKDF-SHA256** (32-byte key / Keychain & Android Keystore) and **Argon2id** (`m=19 MiB, t=2, p=1` passphrase). Measured with `v0.26.1`; times are medians of 7 runs with 100 measured queries per class. Other apps were using the CPU at the same time, so expect slightly shorter times on an idle machine. In runs that alternated between the two versions, queries and `silt build` took about the same time as with `v0.24.1` or slightly less.
 
 ### 100K Docs (Mobile-Typical Snapshot — 6.43 MiB `.silt` / 43.1 MiB raw)
 
 | Metric | Plaintext (`mmap`) | Encrypted (`HKDF-SHA256`) | Encrypted (`Argon2id`) |
 | :--- | :--- | :--- | :--- |
 | `.silt` file size | 6,744,448 B | 6,746,160 B (**+1.7 KB / +0.025%**) | 6,746,160 B (**+1.7 KB / +0.025%**) |
-| Encrypt time (`silt build` add-on) | — | **10.4 ms** (`618 MiB/s`) | **22.0 ms** (incl. Argon2id KDF) |
-| Cold open (+ decrypt & verify) | **0.10 ms** | **10.5 ms** (`615 MiB/s`) | **21.4 ms** (incl. Argon2id KDF) |
-| Simple + filter + 3 facets (p50 / p99) | 0.11 ms / 0.15 ms | **0.11 ms / 0.13 ms** | **0.11 ms / 0.13 ms** |
-| Typo dist 1–2 (p50 / p99) | 0.10 ms / 0.12 ms | **0.10 ms / 0.12 ms** | **0.10 ms / 0.11 ms** |
+| Encrypt time (`silt build` add-on) | — | **10.6 ms** (`608 MiB/s`) | **23.3 ms** (incl. Argon2id KDF) |
+| Cold open (+ decrypt & verify) | **0.10 ms** | **10.6 ms** (`606 MiB/s`) | **22.5 ms** (incl. Argon2id KDF) |
+| Simple + filter + 3 facets (p50 / p99) | 0.11 ms / 0.16 ms | **0.11 ms / 0.17 ms** | **0.12 ms / 0.13 ms** |
+| Typo dist 1–2 (p50 / p99) | 0.10 ms / 0.13 ms | **0.10 ms / 0.15 ms** | **0.10 ms / 0.12 ms** |
 | Decrypted RAM footprint (`Zeroizing`) | OS page cache (`mmap`) | ~6.4 MiB (wiped on close) | ~6.4 MiB (wiped on close) |
 
-### 1M Docs (63.5 MiB `.silt` / 431.2 MiB raw, `silt build` = 3.77s)
+### 1M Docs (63.5 MiB `.silt` / 431.2 MiB raw, `silt build` = 4.15s)
 
 | Metric | Plaintext (`mmap`) | Encrypted (`HKDF-SHA256`) | Encrypted (`Argon2id`) |
 | :--- | :--- | :--- | :--- |
 | `.silt` file size | 66,627,704 B (0.15x raw) | 66,644,040 B (**+16.3 KB / +0.025%**) | 66,644,040 B (**+16.3 KB / +0.025%**) |
-| Encrypt time (`silt build` add-on) | — | **101.9 ms** (`623 MiB/s`) | **111.5 ms** (incl. Argon2id KDF) |
-| Cold open (+ decrypt & verify) | **0.11 ms** | **102.9 ms** (`618 MiB/s`) | **113.8 ms** (incl. Argon2id KDF) |
-| Simple + filter + 3 facets (p50 / p99) | 1.13 ms / 1.27 ms | **1.13 ms / 1.26 ms** | **1.13 ms / 1.27 ms** |
-| Typo dist 1–2 (p50 / p99) | 0.58 ms / 0.85 ms | **0.58 ms / 0.85 ms** | **0.58 ms / 0.85 ms** |
+| Encrypt time (`silt build` add-on) | — | **105.0 ms** (`605 MiB/s`) | **113.7 ms** (incl. Argon2id KDF) |
+| Cold open (+ decrypt & verify) | **0.11 ms** | **104.8 ms** (`606 MiB/s`) | **116.8 ms** (incl. Argon2id KDF) |
+| Simple + filter + 3 facets (p50 / p99) | 1.19 ms / 1.43 ms | **1.20 ms / 1.49 ms** | **1.20 ms / 1.47 ms** |
+| Typo dist 1–2 (p50 / p99) | 0.63 ms / 0.94 ms | **0.63 ms / 0.93 ms** | **0.59 ms / 0.91 ms** |
 | Decrypted RAM footprint (`Zeroizing`) | None (`mmap`) | ~63.5 MiB (wiped on close) | ~63.5 MiB (wiped on close) |
 | Peak private memory (open + query) | **8.2 MB** | **74.9 MB** | Not measured |
 
@@ -84,12 +84,12 @@ Comparing plaintext `mmap` (`--no-encrypt`) against default **XChaCha20-Poly1305
 
 | Metric | Plaintext (`mmap`) |
 | :--- | :--- |
-| `silt build` | **20.46 s** |
+| `silt build` | **20.90 s** |
 | `.silt` file size | 332,825,840 B (0.15x raw) |
-| Cold open | **0.09 ms** (median of 8 query-only runs with `--index`; 0.1–1.8 ms in the process that has just built the file) |
-| Simple + filter + 3 facets (p50 / p99) | **7.03 ms / 8.39 ms** |
-| Typo dist 1–2 (p50 / p99) | **3.08 ms / 4.94 ms** |
-| Peak private memory (open + query) | **30.2 MB** |
+| Cold open | **0.10 ms** (median of 9 query-only runs with `--index`; 0.1–2.0 ms in the process that has just built the file) |
+| Simple + filter + 3 facets (p50 / p99) | **7.36 ms / 7.87 ms** |
+| Typo dist 1–2 (p50 / p99) | **2.90 ms / 4.38 ms** |
+| Peak private memory (open + query) | **30.3 MB** |
 
 **Takeaways**:
 - **Zero query latency overhead**: Once opened, encrypted indexes query at identical (or slightly lower) latency than `mmap` because the verified plaintext sits in contiguous `Zeroizing<Vec<u8>>` memory.
