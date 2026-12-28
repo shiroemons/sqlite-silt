@@ -166,7 +166,7 @@ PowerShell と `cmd.exe` では、コマンドに直接書いた JSON の引用�
 - **インストールスクリプト**: `install.sh` で SQLite 拡張も入れるには、`SILT_INSTALL_EXT=1` を設定します。`install.ps1` は常に SQLite 拡張も入れます。
 - **アーカイブ**: [GitHub Releases][releases] から、SHA-256 チェックサムとともにダウンロードできます。
 - **Cargo**: `cargo install silt-cli` を実行します（Rust 1.100.1 以降）。
-- **コンテナイメージ**: `ghcr.io/shiroemons/sqlite-silt:0.25` から自分のイメージへバイナリをコピーします。手順は[コンテナへのデプロイ](#コンテナへのデプロイ)にあります。
+- **コンテナイメージ**: `ghcr.io/shiroemons/sqlite-silt:0.26` から自分のイメージへバイナリをコピーします。手順は[コンテナへのデプロイ](#コンテナへのデプロイ)にあります。
 
 ## アプリから使う
 
@@ -299,7 +299,7 @@ flowchart LR
 | 機能 | 既定で有効 | 読み取れる最も古いバージョン | 無効にする方法 |
 | :--- | :---: | :--- | :--- |
 | 保存フィールドの圧縮 | ✅ | v0.8.0 | `--no-compress-stored` |
-| [語の管理表と整数列の軽量化](docs/format-spec.md#compact-tables) | – | 未リリース | `--compact` を付けず、`compact = false` のままにする |
+| [語の管理表と整数列の軽量化](docs/format-spec.md#compact-tables) | – | v0.26.0 | `--compact` を付けず、`compact = false` のままにする |
 | かな複合語の中間一致 | ✅ | v0.7.0 | `--no-kana-infix` |
 | 英単語の中間一致 | ✅ | v0.7.0 ⁸ | `--no-ascii-infix` |
 | 漢字複合語の中間一致 | ✅ | v0.7.0 ⁹ | `--no-kanji-infix` |
@@ -319,8 +319,8 @@ flowchart LR
 
 ```dockerfile
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=ghcr.io/shiroemons/sqlite-silt:0.25 /usr/local/bin/silt /usr/local/bin/silt
-COPY --from=ghcr.io/shiroemons/sqlite-silt:0.25 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.26 /usr/local/bin/silt /usr/local/bin/silt
+COPY --from=ghcr.io/shiroemons/sqlite-silt:0.26 /usr/local/lib/libsilt.so /usr/local/lib/libsilt.so
 ```
 
 同じ Dockerfile でインデックスを作る方法と、読み取り専用のファイルシステムで動かす方法は、[デプロイガイド][deployment]にあります。
