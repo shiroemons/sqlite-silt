@@ -205,6 +205,7 @@ export async function prepareDemo(opts = {}) {
       [
         "build",
         "--no-encrypt",
+        "--compact",
         "--kana-infix",
         "--config",
         schemaPath,
@@ -242,6 +243,7 @@ export async function prepareDemo(opts = {}) {
       [
         "build",
         "--no-encrypt",
+        "--compact",
         "--kana-infix",
         "--config",
         catalogSchema,

@@ -16,7 +16,7 @@ just example-playground-demo
 # Open http://127.0.0.1:4175/
 ```
 
-To rebuild all static assets (`data/` & `sdk/`) with the full GeoNames Japan dataset (~104,000 places) + 50,000-item EC catalog (`.gz`-only binary assets staying under Cloudflare's 25 MiB per-file limit):
+To rebuild all static assets (`data/` & `sdk/`) with the full GeoNames Japan dataset (~104,000 places) + 50,000-item EC catalog (`.gz`-only binary assets staying under Cloudflare's 25 MiB per-file limit). Both indexes are built with [`--compact`](../../docs/format-spec.md#compact-tables), so they need `silt-wasm` v0.26.0 or later. Together they are 17% smaller once decompressed, and 4% smaller to download, than without it:
 
 ```bash
 just build-wasm
