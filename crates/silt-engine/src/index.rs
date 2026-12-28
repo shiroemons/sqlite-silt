@@ -41,11 +41,12 @@ use crate::filter::{
     ColumnTest, FilterExpr, FilterValue, OptionalFilterGroup, ValueTest, doc_id_bitmap,
     filter_docs, subtract_docs, visit_docs,
 };
+use crate::format::terms::Layout as TermTableLayout;
 use crate::format::{
     EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind, FileFooter, FileHeader,
-    HierarchicalFacetMeta, IndexMetadata, RenderingContent, SectionKind, TERM_ENTRY_SIZE,
-    TOC_ENTRY_SIZE, TermTableEntry, TextFieldMeta, TocEntry, compute_schema_hash, crc32c,
-    field_length_column_name, read_f32_le, read_i64_le, read_u32_le, read_u64_le,
+    HierarchicalFacetMeta, IndexMetadata, RenderingContent, SectionKind, TOC_ENTRY_SIZE,
+    TermTableEntry, TextFieldMeta, TocEntry, compute_schema_hash, crc32c, field_length_column_name,
+    read_f32_le, read_i64_le, read_u32_le, read_u64_le,
 };
 use crate::geo::{
     AroundPrecision, AroundRadius, BoundedPolygon, GEO_LAT_COLUMN, GEO_LNG_COLUMN, GeoBoundingBox,
@@ -949,6 +950,7 @@ pub struct Index {
     rule_triggers: RuleTriggers,
     vocab_range: ByteRange,
     term_table_range: ByteRange,
+    term_table_layout: TermTableLayout,
     postings_range: ByteRange,
     facets_range: Option<ByteRange>,
     stored_docs: Option<StoredSection>,
@@ -1066,7 +1068,16 @@ impl Index {
         let (toc, sections) = parse_and_validate_toc(bytes, &header, payload_end)?;
         let meta_range = require_section(&sections, SectionKind::Metadata)?;
         let vocab_range = require_section(&sections, SectionKind::Vocabulary)?;
-        let term_table_range = require_section(&sections, SectionKind::TermTable)?;
+        let (term_table_range, compact_terms) = require_one_of(
+            &sections,
+            SectionKind::TermTable,
+            SectionKind::CompactTermTable,
+        )?;
+        let term_table_layout = TermTableLayout::parse(
+            compact_terms,
+            term_table_range.slice(bytes)?.len(),
+            header.term_count,
+        )?;
         let postings_range = require_section(&sections, SectionKind::Postings)?;
         let fast_fields_range = require_section(&sections, SectionKind::FastFields)?;
         let facets_range = sections.get(&SectionKind::RoaringFacets).copied();
@@ -1099,17 +1110,6 @@ impl Index {
         let _fst = Map::new(vocab_bytes)
             .map_err(|err| SiltError::InvalidFormat(format!("invalid FST vocabulary: {err}")))?;
 
-        let expected_term_bytes = u64::from(header.term_count)
-            .checked_mul(u64::try_from(TERM_ENTRY_SIZE).unwrap_or(24))
-            .ok_or_else(|| SiltError::InvalidFormat("term table size overflow".to_owned()))?;
-        let actual_term_bytes =
-            u64::try_from(term_table_range.end.saturating_sub(term_table_range.start)).unwrap_or(0);
-        if actual_term_bytes != expected_term_bytes {
-            return Err(SiltError::InvalidFormat(format!(
-                "term table length mismatch: got {actual_term_bytes}, expected {expected_term_bytes}"
-            )));
-        }
-
         let facet_name_to_id = facet_ids(&metadata)?;
         let unsorted_facet_labels = index_unsorted_labels(&metadata.facet_dictionaries)?;
 
@@ -1128,6 +1128,7 @@ impl Index {
             defaults,
             vocab_range,
             term_table_range,
+            term_table_layout,
             postings_range,
             facets_range,
             stored_docs,
@@ -1175,6 +1176,11 @@ impl Index {
                 });
             }
             match entry.kind {
+                SectionKind::CompactTermTable => {
+                    for id in 0..self.header.term_count {
+                        self.read_term_entry(TermId(id))?;
+                    }
+                }
                 SectionKind::AsciiSubstring => {
                     ascii_substring::Dictionary::parse(section, self.header.term_count)?
                         .verify(ascii_substring::field_mask(&self.metadata.text_fields)?)?;
@@ -4096,14 +4102,20 @@ impl Index {
     fn read_term_entry(&self, term_id: TermId) -> Result<TermTableEntry> {
         let bytes = self.backing.as_bytes();
         let table = self.term_table_range.slice(bytes)?;
-        let offset = usize::try_from(term_id.as_u32())
-            .ok()
-            .and_then(|idx| idx.checked_mul(TERM_ENTRY_SIZE))
-            .ok_or_else(|| SiltError::InvalidFormat("term table offset overflow".to_owned()))?;
-        let slice = table
-            .get(offset..offset.saturating_add(TERM_ENTRY_SIZE))
-            .ok_or_else(|| SiltError::InvalidFormat("term table entry out of bounds".to_owned()))?;
-        TermTableEntry::decode(slice)
+        let entry = self.term_table_layout.read(table, term_id)?;
+        if matches!(self.term_table_layout, TermTableLayout::Compact { .. }) {
+            if entry.df > self.header.doc_count {
+                return Err(SiltError::InvalidFormat(
+                    "term df exceeds doc_count".to_owned(),
+                ));
+            }
+            ByteRange::from_offset_len(
+                entry.posting_offset,
+                u64::from(entry.posting_len),
+                self.postings_range.slice(bytes)?.len(),
+            )?;
+        }
+        Ok(entry)
     }
 
     fn read_external_id(&self, doc_id: DocId) -> Result<i64> {
@@ -4843,6 +4855,20 @@ fn parse_and_validate_toc(
     }
 
     Ok((toc, sections))
+}
+
+fn require_one_of(
+    sections: &BTreeMap<SectionKind, ByteRange>,
+    plain: SectionKind,
+    compact: SectionKind,
+) -> Result<(ByteRange, bool)> {
+    match (sections.get(&plain), sections.get(&compact)) {
+        (Some(&range), None) => Ok((range, false)),
+        (None, Some(&range)) => Ok((range, true)),
+        _ => Err(SiltError::InvalidFormat(format!(
+            "expected exactly one of {plain:?} and {compact:?}"
+        ))),
+    }
 }
 
 fn require_section(

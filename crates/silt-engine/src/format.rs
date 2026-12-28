@@ -16,10 +16,12 @@ use crate::query::SearchPolicy;
 use crate::types::{ByteOffset, FieldId, write_slice};
 use crate::{FOOTER_MAGIC, FOOTER_SIZE, FORMAT_MAGIC, FORMAT_MAJOR, FORMAT_MINOR, HEADER_SIZE};
 
+pub mod terms;
+
 /// Fixed byte size of a single TOC entry (`section_kind`, `crc32c`, `offset`, `len`).
 pub const TOC_ENTRY_SIZE: usize = 24;
 
-/// Fixed byte size of a single Term Table entry indexed by [`crate::TermId`].
+/// 通常の [`SectionKind::TermTable`] で 1 語が占めるバイト数。
 pub const TERM_ENTRY_SIZE: usize = 24;
 
 /// Reserved Fast Field column name storing external `i64` document IDs.
@@ -212,6 +214,8 @@ pub enum SectionKind {
     CompressedStoredDocs = 10,
     /// Optional map from field and ASCII trigram to vocabulary term IDs.
     AsciiSubstring = 11,
+    /// 短い転置リストが多い語彙向けの固定長表。通常の語の表と排他。
+    CompactTermTable = 12,
 }
 
 // Leave the full scan to explicit verification so opening only needs to check the boundaries.
@@ -262,6 +266,7 @@ impl SectionKind {
             9 => Ok(Self::KanaInfix),
             10 => Ok(Self::CompressedStoredDocs),
             11 => Ok(Self::AsciiSubstring),
+            12 => Ok(Self::CompactTermTable),
             other => Err(SiltError::InvalidFormat(format!(
                 "unknown TOC section kind: {other}"
             ))),

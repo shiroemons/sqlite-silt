@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use silt_engine::ascii_substring;
 use silt_engine::crypto::{SiltKey, encrypt_silt_bytes};
 use silt_engine::facets::encode_facet_store;
+use silt_engine::format::terms::TermTableWriter;
 use silt_engine::format::{
     DEFAULT_HIERARCHICAL_SEPARATOR, EXTERNAL_ID_COLUMN, FacetFieldMeta, FastFieldKind,
     FastFieldMeta, FileFooter, FileHeader, HierarchicalFacetMeta, IndexMetadata, RenderingContent,
@@ -401,6 +402,8 @@ pub struct BuildSchema {
     /// When `true`, emit optional positional postings (`SectionKind::Positions = 8`) for fast
     /// exact `"phrase"` search (`advancedSyntax`).
     pub store_positions: bool,
+    /// 語の管理表を小さくできる場合に限り、短い固定幅で保存する。
+    pub compact: bool,
     /// When `true`, emit the kana infix dictionary (`SectionKind::KanaInfix = 9`) so queries match
     /// inside kana compounds (`カップ` -> `マグカップ`). Vocabularies without kana compounds omit it.
     pub kana_infix: bool,
@@ -541,6 +544,7 @@ impl BuildSchema {
             search_defaults: config.search.clone(),
             store_positions: config.store_positions,
             kana_infix: config.kana_infix,
+            compact: config.compact,
             ascii_infix: config.ascii_infix,
             kanji_infix: config.kanji_infix,
             compress_stored: config.compress_stored,
@@ -640,6 +644,7 @@ impl BuildSchema {
             search_defaults: SearchDefaults::default(),
             store_positions: false,
             kana_infix: true,
+            compact: false,
             ascii_infix: true,
             kanji_infix: true,
             compress_stored: true,
@@ -1169,7 +1174,7 @@ pub(crate) fn compile_documents(
     let mut sections = vec![
         (SectionKind::Metadata, metadata_bytes),
         (SectionKind::Vocabulary, vocab.dictionary),
-        (SectionKind::TermTable, vocab.term_table),
+        vocab.term_table,
         (SectionKind::Postings, vocab.postings),
         (SectionKind::RoaringFacets, facets_bytes),
         (SectionKind::FastFields, fast_fields_bytes),
@@ -1904,7 +1909,7 @@ impl SharedPostings {
 
 struct VocabPostingsOutput {
     dictionary: Vec<u8>,
-    term_table: Vec<u8>,
+    term_table: (SectionKind, Vec<u8>),
     postings: Vec<u8>,
     positions: Option<Vec<u8>>,
     infix: Option<(InfixScripts, Vec<u8>)>,
@@ -1971,7 +1976,11 @@ fn encode_vocab_and_postings_parallel(
     };
 
     let mut fst_builder = MapBuilder::memory();
-    let mut term_table_bytes = Vec::with_capacity(encoded_terms.len().saturating_mul(24));
+    let compact = schema.compact
+        && encoded_terms
+            .iter()
+            .any(|item| u8::try_from(item.df).is_ok() && u8::try_from(item.encoded.len()).is_ok());
+    let mut term_table = TermTableWriter::new(encoded_terms.len(), compact)?;
     let total_posting_bytes: usize = encoded_terms.iter().map(|t| t.encoded.len()).sum();
     let mut postings = SharedPostings::with_capacity(total_posting_bytes);
     let mut per_term_positions = if store_positions {
@@ -2001,7 +2010,7 @@ fn encode_vocab_and_postings_parallel(
             reserved: 0,
             block_count: item.block_count,
         };
-        term_table_bytes.extend_from_slice(&entry.encode());
+        term_table.push(entry)?;
     }
 
     let vocab_bytes = fst_builder.into_inner()?;
@@ -2012,7 +2021,7 @@ fn encode_vocab_and_postings_parallel(
     };
     Ok(VocabPostingsOutput {
         dictionary: vocab_bytes,
-        term_table: term_table_bytes,
+        term_table: term_table.finish(),
         postings: postings.bytes,
         positions: positions_bytes,
         infix,
