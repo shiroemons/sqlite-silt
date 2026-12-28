@@ -201,7 +201,7 @@ id_column = "id"
 # [Required] Tokenizer configuration
 [tokenizer]
 # "ja_en_default": NFKC, full/half-width folding, katakana->hiragana folding,
-# ASCII/model-number protection, and CJK 2-gram fallback.
+# ASCII/model-number protection, and 2-grams for runs of three or more kanji.
 preset = "ja_en_default"
 
 # [Required: 1..=16] Full-text searchable columns

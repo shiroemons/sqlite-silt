@@ -235,7 +235,7 @@ fn write_schema_header(
     let _ = writeln!(out, "[tokenizer]");
     let _ = writeln!(
         out,
-        "# `ja_en_default`: NFKC + katakana->hiragana folding + ASCII/model-number + CJK 2-gram"
+        "# `ja_en_default`: NFKC + katakana->hiragana folding + ASCII/model-number + kanji 2-grams"
     );
     let _ = writeln!(out, "preset = \"ja_en_default\"");
     let _ = writeln!(out);
