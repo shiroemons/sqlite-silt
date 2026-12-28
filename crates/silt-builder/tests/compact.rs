@@ -95,6 +95,7 @@ fn exact_results_with_mixed_widths_and_unsorted_ids() -> Result<(), Box<dyn Erro
     ] {
         assert_eq!(column(name)?.len, 301 * width, "{name}");
     }
+    assert_eq!(column("latitude")?.offset, column("__geo_lat")?.offset);
     assert_eq!(compact.fast_field_bounds()?, plain.fast_field_bounds()?);
     for term in ["common", "cup", "wh-0289", "東京"] {
         let actual = compact.lookup_term(term)?;

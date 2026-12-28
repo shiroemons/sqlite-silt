@@ -36,7 +36,31 @@ impl Columns {
         Ok(())
     }
 
-    fn coordinate(&mut self, name: &str, values: &[f64]) -> Result<()> {
+    fn coordinate(&mut self, name: &str, values: &[f64], compact: bool) -> Result<()> {
+        // 緯度・経度を並べ替えにも使う場合は同じ列を参照できる。欠損や符号付きゼロも区別する。
+        if compact
+            && let Some(col) = self.metas.iter().find(|col| {
+                if col.kind != FastFieldKind::F64 {
+                    return false;
+                }
+                let start = usize::try_from(col.offset.as_u64()).unwrap_or(usize::MAX);
+                self.bytes
+                    .get(start..start.saturating_add(size_of_val(values)))
+                    .is_some_and(|raw| {
+                        raw.as_chunks::<8>()
+                            .0
+                            .iter()
+                            .copied()
+                            .eq(values.iter().map(|n| n.to_le_bytes()))
+                    })
+            })
+        {
+            self.metas.push(FastFieldMeta {
+                name: name.to_owned(),
+                ..col.clone()
+            });
+            return Ok(());
+        }
         self.append(name.to_owned(), FastFieldKind::F64, |out| {
             for v in values {
                 out.extend_from_slice(&v.to_le_bytes());
@@ -137,8 +161,8 @@ pub(super) fn encode(
         })?;
     }
     if acc.has_geo {
-        columns.coordinate(GEO_LAT_COLUMN, &acc.geo_lats)?;
-        columns.coordinate(GEO_LNG_COLUMN, &acc.geo_lngs)?;
+        columns.coordinate(GEO_LAT_COLUMN, &acc.geo_lats, schema.compact)?;
+        columns.coordinate(GEO_LNG_COLUMN, &acc.geo_lngs, schema.compact)?;
     }
     if columns
         .metas
