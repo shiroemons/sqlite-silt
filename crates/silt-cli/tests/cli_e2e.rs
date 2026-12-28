@@ -55,6 +55,7 @@ fn cli_build_inspect_and_query_jsonl_roundtrip() -> anyhow::Result<()> {
         bin,
         &[
             "build",
+            "--compact",
             "--config",
             schema_path.to_str().unwrap_or(""),
             "--source",
@@ -93,6 +94,12 @@ fn cli_build_inspect_and_query_jsonl_roundtrip() -> anyhow::Result<()> {
     assert_eq!(inspect_json["verified"], true);
     assert_eq!(inspect_json["encrypted"], true);
     assert_eq!(inspect_json["info"]["doc_count"], 2);
+    let sections = inspect_json["info"]["sections"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing sections"))?;
+    for kind in ["CompactTermTable", "CompactFastFields"] {
+        assert!(sections.iter().any(|section| section["kind"] == kind));
+    }
 
     // 3. silt query --key-file
     let query_json = run_silt_json(
