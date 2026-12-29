@@ -26,6 +26,8 @@ header { min-height: 86px; border-bottom: 1px solid var(--rule); }
 nav, .github, .docs { font-weight: 600; font-size: .875rem; }
 nav, header { gap: clamp(16px, 2.5vw, 38px); }
 nav a, .docs, footer a { padding-block: 10px; }
+header [aria-current] { color: var(--rust); }
+.related { display: flex; flex-wrap: wrap; gap: 0 20px; }
 .github, .button { border: 1px solid #c3c2bb; border-radius: 7px; }
 .github { gap: 9px; padding: 10px 16px; }
 .github:hover, .button:hover { border-color: currentColor; }
@@ -216,15 +218,22 @@ footer .brand { font-size: 27px; }
   .features { gap: 4%; }
   h3 { font-size: 18px; }
 }
-@media (max-width: 760px) {
+@media (max-width: 1000px) {
+  header { gap: 14px; }
+  header nav { gap: 14px; }
+}
+@media (max-width: 850px) {
   header { flex-wrap: wrap; gap: 0 14px; padding-top: 12px; }
   .brand { font-size: 28px; }
   .brand img { width: 30px; height: 30px; }
-  nav { width: 100%; order: 1; justify-content: space-between; }
+  header nav { width: 100%; order: 1; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
   nav a { padding-block: 14px; }
   .docs, .github { font-size: .8125rem; }
   .github { padding: 8px 10px; gap: 6px; }
   .github span { display: none; }
+}
+@media (max-width: 760px) {
+  nav { width: 100%; order: 1; justify-content: space-between; }
   .hero { padding: 38px 0 0; }
   h1 { font-size: clamp(1.8125rem, 9vw, 3.3125rem); margin: 18px 0; }
   .lead { max-width: 32em; }
@@ -258,6 +267,12 @@ footer .brand { font-size: 27px; }
   h3 { margin-top: 0; }
   p, li { font-size: 14px; }
   footer { gap: 12px; font-size: 12px; }
+}
+@media (max-width: 420px) {
+  header nav { font-size: .8125rem; }
+}
+@media (max-width: 360px) {
+  header nav { font-size: .75rem; gap: 4px; }
 }
 @media (max-width: 380px) {
   .catalog { padding: 16px 12px; }
