@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Silt — 日本語と英語に対応した組み込み全文検索エンジン</title>
+    <meta name="description" content="Silt は Rust 製の組み込み全文検索エンジンです。商品や地名をひとつのファイルにまとめ、SQLite、ブラウザ、モバイルアプリで検索できます。">
+    <link rel="icon" href="./silt.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="./style.css">
+    <script defer src="./terrain.js"></script>
+    <script type="module" src="./demo.js"></script>
+  </head>
+  <body id="top">
+    <header class="wrap">
+      <a class="brand" href="#top"><img width="36" height="36" src="./silt.svg" alt="">Silt</a>
+      <nav aria-label="メイン">
+        <a href="#demo">デモ</a>
+        <a href="#flow">仕組み</a>
+        <a href="#features">特長</a>
+        <a href="./settings.html">設定</a>
+        <a href="#start">導入手順</a>
+      </nav>
+      <a class="docs" href="https://github.com/shiroemons/sqlite-silt/blob/main/README.ja.md">ドキュメント ↗</a>
+      <a class="github" href="https://github.com/shiroemons/sqlite-silt">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M12 .7a11.6 11.6 0 0 0-3.7 22.6c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.3-1.3-1.7-1.3-1.7-1-.8.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.7 1.3 3.4 1 .1-.7.4-1.2.8-1.5-2.6-.3-5.4-1.3-5.4-5.8 0-1.3.5-2.3 1.2-3.2-.1-.3-.5-1.5.2-3.1 0 0 1-.4 3.2 1.2a11 11 0 0 1 5.9 0C17.2 4.9 18.2 5.3 18.2 5.3c.7 1.6.3 2.8.2 3.1.7.9 1.2 1.9 1.2 3.2 0 4.5-2.8 5.5-5.4 5.8.4.3.8 1 .8 2.1v3.2c0 .3.2.7.8.6A11.6 11.6 0 0 0 12 .7Z"/>
+        </svg>
+        GitHub <span aria-hidden="true">↗</span>
+      </a>
+    </header>
+    <main>
+      <div class="wrap hero">
+        <div class="intro">
+          <p class="label" lang="en">Embedded search engine</p>
+          <h1>全文検索を、<br>ひとつのファイルに<span>。</span></h1>
+          <p class="lead">Silt は日本語と英語に対応した Rust 製の検索エンジンです。専用の検索サーバーを立てずに、SQLite やブラウザ、モバイルアプリに組み込めます。</p>
+          <div class="actions">
+            <a class="button primary" href="#demo">
+              <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2L14 8L3 14Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+              デモを試す
+            </a>
+            <a class="button" href="#start">手元で始める <span aria-hidden="true">→</span></a>
+          </div>
+        </div>
+        <canvas id="terrain" width="1560" height="1100" aria-hidden="true" hidden></canvas>
+      </div>
+
+      <section class="wrap benchmark" aria-label="ベンチマーク">
+        <dl>
+          <div><dt>商品データ</dt><dd>100<span>万件</span></dd></div>
+          <div><dt>検索時間（p99）</dt><dd>1.43<span>ms</span></dd></div>
+          <div><dt>プライベートメモリ</dt><dd>8.2<span>MB</span></dd></div>
+          <div><dt>インデックス構築</dt><dd>4.15<span>秒</span></dd></div>
+        </dl>
+        <div class="caption">
+          <p>v0.26.1 · Apple シリコンで合成カタログの平文索引をキャッシュして計測。検索は絞り込みと3つのファセット集計を含み、メモリは最大値です。</p>
+          <a href="https://github.com/shiroemons/sqlite-silt/blob/main/README.ja.md#性能">計測条件を見る ↗</a>
+        </div>
+      </section>
+
+      <section id="demo" class="wrap split">
+        <div>
+          <p class="label" lang="en">Live demo</p>
+          <h2>商品や地名を検索</h2>
+          <div id="samples" hidden>
+            <fieldset id="datasets" aria-label="検索対象">
+              <label><input type="radio" name="dataset" value="catalog" checked>商品</label>
+              <label><input type="radio" name="dataset" value="places">地名</label>
+            </fieldset>
+            <fieldset aria-label="検索例">
+              <div id="examples"></div>
+            </fieldset>
+            <p id="hint"></p>
+          </div>
+        </div>
+        <search class="catalog" aria-label="サンプル検索">
+          <div id="search-controls" hidden>
+            <label for="query">検索語</label>
+            <div class="search-box">
+              <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>
+              </svg>
+              <input id="query" type="search" maxlength="64" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </div>
+            <div class="order">
+              <label><span id="filter-label"></span><select id="filter"></select></label>
+              <label>並び順<select id="sort"></select></label>
+            </div>
+            <div class="options">
+              <label><input type="checkbox" id="typo" checked>タイプミスを許容</label>
+              <button id="reset">全件表示</button>
+            </div>
+          </div>
+          <div class="result-bar">
+            <p id="result-status" role="status">検索デモには JavaScript と WebAssembly が必要です。</p>
+            <div id="pages" hidden>
+              <button id="prev" aria-label="前の検索結果">前へ</button>
+              <button id="next" aria-label="次の検索結果">次へ</button>
+            </div>
+          </div>
+          <ul id="hits" role="list" aria-label="検索結果" hidden></ul>
+        </search>
+        <details id="request" hidden>
+          <summary>検索条件を JSON で見る</summary>
+          <pre><code></code></pre>
+          <a class="link" href="./settings.html">検索条件の意味と既定値を調べる →</a>
+        </details>
+        <p class="credit">地名データは <a href="https://www.geonames.org/">GeoNames</a>（<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>）から抜粋・加工。</p>
+      </section>
+
+      <section class="wrap split" id="flow">
+        <div>
+          <p class="label" lang="en">How it works</p>
+          <h2>検索の仕組み</h2>
+          <p><code>silt build</code> で単語と元データを結びつけた索引を作ります。このデモは索引を一度読み込み、ブラウザの中で検索します。検索語は外部に送信しません。</p>
+          <a class="link" href="https://sqlite-silt.shiroemons.workers.dev/">SQLite との連携も試す ↗</a>
+        </div>
+        <div id="silt-flow">
+          <div class="plate">
+            <svg viewBox="0 0 220 140" aria-hidden="true">
+              <g transform="matrix(1 .25 -.55 .68 64 14)">
+                <path class="side" d="M0 110H148V0l2 4v110H2Z"/>
+                <path d="M0 0H148V110H0Z"/>
+                <path class="tint" d="M10 10H138V28H10Z"/>
+                <path class="rule" d="M10 10H138V100H10Z M10 28H138 M10 46H138 M10 64H138 M10 82H138 M39 10V100 M104 10V100"/>
+                <path class="data" d="M16 37h16m14 0h34m31 0h20M16 55h16m14 0h50m15 0h20M16 73h16m14 0h39m26 0h20M16 91h16m14 0h45m20 0h20"/>
+              </g>
+            </svg>
+            <div><strong class="source">商品データ</strong><small class="filename">catalog.jsonl</small></div>
+          </div>
+          <svg class="arrow" aria-hidden="true">
+            <defs>
+              <marker id="silt-head" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+                <path d="M1 1L8 5 1 9" fill="none" stroke="currentColor" stroke-width="1.5"/>
+              </marker>
+            </defs>
+            <line x1="1%" x2="99%" y1="50%" y2="50%" marker-end="url(#silt-head)"/>
+          </svg>
+          <div class="plate">
+            <svg viewBox="0 0 220 140" aria-hidden="true">
+              <g transform="matrix(1 .25 -.55 .68 78 4)">
+                <path class="side" d="M0 146H128V27l2 4v119H2Z"/>
+                <path d="M0 0H101L128 27V146H0Z"/>
+                <path class="tint" d="M101 0V27H128Z"/>
+                <path class="rule" d="M16 24H54 M16 38H78 M40 61H50V123H40 M50 92H61 M50 61H61 M50 123H61"/>
+                <path class="tint" d="M14 51H40V71H14Z M14 82H40V102H14Z M14 113H40V133H14Z"/>
+                <path class="data" d="M64 61h11m7 0h11m7 0h11M64 92h11m7 0h11M64 123h11m7 0h11m7 0h11"/>
+              </g>
+            </svg>
+            <div><strong>検索用の索引</strong><small class="index">catalog.silt</small></div>
+          </div>
+          <svg class="arrow" aria-hidden="true">
+            <line x1="1%" x2="99%" y1="50%" y2="50%" marker-end="url(#silt-head)"/>
+          </svg>
+          <div class="plate">
+            <svg viewBox="0 0 220 140" aria-hidden="true">
+              <g transform="matrix(1 .25 -.55 .68 68 10)">
+                <path class="side" d="M0 122H146V0l2 4v122H2Z"/>
+                <rect width="146" height="122" rx="5"/>
+                <path class="rule" d="M0 17H146 M9 9h4m4 0h4m4 0h4"/>
+                <rect class="tint" x="12" y="28" width="122" height="24" rx="12"/>
+                <circle cx="26" cy="39" r="5"/>
+                <path class="data" d="M30 43l5 5 M42 40h54"/>
+                <path class="matches" d=""/>
+              </g>
+            </svg>
+            <div><strong class="count">検索結果</strong><small class="term">ブラウザで検索</small></div>
+          </div>
+        </div>
+        <a class="link" href="#query" hidden>↑ デモで検索語を変える</a>
+      </section>
+
+      <section class="wrap" id="features">
+        <p class="label" lang="en">Features</p>
+        <h2>Silt の特長</h2>
+        <div class="features">
+          <article>
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M6 3H19L26 10V29H6Z M18 3V11H26 M11 17H21 M11 22H18"/></svg>
+            <h3>オフラインで検索</h3>
+            <p>SQLite、CSV、JSON などから読み取り専用の <code>.silt</code> ファイルを作ります。アプリに同梱すれば、圏外でも検索できます。</p>
+          </article>
+          <article>
+            <svg viewBox="0 0 32 32" aria-hidden="true"><ellipse cx="16" cy="8" rx="12" ry="5"/><path d="M4 8V24A12 5 0 0 0 28 24V8 M4 16A12 5 0 0 0 28 16"/></svg>
+            <h3>最新の在庫を表示</h3>
+            <p>商品名を変更したら索引を作り直します。頻繁に変わる在庫や価格は SQLite に置き、検索結果と <code>JOIN</code> できます。</p>
+          </article>
+          <article>
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 8H9 M15 8H29 M3 24H17 M23 24H29"/><circle cx="12" cy="8" r="3"/><circle cx="20" cy="24" r="3"/></svg>
+            <h3>検索順位を調整</h3>
+            <p>説明文よりも商品名の一致を重視したり、特定の商品を先頭に固定したりできます。各商品のスコアの内訳も確認できます。</p>
+          </article>
+        </div>
+        <a class="link" href="./settings.html">設定リファレンスを見る →</a>
+      </section>
+
+      <section class="wrap split" id="start">
+        <div>
+          <p class="label" lang="en">Quick start</p>
+          <h2>手元で検索してみる</h2>
+          <p>macOS または Linux で Rust を使って、デモと同じ商品を検索します。空のディレクトリで実行してください。</p>
+          <p>標準設定ではファイルが暗号化されます。生成された鍵 <code>catalog.silt.key</code> は公開せず、手元に保管してください。</p>
+          <a class="link" href="https://github.com/shiroemons/sqlite-silt/blob/main/README.ja.md#インストール">Windows 版とビルド済みバイナリ ↗</a>
+        </div>
+        <div class="commands">
+          <button id="copy" aria-live="polite" hidden>コピー</button>
+          <pre><code><span># CLI をインストール</span>
+cargo install silt-cli
+
+<span># 商品データからインデックスを作成</span>
+curl -fsSLO \
+  <span class="url">https://raw.githubusercontent.com/shiroemons/sqlite-silt/main/examples/data/catalog.jsonl</span>
+silt build --source catalog.jsonl \
+  --store --out catalog.silt
+
+<span># 商品を検索</span>
+silt query catalog.silt \
+  --key-file catalog.silt.key '{
+  "q": "まぐかっぷ",
+  "attributes_to_retrieve": ["title"]
+}'</code></pre>
+        </div>
+      </section>
+    </main>
+    <footer class="wrap">
+      <a class="brand" href="#top"><img width="28" height="28" src="./silt.svg" alt="">Silt</a>
+      <a href="https://github.com/shiroemons/sqlite-silt#license">MIT / Apache-2.0</a>
+      <a href="https://github.com/shiroemons/sqlite-silt/blob/main/README.ja.md#アプリから使う">SDK</a>
+      <a href="https://github.com/shiroemons/sqlite-silt/releases">リリース ↗</a>
+    </footer>
+  </body>
+</html>

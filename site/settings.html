@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>設定リファレンス — Silt</title>
+    <meta name="description" content="Silt の検索条件、索引の構築、検索ポリシーを目的や設定名から探せます。既定値や指定方法を確認し、商品や地名のデータで検索を試せます。">
+    <link rel="icon" href="./silt.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="./style.css">
+    <link rel="stylesheet" href="./settings.css">
+    <script type="module" src="./settings.js"></script>
+  </head>
+  <body>
+    <header class="wrap">
+      <a class="brand" href="./"><img width="36" height="36" src="./silt.svg" alt="">Silt</a>
+      <nav aria-label="メイン">
+        <a href="./#demo">デモ</a>
+        <a href="./#flow">仕組み</a>
+        <a href="./#features">特長</a>
+        <a href="./settings.html" aria-current="page">設定</a>
+        <a href="./#start">導入手順</a>
+      </nav>
+      <a class="docs" href="https://github.com/shiroemons/sqlite-silt/blob/main/README.ja.md">ドキュメント ↗</a>
+      <a class="github" href="https://github.com/shiroemons/sqlite-silt">GitHub ↗</a>
+    </header>
+    <main class="wrap">
+      <div class="mast">
+        <div>
+          <p class="label" lang="en">Configuration</p>
+          <h1>設定リファレンス</h1>
+        </div>
+        <search aria-label="すべての設定" hidden>
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>
+          </svg>
+          <input id="find" type="search" aria-label="設定名や目的を検索" placeholder="設定を検索　例：価格、limit" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </search>
+      </div>
+      <div id="fallback">
+        <p>検索条件、索引の構築、検索ポリシーを調べられます。画面を利用するには JavaScript が必要です。</p>
+        <a class="link" href="https://github.com/shiroemons/sqlite-silt/blob/main/docs/configuration.md">設定ガイドを読む ↗</a>
+      </div>
+      <div id="found" hidden>
+        <button id="clear">検索をクリア</button>
+        <p id="summary" role="status"></p>
+        <div id="matches"></div>
+      </div>
+      <div id="reference" hidden>
+        <nav id="scopes" aria-label="設定の種類"></nav>
+        <div class="layout">
+          <nav id="topics" aria-label="設定の目的"></nav>
+          <div class="order" id="picker">
+            <label>設定の目的<select id="topic"></select></label>
+          </div>
+          <article aria-labelledby="title">
+            <div class="topic-heading">
+              <h2 id="title" tabindex="-1"></h2>
+              <button id="jump"></button>
+            </div>
+            <p id="intro"></p>
+            <div id="sample">
+              <div class="sample-head">
+                <strong id="format"></strong>
+                <button id="reset-example">例に戻す</button>
+                <button id="copy-example" aria-live="polite" hidden>コピー</button>
+              </div>
+              <pre id="toml" hidden></pre>
+              <textarea id="params" aria-label="設定例の JSON を編集" spellcheck="false" autocapitalize="none" autocorrect="off" maxlength="8000"></textarea>
+              <div id="runner">
+                <div id="given" hidden>
+                  <span>適用する検索条件</span>
+                  <code></code>
+                </div>
+                <div class="run-bar">
+                  <button id="run">▶ 検索を実行</button>
+                  <span id="message" role="status"></span>
+                </div>
+                <div id="preview"></div>
+                <details id="response" hidden>
+                  <summary>レスポンスの JSON を見る</summary>
+                  <pre></pre>
+                </details>
+              </div>
+            </div>
+            <h3 id="option-title" tabindex="-1">設定項目</h3>
+            <div id="options"></div>
+            <a class="link" id="save-default" href="#defaults" hidden>索引に検索の既定値を設定する →</a>
+            <div id="defaults-list" hidden>
+              <h3>既定値を指定できる検索条件</h3>
+              <div></div>
+            </div>
+            <p id="note"></p>
+            <a class="link" id="guide"></a>
+          </article>
+        </div>
+      </div>
+    </main>
+    <footer class="wrap">
+      <a class="brand" href="./"><img width="28" height="28" src="./silt.svg" alt="">Silt</a>
+      <a href="./#demo">検索デモ</a>
+      <a href="https://github.com/shiroemons/sqlite-silt/blob/main/docs/configuration.md">設定ガイド ↗</a>
+    </footer>
+  </body>
+</html>

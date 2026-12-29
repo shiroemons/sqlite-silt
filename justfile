@@ -36,6 +36,19 @@ build-wasm:
 	cargo build -p silt-wasm --target wasm32-unknown-unknown --profile release-wasm
 	wasm-bindgen target/wasm32-unknown-unknown/release-wasm/silt_wasm.wasm --target web --remove-name-section --out-dir sdks/wasm/pkg
 
+# 公開用のサンプルだけを平文で生成し、検索エンジンと同じ版で配布する
+build-pages: build-wasm
+	mkdir -p target/pages
+	cp site/index.html site/style.css site/demo.js site/terrain.js site/silt.svg target/pages/
+	cp site/settings.html site/settings.css site/settings.js site/settings-data.js target/pages/
+	cp sdks/wasm/pkg/silt_wasm.js sdks/wasm/pkg/silt_wasm_bg.wasm target/pages/
+	cargo run -p silt-cli -- build --source examples/data/catalog.jsonl --store --no-encrypt --out target/pages/catalog.silt
+	cargo run -p silt-cli -- build --source examples/open-data/data/sample_jp_places.tsv --config examples/open-data/geonames_jp.schema.toml --no-encrypt --out target/pages/places.silt
+
+# 公開する索引と Wasm で設定例を検証する
+test-pages: build-pages
+	node --test site/settings.test.mjs
+
 # Build Apple XCFramework (iOS, iPadOS, macOS) into sdks/swift/Artifacts/SiltFFI.xcframework (requires macOS + Xcode)
 build-xcframework:
 	bash scripts/build-xcframework.sh

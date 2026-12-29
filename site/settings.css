@@ -1,0 +1,115 @@
+header [aria-current] { color: var(--rust); }
+main.wrap { overflow: visible; margin-bottom: 72px; }
+.mast { display: flex; align-items: end; justify-content: space-between; gap: 24px; padding: clamp(32px, 4vw, 62px) 0 28px; }
+h1 { font-size: clamp(1.875rem, 3.5vw, 3rem); margin: 12px 0 0; }
+h2 { font-size: clamp(1.5rem, 2.3vw, 2rem); margin: 0; }
+h3 { margin: 34px 0 14px; font-size: 1.125rem; }
+p { font-size: .9375rem; line-height: 1.8; }
+code, textarea, pre, #options a:first-child { font-family: ui-monospace, Menlo, Consolas, monospace; }
+search:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: min(380px, 48%);
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid #a5a59a;
+  background: white;
+}
+search svg { color: var(--rust); flex: none; }
+#find { min-width: 0; width: 100%; border: none; min-height: 48px; font: inherit; }
+search:focus-within { outline: 3px solid var(--rust); outline-offset: 2px; }
+#find:focus-visible { outline: none; }
+#find::placeholder { color: #73736b; font-size: .875rem; }
+#scopes { border-bottom: 1px solid var(--rule); gap: clamp(14px, 3vw, 46px); }
+#scopes a { padding: 14px 2px; font-size: 1rem; }
+#scopes [aria-current] { box-shadow: inset 0 -3px var(--orange); }
+.layout { display: grid; grid-template-columns: clamp(200px, 22vw, 268px) minmax(0, 1fr); gap: clamp(26px, 4vw, 64px); margin-top: 36px; }
+#topics {
+  align-self: start;
+  display: grid;
+  gap: 3px;
+  border-right: 1px solid var(--rule);
+  padding-right: 18px;
+  font-weight: 500;
+}
+#topics a { padding: 11px 12px; border-radius: 0 5px 5px 0; }
+#topics a:hover { background: #f1f0ea; }
+#topics [aria-current] { color: var(--rust); font-weight: 600; background: #ffede2; box-shadow: inset 3px 0 var(--orange); }
+#picker { display: none; }
+article { min-width: 0; overflow-wrap: anywhere; }
+.topic-heading { display: flex; gap: 4px 12px; justify-content: space-between; align-items: center; flex-wrap: wrap; }
+#jump { border: none; padding-inline: 0; color: var(--rust); font-weight: 600; }
+#jump:hover { text-decoration: underline; }
+#intro { margin: 10px 0 20px; }
+#note { margin-top: 26px; }
+#sample { background: var(--ink); color: white; border-radius: 12px; }
+.sample-head, .run-bar { display: flex; align-items: center; gap: 8px; padding: 12px 20px; font-size: .875rem; }
+.sample-head { border-bottom: 1px solid #484843; }
+.sample-head strong { margin-right: auto; color: #ffae83; font-weight: 600; }
+.sample-head button { background: transparent; border-color: #726f66; flex: none; }
+.sample-head button:hover { color: #ffae83; }
+#sample :focus-visible { outline-color: #ffae83; outline-offset: 2px; }
+#params, #toml {
+  width: 100%;
+  margin: 0;
+  padding: 16px 20px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  font-size: .9375rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+  resize: vertical;
+}
+#params { min-height: 7rem; field-sizing: content; }
+#params:focus-visible { outline-offset: -3px; }
+#given { padding: 12px 20px; font-size: .875rem; }
+#given span { display: block; margin-bottom: 6px; color: var(--rust); font-weight: 600; }
+.run-bar { background: #f3f2ec; color: var(--ink); padding-block: 10px; gap: 16px; }
+#run { background: var(--ink); color: white; border: 0; font-size: .875rem; padding: 10px 16px; flex: none; }
+#run:hover { background: var(--rust); }
+#runner #run:focus-visible, #runner summary:focus-visible { outline-color: var(--rust); }
+#runner { background: white; color: var(--ink); border: 1px solid var(--rule); border-top: none; border-radius: 0 0 12px 12px; }
+#runner:has(#response[hidden]) .run-bar { border-radius: 0 0 12px 12px; }
+#runner .error { color: var(--rust); }
+#preview, #response { padding-inline: 20px; }
+#preview > div { display: flex; justify-content: space-between; gap: 12px; font-size: .875rem; padding-block: 10px; border-bottom: 1px solid var(--rule); }
+#preview > div span + span { white-space: nowrap; }
+#preview small { display: block; margin-top: 10px; }
+summary { cursor: pointer; padding: 12px 0; font-size: .8125rem; color: var(--rust); font-weight: 600; width: fit-content; }
+#response pre { max-height: 340px; overflow: auto; border-top: 1px solid var(--rule); padding-block: 12px; }
+#options > div { border-top: 1px solid var(--rule); padding: 18px 0; }
+#options > div:last-child { border-bottom: 1px solid var(--rule); }
+#options .selected { background: #ffede2; box-shadow: -12px 0 #ffede2, 12px 0 #ffede2; }
+#options > div > div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
+#options a:first-child { font-size: 1rem; font-weight: 600; }
+#options code, #options span, #matches span { font-size: .8125rem; color: var(--muted); }
+#options code { display: block; margin-top: 6px; white-space: pre-wrap; }
+#options p { margin-top: 8px; }
+#defaults-list div { display: flex; flex-wrap: wrap; gap: 8px; }
+#defaults-list a { padding: 8px; border: 1px solid var(--rule); border-radius: 4px; font: .875rem ui-monospace, monospace; }
+#found { overflow-wrap: anywhere; }
+#clear { float: right; }
+#summary { padding-block: 6px 20px; }
+#matches a { display: block; border-top: 1px solid var(--rule); padding-block: 18px; }
+#matches code { display: block; font-size: 1rem; font-weight: bold; margin-bottom: 6px; }
+#matches p { margin-top: 6px; }
+@media (max-width: 760px) {
+  .mast { flex-direction: column; align-items: stretch; gap: 16px; padding-block: 26px 12px; }
+  search:not([hidden]) { width: 100%; }
+  #scopes { gap: 4px; }
+  #scopes a { font-size: .875rem; }
+  .layout { grid-template-columns: minmax(0, 1fr); margin-top: 18px; gap: 20px; }
+  #picker { display: grid; grid-template-columns: 1fr; margin: 0; }
+  #picker select { font-size: 1rem; min-height: 44px; }
+  #topics { display: none; }
+  .sample-head, .run-bar, #params, #toml, #given, #preview, #response { padding-inline: 12px; }
+  .sample-head, .run-bar { gap: 6px; font-size: .8125rem; }
+  #run { padding-inline: 10px; }
+  #params { font-size: 1rem; }
+  #params, #toml { word-break: break-word; }
+  #options a:first-child { font-size: .9375rem; }
+  p { font-size: .875rem; }
+}
