@@ -10,6 +10,7 @@ on:
       - examples/data/catalog.jsonl
       - examples/open-data/data/sample_jp_places.tsv
       - examples/open-data/geonames_jp.schema.toml
+      - schemas/schema.toml.json
       - crates/**
       - Cargo.toml
       - Cargo.lock
@@ -34,7 +35,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just,wasm-bindgen-cli@0.2.130
-      - run: just build-pages
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: just test-pages
       - uses: actions/upload-pages-artifact@v5
         if: github.ref == 'refs/heads/main'
         with:
