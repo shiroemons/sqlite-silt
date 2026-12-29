@@ -25,6 +25,7 @@
 </p>
 
 <p align="center">
+  <a href="https://shiroemons.github.io/sqlite-silt/">紹介ページ</a> ·
   <a href="https://sqlite-silt.shiroemons.workers.dev/"><strong>ライブデモ</strong></a> ·
   <a href="#クイックスタート">クイックスタート</a> ·
   <a href="#アプリから使う">SDK</a> ·
