@@ -34,11 +34,11 @@
           <h1>全文検索を、<br>ひとつのファイルに<span>。</span></h1>
           <p class="lead">Silt は日本語と英語に対応した Rust 製の検索エンジンです。専用の検索サーバーを立てずに、SQLite やブラウザ、モバイルアプリに組み込めます。</p>
           <div class="actions">
-            <a class="button primary" href="#start">手元で始める <span aria-hidden="true">→</span></a>
-            <a class="button" href="#demo">
+            <a class="button primary" href="#demo">
               <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2L14 8L3 14Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
               デモを試す
             </a>
+            <a class="button" href="#start">手元で始める <span aria-hidden="true">→</span></a>
           </div>
         </div>
         <canvas id="terrain" width="1560" height="1100" aria-hidden="true" hidden></canvas>
@@ -60,36 +60,58 @@
       <section id="demo" class="wrap split">
         <div>
           <p class="label" lang="en">Live demo</p>
-          <h2>商品検索を試す</h2>
-          <p>「まぐかっぷ」で「マグカップ」が、<code>mabcook</code> で <code>MacBook</code> が見つかります。商品名のほか、ブランド名や説明文も検索できます。</p>
-          <a class="link" href="https://sqlite-silt.shiroemons.workers.dev/">地名検索や SQLite との連携も試す ↗</a>
+          <h2>商品や地名を検索</h2>
+          <div id="samples" hidden>
+            <fieldset id="datasets" aria-label="検索対象">
+              <label><input type="radio" name="dataset" value="catalog" checked>商品</label>
+              <label><input type="radio" name="dataset" value="places">地名</label>
+            </fieldset>
+            <fieldset aria-label="検索例">
+              <div id="examples"></div>
+            </fieldset>
+            <p id="hint"></p>
+          </div>
         </div>
-        <search class="catalog" aria-label="サンプル商品">
+        <search class="catalog" aria-label="サンプル検索">
           <div id="search-controls" hidden>
-            <label for="query">サンプル商品を検索</label>
+            <label for="query">検索語</label>
             <div class="search-box">
               <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>
               </svg>
-              <input id="query" type="search" value="まぐかっぷ" placeholder="商品名やブランド名" maxlength="64" autocorrect="off" autocapitalize="none" spellcheck="false">
+              <input id="query" type="search" maxlength="64" autocorrect="off" autocapitalize="none" spellcheck="false">
             </div>
-            <fieldset>
-              <legend>検索例</legend>
-              <button data-match="ひらがなとカタカナ">まぐかっぷ</button>
-              <button data-match="全角と半角">ＭＡＣＢＯＯＫ</button>
-              <button data-match="タイプミス">mabcook</button>
-            </fieldset>
+            <div class="order">
+              <label><span id="filter-label"></span><select id="filter"></select></label>
+              <label>並び順<select id="sort"></select></label>
+            </div>
+            <div class="options">
+              <label><input type="checkbox" id="typo" checked>タイプミスを許容</label>
+              <button id="reset">全件表示</button>
+            </div>
           </div>
-          <p id="result-status" role="status">検索デモには JavaScript と WebAssembly が必要です。</p>
+          <div class="result-bar">
+            <p id="result-status" role="status">検索デモには JavaScript と WebAssembly が必要です。</p>
+            <div id="pages" hidden>
+              <button id="prev" aria-label="前の検索結果">前へ</button>
+              <button id="next" aria-label="次の検索結果">次へ</button>
+            </div>
+          </div>
           <ul id="hits" role="list" aria-label="検索結果" hidden></ul>
         </search>
+        <details id="request" hidden>
+          <summary>検索条件を JSON で見る</summary>
+          <pre><code></code></pre>
+        </details>
+        <p class="credit">地名データは <a href="https://www.geonames.org/">GeoNames</a>（<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>）から抜粋・加工。</p>
       </section>
 
       <section class="wrap split" id="flow">
         <div>
           <p class="label" lang="en">How it works</p>
           <h2>検索の仕組み</h2>
-          <p><code>silt build</code> で単語と商品を結びつけた索引を作ります。このデモは索引を一度読み込み、ブラウザの中で検索します。検索語は外部に送信しません。</p>
+          <p><code>silt build</code> で単語と元データを結びつけた索引を作ります。このデモは索引を一度読み込み、ブラウザの中で検索します。検索語は外部に送信しません。</p>
+          <a class="link" href="https://sqlite-silt.shiroemons.workers.dev/">SQLite との連携も試す ↗</a>
         </div>
         <div id="silt-flow">
           <div class="plate">
@@ -102,7 +124,7 @@
                 <path class="data" d="M16 37h16m14 0h34m31 0h20M16 55h16m14 0h50m15 0h20M16 73h16m14 0h39m26 0h20M16 91h16m14 0h45m20 0h20"/>
               </g>
             </svg>
-            <div><strong>商品データ 12件</strong><small>catalog.jsonl</small></div>
+            <div><strong class="source">商品データ</strong><small class="filename">catalog.jsonl</small></div>
           </div>
           <svg class="arrow" aria-hidden="true">
             <defs>
@@ -123,7 +145,7 @@
                 <path class="data" d="M64 61h11m7 0h11m7 0h11M64 92h11m7 0h11M64 123h11m7 0h11m7 0h11"/>
               </g>
             </svg>
-            <div><strong>検索用の索引</strong><small>catalog.silt</small></div>
+            <div><strong>検索用の索引</strong><small class="index">catalog.silt</small></div>
           </div>
           <svg class="arrow" aria-hidden="true">
             <line x1="1%" x2="99%" y1="50%" y2="50%" marker-end="url(#silt-head)"/>

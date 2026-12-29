@@ -8,6 +8,8 @@ on:
       - .github/workflows/pages.yml
       - justfile
       - examples/data/catalog.jsonl
+      - examples/open-data/data/sample_jp_places.tsv
+      - examples/open-data/geonames_jp.schema.toml
       - crates/**
       - Cargo.toml
       - Cargo.lock
