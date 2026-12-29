@@ -2,6 +2,9 @@ const query = document.querySelector("#query");
 const examples = document.querySelector("fieldset");
 const status = document.querySelector('[role="status"]');
 const results = document.querySelector("#hits");
+const count = document.querySelector("#silt-flow .count");
+const term = document.querySelector("#silt-flow .term");
+const rows = document.querySelectorAll("#silt-flow .matches path");
 const price = new Intl.NumberFormat("ja-JP", { style: "currency", currency: "JPY" });
 
 const copy = document.querySelector("#copy");
@@ -20,11 +23,18 @@ if (navigator.clipboard) {
   });
 }
 
+function showMatches(q, hits) {
+  count.textContent = q ? `検索結果 · ${hits.length} 件` : "検索結果";
+  term.textContent = q ? `「${q}」` : "検索語の入力待ち";
+  rows.forEach((row, i) => { row.style.display = i < hits.length ? "" : "none"; });
+}
+
 function search(index) {
   results.replaceChildren();
   results.scrollTop = 0;
   const q = query.value.trim();
   if (!q) {
+    showMatches("", []);
     status.textContent = "商品名を入力するか、検索例を選んでください。";
     return;
   }
@@ -35,6 +45,7 @@ function search(index) {
       attributes_to_retrieve: ["title", "price_yen"],
     }));
     const { hits } = JSON.parse(response);
+    showMatches(q, hits);
     status.textContent = hits.length ? `${hits.length} 件の商品` : "該当する商品がありません。";
     for (const { fields } of hits) {
       const item = document.createElement("li");
@@ -45,6 +56,7 @@ function search(index) {
     }
   } catch (error) {
     console.error(error);
+    showMatches("", []);
     status.textContent = "検索できませんでした。別の言葉を試してください。";
   }
 }

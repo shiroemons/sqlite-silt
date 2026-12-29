@@ -82,6 +82,69 @@
         </div>
       </section>
 
+      <section class="wrap" id="flow">
+        <p class="label">How it works</p>
+        <h2>検索の仕組み</h2>
+        <p>まず <code>silt build</code> で、単語と商品を結びつけた索引を作ります。<br>デモでは、この索引をブラウザに一度読み込むと、検索語を変えてもサーバーへの問い合わせは発生しません。</p>
+        <div id="silt-flow">
+          <div class="plate">
+            <svg viewBox="0 0 220 140" aria-hidden="true">
+              <g transform="matrix(1 .25 -.55 .68 64 14)">
+                <path class="side" d="M0 110H148V0l2 4v110H2Z"/>
+                <path d="M0 0H148V110H0Z"/>
+                <path class="tint" d="M10 10H138V28H10Z"/>
+                <path class="rule" d="M10 10H138V100H10Z M10 28H138 M10 46H138 M10 64H138 M10 82H138 M39 10V100 M104 10V100"/>
+                <path class="data" d="M16 37h16m14 0h34m31 0h20M16 55h16m14 0h50m15 0h20M16 73h16m14 0h39m26 0h20M16 91h16m14 0h45m20 0h20"/>
+              </g>
+            </svg>
+            <div><strong>商品データ</strong><small>catalog.jsonl · 12 件</small></div>
+          </div>
+          <svg class="arrow" aria-hidden="true">
+            <defs>
+              <marker id="silt-head" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+                <path d="M1 1L8 5 1 9" fill="none" stroke="currentColor" stroke-width="1.5"/>
+              </marker>
+            </defs>
+            <line x1="1%" x2="99%" y1="50%" y2="50%" marker-end="url(#silt-head)"/>
+          </svg>
+          <div class="plate">
+            <svg viewBox="0 0 220 140" aria-hidden="true">
+              <g transform="matrix(1 .25 -.55 .68 78 4)">
+                <path class="side" d="M0 146H128V27l2 4v119H2Z"/>
+                <path d="M0 0H101L128 27V146H0Z"/>
+                <path class="tint" d="M101 0V27H128Z"/>
+                <path class="rule" d="M16 24H54 M16 38H78 M40 61H50V123H40 M50 92H61 M50 61H61 M50 123H61"/>
+                <path class="tint" d="M14 51H40V71H14Z M14 82H40V102H14Z M14 113H40V133H14Z"/>
+                <path class="data" d="M64 61h11m7 0h11m7 0h11M64 92h11m7 0h11M64 123h11m7 0h11m7 0h11"/>
+              </g>
+            </svg>
+            <div><strong>検索用の索引</strong><small>silt build → catalog.silt</small></div>
+          </div>
+          <svg class="arrow" aria-hidden="true">
+            <line x1="1%" x2="99%" y1="50%" y2="50%" marker-end="url(#silt-head)"/>
+          </svg>
+          <div class="plate">
+            <svg viewBox="0 0 220 140" aria-hidden="true">
+              <g transform="matrix(1 .25 -.55 .68 68 10)">
+                <path class="side" d="M0 122H146V0l2 4v122H2Z"/>
+                <rect width="146" height="122" rx="5"/>
+                <path class="rule" d="M0 17H146 M9 9h4m4 0h4m4 0h4"/>
+                <rect class="tint" x="12" y="28" width="122" height="24" rx="12"/>
+                <circle cx="26" cy="39" r="5"/>
+                <path class="data" d="M30 43l5 5 M42 40h54"/>
+                <g class="matches">
+                  <path d="M16 69h66m24 0h24"/>
+                  <path d="M16 88h78m12 0h24"/>
+                  <path d="M16 107h53m37 0h24"/>
+                </g>
+              </g>
+            </svg>
+            <div aria-live="polite" aria-atomic="true"><strong class="count">検索結果</strong><small class="term">ブラウザで検索</small></div>
+          </div>
+        </div>
+        <a class="link" href="#query">↑ デモで検索語を変える</a>
+      </section>
+
       <section class="wrap" id="features">
         <p class="label">Features</p>
         <h2>Silt の特長</h2>

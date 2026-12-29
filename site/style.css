@@ -104,6 +104,46 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-heig
 pre span { color: #ffae83; }
 footer { gap: 24px; padding-block: 32px; font-size: 14px; flex-wrap: wrap; }
 footer .brand { font-size: 27px; }
+#flow { text-align: center; }
+#flow .label { justify-content: center; }
+#flow .label::after { content: ""; height: 2px; width: 28px; background: var(--orange); }
+#silt-flow {
+  --foreground: var(--ink);
+  --background: var(--paper);
+  --viz-series-1: var(--muted);
+  --viz-series-2: var(--orange);
+  margin: 36px auto 16px;
+  max-width: 880px;
+  --edge: color-mix(in srgb, var(--foreground) 55%, var(--background));
+  --light: color-mix(in srgb, var(--foreground) 22%, var(--background));
+  display: grid;
+  grid-template-columns: 1fr minmax(48px, 12%) 1fr minmax(48px, 12%) 1fr;
+  text-align: center;
+  color: var(--foreground);
+}
+#silt-flow .plate { min-width: 0; }
+#silt-flow .plate svg {
+  width: 100%;
+  max-width: 220px;
+  fill: var(--background);
+  stroke: var(--edge);
+  stroke-linejoin: round;
+}
+#silt-flow .plate path { vector-effect: non-scaling-stroke; }
+#silt-flow .side { fill: color-mix(in srgb, var(--foreground) 8%, var(--background)); }
+#silt-flow .rule { fill: none; stroke: var(--light); }
+#silt-flow .tint { fill: color-mix(in srgb, var(--viz-series-1) 14%, var(--background)); }
+#silt-flow .data { fill: none; stroke: var(--viz-series-1); stroke-width: 2; }
+#silt-flow .matches { stroke: var(--viz-series-2); stroke-width: 3; }
+#silt-flow .arrow { width: 100%; height: 16px; margin-block: min(7vw, 62px) 0; color: var(--edge); }
+#silt-flow line { stroke: currentColor; stroke-width: 1.5; }
+#silt-flow small { display: block; margin-top: 5px; overflow-wrap: anywhere; }
+@media (max-width: 660px) {
+  #silt-flow { grid-template-columns: 1fr; text-align: left; }
+  #silt-flow .plate { display: grid; grid-template-columns: 42% 1fr; gap: 16px; align-items: center; }
+  #silt-flow .plate svg { max-width: 160px; justify-self: center; }
+  #silt-flow .arrow { width: 34px; height: 38px; margin: 0 0 0 calc(21% - 17px); transform: rotate(90deg); }
+}
 @media (max-width: 940px) {
   .wrap { width: 90%; }
   .github { margin-left: 22px; }
