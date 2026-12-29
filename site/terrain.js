@@ -1,5 +1,6 @@
 // 奥から手前へ断面を重ね、点の密度で地形の陰影を表す。
 const ctx = document.querySelector("#terrain").getContext("2d");
+ctx.canvas.hidden = false;
 ctx.scale(2, 2);
 const ink = "#252520";
 const orange = "#f05422";
