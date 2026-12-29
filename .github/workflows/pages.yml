@@ -11,6 +11,7 @@ on:
       - examples/open-data/data/sample_jp_places.tsv
       - examples/open-data/geonames_jp.schema.toml
       - schemas/schema.toml.json
+      - sdks/instantsearch/src/index.mjs
       - crates/**
       - Cargo.toml
       - Cargo.lock

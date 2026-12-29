@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>InstantSearch と Silt — 地名検索デモと導入例</title>
+    <meta name="description" content="Algolia InstantSearch のウィジェットと Silt を組み合わせて地名を検索。絞り込みや並べ替えに使われる検索条件と、JavaScript・React・Vue の導入例を確認できます。">
+    <link rel="icon" href="./silt.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="./style.css">
+    <link rel="stylesheet" href="./instantsearch.css">
+    <script defer src="./instantsearch.production.min.js"></script>
+    <script type="module" src="./instantsearch.js"></script>
+  </head>
+  <body>
+    <header class="wrap">
+      <a class="brand" href="./"><img width="36" height="36" src="./silt.svg" alt="">Silt</a>
+      <nav aria-label="メイン">
+        <a href="./#demo">デモ</a>
+        <a href="./#flow">仕組み</a>
+        <a href="./#features">特長</a>
+        <a href="./instantsearch.html" aria-current="page">InstantSearch</a>
+        <a href="./settings.html">設定</a>
+        <a href="./#start">導入手順</a>
+      </nav>
+      <a class="docs" href="https://github.com/shiroemons/sqlite-silt/blob/main/README.ja.md">ドキュメント ↗</a>
+      <a class="github" href="https://github.com/shiroemons/sqlite-silt">GitHub ↗</a>
+    </header>
+    <main class="wrap">
+      <div class="overview split">
+        <div>
+          <p class="label" lang="en">Search UI</p>
+          <h1>InstantSearch を<br>Silt で動かす<span>。</span></h1>
+          <p>Algolia InstantSearch の検索窓や絞り込みを Silt の索引につなぎます。デモはブラウザ内で動き、検索語を外部に送りません。</p>
+          <div class="related">
+            <a class="link" href="#play">デモを試す ↓</a>
+            <a class="link" href="#widgets">対応機能 ↓</a>
+            <a class="link" href="#setup">導入例 ↓</a>
+          </div>
+        </div>
+        <div id="silt-flow" aria-label="検索条件を変換する流れ" role="group">
+          <div class="plate">
+            <svg viewBox="0 0 220 140" aria-hidden="true">
+              <g transform="matrix(1 .25 -.55 .68 62 12)">
+                <path class="side" d="M0 110H152L154 114H2Z M152 0l2 4v110l-2-4Z"/>
+                <path d="M0 0H152V110H0Z"/>
+                <path class="tint" d="M0 0H152V15H0Z"/>
+                <path class="rule" d="M12 25H140V47H12Z M62 57V98M12 57H52V98H12Z"/>
+                <path class="data" d="M9 8h4m4 0h4m4 0h4M72 61h56M72 68h39M72 79h62M72 86h45M27 68h18M27 80h13M27 91h18"/>
+                <path class="matches" d="M24 31a4.5 4.5 0 1 0 .1 0M27 39l5 5M40 36h44M16 66l3 4 5-8"/>
+              </g>
+            </svg>
+            <div><strong>InstantSearch</strong><small id="diagram-input">検索窓・絞り込み</small></div>
+          </div>
+          <svg class="arrow" aria-hidden="true">
+            <defs><marker id="end" orient="auto" markerUnits="userSpaceOnUse" refX="8" refY="5" markerWidth="10" markerHeight="10">
+              <path d="M1 1L8 5 1 9" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            </marker></defs>
+            <line x1="2%" y1="50%" x2="96%" y2="50%" marker-end="url(#end)"/>
+          </svg>
+          <div class="plate">
+            <svg viewBox="0 0 220 140" aria-hidden="true">
+              <g transform="matrix(1 .25 -.55 .68 64 14)">
+                <path class="side" d="M12 102H136L140 110H16Z M136 8l4 8v94l-4-8Z"/>
+                <path d="M12 8H136V102H12Z"/>
+                <path class="rule" d="M25 22H123V88H25Z M44 22V88M104 22V88"/>
+                <path class="data" d="M0 32h34M0 55h34M0 78h34M110 32h39M110 55h39M110 78h39"/>
+                <path class="matches" d="M34 32h23l30 46h23M34 78h23l30-46h23M34 55h76"/>
+              </g>
+            </svg>
+            <div><strong>アダプター</strong><small id="diagram-query">条件を変換</small></div>
+          </div>
+          <svg class="arrow" aria-hidden="true"><line x1="2%" y1="50%" x2="96%" y2="50%" marker-end="url(#end)"/></svg>
+          <div class="plate">
+            <svg viewBox="0 0 220 140" aria-hidden="true">
+              <g transform="matrix(1 .25 -.55 .68 64 7)">
+                <path class="side" d="M0 94H144l9 18H9Z M144 0l9 18v94l-9-18Z"/>
+                <path class="rule" d="M3 100H147V6M6 106H150V12"/>
+                <path d="M0 0H144V94H0Z"/>
+                <path class="tint" d="M0 0H42V94H0Z"/>
+                <path class="rule" d="M42 0V94M0 23H144M0 47H144M0 71H144"/>
+                <path class="data" d="M10 12h21M10 35h14M10 59h21M10 83h16M52 12h44M52 59h77M52 83h45"/>
+                <path class="matches" d="M52 35h64"/>
+              </g>
+            </svg>
+            <div><strong>Silt Wasm</strong><small id="diagram-result">places.silt を検索</small></div>
+          </div>
+        </div>
+      </div>
+
+      <section id="play" aria-labelledby="demo-title">
+        <div class="section-head">
+          <h2 id="demo-title">日本の地名を検索</h2>
+          <p class="source"><a href="https://www.geonames.org/">GeoNames</a>（<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>）の40件を抜粋・加工</p>
+        </div>
+        <p id="loading" role="status">デモの読み込みには JavaScript と WebAssembly が必要です。</p>
+        <div id="lab" hidden>
+          <div class="topline">
+            <div id="box"></div>
+            <div class="presets">
+              <button data-example="airport">くうこう</button>
+              <button data-example="typo">shibyua</button>
+              <button data-example="rail">関東の駅</button>
+              <button data-example="mountains">標高 1,500 m 以上</button>
+              <button id="clear-all" data-example="all">リセット</button>
+            </div>
+          </div>
+          <div class="workspace">
+            <details id="filters" open>
+              <summary>絞り込み<span id="active"></span></summary>
+              <div class="controls">
+                <h3>地方・都道府県</h3>
+                <div id="area"></div>
+                <h3>種別</h3>
+                <div id="category"></div>
+                <h3>標高（m）</h3>
+                <div id="altitude"></div>
+                <p class="range-hint">候補の標高の範囲内で、下限・上限の片方だけでも指定できます。</p>
+              </div>
+            </details>
+            <div class="matches-list">
+              <div class="result-bar">
+                <div id="count" role="status"></div>
+                <div id="order"></div>
+              </div>
+              <div id="selected"></div>
+              <div id="locations"></div>
+              <div id="pager"></div>
+              <details id="translation">
+                <summary>InstantSearch と Silt の検索条件を見比べる</summary>
+                <p>操作に合わせて、結果一覧を取得するリクエストを表示します。絞り込み候補の集計用に追加されるリクエストは省いています。</p>
+                <div class="pair">
+                  <div><h3>InstantSearch.js</h3><pre id="before"></pre></div>
+                  <div><h3>Silt の検索条件</h3><pre id="after"></pre></div>
+                </div>
+              </details>
+            </div>
+          </div>
+        </div>
+        <p class="alternate"><a href="https://sqlite-silt.shiroemons.workers.dev/">約10万件の地名で試す ↗</a>　外部デモでは、検索語と件数の記録を「記録を許可」でオフにできます。</p>
+      </section>
+
+      <section id="widgets" aria-labelledby="widgets-title">
+        <p class="label" lang="en">Widgets</p>
+        <h2 id="widgets-title">操作と検索条件の対応</h2>
+        <p>アダプターがウィジェットの指定を Silt の検索条件に変換します。設定名を選ぶと型や既定値を確認できます。</p>
+        <table>
+          <thead><tr><th>操作</th><th>InstantSearch</th><th>Silt の設定</th></tr></thead>
+          <tbody>
+            <tr><th>検索語を入力</th><td>searchBox</td><td><a href="./settings.html#matching/q">q</a></td></tr>
+            <tr><th>一覧と一致箇所を表示</th><td>hits / highlight</td><td><a href="./settings.html#highlight/highlight">highlight</a></td></tr>
+            <tr><th>種別を複数選択</th><td>refinementList</td><td><a href="./settings.html#facets/facets">facets</a> / <a href="./settings.html#filter/filter">filter</a></td></tr>
+            <tr><th>地方から都道府県を選択</th><td>hierarchicalMenu</td><td><a href="./settings.html#hierarchy">fields.hierarchical</a></td></tr>
+            <tr><th>標高の範囲を指定</th><td>rangeInput</td><td><a href="./settings.html#numeric">fields.fast</a> / <a href="./settings.html#filter/filter">filter</a></td></tr>
+            <tr><th>標高順に並べ替え</th><td>sortBy</td><td><a href="./settings.html#sort/sort">sort</a></td></tr>
+            <tr><th>ページを移動</th><td>pagination</td><td><a href="./settings.html#pagination/limit">limit</a> / <a href="./settings.html#pagination/offset">offset</a></td></tr>
+          </tbody>
+        </table>
+        <p>検索・集計・並べ替えに対応しています。レコードの追加や更新、レコメンドは対象外です。</p>
+        <a class="link" href="https://github.com/shiroemons/sqlite-silt/blob/main/docs/roadmap.md#instantsearchjs-search-feature-parity">対応する機能とパラメーターの一覧 ↗</a>
+      </section>
+
+      <section id="setup" aria-labelledby="setup-title">
+        <p class="label" lang="en">Quick start</p>
+        <h2 id="setup-title">検索画面に Silt をつなぐ</h2>
+        <p>既存のウィジェットはそのまま使い、<code>searchClient</code> に Silt のアダプターを渡します。まずはブラウザで動く例から始めましょう。</p>
+        <div class="split recipe">
+          <div>
+            <h3>1. 検索クライアントを用意する</h3>
+            <p>パッケージをインストールし、接続用のコードを <code>search-client.js</code> に保存します。<a href="./places.silt" download>サンプル索引</a>をダウンロードし、アプリの <code>/places.silt</code> で配信してください。</p>
+            <p>ブラウザに配る索引には、公開してよいデータだけを含めてください。</p>
+          </div>
+          <div class="snippet">
+            <pre><code>npm install @shiroemons/silt-wasm @shiroemons/silt-instantsearch</code></pre>
+            <pre><code>import { initSiltWasm, SiltWasm } from "@shiroemons/silt-wasm";
+import { createSiltWasmSearchClient } from "@shiroemons/silt-instantsearch";
+
+await initSiltWasm();
+const silt = new SiltWasm();
+await silt.openUrl("places", "/places.silt");
+export const searchClient = createSiltWasmSearchClient(silt);</code></pre>
+          </div>
+        </div>
+        <div class="split recipe">
+          <div>
+            <h3>2. ウィジェットを配置する</h3>
+            <p>JavaScript、React、Vue 3 の例を用意しました。いずれも npm パッケージを読み込めて、トップレベルの <code>await</code> が使えるブラウザ向けのビルド環境を想定しています。</p>
+            <div class="choices" role="group" aria-label="実装例の選択" hidden>
+              <button aria-pressed="true" data-code="js">JavaScript</button>
+              <button aria-pressed="false" data-code="react">React</button>
+              <button aria-pressed="false" data-code="vue">Vue</button>
+            </div>
+            <p id="usage">JavaScript では HTML に <code>&lt;div id="box"&gt;&lt;/div&gt;</code> と <code>&lt;div id="hits"&gt;&lt;/div&gt;</code> を用意します。</p>
+          </div>
+          <div>
+            <div class="snippet" id="js">
+              <pre><code>npm install instantsearch.js@4</code></pre>
+              <pre><code>import instantsearch from "instantsearch.js";
+import { searchBox, hits } from "instantsearch.js/es/widgets";
+import { searchClient } from "./search-client.js";
+
+const search = instantsearch({
+  indexName: "places", searchClient, insights: false,
+});
+search.addWidgets([
+  searchBox({ container: "#box" }),
+  hits({
+    container: "#hits",
+    templates: { item: hit =&gt; hit.name_ja },
+  }),
+]);
+search.start();</code></pre>
+            </div>
+            <div class="snippet" id="react">
+              <pre><code>npm install react-instantsearch@7</code></pre>
+              <pre><code>import { InstantSearch, SearchBox, Hits } from "react-instantsearch";
+import { searchClient } from "./search-client.js";
+
+export default function Places() {
+  return (
+    &lt;InstantSearch indexName="places" searchClient={searchClient}
+      insights={false}&gt;
+      &lt;SearchBox /&gt;
+      &lt;Hits hitComponent={({ hit }) =&gt; &lt;span&gt;{hit.name_ja}&lt;/span&gt;} /&gt;
+    &lt;/InstantSearch&gt;
+  );
+}</code></pre>
+            </div>
+            <div class="snippet" id="vue">
+              <pre><code>npm install vue-instantsearch@4</code></pre>
+              <pre><code>&lt;script setup&gt;
+import { AisInstantSearch, AisSearchBox, AisHits } from "vue-instantsearch/vue3/es";
+import { searchClient } from "./search-client.js";
+&lt;/script&gt;
+
+&lt;template&gt;
+  &lt;AisInstantSearch index-name="places" :search-client="searchClient"
+    :insights="false"&gt;
+    &lt;AisSearchBox /&gt;
+    &lt;AisHits&gt;
+      &lt;template #item="{ item }"&gt;{{ item.name_ja }}&lt;/template&gt;
+    &lt;/AisHits&gt;
+  &lt;/AisInstantSearch&gt;
+&lt;/template&gt;</code></pre>
+            </div>
+          </div>
+        </div>
+        <h3>サーバーで検索する場合</h3>
+        <p><code>silt serve</code> に HTTP で接続するには <code>createSiltHttpSearchClient</code>、Node.js や Bun から SQLite 経由で検索するには <code>createSiltLocalSearchClient</code> を使います。</p>
+        <a class="link" href="https://github.com/shiroemons/sqlite-silt/blob/main/sdks/instantsearch/README.md">接続方法ごとの実装例を読む ↗</a>
+      </section>
+    </main>
+    <footer class="wrap">
+      <a class="brand" href="./"><img width="28" height="28" src="./silt.svg" alt="">Silt</a>
+      <a href="./settings.html">設定リファレンス</a>
+      <a href="./instantsearch.LICENSE.txt">InstantSearch.js ライセンス ↗</a>
+    </footer>
+  </body>
+</html>

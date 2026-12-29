@@ -77,6 +77,7 @@ function showTopic(navigate = false) {
   byId("guide").textContent = `${scope.title}の仕様を読む（英語）↗`;
   byId("guide").href = "https://github.com/shiroemons/sqlite-silt/blob/main/docs/" + scope.file;
   byId("options").replaceChildren(...current.fields.map(option));
+  byId("widgets").hidden = !["matching", "filter", "sort", "pagination", "facets", "highlight", "numeric", "hierarchy"].includes(current.id);
   byId("save-default").hidden = !query.includes(current) || !current.fields.some(([name]) => defaultKeys.has(name));
   byId("defaults-list").hidden = id !== "defaults";
   if (previous !== current) setupExample();
